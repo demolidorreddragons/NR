@@ -1,0 +1,60 @@
+#version 450
+#extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, scalar) buffer SrcBuffer {
+    uint32_t data[];
+} src_buffer;
+
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D dst_texture;
+
+layout(push_constant) uniform PushConstants {
+    uint32_t width;
+    uint32_t height;
+    uint32_t mip_level;
+    uint32_t array_slice;
+    uint32_t format; // 0=RGBA32F, 1=RGBA16F, 2=R32F, 3=RG16F
+    uint32_t pitch_pixels;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= pc.width || coord.y >= pc.height) return;
+
+    uint32_t src_idx = (pc.array_slice * pc.height * pc.pitch_pixels) + (coord.y * pc.pitch_pixels) + coord.x;
+    vec4 val = vec4(0.0);
+
+    switch (pc.format) {
+        case 0: { // RGBA32F
+            uint32_t* src = (uint32_t*)src_buffer.data;
+            val.x = uintBitsToFloat(src[src_idx * 4 + 0]);
+            val.y = uintBitsToFloat(src[src_idx * 4 + 1]);
+            val.z = uintBitsToFloat(src[src_idx * 4 + 2]);
+            val.w = uintBitsToFloat(src[src_idx * 4 + 3]);
+            break;
+        }
+        case 1: { // RGBA16F
+            uint16_t* src = (uint16_t*)src_buffer.data;
+            val.x = unpackHalf2x16(uint32_t(src[src_idx * 4 + 0]) | (uint32_t(src[src_idx * 4 + 1]) << 16)).x;
+            val.y = unpackHalf2x16(uint32_t(src[src_idx * 4 + 0]) | (uint32_t(src[src_idx * 4 + 1]) << 16)).y;
+            val.z = unpackHalf2x16(uint32_t(src[src_idx * 4 + 2]) | (uint32_t(src[src_idx * 4 + 3]) << 16)).x;
+            val.w = unpackHalf2x16(uint32_t(src[src_idx * 4 + 2]) | (uint32_t(src[src_idx * 4 + 3]) << 16)).y;
+            break;
+        }
+        case 2: { // R32F
+            uint32_t* src = (uint32_t*)src_buffer.data;
+            val.x = uintBitsToFloat(src[src_idx]);
+            break;
+        }
+        case 3: { // RG16F
+            uint16_t* src = (uint16_t*)src_buffer.data;
+            uint32_t packed = uint32_t(src[src_idx * 2 + 0]) | (uint32_t(src[src_idx * 2 + 1]) << 16);
+            val.xy = unpackHalf2x16(packed);
+            break;
+        }
+    }
+
+    imageStore(dst_texture, coord, val);
+}

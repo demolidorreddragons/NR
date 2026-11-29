@@ -1,0 +1,63 @@
+/**
+ * @file layernorm.comp
+ * @brief Layer Normalization with Subgroup Reduction
+ *
+ * Optimized for GCN: uses subgroup shuffle for mean/variance reduction.
+ * Used in ViT blocks (31-38) and residual paths.
+ */
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { half input[]; };
+layout(set = 0, binding = 1) readonly buffer Weight { half weight[]; };  // [normalized_shape]
+layout(set = 0, binding = 2) readonly buffer Bias { half bias[]; };      // [normalized_shape]
+layout(set = 0, binding = 3) writeonly buffer Output { half output[]; };
+
+layout(push_constant) uniform LNParams {
+    uint num_rows;        // N * H * W (or batch * seq_len)
+    uint row_size;        // C (normalized dimension)
+    float eps;
+} params;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= params.num_rows) return;
+
+    // First pass: compute mean using subgroup reduction
+    float sum = 0.0f;
+    for (uint i = gl_LocalInvocationIndex; i < params.row_size; i += gl_WorkGroupSize.x) {
+        sum += f16tof32(input[row * params.row_size + i]);
+    }
+
+    // Subgroup reduce (warp-level)
+    for (uint offset = 16; offset > 0; offset >>= 1) {
+        sum += subgroupShuffleXor(sum, offset);
+    }
+
+    // Broadcast mean to all threads in subgroup
+    float mean = subgroupBroadcastFirst(sum) / float(params.row_size);
+
+    // Second pass: compute variance
+    float var_sum = 0.0f;
+    for (uint i = gl_LocalInvocationIndex; i < params.row_size; i += gl_WorkGroupSize.x) {
+        float diff = f16tof32(input[row * params.row_size + i]) - mean;
+        var_sum += diff * diff;
+    }
+
+    for (uint offset = 16; offset > 0; offset >>= 1) {
+        var_sum += subgroupShuffleXor(var_sum, offset);
+    }
+
+    float variance = subgroupBroadcastFirst(var_sum) / float(params.row_size);
+    float inv_std = 1.0f / sqrt(variance + params.eps);
+
+    // Normalize and scale
+    for (uint i = gl_LocalInvocationIndex; i < params.row_size; i += gl_WorkGroupSize.x) {
+        uint idx = row * params.row_size + i;
+        float normalized = (f16tof32(input[idx]) - mean) * inv_std;
+        float scaled = normalized * f16tof32(weight[i]) + f16tof32(bias[i]);
+        output[idx] = f32tof16(scaled);
+    }
+}

@@ -1,0 +1,2149 @@
+{
+  "version": "310.8.3",
+  "format": "openorbis_nr_v1",
+  "num_tensors": 153,
+  "tensors": [
+    {
+      "name": "block0.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2166363935,
+      "size": 21736,
+      "num_elements": 10868,
+      "shape": [
+        10868
+      ],
+      "offset": 67,
+      "block": 0,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block1.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 354720002,
+      "size": 20712,
+      "num_elements": 10356,
+      "shape": [
+        10356
+      ],
+      "offset": 21838,
+      "block": 1,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block10.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2233244439,
+      "size": 197224,
+      "num_elements": 98612,
+      "shape": [
+        98612
+      ],
+      "offset": 42586,
+      "block": 10,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block11.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 295573528,
+      "size": 197224,
+      "num_elements": 98612,
+      "shape": [
+        98612
+      ],
+      "offset": 239846,
+      "block": 11,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block12.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2459443982,
+      "size": 197224,
+      "num_elements": 98612,
+      "shape": [
+        98612
+      ],
+      "offset": 437106,
+      "block": 12,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block13.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 228825869,
+      "size": 197224,
+      "num_elements": 98612,
+      "shape": [
+        98612
+      ],
+      "offset": 634366,
+      "block": 13,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block14.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2720205605,
+      "size": 229976,
+      "num_elements": 114988,
+      "shape": [
+        114988
+      ],
+      "offset": 831626,
+      "block": 14,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block15.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2718438555,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 1061638,
+      "block": 15,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block16.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 311590933,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 1750946,
+      "block": 16,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block17.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 327982487,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 2440254,
+      "block": 17,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block18.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2265680392,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 3129562,
+      "block": 18,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block19.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2458787094,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 3818870,
+      "block": 19,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block2.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 109119914,
+      "size": 20712,
+      "num_elements": 10356,
+      "shape": [
+        10356
+      ],
+      "offset": 4508177,
+      "block": 2,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block20.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 429493915,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 4528925,
+      "block": 20,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block21.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 387813391,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 5218233,
+      "block": 21,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block22.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2525270662,
+      "size": 820328,
+      "num_elements": 410164,
+      "shape": [
+        410164
+      ],
+      "offset": 5907541,
+      "block": 22,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block23.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2576816904,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 6727905,
+      "block": 23,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block23.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2442923022,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 7252269,
+      "block": 23,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block23.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 228166288,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 7515513,
+      "block": 23,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block23.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 16777601,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 8433157,
+      "block": 23,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block24.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2172884364,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 8696401,
+      "block": 24,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block24.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2483456787,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 9220765,
+      "block": 24,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block24.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 143724823,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 9484009,
+      "block": 24,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block24.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 17139329,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 10401653,
+      "block": 24,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block25.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 352588307,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 10664897,
+      "block": 25,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block25.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 33784195,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 11189261,
+      "block": 25,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block25.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2483166611,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 11452505,
+      "block": 25,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block25.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2156069376,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 12370149,
+      "block": 25,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block26.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 60034970,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 12633393,
+      "block": 26,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block26.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2189755137,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 13157757,
+      "block": 26,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block26.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2173862285,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 13421001,
+      "block": 26,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block26.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 8421504,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 14338645,
+      "block": 26,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block27.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2526614291,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 14601889,
+      "block": 27,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block27.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 117964933,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 15126253,
+      "block": 27,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block27.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 454007190,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 15389497,
+      "block": 27,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block27.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2189526017,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 16307141,
+      "block": 27,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block28.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 1737601,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 16570385,
+      "block": 28,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block28.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 17105281,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 17094749,
+      "block": 28,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block28.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2525595665,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 17357993,
+      "block": 28,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block28.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2147648131,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 18275637,
+      "block": 28,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block29.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2526449157,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 18538881,
+      "block": 29,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block29.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 75596297,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 19063245,
+      "block": 29,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block29.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2526118684,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 19326489,
+      "block": 29,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block29.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2172813312,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 20244133,
+      "block": 29,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block3.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2594182682,
+      "size": 20712,
+      "num_elements": 10356,
+      "shape": [
+        10356
+      ],
+      "offset": 20507376,
+      "block": 3,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block30.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2458780421,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 20528124,
+      "block": 30,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block30.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 50364675,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 21052488,
+      "block": 30,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block30.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2181076116,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 21315732,
+      "block": 30,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block30.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 33587586,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 22233376,
+      "block": 30,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block30.layer4.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2366903044,
+      "size": 524344,
+      "num_elements": 262172,
+      "shape": [
+        262172
+      ],
+      "offset": 22496620,
+      "block": 30,
+      "layer": 4,
+      "suffix": ""
+    },
+    {
+      "name": "block31.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2182514069,
+      "size": 4194360,
+      "num_elements": 2097180,
+      "shape": [
+        2097180
+      ],
+      "offset": 23021000,
+      "block": 31,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block31.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2206238465,
+      "size": 4196392,
+      "num_elements": 2098196,
+      "shape": [
+        2098196
+      ],
+      "offset": 27215396,
+      "block": 31,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block31.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 1066967040,
+      "size": 3145896,
+      "num_elements": 1572948,
+      "shape": [
+        1572948
+      ],
+      "offset": 31411824,
+      "block": 31,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block31.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 12027,
+      "size": 42,
+      "num_elements": 21,
+      "shape": [
+        21
+      ],
+      "offset": 34557756,
+      "block": 31,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block31.layer4.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2156397576,
+      "size": 1050664,
+      "num_elements": 525332,
+      "shape": [
+        525332
+      ],
+      "offset": 34557834,
+      "block": 31,
+      "layer": 4,
+      "suffix": ""
+    },
+    {
+      "name": "block32.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 437096457,
+      "size": 4194360,
+      "num_elements": 2097180,
+      "shape": [
+        2097180
+      ],
+      "offset": 35608534,
+      "block": 32,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block32.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2306935680,
+      "size": 4196392,
+      "num_elements": 2098196,
+      "shape": [
+        2098196
+      ],
+      "offset": 39802930,
+      "block": 32,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block32.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 1065582592,
+      "size": 3145896,
+      "num_elements": 1572948,
+      "shape": [
+        1572948
+      ],
+      "offset": 43999358,
+      "block": 32,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block32.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 46067,
+      "size": 42,
+      "num_elements": 21,
+      "shape": [
+        21
+      ],
+      "offset": 47145290,
+      "block": 32,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block32.layer4.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2264924674,
+      "size": 1050664,
+      "num_elements": 525332,
+      "shape": [
+        525332
+      ],
+      "offset": 47145368,
+      "block": 32,
+      "layer": 4,
+      "suffix": ""
+    },
+    {
+      "name": "block33.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2265777550,
+      "size": 4194360,
+      "num_elements": 2097180,
+      "shape": [
+        2097180
+      ],
+      "offset": 48196068,
+      "block": 33,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block33.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 100993415,
+      "size": 4196392,
+      "num_elements": 2098196,
+      "shape": [
+        2098196
+      ],
+      "offset": 52390464,
+      "block": 33,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block33.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 1065869312,
+      "size": 3145896,
+      "num_elements": 1572948,
+      "shape": [
+        1572948
+      ],
+      "offset": 56586892,
+      "block": 33,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block33.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 841,
+      "size": 42,
+      "num_elements": 21,
+      "shape": [
+        21
+      ],
+      "offset": 59732824,
+      "block": 33,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block33.layer4.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2357527682,
+      "size": 1050664,
+      "num_elements": 525332,
+      "shape": [
+        525332
+      ],
+      "offset": 59732902,
+      "block": 33,
+      "layer": 4,
+      "suffix": ""
+    },
+    {
+      "name": "block34.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 436507138,
+      "size": 4194360,
+      "num_elements": 2097180,
+      "shape": [
+        2097180
+      ],
+      "offset": 60783602,
+      "block": 34,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block34.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 67600645,
+      "size": 4196392,
+      "num_elements": 2098196,
+      "shape": [
+        2098196
+      ],
+      "offset": 64977998,
+      "block": 34,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block34.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 1069277184,
+      "size": 3145896,
+      "num_elements": 1572948,
+      "shape": [
+        1572948
+      ],
+      "offset": 69174426,
+      "block": 34,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block34.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 41305,
+      "size": 42,
+      "num_elements": 21,
+      "shape": [
+        21
+      ],
+      "offset": 72320358,
+      "block": 34,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block34.layer4.layer",
+      "dtype": "fp16",
+      "dtype_flags": 67339397,
+      "size": 1050664,
+      "num_elements": 525332,
+      "shape": [
+        525332
+      ],
+      "offset": 72320436,
+      "block": 34,
+      "layer": 4,
+      "suffix": ""
+    },
+    {
+      "name": "block35.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2449479431,
+      "size": 4194360,
+      "num_elements": 2097180,
+      "shape": [
+        2097180
+      ],
+      "offset": 73371136,
+      "block": 35,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block35.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 143296003,
+      "size": 4196392,
+      "num_elements": 2098196,
+      "shape": [
+        2098196
+      ],
+      "offset": 77565532,
+      "block": 35,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block35.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 1069776896,
+      "size": 3145896,
+      "num_elements": 1572948,
+      "shape": [
+        1572948
+      ],
+      "offset": 81761960,
+      "block": 35,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block35.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 12786,
+      "size": 42,
+      "num_elements": 21,
+      "shape": [
+        21
+      ],
+      "offset": 84907892,
+      "block": 35,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block35.layer4.layer",
+      "dtype": "fp16",
+      "dtype_flags": 92276485,
+      "size": 1050664,
+      "num_elements": 525332,
+      "shape": [
+        525332
+      ],
+      "offset": 84907970,
+      "block": 35,
+      "layer": 4,
+      "suffix": ""
+    },
+    {
+      "name": "block36.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2341837079,
+      "size": 4194360,
+      "num_elements": 2097180,
+      "shape": [
+        2097180
+      ],
+      "offset": 85958670,
+      "block": 36,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block36.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2206597889,
+      "size": 4196392,
+      "num_elements": 2098196,
+      "shape": [
+        2098196
+      ],
+      "offset": 90153066,
+      "block": 36,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block36.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 1069449216,
+      "size": 3145896,
+      "num_elements": 1572948,
+      "shape": [
+        1572948
+      ],
+      "offset": 94349494,
+      "block": 36,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block36.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 10562,
+      "size": 42,
+      "num_elements": 21,
+      "shape": [
+        21
+      ],
+      "offset": 97495426,
+      "block": 36,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block36.layer4.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2181335680,
+      "size": 1050664,
+      "num_elements": 525332,
+      "shape": [
+        525332
+      ],
+      "offset": 97495504,
+      "block": 36,
+      "layer": 4,
+      "suffix": ""
+    },
+    {
+      "name": "block37.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 193169423,
+      "size": 4194360,
+      "num_elements": 2097180,
+      "shape": [
+        2097180
+      ],
+      "offset": 98546204,
+      "block": 37,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block37.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 17335042,
+      "size": 4196392,
+      "num_elements": 2098196,
+      "shape": [
+        2098196
+      ],
+      "offset": 102740600,
+      "block": 37,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block37.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 1070186496,
+      "size": 3145896,
+      "num_elements": 1572948,
+      "shape": [
+        1572948
+      ],
+      "offset": 106937028,
+      "block": 37,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block37.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 11591,
+      "size": 42,
+      "num_elements": 21,
+      "shape": [
+        21
+      ],
+      "offset": 110082960,
+      "block": 37,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block37.layer4.layer",
+      "dtype": "fp16",
+      "dtype_flags": 92341890,
+      "size": 1050664,
+      "num_elements": 525332,
+      "shape": [
+        525332
+      ],
+      "offset": 110083038,
+      "block": 37,
+      "layer": 4,
+      "suffix": ""
+    },
+    {
+      "name": "block38.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 302386194,
+      "size": 4194360,
+      "num_elements": 2097180,
+      "shape": [
+        2097180
+      ],
+      "offset": 111133738,
+      "block": 38,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block38.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 75727104,
+      "size": 4196392,
+      "num_elements": 2098196,
+      "shape": [
+        2098196
+      ],
+      "offset": 115328134,
+      "block": 38,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block38.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 1060642816,
+      "size": 3145896,
+      "num_elements": 1572948,
+      "shape": [
+        1572948
+      ],
+      "offset": 119524562,
+      "block": 38,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block38.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 57437,
+      "size": 42,
+      "num_elements": 21,
+      "shape": [
+        21
+      ],
+      "offset": 122670494,
+      "block": 38,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block38.layer4.layer",
+      "dtype": "fp16",
+      "dtype_flags": 8421504,
+      "size": 1050664,
+      "num_elements": 525332,
+      "shape": [
+        525332
+      ],
+      "offset": 122670572,
+      "block": 38,
+      "layer": 4,
+      "suffix": ""
+    },
+    {
+      "name": "block39.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 194187025,
+      "size": 525352,
+      "num_elements": 262676,
+      "shape": [
+        262676
+      ],
+      "offset": 123721272,
+      "block": 39,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block4.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 77371154,
+      "size": 22760,
+      "num_elements": 11380,
+      "shape": [
+        11380
+      ],
+      "offset": 124246659,
+      "block": 4,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block40.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 251958658,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 124269455,
+      "block": 40,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block40.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2223047431,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 124793819,
+      "block": 40,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block40.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 302357268,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 125057063,
+      "block": 40,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block40.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 58786053,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 125974707,
+      "block": 40,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block41.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 152378770,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 126237951,
+      "block": 41,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block41.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 58786561,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 126762315,
+      "block": 41,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block41.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2391379977,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 127025559,
+      "block": 41,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block41.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 32768,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 127943203,
+      "block": 41,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block42.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 169348609,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 128206447,
+      "block": 42,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block42.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2147713409,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 128730811,
+      "block": 42,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block42.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2433780251,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 128994055,
+      "block": 42,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block42.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 8421376,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 129911699,
+      "block": 42,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block43.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2324534916,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 130174943,
+      "block": 43,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block43.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2290254082,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 130699307,
+      "block": 43,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block43.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2449640711,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 130962551,
+      "block": 43,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block43.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2147516544,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 131880195,
+      "block": 43,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block44.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 185372935,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 132143439,
+      "block": 44,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block44.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 75694467,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 132667803,
+      "block": 44,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block44.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2374041600,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 132931047,
+      "block": 44,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block44.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2147647489,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 133848691,
+      "block": 44,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block45.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 226755209,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 134111935,
+      "block": 45,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block45.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 50594822,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 134636299,
+      "block": 45,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block45.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2182781577,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 134899543,
+      "block": 45,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block45.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2206827392,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 135817187,
+      "block": 45,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block46.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2340558465,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 136080431,
+      "block": 46,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block46.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 243663233,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 136604795,
+      "block": 46,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block46.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2191104261,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 136868039,
+      "block": 46,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block46.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 16777602,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 137785683,
+      "block": 46,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block47.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2392037654,
+      "size": 524328,
+      "num_elements": 262164,
+      "shape": [
+        262164
+      ],
+      "offset": 138048927,
+      "block": 47,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block47.layer1.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2147516417,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 138573291,
+      "block": 47,
+      "layer": 1,
+      "suffix": ""
+    },
+    {
+      "name": "block47.layer2.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2550664979,
+      "size": 917608,
+      "num_elements": 458804,
+      "shape": [
+        458804
+      ],
+      "offset": 138836535,
+      "block": 47,
+      "layer": 2,
+      "suffix": ""
+    },
+    {
+      "name": "block47.layer3.layer",
+      "dtype": "fp16",
+      "dtype_flags": 25297281,
+      "size": 263208,
+      "num_elements": 131604,
+      "shape": [
+        131604
+      ],
+      "offset": 139754179,
+      "block": 47,
+      "layer": 3,
+      "suffix": ""
+    },
+    {
+      "name": "block48.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 521372568,
+      "size": 820824,
+      "num_elements": 410412,
+      "shape": [
+        410412
+      ],
+      "offset": 140017423,
+      "block": 48,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block49.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2340983181,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 140838283,
+      "block": 49,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block5.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 588910494,
+      "size": 61800,
+      "num_elements": 30900,
+      "shape": [
+        30900
+      ],
+      "offset": 141527590,
+      "block": 5,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block50.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 312546073,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 141589426,
+      "block": 50,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block51.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 446175885,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 142278734,
+      "block": 51,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block52.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 110502292,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 142968042,
+      "block": 52,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block53.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 17305746,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 143657350,
+      "block": 53,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block54.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 596480407,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 144346658,
+      "block": 54,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block55.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 134220303,
+      "size": 689272,
+      "num_elements": 344636,
+      "shape": [
+        344636
+      ],
+      "offset": 145035966,
+      "block": 55,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block56.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 236782742,
+      "size": 230216,
+      "num_elements": 115108,
+      "shape": [
+        115108
+      ],
+      "offset": 145725274,
+      "block": 56,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block57.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2157351838,
+      "size": 197224,
+      "num_elements": 98612,
+      "shape": [
+        98612
+      ],
+      "offset": 145955526,
+      "block": 57,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block58.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2593656596,
+      "size": 197224,
+      "num_elements": 98612,
+      "shape": [
+        98612
+      ],
+      "offset": 146152786,
+      "block": 58,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block59.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2315819804,
+      "size": 197224,
+      "num_elements": 98612,
+      "shape": [
+        98612
+      ],
+      "offset": 146350046,
+      "block": 59,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block6.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 689835537,
+      "size": 61800,
+      "num_elements": 30900,
+      "shape": [
+        30900
+      ],
+      "offset": 146547305,
+      "block": 6,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block60.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2567970581,
+      "size": 197224,
+      "num_elements": 98612,
+      "shape": [
+        98612
+      ],
+      "offset": 146609141,
+      "block": 60,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block61.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2651104260,
+      "size": 197224,
+      "num_elements": 98612,
+      "shape": [
+        98612
+      ],
+      "offset": 146806401,
+      "block": 61,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block62.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 279553435,
+      "size": 70088,
+      "num_elements": 35044,
+      "shape": [
+        35044
+      ],
+      "offset": 147003661,
+      "block": 62,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block63.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2786794497,
+      "size": 61800,
+      "num_elements": 30900,
+      "shape": [
+        30900
+      ],
+      "offset": 147073785,
+      "block": 63,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block64.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 488905497,
+      "size": 61800,
+      "num_elements": 30900,
+      "shape": [
+        30900
+      ],
+      "offset": 147135621,
+      "block": 64,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block65.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 471604897,
+      "size": 61800,
+      "num_elements": 30900,
+      "shape": [
+        30900
+      ],
+      "offset": 147197457,
+      "block": 65,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block66.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2511150368,
+      "size": 22824,
+      "num_elements": 11412,
+      "shape": [
+        11412
+      ],
+      "offset": 147259293,
+      "block": 66,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block67.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2752552880,
+      "size": 20712,
+      "num_elements": 10356,
+      "shape": [
+        10356
+      ],
+      "offset": 147282153,
+      "block": 67,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block68.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 539206044,
+      "size": 20712,
+      "num_elements": 10356,
+      "shape": [
+        10356
+      ],
+      "offset": 147302901,
+      "block": 68,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block69.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 638428702,
+      "size": 20712,
+      "num_elements": 10356,
+      "shape": [
+        10356
+      ],
+      "offset": 147323649,
+      "block": 69,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block7.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2694226322,
+      "size": 61800,
+      "num_elements": 30900,
+      "shape": [
+        30900
+      ],
+      "offset": 147344396,
+      "block": 7,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block70.layer0.blend_scale",
+      "dtype": "fp16",
+      "dtype_flags": 14827,
+      "size": 42,
+      "num_elements": 21,
+      "shape": [
+        21
+      ],
+      "offset": 147406238,
+      "block": -1,
+      "layer": -1,
+      "suffix": ""
+    },
+    {
+      "name": "block70.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 176426371,
+      "size": 21848,
+      "num_elements": 10924,
+      "shape": [
+        10924
+      ],
+      "offset": 147406316,
+      "block": 70,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block8.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2769788321,
+      "size": 69976,
+      "num_elements": 34988,
+      "shape": [
+        34988
+      ],
+      "offset": 147428199,
+      "block": 8,
+      "layer": 0,
+      "suffix": ""
+    },
+    {
+      "name": "block9.layer0.layer",
+      "dtype": "fp16",
+      "dtype_flags": 2577176858,
+      "size": 197224,
+      "num_elements": 98612,
+      "shape": [
+        98612
+      ],
+      "offset": 147498210,
+      "block": 9,
+      "layer": 0,
+      "suffix": ""
+    }
+  ]
+}

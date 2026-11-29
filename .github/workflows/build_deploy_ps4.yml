@@ -1,0 +1,177 @@
+name: Build & Deploy PS4 Neural Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      ps4_ip:
+        description: 'PS4 IP Address (FTP port 2121)'
+        required: true
+        type: string
+      ftp_user:
+        description: 'FTP Username'
+        required: false
+        default: 'ftp'
+        type: string
+      ftp_pass:
+        description: 'FTP Password (empty for anonymous)'
+        required: false
+        default: ''
+        type: string
+      deploy:
+        description: 'Deploy to PS4 after build'
+        required: false
+        default: true
+        type: boolean
+
+  push:
+    branches: [main]
+    # Deploy only on manual trigger; push just builds
+
+jobs:
+  build-and-deploy:
+    name: Build PRX + PKG + Deploy
+    runs-on: self-hosted
+    # Requer: runner Linux com OpenOrbis v0.5.4 + GoldHEN Plugins SDK bcea3c7
+    # Labels sugeridos no runner: [self-hosted, linux, ps4, openorbis, goldhen]
+
+    env:
+      OPENORBIS_PATH: /opt/openorbis
+      GOLDHEN_PLUGIN_SDK: /opt/gh_plugins
+      PS4_IP: ${{ github.event.inputs.ps4_ip || '192.168.0.17' }}
+      FTP_USER: ${{ github.event.inputs.ftp_user || 'ftp' }}
+      FTP_PASS: ${{ github.event.inputs.ftp_pass || '' }}
+      DO_DEPLOY: ${{ github.event.inputs.deploy || 'true' }}
+
+    steps:
+      # ------------------------------------------------------------
+      # 1. Checkout do código
+      # ------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      # ------------------------------------------------------------
+      # 2. Verificar toolchain no runner
+      # ------------------------------------------------------------
+      - name: Verify OpenOrbis toolchain
+        run: |
+          source ${{ env.OPENORBIS_PATH }}/environment.sh
+          echo "Clang target:" $(clang --version | head -1)
+          echo "PSBC:" $(ls -la ${{ env.OPENORBIS_PATH }}/bin/psbc)
+          echo "create-fself:" $(ls -la ${{ env.OPENORBIS_PATH }}/bin/create-fself)
+          echo "GoldHEN SDK:" $(ls -la ${{ env.GOLDHEN_PLUGIN_SDK }}/include 2>/dev/null | head -3)
+
+      # ------------------------------------------------------------
+      # 3. Verificar modelos (weights + manifest)
+      # ------------------------------------------------------------
+      - name: Check model files
+        run: |
+          ls -la models/
+          if [ ! -f models/manifest.json ]; then
+            echo "::error::models/manifest.json não encontrado!"
+            exit 1
+          fi
+          if [ ! -f models/weights.bin ]; then
+            echo "::warning::models/weights.bin não encontrado (build continuará mas PKG não terá pesos)"
+          else
+            echo "Weights size: $(du -h models/weights.bin)"
+          fi
+
+      # ------------------------------------------------------------
+      # 4. Build PRX + Shaders
+      # ------------------------------------------------------------
+      - name: Build PRX + Shaders
+        run: |
+          source ${{ env.OPENORBIS_PATH }}/environment.sh
+          cd platform/ps4/goldhen/plugin
+          mkdir -p build
+          cd build
+          cmake -DCMAKE_TOOLCHAIN_FILE=${{ env.OPENORBIS_PATH }}/toolchain.cmake \
+                -DGOLDHEN_PLUGIN_SDK=${{ env.GOLDHEN_PLUGIN_SDK }} \
+                -DCMAKE_BUILD_TYPE=Release ..
+          cmake --build . --target package -j$(nproc)
+
+      # ------------------------------------------------------------
+      # 5. Verificar artifacts
+      # ------------------------------------------------------------
+      - name: Verify build artifacts
+        run: |
+          cd platform/ps4/goldhen/plugin/build
+          echo "=== Artifacts ==="
+          ls -la ps4_neural_engine.prx
+          ls -la shaders/*.sb
+          echo "Shader count:" $(ls shaders/*.sb | wc -l)
+
+      # ------------------------------------------------------------
+      # 6. Build PKG (versionado)
+      # ------------------------------------------------------------
+      - name: Build PKG
+        id: pkg
+        run: |
+          source ${{ env.OPENORBIS_PATH }}/environment.sh
+          cd ${{ github.workspace }}
+          chmod +x tools/build_pkg.sh
+
+          # Build PKG (sem deploy aqui, só gera)
+          ./tools/build_pkg.sh
+
+          # Capturar nome do PKG gerado
+          PKG_FILE=$(ls -t platform/ps4/goldhen/plugin/build/ps4_neural_engine_*.pkg | head -1)
+          PKG_NAME=$(basename "$PKG_FILE")
+          echo "pkg_file=$PKG_FILE" >> $GITHUB_OUTPUT
+          echo "pkg_name=$PKG_NAME" >> $GITHUB_OUTPUT
+          echo "PKG gerado: $PKG_NAME"
+
+      # ------------------------------------------------------------
+      # 7. Upload artifacts (PKG + PRX + shaders)
+      # ------------------------------------------------------------
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps4-neural-engine-${{ steps.pkg.outputs.pkg_name }}
+          path: |
+            platform/ps4/goldhen/plugin/build/ps4_neural_engine.prx
+            platform/ps4/goldhen/plugin/build/shaders/*.sb
+            platform/ps4/goldhen/plugin/build/${{ steps.pkg.outputs.pkg_name }}
+            platform/ps4/goldhen/plugin/build/ps4_neural_engine_latest.pkg
+          retention-days: 30
+
+      # ------------------------------------------------------------
+      # 8. Deploy no PS4 via FTP (condicional)
+      # ------------------------------------------------------------
+      - name: Deploy to PS4 via FTP
+        if: ${{ env.DO_DEPLOY == 'true' }}
+        run: |
+          source ${{ env.OPENORBIS_PATH }}/environment.sh
+          cd ${{ github.workspace }}
+          chmod +x tools/deploy_pkg.sh
+
+          PKG_FILE="${{ steps.pkg.outputs.pkg_file }}"
+
+          echo "=== Deploying to PS4: ${{ env.PS4_IP }} ==="
+          echo "PKG: $PKG_FILE"
+
+          # Instalar lftp se não tiver
+          if ! command -v lftp &> /dev/null; then
+            sudo apt-get update && sudo apt-get install -y lftp
+          fi
+
+          # Executar deploy
+          ./tools/deploy_pkg.sh "${{ env.PS4_IP }}" "$PKG_FILE"
+
+          echo "=== Deploy concluído ==="
+          echo "PKG instalado em: /data/pkg/${{ steps.pkg.outputs.pkg_name }}"
+          echo "Antigos movidos para: /data/pkg/old/"
+
+      # ------------------------------------------------------------
+      # 9. Notificação (opcional - Slack, Discord, etc.)
+      # ------------------------------------------------------------
+      - name: Notify completion
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          PKG="${{ steps.pkg.outputs.pkg_name }}"
+          echo "Build $STATUS - PKG: $PKG"
+          # Adicione aqui: curl para Discord/Slack/Telegram se quiser

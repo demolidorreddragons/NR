@@ -1,0 +1,58 @@
+#version 450
+#extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D src_texture;
+layout(set = 0, binding = 1, scalar) buffer DstBuffer {
+    uint32_t data[];
+} dst_buffer;
+
+layout(push_constant) uniform PushConstants {
+    uint32_t width;
+    uint32_t height;
+    uint32_t mip_level;
+    uint32_t array_slice;
+    uint32_t format; // 0=RGBA32F, 1=RGBA16F, 2=R32F, 3=RG16F
+    uint32_t pitch_pixels;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= pc.width || coord.y >= pc.height) return;
+
+    vec4 val = imageLoad(src_texture, coord);
+    uint32_t dst_idx = (pc.array_slice * pc.height * pc.pitch_pixels) + (coord.y * pc.pitch_pixels) + coord.x;
+
+    switch (pc.format) {
+        case 0: { // RGBA32F
+            uint32_t* dst = (uint32_t*)dst_buffer.data;
+            dst[dst_idx * 4 + 0] = floatBitsToUint(val.x);
+            dst[dst_idx * 4 + 1] = floatBitsToUint(val.y);
+            dst[dst_idx * 4 + 2] = floatBitsToUint(val.z);
+            dst[dst_idx * 4 + 3] = floatBitsToUint(val.w);
+            break;
+        }
+        case 1: { // RGBA16F
+            uint16_t* dst = (uint16_t*)dst_buffer.data;
+            dst[dst_idx * 4 + 0] = packHalf2x16(vec2(val.x, val.y)).x;
+            dst[dst_idx * 4 + 1] = packHalf2x16(vec2(val.x, val.y)).y;
+            dst[dst_idx * 4 + 2] = packHalf2x16(vec2(val.z, val.w)).x;
+            dst[dst_idx * 4 + 3] = packHalf2x16(vec2(val.z, val.w)).y;
+            break;
+        }
+        case 2: { // R32F
+            uint32_t* dst = (uint32_t*)dst_buffer.data;
+            dst[dst_idx] = floatBitsToUint(val.x);
+            break;
+        }
+        case 3: { // RG16F
+            uint16_t* dst = (uint16_t*)dst_buffer.data;
+            uint32_t packed = packHalf2x16(vec2(val.x, val.y));
+            dst[dst_idx * 2 + 0] = packed & 0xFFFF;
+            dst[dst_idx * 2 + 1] = packed >> 16;
+            break;
+        }
+    }
+}

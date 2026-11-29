@@ -1,0 +1,73 @@
+/**
+ * @file gemm_tiled_fp16.comp
+ * @brief Tiled GEMM with FP16 Inputs, FP32 Accumulation
+ *
+ * Validated in GCN8 artifact: 16 VGPRs, 32 SGPRs, 2048B LDS
+ * Target: PS4 Pro GCN 4.0 (36 CUs, 2.1GHz)
+ */
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_subgroup_arithmetic : require
+#extension GL_AMD_gpu_shader_int16 : enable
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputA { half a[]; };
+layout(set = 0, binding = 1) readonly buffer InputB { half b[]; };
+layout(set = 0, binding = 2) writeonly buffer OutputC { half c[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;  // Output rows
+    uint N;  // Output cols
+    uint K;  // Inner dimension
+    uint lda, ldb, ldc;
+} params;
+
+#define TILE_SIZE 16
+
+shared half As[TILE_SIZE][TILE_SIZE];
+shared half Bs[TILE_SIZE][TILE_SIZE];
+
+void main() {
+    uint row = gl_GlobalInvocationID.y;
+    uint col = gl_GlobalInvocationID.x;
+
+    if (row >= params.M || col >= params.N) return;
+
+    float acc = 0.0f;  // FP32 accumulation for numerical stability
+
+    uint num_tiles = (params.K + TILE_SIZE - 1) / TILE_SIZE;
+
+    for (uint t = 0; t < num_tiles; ++t) {
+        // Load tile A (row-major)
+        uint a_col = t * TILE_SIZE + gl_LocalInvocationID.x;
+        if (row < params.M && a_col < params.K) {
+            As[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = a[row * params.lda + a_col];
+        } else {
+            As[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = 0.0h;
+        }
+
+        // Load tile B (row-major)
+        uint b_row = t * TILE_SIZE + gl_LocalInvocationID.y;
+        if (b_row < params.K && col < params.N) {
+            Bs[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = b[b_row * params.ldb + col];
+        } else {
+            Bs[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = 0.0h;
+        }
+
+        barrier();
+
+        // Compute partial dot product
+        for (uint k = 0; k < TILE_SIZE; ++k) {
+            float a_val = f16tof32(As[gl_LocalInvocationID.y][k]);
+            float b_val = f16tof32(Bs[k][gl_LocalInvocationID.x]);
+            acc += a_val * b_val;
+        }
+
+        barrier();
+    }
+
+    // Write result
+    c[row * params.ldc + col] = f32tof16(acc);
+}

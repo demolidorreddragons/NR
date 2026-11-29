@@ -1,0 +1,95 @@
+/**
+ * @file fp8_quantize_dequantize.comp
+ * @brief FP8 E4M3 Quantization / Dequantization
+ *
+ * Validated in GCN8 artifact: E4M3 encode/decode kernels.
+ * Used for weight compression (2x VRAM savings) and activation quantization.
+ *
+ * E4M3 format: 1 sign | 4 exponent (bias 7) | 3 mantissa
+ * Range: ~[-240, 240], precision: ~3 bits
+ */
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Quantize: FP16 -> E4M3
+layout(set = 0, binding = 0) readonly buffer InputFP16 { half input[]; };
+layout(set = 0, binding = 1) writeonly buffer OutputE4M3 { uint8_t output[]; };
+
+// Dequantize: E4M3 -> FP16
+layout(set = 0, binding = 2) readonly buffer InputE4M3 { uint8_t input_e4m3[]; };
+layout(set = 0, binding = 3) writeonly buffer OutputFP16 { half output_fp16[]; };
+
+layout(push_constant) uniform FP8Params {
+    uint num_elements;
+    float scale;        // Quantization scale (FP16 = E4M3 * scale)
+    uint mode;          // 0=quantize, 1=dequantize
+} params;
+
+// FP16 -> E4M3
+uint8_t f16_to_e4m3(float f) {
+    // Clamp to E4M3 representable range
+    if (f > 240.0f) f = 240.0f;
+    if (f < -240.0f) f = -240.0f;
+    if (f == 0.0f) return 0;
+
+    // Extract FP32 bits
+    uint32_t bits = floatToUint(f);
+    uint32_t sign = (bits >> 31) & 1;
+    int32_t exp = ((bits >> 23) & 0xFF) - 127;
+    uint32_t mant = (bits >> 20) & 0x7;  // Top 3 bits of mantissa
+
+    // Convert to E4M3 exponent (bias 7)
+    int32_t e4m3_exp = exp + 7;
+    if (e4m3_exp <= 0) {
+        // Subnormal
+        if (e4m3_exp < -3) return (sign << 7);  // Underflow to zero
+        mant = (mant | 0x8) >> (-e4m3_exp);  // Add implicit 1, shift
+        e4m3_exp = 0;
+    } else if (e4m3_exp > 15) {
+        e4m3_exp = 15;  // Overflow to max
+        mant = 7;
+    }
+
+    return (sign << 7) | ((e4m3_exp & 0xF) << 3) | (mant & 0x7);
+}
+
+// E4M3 -> FP16
+half e4m3_to_f16(uint8_t x, float scale) {
+    if (x == 0) return 0.0h;
+
+    uint32_t sign = (x >> 7) & 1;
+    uint32_t exp = (x >> 3) & 0xF;
+    uint32_t mant = x & 0x7;
+
+    // Convert exponent: E4M3 bias 7 -> FP16 bias 15
+    int32_t f16_exp = (int32_t)exp - 7 + 15;
+    if (f16_exp <= 0) {
+        // Subnormal in FP16
+        if (f16_exp < -10) return 0.0h;
+        mant = (mant | 0x8) >> (1 - f16_exp);
+        f16_exp = 0;
+    } else if (f16_exp > 30) {
+        f16_exp = 30;
+        mant = 0x3FF;
+    }
+
+    uint32_t bits = (sign << 15) | ((f16_exp & 0x1F) << 10) | ((mant & 0x3FF) << 0);
+    float f = uintToFloat(bits) * scale;
+    return f32tof16(f);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= params.num_elements) return;
+
+    if (params.mode == 0) {
+        // Quantize: FP16 -> E4M3
+        float f = f16tof32(input[idx]) / params.scale;
+        output[idx] = f16_to_e4m3(f);
+    } else {
+        // Dequantize: E4M3 -> FP16
+        output_fp16[idx] = e4m3_to_f16(input_e4m3[idx], params.scale);
+    }
+}

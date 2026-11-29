@@ -1,0 +1,105 @@
+/**
+ * @file attention_fused.comp
+ * @brief Fused Multi-Head Attention for ViT Blocks (31-38)
+ *
+ * Optimized for DLSS-NR ViT attention layers.
+ * Uses shared memory for K/V caching, online softmax.
+ */
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_subgroup_arithmetic : require
+#extension GL_AMD_gpu_shader_int16 : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Q { half q[]; };      // [B, H, L, D]
+layout(set = 0, binding = 1) readonly buffer K { half k[]; };      // [B, H, L, D]
+layout(set = 0, binding = 2) readonly buffer V { half v[]; };      // [B, H, L, D]
+layout(set = 0, binding = 3) writeonly buffer Out { half out[]; }; // [B, H, L, D]
+
+layout(push_constant) uniform AttnParams {
+    uint B, H, L, D;  // Batch, Heads, SeqLen, HeadDim
+    float scale;      // 1/sqrt(D)
+    uint causal;      // 1 = causal mask
+    uint use_flash;   // 1 = flash attention tiling
+} params;
+
+// Shared memory for flash attention tiling
+#if 1
+shared half K_tile[256];  // Tile of K
+shared half V_tile[256];  // Tile of V
+#endif
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint total = params.B * params.H * params.L * params.D;
+    if (tid >= total) return;
+
+    uint d = tid % params.D;
+    uint l = (tid / params.D) % params.L;
+    uint h = (tid / (params.D * params.L)) % params.H;
+    uint b = tid / (params.D * params.L * params.H);
+
+    uint base = ((b * params.H + h) * params.L + l) * params.D;
+    float q_val = f16tof32(q[base + d]) * params.scale;
+
+    // Online softmax variables
+    float max_val = -INFINITY;
+    float denom = 0.0f;
+    float acc = 0.0f;
+
+    if (params.use_flash == 0) {
+        // Standard attention (for small L)
+        for (uint l_k = 0; l_k < params.L; ++l_k) {
+            if (params.causal && l_k > l) break;
+
+            uint k_base = ((b * params.H + h) * params.L + l_k) * params.D;
+            float k_val = f16tof32(k[k_base + d]);
+            float score = q_val * k_val;
+
+            // Online softmax
+            float old_max = max_val;
+            max_val = max(max_val, score);
+            float exp_diff = exp(old_max - max_val);
+            denom = denom * exp_diff + exp(score - max_val);
+            acc = acc * exp_diff + exp(score - max_val) * f16tof32(v[k_base + d]);
+        }
+    } else {
+        // Flash attention tiling (for large L)
+        // Simplified - real impl uses multiple stages
+        const uint TILE_SIZE = 64;
+        for (uint tile_start = 0; tile_start < params.L; tile_start += TILE_SIZE) {
+            uint tile_end = min(tile_start + TILE_SIZE, params.L);
+            if (params.causal && tile_start > l) break;
+
+            // Load K,V tile to shared memory (cooperative)
+            for (uint i = gl_LocalInvocationIndex; i < (tile_end - tile_start) * params.D; i += gl_WorkGroupSize.x) {
+                uint l_k = tile_start + i / params.D;
+                uint d_k = i % params.D;
+                uint k_idx = ((b * params.H + h) * params.L + l_k) * params.D + d_k;
+                K_tile[i] = k[k_idx];
+                V_tile[i] = v[k_idx];
+            }
+            barrier();
+
+            // Compute attention against tile
+            for (uint l_k = tile_start; l_k < tile_end; ++l_k) {
+                if (params.causal && l_k > l) break;
+
+                float k_val = f16tof32(K_tile[(l_k - tile_start) * params.D + d]);
+                float score = q_val * k_val;
+
+                float old_max = max_val;
+                max_val = max(max_val, score);
+                float exp_diff = exp(old_max - max_val);
+                denom = denom * exp_diff + exp(score - max_val);
+                acc = acc * exp_diff + exp(score - max_val) * f16tof32(V_tile[(l_k - tile_start) * params.D + d]);
+            }
+            barrier();
+        }
+    }
+
+    float out_val = acc / denom;
+    out[tid] = f32tof16(out_val);
+}
