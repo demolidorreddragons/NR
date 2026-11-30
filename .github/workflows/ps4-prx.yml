@@ -1,0 +1,121 @@
+name: PS4 PRX and PKG build
+
+concurrency:
+  group: ps4-prx-pkg-build
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "include/**"
+      - "platform/ps4/**"
+      - "installer/**"
+      - "tools/**"
+      - "PKG_BUILD_NUMBER"
+      - "docs/PKG_INSTALLER.md"
+      - ".github/workflows/ps4-prx.yml"
+      - ".github/workflows/ps4-control-plane-preflight.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-prx-and-pkg:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18 make libc6-dev
+          echo "$(dirname "$(readlink -f "$(command -v clang-18)")")" >> "$GITHUB_PATH"
+          sudo ln -sf "$(command -v clang-18)" /usr/local/bin/clang
+          sudo ln -sf "$(command -v clang++-18)" /usr/local/bin/clang++
+          sudo ln -sf "$(command -v ld.lld-18)" /usr/local/bin/ld.lld
+      - name: Install legacy LibOrbisPkg runtime dependency
+        run: |
+          echo "deb [arch=amd64] https://archive.ubuntu.com/ubuntu focal-updates main" | sudo tee /etc/apt/sources.list.d/focal-updates.list
+          sudo apt-get update
+          sudo apt-get install -y libssl1.1=1.1.1f-1ubuntu2.24 libicu66=66.1-2ubuntu2.1
+      - name: Download pinned OpenOrbis toolchain
+        run: |
+          curl -fL --retry 3 -o /tmp/openorbis.tar.gz https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
+          echo "3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526  /tmp/openorbis.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/openorbis.tar.gz -C "$GITHUB_WORKSPACE"
+          echo "OO_PS4_TOOLCHAIN=$GITHUB_WORKSPACE/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
+      - name: Checkout and patch pinned LibOrbisPkg builder
+        uses: actions/checkout@v4
+        with:
+          repository: OpenOrbis/LibOrbisPkg
+          ref: 92a4e7f8e5914cb06b52ba3ae6b0675da438a051
+          path: LibOrbisPkg-src
+      - name: Build patched PkgTool.Core preserving PUBTOOLINFO storage type
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Compile patched PkgTool.Core
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("LibOrbisPkg-src/LibOrbisPkg/PKG/PkgBuilder.cs")
+          s = p.read_text(encoding="utf-8-sig")
+          old = 'sfo["PUBTOOLINFO"] = new SFO.Utf8Value("PUBTOOLINFO", date+time+sizeInfo, 0x200);'
+          new = 'sfo["PUBTOOLINFO"] = new SFO.Utf8Value("PUBTOOLINFO", date+time+sizeInfo+",st_type=digital50", 0x200);'
+          copy_before = '        pkg.ParamSfo = new SfoEntry(sfo);'
+          copy_after = '        pkg.ParamSfo = new SfoEntry(sfo);'
+          if s.count(old) != 1 or s.count(copy_before) != 1:
+              raise SystemExit("Expected unique upstream SFO metadata/copy anchors were not found; refusing an ambiguous patch.")
+          s = s.replace(old, new)
+          # Upstream copied the SFO into pkg.ParamSfo before changing PUBTOOLINFO.
+          # Move that copy after both metadata fields are finalized, or the PKG still embeds the stale SFO.
+          s = s.replace(copy_before + "\n", "", 1)
+          marker = '        sfo["PUBTOOLVER"] = new SFO.IntegerValue("PUBTOOLVER", 0x02890000);'
+          if s.count(marker) != 1:
+              raise SystemExit("Expected unique PUBTOOLVER finalization anchor was not found.")
+          s = s.replace(marker, marker + "\n" + copy_after, 1)
+          p.write_text(s, encoding="utf-8")
+          check = p.read_text(encoding="utf-8")
+          if new not in check or check.count(copy_after) != 1:
+              raise SystemExit("Final SFO must contain one post-metadata copy operation.")
+          if check.index(copy_after) < check.index(marker):
+              raise SystemExit("SFO copy still occurs before PUBTOOLVER finalization.")
+          print("PKG_BUILDER_PATCH=verified; final SFO copy now occurs after PUBTOOLINFO/PUBTOOLVER updates")
+          PY
+          dotnet publish LibOrbisPkg-src/PkgTool.Core/PkgTool.Core.csproj -c Release -r linux-x64 --self-contained false -o "$RUNNER_TEMP/pkgtool-patched"
+          test -x "$RUNNER_TEMP/pkgtool-patched/PkgTool.Core"
+          mkdir -p "$OO_PS4_TOOLCHAIN/bin/linux/pkgtool-patched"
+          cp -a "$RUNNER_TEMP/pkgtool-patched/." "$OO_PS4_TOOLCHAIN/bin/linux/pkgtool-patched/"
+          echo "PKGTOOL_CORE=$OO_PS4_TOOLCHAIN/bin/linux/pkgtool-patched/PkgTool.Core" >> "$GITHUB_ENV"
+          "$OO_PS4_TOOLCHAIN/bin/linux/pkgtool-patched/PkgTool.Core" 2>&1 | head -n 8 || true
+
+      - name: Checkout pinned GoldHEN plugin SDK
+        uses: actions/checkout@v4
+        with:
+          repository: GoldHEN/GoldHEN_Plugins_SDK
+          ref: bcea3c7ef01dac6d7f9f49ebf9e90fe66d86f5f7
+          path: GoldHEN_Plugins_SDK
+      - name: Build GoldHEN hook library
+        run: |
+          echo "GOLDHEN_SDK=$GITHUB_WORKSPACE/GoldHEN_Plugins_SDK" >> "$GITHUB_ENV"
+          sed -i 's|-isystem $(TOOLCHAIN)/include|-isystem $(TOOLCHAIN)/include -isystem /usr/include/x86_64-linux-gnu|' GoldHEN_Plugins_SDK/Makefile
+          make -C GoldHEN_Plugins_SDK PRINTF=1 DEBUGFLAGS=1
+      - name: Build PS4 PRX
+        run: make -C platform/ps4/goldhen/plugin
+      - name: Build GoldHEN Plugin Source archive
+        run: python3 tools/build_goldhen_plugin_archive.py
+      - name: Build installable PKG
+        run: bash tools/build_pkg.sh
+      - name: Upload PRX and PKG artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps4-neural-engine-build
+          path: |
+            dist/ps4/ps4_neural_engine.prx
+            dist/ps4/ps4_neural_engine.elf
+            dist/pkg/*.pkg
+            dist/goldhen/*.zip
+            dist/goldhen/*.sha256
+          if-no-files-found: error
