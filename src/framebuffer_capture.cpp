@@ -82,8 +82,10 @@ static inline uint32_t format_bytes_per_pixel(PneBufferFormat fmt) {
     switch (fmt) {
         case PNE_FORMAT_R8G8B8A8_UNORM: return 4;
         case PNE_FORMAT_R16G16B16A16_FLOAT: return 8;
+        case PNE_FORMAT_R11G11B10_FLOAT: return 4;  // Packed 32-bit
         case PNE_FORMAT_R32_FLOAT: return 4;
         case PNE_FORMAT_R16G16_FLOAT: return 4;
+        case PNE_FORMAT_R32G32_FLOAT: return 8;
         case PNE_FORMAT_R10G10B10A2_UNORM: return 4;
         default: return 0;
     }
@@ -91,12 +93,15 @@ static inline uint32_t format_bytes_per_pixel(PneBufferFormat fmt) {
 
 static PneBufferFormat gnm_format_to_pne(Gnm::DataFormat gnm_fmt, Gnm::SurfaceFormat surface_fmt) {
     // Map GNM formats to our internal formats
-    // This is a simplified mapping - real implementation needs full table
+    // Extended mapping for PS4 Pro games (KNOW_ISSUES.md #7)
     switch (gnm_fmt) {
         case Gnm::kDataFormatR8G8B8A8Unorm:
         case Gnm::kDataFormatR8G8B8A8Srgb:
             return PNE_FORMAT_R8G8B8A8_UNORM;
         case Gnm::kDataFormatR16G16B16A16Float:
+            return PNE_FORMAT_R16G16B16A16_FLOAT;
+        case Gnm::kDataFormatR11G11B10Float:
+            // R11G11B10F - common HDR format on PS4, map to closest
             return PNE_FORMAT_R16G16B16A16_FLOAT;
         case Gnm::kDataFormatR32Float:
             return PNE_FORMAT_R32_FLOAT;
@@ -104,6 +109,14 @@ static PneBufferFormat gnm_format_to_pne(Gnm::DataFormat gnm_fmt, Gnm::SurfaceFo
             return PNE_FORMAT_R16G16_FLOAT;
         case Gnm::kDataFormatR10G10B10A2Unorm:
             return PNE_FORMAT_R10G10B10A2_UNORM;
+        case Gnm::kDataFormatR32G32Float:
+            return PNE_FORMAT_R32G32_FLOAT;
+        case Gnm::kDataFormatR16G16Unorm:
+        case Gnm::kDataFormatR16G16Snorm:
+            return PNE_FORMAT_R16G16_FLOAT;  // Approximate
+        case Gnm::kDataFormatR8G8Unorm:
+        case Gnm::kDataFormatR8G8Snorm:
+            return PNE_FORMAT_R8G8B8A8_UNORM;  // Approximate
         default:
             return PNE_FORMAT_UNKNOWN;
     }
@@ -116,6 +129,7 @@ static Gnm::DataFormat pne_format_to_gnm(PneBufferFormat fmt) {
         case PNE_FORMAT_R32_FLOAT: return Gnm::kDataFormatR32Float;
         case PNE_FORMAT_R16G16_FLOAT: return Gnm::kDataFormatR16G16Float;
         case PNE_FORMAT_R10G10B10A2_UNORM: return Gnm::kDataFormatR10G10B10A2Unorm;
+        case PNE_FORMAT_R32G32_FLOAT: return Gnm::kDataFormatR32G32Float;
         default: return Gnm::kDataFormatInvalid;
     }
 }

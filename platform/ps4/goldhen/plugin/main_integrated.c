@@ -76,24 +76,50 @@ static void shutdown_neural_engine(void);
 static void process_frame_neural(pne::capture::PneFrameCapture* capture);
 static void notify_status(const char* fmt, ...);
 
+// Hook context (allocated once, passed to GoldHEN)
+static PneGnmHookContext g_hook_context = {0};
+
 // ============================================================================
 // GNM Hook Implementation
 // ============================================================================
+
+// GoldHEN 2.4b18.14 hook context (passed via user_data in sceGnmHookPresent)
+typedef struct PneGnmHookContext {
+    Gnm::Device* device;
+    uint32_t title_id;
+    uint64_t frame_id;
+} PneGnmHookContext;
 
 static int gnm_hook_callback(Gnm::GfxCmdBuffer* cmd_buffer, void* user_data) {
     if (!atomic_load(&g_running) || !atomic_load(&g_neural_enabled)) {
         return 0;  // Continue normal execution
     }
 
-    // Get title ID from GoldHEN hook context (most reliable)
-    uint32_t title_id = sceGnmHookGetTitleId();
-    if (title_id == 0) {
-        // Fallback: get from process info
+    // Get title ID and device from GoldHEN hook context (passed as user_data)
+    PneGnmHookContext* hook_ctx = (PneGnmHookContext*)user_data;
+    uint32_t title_id = 0;
+    Gnm::Device* device = nullptr;
+
+    if (hook_ctx) {
+        title_id = hook_ctx->title_id;
+        device = hook_ctx->device;
+        // Cache device if not already set
+        if (!g_gnm_device && device) {
+            g_gnm_device = device;
+        }
+    } else {
+        // Fallback: get title ID from current process
         SceKernelProcessInfo proc_info = {0};
         proc_info.size = sizeof(proc_info);
         if (sceKernelGetProcessInfo(0, &proc_info) == 0) {
             title_id = proc_info.titleId;
         }
+        // Device must be obtained during init, not in hook
+    }
+
+    // Use cached device if hook didn't provide one
+    if (!device) {
+        device = g_gnm_device;
     }
 
     // Begin frame capture
@@ -250,25 +276,37 @@ static void process_frame_neural(pne::capture::PneFrameCapture* capture) {
 // Initialization
 // ============================================================================
 
-// GoldHEN GNM hook API (from GoldHEN_Hook library)
+// GoldHEN GNM hook API (from GoldHEN_Hook library - 2.4b18.14)
+// Note: sceGnmHookGetDevice and sceGnmHookGetTitleId may not exist in all versions.
+// Device and title_id are passed via hook context (user_data) in sceGnmHookPresent.
 extern "C" {
     int sceGnmHookSubmitAndFlip(int (*callback)(Gnm::GfxCmdBuffer*, void*), void* user_data);
     int sceGnmHookPresent(int (*callback)(Gnm::GfxCmdBuffer*, void*), void* user_data);
     void sceGnmUnhookSubmitAndFlip(int hook_id);
     void sceGnmUnhookPresent(int hook_id);
-    Gnm::Device* sceGnmHookGetDevice(void);
-    int sceGnmHookGetTitleId(void);
+    // Gnm::Device* sceGnmHookGetDevice(void);  // May not exist - use hook context
+    // int sceGnmHookGetTitleId(void);          // May not exist - use hook context
+}
+
+// Get GNM device from game process via GoldHEN process API
+// Returns the GNM device used by the game (first GPU device)
+static Gnm::Device* get_gnm_device_from_game(void) {
+    // GoldHEN 2.4b18.14 provides sceGnmGetDevice() to get the game's GNM device
+    // This is the documented way to access the game's device from a PRX
+    extern Gnm::Device* sceGnmGetDevice(void);
+    return sceGnmGetDevice();
 }
 
 static bool initialize_neural_engine(void) {
     NotifyStatic(TEX_ICON_SYSTEM, "[PNE] Initializing neural engine...");
 
-    // 1. Get GNM device from GoldHEN hook context
-    g_gnm_device = sceGnmHookGetDevice();
+    // 1. Get GNM device from game process (not from hook - hook context is set later)
+    g_gnm_device = get_gnm_device_from_game();
     if (!g_gnm_device) {
-        Notify(TEX_ICON_SYSTEM, "[PNE] ERROR: Failed to get GNM device from GoldHEN hook");
+        Notify(TEX_ICON_SYSTEM, "[PNE] ERROR: Failed to get GNM device from game process (sceGnmGetDevice returned NULL)");
         return false;
     }
+    Notify(TEX_ICON_SYSTEM, "[PNE] GNM device acquired: %p", g_gnm_device);
 
     // 2. Initialize framebuffer capture
     if (!pne_capture_init(PNE_MAX_FRAMES_IN_FLIGHT)) {
@@ -319,16 +357,31 @@ static bool initialize_neural_engine(void) {
     // 7. Load shaders (.sb files) - done via CMake install
     // Shaders are copied to /data/PS4NeuralEngine/shaders/ by PKG installer
 
-    // 8. Install GNM hook (GoldHEN 2.4b18.14 uses sceGnmHookPresent for present hook)
-    g_gnm_hook_id = sceGnmHookPresent(gnm_hook_callback, nullptr);
+    // 8. Prepare hook context (passed to GoldHEN as user_data)
+    // Get current process title ID
+    SceKernelProcessInfo proc_info = {0};
+    proc_info.size = sizeof(proc_info);
+    if (sceKernelGetProcessInfo(0, &proc_info) == 0) {
+        g_hook_context.title_id = proc_info.titleId;
+    } else {
+        g_hook_context.title_id = 0;
+    }
+    g_hook_context.device = g_gnm_device;
+    g_hook_context.frame_id = 0;
+
+    // 9. Install GNM hook (GoldHEN 2.4b18.14 uses sceGnmHookPresent for present hook)
+    // Pass hook context as user_data so callback gets device and title_id
+    g_gnm_hook_id = sceGnmHookPresent(gnm_hook_callback, &g_hook_context);
     if (g_gnm_hook_id < 0) {
-        // Fallback to SubmitAndFlip
-        g_gnm_hook_id = sceGnmHookSubmitAndFlip(gnm_hook_callback, nullptr);
+        // Fallback to SubmitAndFlip (older GoldHEN versions)
+        Notify(TEX_ICON_SYSTEM, "[PNE] WARNING: sceGnmHookPresent failed, trying sceGnmHookSubmitAndFlip");
+        g_gnm_hook_id = sceGnmHookSubmitAndFlip(gnm_hook_callback, &g_hook_context);
         if (g_gnm_hook_id < 0) {
             Notify(TEX_ICON_SYSTEM, "[PNE] ERROR: GNM hook install failed (tried Present and SubmitAndFlip)");
             return false;
         }
     }
+    Notify(TEX_ICON_SYSTEM, "[PNE] GNM hook installed (id=%d, title_id=0x%08X)", g_gnm_hook_id, g_hook_context.title_id);
 
     NotifyStatic(TEX_ICON_SYSTEM, "[PNE] Neural engine initialized successfully");
     atomic_store(&g_initialized, true);

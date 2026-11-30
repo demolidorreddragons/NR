@@ -157,7 +157,9 @@ if(GLSLANG_VALIDATOR AND PSBC)
         ../../../../shaders/conv2d_im2col.comp
         ../../../../shaders/pointwise_fused.comp
         ../../../../shaders/layernorm.comp
-        ../../../../shaders/attention_fused.comp
+        ../../../../shaders/attention_qkv.comp
+        ../../../../shaders/attention_scores.comp
+        ../../../../shaders/attention_output.comp
         ../../../../shaders/upsample_pixel_shuffle.comp
         ../../../../shaders/fp8_quantize_dequantize.comp
         ../../../../shaders/texture_to_buffer.comp

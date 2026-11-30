@@ -34,9 +34,11 @@ extern "C" {
 typedef enum PneBufferFormat {
     PNE_FORMAT_UNKNOWN = 0,
     PNE_FORMAT_R8G8B8A8_UNORM,      // Standard color
-    PNE_FORMAT_R16G16B16A16_FLOAT,  // HDR color
+    PNE_FORMAT_R16G16B16A16_FLOAT,  // HDR color (RGBA16F)
+    PNE_FORMAT_R11G11B10_FLOAT,     // HDR color (R11G11B10F - common on PS4)
     PNE_FORMAT_R32_FLOAT,           // Depth (single component)
     PNE_FORMAT_R16G16_FLOAT,        // Motion vectors (RG16F)
+    PNE_FORMAT_R32G32_FLOAT,        // Motion vectors (RG32F)
     PNE_FORMAT_R10G10B10A2_UNORM,   // Packed color
 } PneBufferFormat;
 

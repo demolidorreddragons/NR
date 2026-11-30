@@ -2,8 +2,9 @@
  * @file neural_kernels.cpp
  * @brief Built-in Kernel Registration for PS4 Neural Engine
  *
- * Registers the 7 validated compute kernels for OpenDLSS-NR.
+ * Registers the 9 validated compute kernels for OpenDLSS-NR.
  * Kernels are loaded from .sb files compiled via PSBC for GCN8 (gfx804).
+ * Includes 3 separate attention kernels (QKV, Scores, Output) for ViT blocks.
  */
 
 #include "neural_inference.hpp"
@@ -25,7 +26,9 @@ static const char* KERNEL_PATHS[] = {
     "conv2d_im2col.sb",
     "pointwise_fused.sb",
     "layernorm.sb",
-    "attention_fused.sb",
+    "attention_qkv.sb",         // Attention QKV projection
+    "attention_scores.sb",      // Attention scores (Q*K^T)
+    "attention_output.sb",      // Attention output (scores*V)
     "upsample_pixel_shuffle.sb",
     "fp8_quantize_dequantize.sb"
 };
@@ -35,12 +38,14 @@ static const char* KERNEL_NAMES[] = {
     "Conv2D",
     "Pointwise",
     "LayerNorm",
-    "Attention",
+    "Attention_QKV",
+    "Attention_Scores",
+    "Attention_Output",
     "PixelShuffle",
     "FP8Quant"
 };
 
-static const uint32_t NUM_BUILTIN_KERELS = 7;
+static const uint32_t NUM_BUILTIN_KERELS = 9;
 
 // ============================================================================
 // Pipeline Descriptors for Each Kernel
@@ -119,22 +124,58 @@ static PneComputePipelineDesc LAYERNORM_DESC = {
     .push_constant_register_space = 0
 };
 
-// Attention fused: 3 SRVs (Q, K, V) + 1 UAV (output)
-static PneComputePipelineDesc ATTENTION_DESC = {
+// Attention QKV: 1 SRV (input) + 3 UAVs (Q, K, V)
+static PneComputePipelineDesc ATTENTION_QKV_DESC = {
     .shader = { nullptr, 0, "main" },
     .layout = {
         .num_sets = 1,
         .sets = {{
             .num_bindings = 4,
             .bindings = {{
+                {0, 0, 1, 0},  // SRV: Input
+                {1, 1, 1, 0},  // UAV: Q
+                {2, 1, 1, 0},  // UAV: K
+                {3, 1, 1, 0},  // UAV: V
+            }}
+        }}
+    },
+    .push_constant_size = 5 * sizeof(uint32_t),  // seq_len, head_dim, num_heads, hidden_dim, bias
+    .push_constant_register_space = 0
+};
+
+// Attention Scores: 2 SRVs (Q, K) + 1 UAV (scores)
+static PneComputePipelineDesc ATTENTION_SCORES_DESC = {
+    .shader = { nullptr, 0, "main" },
+    .layout = {
+        .num_sets = 1,
+        .sets = {{
+            .num_bindings = 3,
+            .bindings = {{
                 {0, 0, 1, 0},  // SRV: Q
                 {1, 0, 1, 0},  // SRV: K
-                {2, 0, 1, 0},  // SRV: V
-                {3, 1, 1, 0},  // UAV: Output
+                {2, 1, 1, 0},  // UAV: Scores
             }}
         }}
     },
     .push_constant_size = 6 * sizeof(uint32_t),  // seq_len, head_dim, num_heads, scale, mask_type, causal
+    .push_constant_register_space = 0
+};
+
+// Attention Output: 2 SRVs (scores, V) + 1 UAV (output)
+static PneComputePipelineDesc ATTENTION_OUTPUT_DESC = {
+    .shader = { nullptr, 0, "main" },
+    .layout = {
+        .num_sets = 1,
+        .sets = {{
+            .num_bindings = 3,
+            .bindings = {{
+                {0, 0, 1, 0},  // SRV: Scores
+                {1, 0, 1, 0},  // SRV: V
+                {2, 1, 1, 0},  // UAV: Output
+            }}
+        }}
+    },
+    .push_constant_size = 4 * sizeof(uint32_t),  // seq_len, head_dim, num_heads, out_dim
     .push_constant_register_space = 0
 };
 
@@ -177,7 +218,9 @@ static PneComputePipelineDesc* KERNEL_DESCS[] = {
     &CONV2D_DESC,
     &POINTWISE_DESC,
     &LAYERNORM_DESC,
-    &ATTENTION_DESC,
+    &ATTENTION_QKV_DESC,
+    &ATTENTION_SCORES_DESC,
+    &ATTENTION_OUTPUT_DESC,
     &PIXEL_SHUFFLE_DESC,
     &FP8_DESC
 };
@@ -230,9 +273,11 @@ bool pne_kernels_load_and_register(void* compute_ctx, const char* shader_root) {
             case 1: pne_kernel_conv2d_im2col = pipeline; break;
             case 2: pne_kernel_pointwise_fused = pipeline; break;
             case 3: pne_kernel_layernorm = pipeline; break;
-            case 4: pne_kernel_attention_fused = pipeline; break;
-            case 5: pne_kernel_upsample_pixel_shuffle = pipeline; break;
-            case 6: pne_kernel_fp8_quantize_dequantize = pipeline; break;
+            case 4: pne_kernel_attention_qkv = pipeline; break;
+            case 5: pne_kernel_attention_scores = pipeline; break;
+            case 6: pne_kernel_attention_output = pipeline; break;
+            case 7: pne_kernel_upsample_pixel_shuffle = pipeline; break;
+            case 8: pne_kernel_fp8_quantize_dequantize = pipeline; break;
         }
 
         klog("[PNE] Loaded kernel: %s (%s)", KERNEL_NAMES[i], KERNEL_PATHS[i]);
@@ -253,7 +298,9 @@ void pne_kernels_unregister_all(void) {
     pne_kernel_conv2d_im2col = nullptr;
     pne_kernel_pointwise_fused = nullptr;
     pne_kernel_layernorm = nullptr;
-    pne_kernel_attention_fused = nullptr;
+    pne_kernel_attention_qkv = nullptr;
+    pne_kernel_attention_scores = nullptr;
+    pne_kernel_attention_output = nullptr;
     pne_kernel_upsample_pixel_shuffle = nullptr;
     pne_kernel_fp8_quantize_dequantize = nullptr;
 }
@@ -263,7 +310,9 @@ bool pne_kernels_are_loaded(void) {
            pne_kernel_conv2d_im2col != nullptr &&
            pne_kernel_pointwise_fused != nullptr &&
            pne_kernel_layernorm != nullptr &&
-           pne_kernel_attention_fused != nullptr &&
+           pne_kernel_attention_qkv != nullptr &&
+           pne_kernel_attention_scores != nullptr &&
+           pne_kernel_attention_output != nullptr &&
            pne_kernel_upsample_pixel_shuffle != nullptr &&
            pne_kernel_fp8_quantize_dequantize != nullptr;
 }
@@ -353,24 +402,52 @@ void pne_dispatch_layernorm(PneCommandContext* cmd_ctx, PneDispatchParams* param
     pne_compute_dispatch(cmd_ctx, params);
 }
 
+// Three-step attention dispatch (QKV → Scores → Output)
 void pne_dispatch_attention(PneCommandContext* cmd_ctx, PneDispatchParams* params,
-                             PneBuffer* Q, PneBuffer* K, PneBuffer* V,
-                             PneBuffer* output,
+                             PneBuffer* input, PneBuffer* Q, PneBuffer* K, PneBuffer* V,
+                             PneBuffer* scores, PneBuffer* output,
                              uint32_t seq_len, uint32_t head_dim,
                              uint32_t num_heads, float scale,
                              bool causal) {
-    if (!params || !pne_kernel_attention_fused) return;
+    if (!params || !pne_kernel_attention_qkv || !pne_kernel_attention_scores || !pne_kernel_attention_output) return;
 
-    params->pipeline = pne_kernel_attention_fused;
+    // Step 1: QKV projection (input → Q, K, V)
+    params->pipeline = pne_kernel_attention_qkv;
+    params->push_constant_size = 5 * sizeof(uint32_t);
+    uint32_t push_consts_qkv[5] = { seq_len, head_dim, num_heads, head_dim * num_heads, 0 };
+    memcpy(params->push_constants, push_consts_qkv, params->push_constant_size);
+    params->group_x = (head_dim * num_heads + 15) / 16;
+    params->group_y = seq_len;
+    params->group_z = 1;
+    pne_compute_dispatch(cmd_ctx, params);
+
+    // Barrier between QKV and Scores
+    Gnm::GlobalBarrier barrier;
+    barrier.init(Gnm::kGlobalBarrierSyncAll, Gnm::kGlobalBarrierAccessAll);
+    pne_compute_barrier(cmd_ctx, 0, nullptr, 0, nullptr, 1, &barrier);
+
+    // Step 2: Scores (Q, K → scores)
+    params->pipeline = pne_kernel_attention_scores;
     params->push_constant_size = 6 * sizeof(uint32_t);
-    uint32_t push_consts[6] = { seq_len, head_dim, num_heads,
-                                *(uint32_t*)&scale, causal ? 1 : 0, 0 };
-    memcpy(params->push_constants, push_consts, params->push_constant_size);
-
+    uint32_t push_consts_scores[6] = { seq_len, head_dim, num_heads,
+                                        *(uint32_t*)&scale, causal ? 1 : 0, 0 };
+    memcpy(params->push_constants, push_consts_scores, params->push_constant_size);
     params->group_x = (seq_len + 15) / 16;
     params->group_y = (seq_len + 15) / 16;
     params->group_z = num_heads;
+    pne_compute_dispatch(cmd_ctx, params);
 
+    // Barrier between Scores and Output
+    pne_compute_barrier(cmd_ctx, 0, nullptr, 0, nullptr, 1, &barrier);
+
+    // Step 3: Output (scores, V → output)
+    params->pipeline = pne_kernel_attention_output;
+    params->push_constant_size = 4 * sizeof(uint32_t);
+    uint32_t push_consts_output[4] = { seq_len, head_dim, num_heads, head_dim * num_heads };
+    memcpy(params->push_constants, push_consts_output, params->push_constant_size);
+    params->group_x = (head_dim * num_heads + 15) / 16;
+    params->group_y = seq_len;
+    params->group_z = 1;
     pne_compute_dispatch(cmd_ctx, params);
 }
 

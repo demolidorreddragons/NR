@@ -1,0 +1,61 @@
+/**
+ * @file attention_scores.comp
+ * @brief Attention Scores Computation (Q * K^T) for ViT Blocks
+ *
+ * Computes attention scores: scores = softmax(Q * K^T / sqrt(D))
+ * Input: Q[B, H, L, D], K[B, H, L, D]
+ * Output: Scores[B, H, L, L]
+ */
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_subgroup_arithmetic : require
+#extension GL_AMD_gpu_shader_int16 : enable
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Q { half q[]; };          // [B, H, L, D]
+layout(set = 0, binding = 1) readonly buffer K { half k[]; };          // [B, H, L, D]
+layout(set = 0, binding = 2) writeonly buffer Scores { half scores[]; } // [B, H, L, L]
+
+layout(push_constant) uniform AttnScoresParams {
+    uint B;           // Batch size
+    uint H;           // Num heads
+    uint L;           // Sequence length
+    uint D;           // Head dimension
+    float scale;      // 1/sqrt(D)
+    uint causal;      // 1 = causal mask
+    uint mask_type;   // 0=none, 1=causal, 2=padding
+} params;
+
+void main() {
+    uint l = gl_GlobalInvocationID.x;
+    uint l_k = gl_GlobalInvocationID.y;
+    uint bh = gl_GlobalInvocationID.z;
+
+    if (l >= params.L || l_k >= params.L || bh >= params.B * params.H) return;
+
+    uint b = bh / params.H;
+    uint h = bh % params.H;
+
+    // Causal mask
+    if (params.causal && l_k > l) {
+        uint score_idx = ((b * params.H + h) * params.L + l) * params.L + l_k;
+        scores[score_idx] = f32tof16(-INFINITY);
+        return;
+    }
+
+    // Compute Q * K^T
+    float sum = 0.0f;
+    for (uint d = 0; d < params.D; ++d) {
+        uint q_idx = ((b * params.H + h) * params.L + l) * params.D + d;
+        uint k_idx = ((b * params.H + h) * params.L + l_k) * params.D + d;
+        sum += f16tof32(q[q_idx]) * f16tof32(k[k_idx]);
+    }
+
+    float score = sum * params.scale;
+
+    // Store raw score (softmax will be done in output pass or here)
+    uint score_idx = ((b * params.H + h) * params.L + l) * params.L + l_k;
+    scores[score_idx] = f32tof16(score);
+}

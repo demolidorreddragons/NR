@@ -168,8 +168,12 @@ extern "C" bool pne_telemetry_start(const char* root) {
         return false;
     }
 
-    // Write headers
+    // Write headers with schema version
+    fprintf(g_ctx.events_file, "# PNE Telemetry Schema v1\n");
+    fprintf(g_ctx.events_file, "# timestamp_cpu,timestamp_gpu,type,frame_id,title_id,d0,d1,d2,d3,d4,d5,d6,d7\n");
     fprintf(g_ctx.events_file, "timestamp_cpu,timestamp_gpu,type,frame_id,title_id,d0,d1,d2,d3,d4,d5,d6,d7\n");
+    fprintf(g_ctx.frames_file, "# PNE Telemetry Schema v1\n");
+    fprintf(g_ctx.frames_file, "# frame_id,cpu_start,cpu_end,gpu_start,gpu_end,title_id,display_buffer,frame_ms,gpu_ms,neural_ms,num_dispatches,vram_used\n");
     fprintf(g_ctx.frames_file, "frame_id,cpu_start,cpu_end,gpu_start,gpu_end,title_id,display_buffer,frame_ms,gpu_ms,neural_ms,num_dispatches,vram_used\n");
 
     g_ctx.recording = true;

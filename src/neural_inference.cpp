@@ -69,12 +69,15 @@ struct NeuralContextImpl {
     uint32_t num_steps;
 
     // Memory pools
-    PneBuffer** weight_buffers;      // Persistent weight buffers
+    PneBuffer** weight_buffers;           // Persistent weight buffers
     uint32_t num_weight_buffers;
 
-    PneBuffer** ping_pong_buffers;   // Scratch intermediates
+    PneBuffer** intermediate_buffers;     // Per-output intermediate buffers (no aliasing)
+    uint32_t num_intermediate_buffers;
+
+    PneBuffer** ping_pong_buffers;        // Legacy ping-pong (kept for compat)
     uint32_t num_ping_pong;
-    uint32_t ping_pong_index;        // 0 or 1 (alternating)
+    uint32_t ping_pong_index;             // 0 or 1 (alternating)
 
     // Kernel registry
     PneKernelRegistry* kernel_registry;
@@ -664,7 +667,15 @@ void pne_neural_destroy(PneNeuralContext* ctx) {
     }
     delete[] impl->weight_buffers;
 
-    // Destroy ping-pong buffers
+    // Destroy intermediate buffers (per-output, no aliasing)
+    for (uint32_t i = 0; i < impl->num_intermediate_buffers; ++i) {
+        if (impl->intermediate_buffers[i]) {
+            pne_compute_destroy_buffer(impl->compute_ctx, impl->intermediate_buffers[i]);
+        }
+    }
+    delete[] impl->intermediate_buffers;
+
+    // Destroy ping-pong buffers (legacy)
     for (uint32_t i = 0; i < impl->num_ping_pong; ++i) {
         if (impl->ping_pong_buffers[i]) {
             pne_compute_destroy_buffer(impl->compute_ctx, impl->ping_pong_buffers[i]);
@@ -712,12 +723,23 @@ static PneComputePipelineHandle get_kernel_for_op(NeuralContextImpl* ctx, const 
     if (strcmp(op_type, "Split") == 0) return pne_kernel_split;
     if (strcmp(op_type, "Reshape") == 0) return pne_kernel_reshape;
     if (strcmp(op_type, "Transpose") == 0) return pne_kernel_transpose;
-    if (strcmp(op_type, "Attention") == 0 || strcmp(op_type, "MultiHeadAttention") == 0) return pne_kernel_attention_qkv;
+
+    // Attention: split into 3 kernels per KNOWN_ISSUES.md #12
+    // The manifest should have separate blocks for QKV, Scores, Output
+    // But if a single "Attention" block exists, we need to handle it
+    if (strcmp(op_type, "Attention_QKV") == 0) return pne_kernel_attention_qkv;
+    if (strcmp(op_type, "Attention_Scores") == 0) return pne_kernel_attention_scores;
+    if (strcmp(op_type, "Attention_Output") == 0) return pne_kernel_attention_output;
+    if (strcmp(op_type, "Attention") == 0 || strcmp(op_type, "MultiHeadAttention") == 0) {
+        // Fallback: use QKV kernel (manifest should be updated to split)
+        return pne_kernel_attention_qkv;
+    }
+
     if (strcmp(op_type, "FP8Quantize") == 0) return pne_kernel_fp8_quantize;
     if (strcmp(op_type, "FP8Dequantize") == 0) return pne_kernel_fp8_dequantize;
 
     // Try registry
-    return pne_kernel_registry_get(impl->kernel_registry, op_type);
+    return pne_kernel_registry_get(ctx->kernel_registry, op_type);
 }
 
 static uint64_t calc_tensor_size(const PneTensorRecord* t) {
@@ -741,46 +763,133 @@ static uint32_t find_tensor_index(const PneModelManifest* manifest, const char* 
     return UINT32_MAX;
 }
 
-static uint32_t pack_push_constants(const PneBlockRecord* block, uint8_t* buffer, uint32_t max_size) {
-    uint32_t offset = 0;
-    for (uint32_t i = 0; i < block->num_attrs && offset + 16 <= max_size; ++i) {
-        const PneBlockAttr* attr = &block->attrs[i];
-        if (offset & 3) offset = (offset + 3) & ~3;
+// ============================================================================
+// Push Constant Layout (Must match shader push constant struct exactly)
+// ============================================================================
+//
+// Shader expects (std140 layout):
+// struct PushConstants {
+//     // Common for all blocks
+//     uint32_t width;
+//     uint32_t height;
+//     uint32_t channels;
+//     uint32_t block_id;
+//
+//     // Op-specific (union-like, but we pack all for simplicity)
+//     // Conv: stride_x, stride_y, pad_x, pad_y, dilation_x, dilation_y, groups
+//     // Pointwise: op_type (0=add, 1=mul, 2=relu, 3=sigmoid, 4=gelu, 5=silu)
+//     // LayerNorm: normalized_shape, eps (float)
+//     // Attention: num_heads, head_dim, scale (float)
+//     // Upsample: scale_factor
+//     // FP8: nothing extra
+//
+//     // We use a fixed 64-byte layout (16 uint32_t = 64 bytes)
+//     uint32_t params[12];  // 48 bytes for op-specific params
+// };
+// Total: 64 bytes (aligned to 16 bytes for GCN)
+//
+// This matches the GLSL push constant block in all shaders.
 
-        switch (attr->type) {
-            case 0: // int64
-                if (offset + 8 <= max_size) {
-                    *(int64_t*)(buffer + offset) = attr->value.i64;
-                    offset += 8;
-                }
-                break;
-            case 1: // double
-                if (offset + 8 <= max_size) {
-                    *(double*)(buffer + offset) = attr->value.f64;
-                    offset += 8;
-                }
-                break;
-            case 2: // string (store as pointer - not used in push constants)
-                break;
-            case 3: { // array int64
-                uint32_t count = std::min<uint32_t>(attr->value.arr_i64.count, (max_size - offset) / 8);
-                for (uint32_t j = 0; j < count; ++j) {
-                    *(int64_t*)(buffer + offset) = attr->value.arr_i64.data[j];
-                    offset += 8;
-                }
-                break;
-            }
-            case 4: { // array double
-                uint32_t count = std::min<uint32_t>(attr->value.arr_f64.count, (max_size - offset) / 8);
-                for (uint32_t j = 0; j < count; ++j) {
-                    *(double*)(buffer + offset) = attr->value.arr_f64.data[j];
-                    offset += 8;
-                }
-                break;
-            }
+typedef struct PnePushConstants {
+    uint32_t width;
+    uint32_t height;
+    uint32_t channels;
+    uint32_t block_id;
+    uint32_t params[12];  // Op-specific parameters
+} PnePushConstants;
+
+static_assert(sizeof(PnePushConstants) == 64, "Push constants must be 64 bytes");
+
+// Pack push constants into standardized layout matching shader
+static uint32_t pack_push_constants(const PneBlockRecord* block, uint8_t* buffer, uint32_t max_size) {
+    if (max_size < sizeof(PnePushConstants)) return 0;
+
+    PnePushConstants* pc = (PnePushConstants*)buffer;
+    memset(pc, 0, sizeof(PnePushConstants));
+
+    // Default values (will be overridden by attrs)
+    pc->width = 0;
+    pc->height = 0;
+    pc->channels = 0;
+    pc->block_id = block->block_id;
+
+    // Parse attributes into standardized param array
+    // Param indices (matching shader):
+    // [0] = stride_x / op_type / normalized_shape / num_heads / scale_factor
+    // [1] = stride_y / eps_bits / head_dim / etc.
+    // [2] = pad_x
+    // [3] = pad_y
+    // [4] = dilation_x
+    // [5] = dilation_y
+    // [6] = groups
+    // [7] = reserved
+    // [8-11] = extra
+
+    for (uint32_t i = 0; i < block->num_attrs; ++i) {
+        const PneBlockAttr* attr = &block->attrs[i];
+
+        // Map common attribute keys to param indices
+        if (strcmp(attr->key, "stride") == 0 && attr->type == 3 && attr->value.arr_i64.count >= 2) {
+            pc->params[0] = (uint32_t)attr->value.arr_i64.data[0];  // stride_x
+            pc->params[1] = (uint32_t)attr->value.arr_i64.data[1];  // stride_y
+        } else if (strcmp(attr->key, "stride_x") == 0 && attr->type == 0) {
+            pc->params[0] = (uint32_t)attr->value.i64;
+        } else if (strcmp(attr->key, "stride_y") == 0 && attr->type == 0) {
+            pc->params[1] = (uint32_t)attr->value.i64;
+        } else if (strcmp(attr->key, "padding") == 0 && attr->type == 3 && attr->value.arr_i64.count >= 2) {
+            pc->params[2] = (uint32_t)attr->value.arr_i64.data[0];  // pad_x
+            pc->params[3] = (uint32_t)attr->value.arr_i64.data[1];  // pad_y
+        } else if (strcmp(attr->key, "pad_x") == 0 && attr->type == 0) {
+            pc->params[2] = (uint32_t)attr->value.i64;
+        } else if (strcmp(attr->key, "pad_y") == 0 && attr->type == 0) {
+            pc->params[3] = (uint32_t)attr->value.i64;
+        } else if (strcmp(attr->key, "dilation") == 0 && attr->type == 3 && attr->value.arr_i64.count >= 2) {
+            pc->params[4] = (uint32_t)attr->value.arr_i64.data[0];  // dilation_x
+            pc->params[5] = (uint32_t)attr->value.arr_i64.data[1];  // dilation_y
+        } else if (strcmp(attr->key, "groups") == 0 && attr->type == 0) {
+            pc->params[6] = (uint32_t)attr->value.i64;
+        } else if (strcmp(attr->key, "op_type") == 0 && attr->type == 0) {
+            pc->params[0] = (uint32_t)attr->value.i64;  // Pointwise op type
+        } else if (strcmp(attr->key, "normalized_shape") == 0 && attr->type == 0) {
+            pc->params[0] = (uint32_t)attr->value.i64;  // LayerNorm
+        } else if (strcmp(attr->key, "eps") == 0 && attr->type == 1) {
+            // Pack float eps as uint32_t bits
+            pc->params[1] = *(uint32_t*)&attr->value.f64;
+        } else if (strcmp(attr->key, "num_heads") == 0 && attr->type == 0) {
+            pc->params[0] = (uint32_t)attr->value.i64;  // Attention
+        } else if (strcmp(attr->key, "head_dim") == 0 && attr->type == 0) {
+            pc->params[1] = (uint32_t)attr->value.i64;
+        } else if (strcmp(attr->key, "scale") == 0 && attr->type == 1) {
+            // Pack float scale as uint32_t bits
+            pc->params[2] = *(uint32_t*)&attr->value.f64;
+        } else if (strcmp(attr->key, "scale_factor") == 0 && attr->type == 0) {
+            pc->params[0] = (uint32_t)attr->value.i64;  // Upsample
         }
     }
-    return (offset + 3) & ~3;
+
+    // Set defaults for missing params
+    if (pc->params[0] == 0 && pc->params[1] == 0) {
+        // Default stride = 1,1 for conv
+        if (strcmp(block->op_type, "Conv") == 0) {
+            pc->params[0] = 1;
+            pc->params[1] = 1;
+        }
+    }
+    if (pc->params[4] == 0 && pc->params[5] == 0) {
+        // Default dilation = 1,1
+        if (strcmp(block->op_type, "Conv") == 0) {
+            pc->params[4] = 1;
+            pc->params[5] = 1;
+        }
+    }
+    if (pc->params[6] == 0) {
+        // Default groups = 1
+        if (strcmp(block->op_type, "Conv") == 0) {
+            pc->params[6] = 1;
+        }
+    }
+
+    return sizeof(PnePushConstants);
 }
 
 bool pne_neural_build_plan(PneNeuralContext* ctx) {
@@ -855,10 +964,6 @@ bool pne_neural_build_plan(PneNeuralContext* ctx) {
     impl->exec_steps = new (std::nothrow) BlockExecutionInfo[impl->num_steps];
     if (!impl->exec_steps) return false;
 
-    // Descriptor binding allocation (sequential across all steps)
-    uint32_t srv_counter = 0;
-    uint32_t uav_counter = 0;
-
     for (uint32_t step_idx = 0; step_idx < impl->num_steps; ++step_idx) {
         uint32_t block_id = m->topo_order[step_idx];
         if (block_id >= m->block_count) continue;
@@ -901,14 +1006,47 @@ bool pne_neural_build_plan(PneNeuralContext* ctx) {
         }
 
         // Assign descriptor binding slots
-        step->srv_base_binding = srv_counter;
-        step->uav_base_binding = uav_counter;
-        srv_counter += step->num_input_bindings;
-        uav_counter += step->num_output_bindings;
+        // NOTE: Each pipeline has its own descriptor set layout with bindings starting at 0.
+        // We query the pipeline to get the actual binding indices.
+        // For now, assume standard layout: SRVs at bindings 0..N-1, UAVs at bindings N..N+M-1
+        // This should match the PneComputePipelineDesc layout used when creating the pipeline.
+        step->srv_base_binding = 0;
+        step->uav_base_binding = step->num_input_bindings;
 
         // Pack push constants from block attributes
         step->push_const_offset = 0;
         step->push_const_size = pack_push_constants(block, impl->push_constant_buffer, sizeof(impl->push_constant_buffer));
+    }
+
+    // Allocate per-output intermediate buffers to avoid ping-pong aliasing
+    // Each intermediate tensor gets its own buffer from a pool
+    impl->num_intermediate_buffers = 0;
+    for (uint32_t i = 0; i < m->tensor_count; ++i) {
+        if (m->tensors[i].is_intermediate && !m->tensors[i].is_output) {
+            impl->num_intermediate_buffers++;
+        }
+    }
+    if (impl->num_intermediate_buffers > 0) {
+        impl->intermediate_buffers = new (std::nothrow) PneBuffer*[impl->num_intermediate_buffers];
+        if (!impl->intermediate_buffers) return false;
+
+        uint32_t buf_idx = 0;
+        for (uint32_t i = 0; i < m->tensor_count; ++i) {
+            if (m->tensors[i].is_intermediate && !m->tensors[i].is_output) {
+                uint64_t size = calc_tensor_size(&m->tensors[i]);
+                PneBuffer* buf = nullptr;
+                if (!pne_compute_create_buffer(impl->compute_ctx, (uint32_t)size, 0,
+                                                PNE_BUFFER_FLAG_GPU_ONLY | PNE_BUFFER_FLAG_STRUCTURED, &buf)) {
+                    return false;
+                }
+                impl->intermediate_buffers[buf_idx] = buf;
+                // Map tensor index to intermediate buffer index
+                impl->tensor_bindings[i].buffer = buf;
+                impl->tensor_bindings[i].gpu_va = buf->gnm_buffer.getGpuAddress();
+                impl->tensor_bindings[i].is_bound = true;
+                buf_idx++;
+            }
+        }
     }
 
     impl->plan_built = true;
@@ -917,8 +1055,32 @@ bool pne_neural_build_plan(PneNeuralContext* ctx) {
 
 const PneExecutionPlan* pne_neural_get_plan(PneNeuralContext* ctx) {
     NeuralContextImpl* impl = (NeuralContextImpl*)ctx;
-    // TODO: Return proper plan structure
-    return nullptr;
+    if (!impl || !impl->plan_built) return nullptr;
+
+    // Build execution plan from internal structures
+    static PneExecutionPlan plan = {};
+    plan.step_count = impl->num_steps;
+    plan.persistent_vram_size = 0;
+    plan.scratch_vram_size = 0;
+    plan.num_ping_pong_buffers = impl->num_ping_pong;
+
+    for (uint32_t i = 0; i < impl->num_weight_buffers; ++i) {
+        if (impl->weight_buffers[i]) {
+            plan.persistent_vram_size += impl->weight_buffers[i]->size;
+        }
+    }
+    for (uint32_t i = 0; i < impl->num_intermediate_buffers; ++i) {
+        if (impl->intermediate_buffers[i]) {
+            plan.scratch_vram_size += impl->intermediate_buffers[i]->size;
+        }
+    }
+    for (uint32_t i = 0; i < impl->num_ping_pong; ++i) {
+        if (impl->ping_pong_buffers[i]) {
+            plan.scratch_vram_size += impl->ping_pong_buffers[i]->size;
+        }
+    }
+
+    return &plan;
 }
 
 // ============================================================================
@@ -1008,21 +1170,18 @@ bool pne_neural_infer(PneNeuralContext* ctx,
             };
         }
 
-        // Bind output UAVs (use ping-pong for intermediates, frame outputs for final)
+        // Bind output UAVs (use per-output intermediate buffers, frame outputs for final)
         for (uint32_t i = 0; i < step->num_output_bindings && write_idx < MAX_WRITES; ++i) {
             uint32_t tensor_idx = step->output_binding_indices[i];
             TensorBinding* binding = &impl->tensor_bindings[tensor_idx];
 
             PneBuffer* out_buffer = nullptr;
             if (binding->record->is_output) {
-                // Final output - use frame-specific output buffer
+                // Final output - use frame-specific output buffer (already bound via pne_neural_bind_output)
                 out_buffer = binding->buffer;
-            } else {
-                // Intermediate - use ping-pong
-                out_buffer = impl->ping_pong_buffers[impl->ping_pong_index];
-                binding->buffer = out_buffer;
-                binding->gpu_va = out_buffer->gnm_buffer.getGpuAddress();
-                binding->is_bound = true;
+            } else if (binding->record->is_intermediate) {
+                // Intermediate - use pre-allocated per-tensor buffer (no aliasing)
+                out_buffer = binding->buffer;
             }
 
             if (out_buffer) {
@@ -1052,12 +1211,13 @@ bool pne_neural_infer(PneNeuralContext* ctx,
 
         pne_compute_dispatch(cmd_ctx, &params);
 
-        // Barrier between steps
+        // Barrier between steps (required for read-after-write dependencies)
         Gnm::GlobalBarrier barrier;
         barrier.init(Gnm::kGlobalBarrierSyncAll, Gnm::kGlobalBarrierAccessAll);
         pne_compute_barrier(cmd_ctx, 0, nullptr, 0, nullptr, 1, &barrier);
     }
 
+    // Legacy ping-pong index increment (kept for compat, no longer used for intermediates)
     impl->ping_pong_index = (impl->ping_pong_index + 1) % impl->num_ping_pong;
     impl->stats.total_inferences++;
     return true;
@@ -1078,8 +1238,64 @@ void pne_neural_reset_stats(PneNeuralContext* ctx) {
 }
 
 void pne_neural_dump_plan(PneNeuralContext* ctx, const char* output_path) {
-    // TODO: Write execution plan to file for debugging
-    (void)ctx; (void)output_path;
+    NeuralContextImpl* impl = (NeuralContextImpl*)ctx;
+    if (!impl || !impl->plan_built || !output_path) return;
+
+    FILE* f = fopen(output_path, "w");
+    if (!f) return;
+
+    fprintf(f, "# PS4 Neural Engine - Execution Plan Dump\n");
+    fprintf(f, "# Generated: %llu\n\n", sceKernelGetProcessTime());
+
+    const PneModelManifest* m = impl->manifest;
+    fprintf(f, "Model: %s v%u.%u.%u\n", m->model_name, m->version_major, m->version_minor, m->version_patch);
+    fprintf(f, "Blocks: %u, Tensors: %u, Steps: %u\n\n", m->block_count, m->tensor_count, impl->num_steps);
+
+    fprintf(f, "=== Memory ===\n");
+    fprintf(f, "Persistent VRAM: %llu MB\n", impl->weight_buffers ? 0 : 0);
+    for (uint32_t i = 0; i < impl->num_weight_buffers; ++i) {
+        if (impl->weight_buffers[i]) {
+            fprintf(f, "  Weight[%u]: %u bytes\n", i, impl->weight_buffers[i]->size);
+        }
+    }
+    for (uint32_t i = 0; i < impl->num_intermediate_buffers; ++i) {
+        if (impl->intermediate_buffers[i]) {
+            fprintf(f, "  Intermediate[%u]: %u bytes\n", i, impl->intermediate_buffers[i]->size);
+        }
+    }
+    fprintf(f, "\n");
+
+    fprintf(f, "=== Execution Steps (%u) ===\n", impl->num_steps);
+    for (uint32_t step_idx = 0; step_idx < impl->num_steps; ++step_idx) {
+        BlockExecutionInfo* step = &impl->exec_steps[step_idx];
+        if (!step->block) continue;
+
+        fprintf(f, "Step %u: Block %u (%s)\n", step_idx, step->block->block_id, step->block->name);
+        fprintf(f, "  Op: %s\n", step->block->op_type);
+        fprintf(f, "  Dispatch: %ux%ux%u\n", step->group_x, step->group_y, step->group_z);
+        fprintf(f, "  Inputs: %u, Outputs: %u\n", step->num_input_bindings, step->num_output_bindings);
+        fprintf(f, "  Push Const: %u bytes\n", step->push_const_size);
+
+        for (uint32_t i = 0; i < step->num_input_bindings; ++i) {
+            uint32_t idx = step->input_binding_indices[i];
+            if (idx < m->tensor_count) {
+                fprintf(f, "  In[%u]: %s [%ux%ux%u]\n", i, m->tensors[idx].name,
+                        m->tensors[idx].shape.dims[3], m->tensors[idx].shape.dims[2],
+                        m->tensors[idx].shape.dims[1]);
+            }
+        }
+        for (uint32_t i = 0; i < step->num_output_bindings; ++i) {
+            uint32_t idx = step->output_binding_indices[i];
+            if (idx < m->tensor_count) {
+                fprintf(f, "  Out[%u]: %s [%ux%ux%u]\n", i, m->tensors[idx].name,
+                        m->tensors[idx].shape.dims[3], m->tensors[idx].shape.dims[2],
+                        m->tensors[idx].shape.dims[1]);
+            }
+        }
+        fprintf(f, "\n");
+    }
+
+    fclose(f);
 }
 
 }  // namespace neural

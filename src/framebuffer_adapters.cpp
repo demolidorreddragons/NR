@@ -110,17 +110,34 @@ uint32_t adapter_generic_extract(const Gnm::GfxCmdBuffer* cmd_buffer,
         };
     }
 
-    // Depth
+    // Depth - use actual format from GNM state
     if (ctx->depth_target.texture && count < max_resources) {
         const GnmRenderTargetBinding* rt = &ctx->depth_target;
         resources[count++] = {
             rt->texture,
-            PNE_FORMAT_R32_FLOAT,
+            pne::capture::internal::gnm_format_to_pne(rt->format, Gnm::kSurfaceFormatUnknown),
             PNE_ATTACHMENT_DEPTH_STENCIL,
             rt->texture->getWidth(),
             rt->texture->getHeight(),
             1, rt->texture->getArraySize(), true
         };
+    }
+
+    // Motion vectors - check COLOR_1 (common location)
+    if (ctx->active_color_count > 1 && ctx->color_targets[1].texture && count < max_resources) {
+        const GnmRenderTargetBinding* rt = &ctx->color_targets[1];
+        PneBufferFormat fmt = pne::capture::internal::gnm_format_to_pne(rt->format, Gnm::kSurfaceFormatUnknown);
+        // Only treat as MVs if it's a 2-component format (RG16F, RG32F, etc.)
+        if (fmt == PNE_FORMAT_R16G16_FLOAT || fmt == PNE_FORMAT_R32G32_FLOAT) {
+            resources[count++] = {
+                rt->texture,
+                fmt,
+                PNE_ATTACHMENT_MOTION_VECTORS,
+                rt->texture->getWidth(),
+                rt->texture->getHeight(),
+                1, rt->texture->getArraySize(), true
+            };
+        }
     }
 
     return count;
@@ -201,10 +218,11 @@ uint32_t adapter_decima_extract(const Gnm::GfxCmdBuffer* cmd_buffer,
     // Decima: COLOR_1 = motion vectors (half-res RG16F)
     if (ctx->active_color_count > 1 && ctx->color_targets[1].texture && count < max_resources) {
         const GnmRenderTargetBinding* rt = &ctx->color_targets[1];
-        if (rt->format == Gnm::kDataFormatR16G16Float) {
+        PneBufferFormat fmt = pne::capture::internal::gnm_format_to_pne(rt->format, Gnm::kSurfaceFormatUnknown);
+        if (fmt == PNE_FORMAT_R16G16_FLOAT || fmt == PNE_FORMAT_R32G32_FLOAT) {
             resources[count++] = {
                 rt->texture,
-                PNE_FORMAT_R16G16_FLOAT,
+                fmt,
                 PNE_ATTACHMENT_MOTION_VECTORS,
                 rt->texture->getWidth(),
                 rt->texture->getHeight(),
@@ -213,12 +231,12 @@ uint32_t adapter_decima_extract(const Gnm::GfxCmdBuffer* cmd_buffer,
         }
     }
 
-    // Depth (reversed-Z typical for Decima)
+    // Depth (reversed-Z typical for Decima) - use actual format
     if (ctx->depth_target.texture && count < max_resources) {
         const GnmRenderTargetBinding* rt = &ctx->depth_target;
         resources[count++] = {
             rt->texture,
-            PNE_FORMAT_R32_FLOAT,
+            pne::capture::internal::gnm_format_to_pne(rt->format, Gnm::kSurfaceFormatUnknown),
             PNE_ATTACHMENT_DEPTH_STENCIL,
             rt->texture->getWidth(),
             rt->texture->getHeight(),
@@ -312,12 +330,31 @@ uint32_t adapter_unreal_extract(const Gnm::GfxCmdBuffer* cmd_buffer,
         const GnmRenderTargetBinding* rt = &ctx->depth_target;
         resources[count++] = {
             rt->texture,
-            PNE_FORMAT_R32_FLOAT,
+            gnm_format_to_pne(rt->format, Gnm::kSurfaceFormatUnknown),
             PNE_ATTACHMENT_DEPTH_STENCIL,
             rt->texture->getWidth(),
             rt->texture->getHeight(),
             1, rt->texture->getArraySize(), true
         };
+    }
+
+    // Try to find velocity texture (may be bound as shader resource, not RT)
+    // This is the hard part - MVs in UE are often not a current render target
+    // but a texture written in previous pass
+    // Check COLOR_1 as fallback
+    if (ctx->active_color_count > 1 && ctx->color_targets[1].texture && count < max_resources) {
+        const GnmRenderTargetBinding* rt = &ctx->color_targets[1];
+        PneBufferFormat fmt = gnm_format_to_pne(rt->format, Gnm::kSurfaceFormatUnknown);
+        if (fmt == PNE_FORMAT_R16G16_FLOAT || fmt == PNE_FORMAT_R32G32_FLOAT) {
+            resources[count++] = {
+                rt->texture,
+                fmt,
+                PNE_ATTACHMENT_MOTION_VECTORS,
+                rt->texture->getWidth(),
+                rt->texture->getHeight(),
+                1, rt->texture->getArraySize(), true
+            };
+        }
     }
 
     return count;
@@ -388,12 +425,28 @@ uint32_t adapter_unity_extract(const Gnm::GfxCmdBuffer* cmd_buffer,
         const GnmRenderTargetBinding* rt = &ctx->depth_target;
         resources[count++] = {
             rt->texture,
-            PNE_FORMAT_R32_FLOAT,
+            gnm_format_to_pne(rt->format, Gnm::kSurfaceFormatUnknown),
             PNE_ATTACHMENT_DEPTH_STENCIL,
             rt->texture->getWidth(),
             rt->texture->getHeight(),
             1, rt->texture->getArraySize(), true
         };
+    }
+
+    // Check COLOR_1 for motion vectors
+    if (ctx->active_color_count > 1 && ctx->color_targets[1].texture && count < max_resources) {
+        const GnmRenderTargetBinding* rt = &ctx->color_targets[1];
+        PneBufferFormat fmt = gnm_format_to_pne(rt->format, Gnm::kSurfaceFormatUnknown);
+        if (fmt == PNE_FORMAT_R16G16_FLOAT || fmt == PNE_FORMAT_R32G32_FLOAT) {
+            resources[count++] = {
+                rt->texture,
+                fmt,
+                PNE_ATTACHMENT_MOTION_VECTORS,
+                rt->texture->getWidth(),
+                rt->texture->getHeight(),
+                1, rt->texture->getArraySize(), true
+            };
+        }
     }
 
     return count;
