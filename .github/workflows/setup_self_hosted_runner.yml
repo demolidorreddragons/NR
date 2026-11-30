@@ -1,0 +1,225 @@
+name: Setup Self-Hosted Runner for PS4 Neural Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_name:
+        description: 'Runner name/label'
+        required: true
+        default: 'ps4-neural-engine'
+        type: string
+      runner_token:
+        description: 'GitHub runner registration token (from Settings > Actions > Runners)'
+        required: true
+        type: string
+      runner_url:
+        description: 'GitHub repository URL (e.g., https://github.com/user/repo)'
+        required: true
+        type: string
+
+jobs:
+  setup-runner:
+    name: Configure Self-Hosted Runner
+    runs-on: ubuntu-latest
+    # This workflow runs on GitHub-hosted runner to SET UP the self-hosted runner
+    # The actual builds will run on the self-hosted runner
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies on self-hosted runner
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            set -e
+            echo "=== Installing PS4 Neural Engine Build Dependencies ==="
+
+            # Update system
+            sudo apt-get update
+            sudo apt-get install -y \
+              git cmake ninja-build python3 python3-pip \
+              wget curl unzip tar gzip \
+              build-essential pkg-config \
+              libssl-dev zlib1g-dev
+
+            # Install Vulkan SDK (for glslangValidator)
+            echo "Installing Vulkan SDK..."
+            wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc
+            sudo add-apt-repository "deb https://packages.lunarg.com/vulkan/1.3.296/ focal main"
+            sudo apt-get update
+            sudo apt-get install -y vulkan-sdk
+
+      - name: Install OpenOrbis SDK
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            set -e
+            echo "=== Installing OpenOrbis SDK v0.5.4 ==="
+
+            # Clone OpenOrbis
+            if [ ! -d "/opt/openorbis" ]; then
+              sudo git clone --branch v0.5.4 https://github.com/OpenOrbis/OpenOrbis.git /opt/openorbis
+              sudo chown -R $USER:$USER /opt/openorbis
+            else
+              cd /opt/openorbis && git fetch && git checkout v0.5.4
+            fi
+
+            # Source environment and verify
+            source /opt/openorbis/environment.sh
+            echo "Clang:" $(clang --version | head -1)
+            echo "PSBC:" $(ls -la /opt/openorbis/bin/psbc)
+            echo "create-fself:" $(ls -la /opt/openorbis/bin/create-fself)
+            echo "orbis-pub-cmd:" $(which orbis-pub-cmd || echo "NOT FOUND - will need to install")
+
+            # Install orbis-pub-sdk if not present
+            if ! command -v orbis-pub-cmd &> /dev/null; then
+              echo "Installing orbis-pub-sdk..."
+              # This may require manual download from PlayStation Partners
+              # For now, PKG building will be manual
+              echo "WARNING: orbis-pub-cmd not found. PKG creation will be manual."
+            fi
+
+      - name: Install GoldHEN Plugins SDK
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            set -e
+            echo "=== Installing GoldHEN Plugins SDK ==="
+
+            if [ ! -d "/opt/gh_plugins" ]; then
+              sudo git clone https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git /opt/gh_plugins
+              sudo chown -R $USER:$USER /opt/gh_plugins
+            fi
+
+            cd /opt/gh_plugins
+            git fetch
+            git checkout bcea3c7
+
+            echo "GoldHEN SDK headers:" $(ls /opt/gh_plugins/include | head -5)
+
+      - name: Register GitHub Self-Hosted Runner
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            set -e
+            RUNNER_NAME="${{ github.event.inputs.runner_name }}"
+            RUNNER_TOKEN="${{ github.event.inputs.runner_token }}"
+            RUNNER_URL="${{ github.event.inputs.runner_url }}"
+
+            echo "=== Registering GitHub Self-Hosted Runner ==="
+            echo "Name: $RUNNER_NAME"
+            echo "URL: $RUNNER_URL"
+
+            # Create runner user if not exists
+            if ! id "github-runner" &>/dev/null; then
+              sudo useradd -m -s /bin/bash github-runner
+              sudo usermod -aG sudo github-runner
+            fi
+
+            # Download and configure runner
+            cd /home/github-runner
+            RUNNER_VERSION="2.319.1"
+
+            if [ ! -f "actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" ]; then
+              wget -q "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz"
+            fi
+
+            tar xzf "actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz"
+
+            # Configure runner
+            ./config.sh \
+              --url "$RUNNER_URL" \
+              --token "$RUNNER_TOKEN" \
+              --name "$RUNNER_NAME" \
+              --labels "self-hosted,linux,ps4,openorbis,goldhen" \
+              --unattended \
+              --replace
+
+            # Install as service
+            sudo ./svc.sh install github-runner
+            sudo ./svc.sh start
+
+            echo "Runner service status:"
+            sudo ./svc.sh status
+
+      - name: Verify Runner Setup
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            echo "=== Verifying Runner Environment ==="
+
+            # Check runner service
+            sudo systemctl status actions.runner.* --no-pager || true
+
+            # Check toolchain as runner user
+            sudo -u github-runner bash -c '
+              source /opt/openorbis/environment.sh
+              echo "=== Toolchain Verification ==="
+              echo "Clang: $(clang --version | head -1)"
+              echo "PSBC: $(/opt/openorbis/bin/psbc --version 2>&1 | head -1)"
+              echo "create-fself: $(/opt/openorbis/bin/create-fself --version 2>&1 | head -1)"
+              echo "glslangValidator: $(glslangValidator --version 2>&1 | head -1)"
+              echo "CMake: $(cmake --version | head -1)"
+              echo "Git: $(git --version)"
+              echo "Python: $(python3 --version)"
+
+              # Verify GoldHEN SDK
+              echo "GoldHEN SDK: $(ls /opt/gh_plugins/include/*.h 2>/dev/null | wc -l) headers"
+            '
+
+      - name: Test Build on Runner
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            echo "=== Test Build on Self-Hosted Runner ==="
+
+            # Clone repo as runner user
+            sudo -u github-runner bash -c '
+              cd /home/github-runner
+              if [ ! -d "NR" ]; then
+                git clone https://github.com/${{ github.repository }}.git NR
+              else
+                cd NR && git pull
+              fi
+            '
+
+            # Run test build
+            sudo -u github-runner bash -c '
+              cd /home/github-runner/NR/platform/ps4/goldhen/plugin
+              source /opt/openorbis/environment.sh
+
+              mkdir -p build
+              cd build
+
+              echo "Configuring CMake..."
+              cmake -DCMAKE_TOOLCHAIN_FILE=/opt/openorbis/toolchain.cmake \
+                    -DGOLDHEN_PLUGIN_SDK=/opt/gh_plugins \
+                    -DCMAKE_BUILD_TYPE=Release ..
+
+              echo "Building PRX + Shaders..."
+              cmake --build . --target package -j$(nproc)
+
+              echo "=== Build Artifacts ==="
+              ls -la ps4_neural_engine.prx
+              ls -la shaders/*.sb
+              echo "Shader count:" $(ls shaders/*.sb 2>/dev/null | wc -l)
+            '
