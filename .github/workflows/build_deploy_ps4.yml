@@ -22,17 +22,26 @@ on:
         required: false
         default: true
         type: boolean
+      build_only:
+        description: 'Only build, skip deploy and PKG creation'
+        required: false
+        default: false
+        type: boolean
 
   push:
     branches: [main]
-    # Deploy only on manual trigger; push just builds
+    # Push only builds, no deploy
+
+  pull_request:
+    branches: [main]
+    # PR validation build
 
 jobs:
   build-and-deploy:
     name: Build PRX + PKG + Deploy
     runs-on: self-hosted
-    # Requer: runner Linux com OpenOrbis v0.5.4 + GoldHEN Plugins SDK bcea3c7
-    # Labels sugeridos no runner: [self-hosted, linux, ps4, openorbis, goldhen]
+    # Requires: Linux runner with OpenOrbis v0.5.4 + GoldHEN Plugins SDK bcea3c7
+    # Suggested labels: [self-hosted, linux, ps4, openorbis, goldhen]
 
     env:
       OPENORBIS_PATH: /opt/openorbis
@@ -41,10 +50,11 @@ jobs:
       FTP_USER: ${{ github.event.inputs.ftp_user || 'ftp' }}
       FTP_PASS: ${{ github.event.inputs.ftp_pass || '' }}
       DO_DEPLOY: ${{ github.event.inputs.deploy || 'true' }}
+      BUILD_ONLY: ${{ github.event.inputs.build_only || 'false' }}
 
     steps:
       # ------------------------------------------------------------
-      # 1. Checkout do código
+      # 1. Checkout code
       # ------------------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,36 +63,224 @@ jobs:
           fetch-depth: 0
 
       # ------------------------------------------------------------
-      # 2. Verificar toolchain no runner
+      # 2. Verify toolchain on runner
       # ------------------------------------------------------------
       - name: Verify OpenOrbis toolchain
         run: |
+          set -e
           source ${{ env.OPENORBIS_PATH }}/environment.sh
+          echo "=== Toolchain Verification ==="
           echo "Clang target:" $(clang --version | head -1)
           echo "PSBC:" $(ls -la ${{ env.OPENORBIS_PATH }}/bin/psbc)
           echo "create-fself:" $(ls -la ${{ env.OPENORBIS_PATH }}/bin/create-fself)
+          echo "glslangValidator:" $(glslangValidator --version 2>&1 | head -1)
           echo "GoldHEN SDK:" $(ls -la ${{ env.GOLDHEN_PLUGIN_SDK }}/include 2>/dev/null | head -3)
+          echo "CMake:" $(cmake --version | head -1)
 
       # ------------------------------------------------------------
-      # 3. Verificar modelos (weights + manifest)
+      # 3. Verify model files
       # ------------------------------------------------------------
       - name: Check model files
         run: |
+          set -e
+          echo "=== Model Files ==="
           ls -la models/
           if [ ! -f models/manifest.json ]; then
-            echo "::error::models/manifest.json não encontrado!"
+            echo "::error::models/manifest.json not found!"
             exit 1
           fi
           if [ ! -f models/weights.bin ]; then
-            echo "::warning::models/weights.bin não encontrado (build continuará mas PKG não terá pesos)"
+            echo "::warning::models/weights.bin not found (build will continue but PKG won't have weights)"
           else
             echo "Weights size: $(du -h models/weights.bin)"
           fi
+
+          # Validate manifest structure
+          python3 -c "
+          import json
+          with open('models/manifest.json') as f:
+              m = json.load(f)
+          print(f'Version: {m[\"version_major\"]}.{m[\"version_minor\"]}.{m[\"version_patch\"]}')
+          print(f'Model: {m[\"model_name\"]}')
+          print(f'Tensors: {m[\"tensor_count\"]}')
+          print(f'Blocks: {m[\"block_count\"]}')
+          print(f'Topo order: {m[\"topo_count\"]}')
+          print(f'Weights size: {m[\"total_weights_size\"] / 1024 / 1024:.1f} MB')
+          print(f'Max intermediate: {m[\"max_intermediate_size\"] / 1024 / 1024:.1f} MB')
+          assert m['tensor_count'] == 153, f'Expected 153 tensors, got {m[\"tensor_count\"]}'
+          assert m['block_count'] == 106, f'Expected 106 blocks, got {m[\"block_count\"]}'
+          print('Manifest validation: OK')
+          "
 
       # ------------------------------------------------------------
       # 4. Build PRX + Shaders
       # ------------------------------------------------------------
       - name: Build PRX + Shaders
+        run: |
+          set -e
+          source ${{ env.OPENORBIS_PATH }}/environment.sh
+          cd platform/ps4/goldhen/plugin
+          mkdir -p build
+          cd build
+
+          echo "=== Configuring CMake ==="
+          cmake -DCMAKE_TOOLCHAIN_FILE=${{ env.OPENORBIS_PATH }}/toolchain.cmake \
+                -DGOLDHEN_PLUGIN_SDK=${{ env.GOLDHEN_PLUGIN_SDK }} \
+                -DCMAKE_BUILD_TYPE=Release ..
+
+          echo "=== Building PRX + Shaders ==="
+          cmake --build . --target package -j$(nproc)
+
+      # ------------------------------------------------------------
+      # 5. Verify build artifacts
+      # ------------------------------------------------------------
+      - name: Verify build artifacts
+        run: |
+          set -e
+          cd platform/ps4/goldhen/plugin/build
+          echo "=== Build Artifacts ==="
+          ls -la ps4_neural_engine.prx
+          echo "Shader binaries:"
+          ls -la shaders/*.sb
+          SHADER_COUNT=$(ls shaders/*.sb 2>/dev/null | wc -l)
+          echo "Shader count: $SHADER_COUNT"
+          if [ "$SHADER_COUNT" -lt 11 ]; then
+            echo "::warning::Expected at least 11 shaders, got $SHADER_COUNT"
+          fi
+
+      # ------------------------------------------------------------
+      # 6. Run host unit tests (if not build_only)
+      # ------------------------------------------------------------
+      - name: Run host unit tests
+        if: ${{ env.BUILD_ONLY != 'true' }}
+        run: |
+          set -e
+          cd ${{ github.workspace }}
+
+          # Build host test
+          mkdir -p build_host
+          cd build_host
+          cmake -DCMAKE_BUILD_TYPE=Release ..
+          cmake --build . -j$(nproc)
+
+          # Run test
+          ./pne_host_test ../models/manifest.json ../models/weights.bin
+
+          # Check plan dump
+          if [ -f /tmp/pne_plan.txt ]; then
+            echo "=== Execution Plan (first 100 lines) ==="
+            head -100 /tmp/pne_plan.txt
+          fi
+
+      # ------------------------------------------------------------
+      # 7. Build PKG (skip if build_only or no orbis-pub-cmd)
+      # ------------------------------------------------------------
+      - name: Build PKG
+        if: ${{ env.BUILD_ONLY != 'true' }}
+        id: pkg
+        run: |
+          set -e
+          source ${{ env.OPENORBIS_PATH }}/environment.sh
+          cd ${{ github.workspace }}
+          chmod +x tools/build_pkg.sh
+
+          # Build PKG
+          ./tools/build_pkg.sh
+
+          # Capture PKG name
+          PKG_FILE=$(ls -t platform/ps4/goldhen/plugin/build/ps4_neural_engine_*.pkg 2>/dev/null | head -1)
+          if [ -z "$PKG_FILE" ]; then
+            echo "::warning::No PKG found (orbis-pub-cmd may not be installed)"
+            echo "pkg_file=" >> $GITHUB_OUTPUT
+            echo "pkg_name=" >> $GITHUB_OUTPUT
+          else
+            PKG_NAME=$(basename "$PKG_FILE")
+            echo "pkg_file=$PKG_FILE" >> $GITHUB_OUTPUT
+            echo "pkg_name=$PKG_NAME" >> $GITHUB_OUTPUT
+            echo "PKG generated: $PKG_NAME"
+          fi
+
+      # ------------------------------------------------------------
+      # 8. Upload artifacts
+      # ------------------------------------------------------------
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps4-neural-engine-${{ steps.pkg.outputs.pkg_name || 'build' }}
+          path: |
+            platform/ps4/goldhen/plugin/build/ps4_neural_engine.prx
+            platform/ps4/goldhen/plugin/build/shaders/*.sb
+            platform/ps4/goldhen/plugin/build/ps4_neural_engine_*.pkg
+            platform/ps4/goldhen/plugin/build/ps4_neural_engine_latest.pkg
+            /tmp/pne_plan.txt
+          retention-days: 30
+
+      # ------------------------------------------------------------
+      # 9. Deploy to PS4 via FTP (conditional)
+      # ------------------------------------------------------------
+      - name: Deploy to PS4 via FTP
+        if: ${{ env.DO_DEPLOY == 'true' && env.BUILD_ONLY != 'true' && steps.pkg.outputs.pkg_file != '' }}
+        run: |
+          set -e
+          source ${{ env.OPENORBIS_PATH }}/environment.sh
+          cd ${{ github.workspace }}
+          chmod +x tools/deploy_pkg.sh
+
+          PKG_FILE="${{ steps.pkg.outputs.pkg_file }}"
+
+          echo "=== Deploying to PS4: ${{ env.PS4_IP }} ==="
+          echo "PKG: $PKG_FILE"
+
+          # Install lftp if needed
+          if ! command -v lftp &> /dev/null; then
+            sudo apt-get update && sudo apt-get install -y lftp
+          fi
+
+          # Execute deploy
+          ./tools/deploy_pkg.sh "${{ env.PS4_IP }}" "$PKG_FILE"
+
+          echo "=== Deploy Complete ==="
+          echo "PKG installed to: /data/pkg/${{ steps.pkg.outputs.pkg_name }}"
+          echo "Old PKGs moved to: /data/pkg/old/"
+
+      # ------------------------------------------------------------
+      # 10. Notify completion
+      # ------------------------------------------------------------
+      - name: Notify completion
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          PKG="${{ steps.pkg.outputs.pkg_name || 'N/A' }}"
+          echo "Build $STATUS - PKG: $PKG"
+          # Add Discord/Slack/Telegram webhook here if needed
+
+  # ------------------------------------------------------------
+  # Separate job for PR validation (no deploy, no PKG)
+  # ------------------------------------------------------------
+  pr-validation:
+    name: PR Validation Build
+    if: github.event_name == 'pull_request'
+    runs-on: self-hosted
+
+    env:
+      OPENORBIS_PATH: /opt/openorbis
+      GOLDHEN_PLUGIN_SDK: /opt/gh_plugins
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Verify toolchain
+        run: |
+          source ${{ env.OPENORBIS_PATH }}/environment.sh
+          clang --version | head -1
+          ls -la ${{ env.OPENORBIS_PATH }}/bin/psbc
+          ls -la ${{ env.OPENORBIS_PATH }}/bin/create-fself
+
+      - name: Build PRX + Shaders (PR validation)
         run: |
           source ${{ env.OPENORBIS_PATH }}/environment.sh
           cd platform/ps4/goldhen/plugin
@@ -93,85 +291,18 @@ jobs:
                 -DCMAKE_BUILD_TYPE=Release ..
           cmake --build . --target package -j$(nproc)
 
-      # ------------------------------------------------------------
-      # 5. Verificar artifacts
-      # ------------------------------------------------------------
-      - name: Verify build artifacts
+      - name: Verify artifacts
         run: |
           cd platform/ps4/goldhen/plugin/build
-          echo "=== Artifacts ==="
           ls -la ps4_neural_engine.prx
           ls -la shaders/*.sb
           echo "Shader count:" $(ls shaders/*.sb | wc -l)
 
-      # ------------------------------------------------------------
-      # 6. Build PKG (versionado)
-      # ------------------------------------------------------------
-      - name: Build PKG
-        id: pkg
+      - name: Run host tests
         run: |
-          source ${{ env.OPENORBIS_PATH }}/environment.sh
           cd ${{ github.workspace }}
-          chmod +x tools/build_pkg.sh
-
-          # Build PKG (sem deploy aqui, só gera)
-          ./tools/build_pkg.sh
-
-          # Capturar nome do PKG gerado
-          PKG_FILE=$(ls -t platform/ps4/goldhen/plugin/build/ps4_neural_engine_*.pkg | head -1)
-          PKG_NAME=$(basename "$PKG_FILE")
-          echo "pkg_file=$PKG_FILE" >> $GITHUB_OUTPUT
-          echo "pkg_name=$PKG_NAME" >> $GITHUB_OUTPUT
-          echo "PKG gerado: $PKG_NAME"
-
-      # ------------------------------------------------------------
-      # 7. Upload artifacts (PKG + PRX + shaders)
-      # ------------------------------------------------------------
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: ps4-neural-engine-${{ steps.pkg.outputs.pkg_name }}
-          path: |
-            platform/ps4/goldhen/plugin/build/ps4_neural_engine.prx
-            platform/ps4/goldhen/plugin/build/shaders/*.sb
-            platform/ps4/goldhen/plugin/build/${{ steps.pkg.outputs.pkg_name }}
-            platform/ps4/goldhen/plugin/build/ps4_neural_engine_latest.pkg
-          retention-days: 30
-
-      # ------------------------------------------------------------
-      # 8. Deploy no PS4 via FTP (condicional)
-      # ------------------------------------------------------------
-      - name: Deploy to PS4 via FTP
-        if: ${{ env.DO_DEPLOY == 'true' }}
-        run: |
-          source ${{ env.OPENORBIS_PATH }}/environment.sh
-          cd ${{ github.workspace }}
-          chmod +x tools/deploy_pkg.sh
-
-          PKG_FILE="${{ steps.pkg.outputs.pkg_file }}"
-
-          echo "=== Deploying to PS4: ${{ env.PS4_IP }} ==="
-          echo "PKG: $PKG_FILE"
-
-          # Instalar lftp se não tiver
-          if ! command -v lftp &> /dev/null; then
-            sudo apt-get update && sudo apt-get install -y lftp
-          fi
-
-          # Executar deploy
-          ./tools/deploy_pkg.sh "${{ env.PS4_IP }}" "$PKG_FILE"
-
-          echo "=== Deploy concluído ==="
-          echo "PKG instalado em: /data/pkg/${{ steps.pkg.outputs.pkg_name }}"
-          echo "Antigos movidos para: /data/pkg/old/"
-
-      # ------------------------------------------------------------
-      # 9. Notificação (opcional - Slack, Discord, etc.)
-      # ------------------------------------------------------------
-      - name: Notify completion
-        if: always()
-        run: |
-          STATUS="${{ job.status }}"
-          PKG="${{ steps.pkg.outputs.pkg_name }}"
-          echo "Build $STATUS - PKG: $PKG"
-          # Adicione aqui: curl para Discord/Slack/Telegram se quiser
+          mkdir -p build_host
+          cd build_host
+          cmake -DCMAKE_BUILD_TYPE=Release ..
+          cmake --build . -j$(nproc)
+          ./pne_host_test ../models/manifest.json ../models/weights.bin
