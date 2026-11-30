@@ -47,6 +47,7 @@ void Writer::stop() {
     if (csv_) { fflush(csv_); fclose(csv_); csv_ = nullptr; }
     previous_ticks_ = 0;
 }
+<<<<<<< HEAD
 bool Writer::active() const { return csv_ != nullptr; }
 bool Writer::append_present(const FrameInfo& i) {
     if (!csv_ || !i.frequency) return false;
@@ -57,6 +58,53 @@ bool Writer::append_present(const FrameInfo& i) {
         i.title_id, i.display_buffer, static_cast<unsigned long long>(delta), ms) < 0) return false;
     previous_ticks_ = i.ticks;
     return fflush(csv_) == 0;
+=======
+
+extern "C" bool pne_telemetry_start(const char* root) {
+    using namespace pne::telemetry;
+
+    if (!g_ctx.initialized || g_ctx.recording) return false;
+
+    if (root) {
+        strncpy(g_ctx.output_root, root, sizeof(g_ctx.output_root) - 1);
+    }
+
+    // Create directory structure
+    char mkdir_cmd[512];
+    snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p \"%s\"", g_ctx.output_root);
+    system(mkdir_cmd);
+
+    // Open files
+    char events_path[512];
+    char frames_path[512];
+    snprintf(events_path, sizeof(events_path), "%s/events.csv", g_ctx.output_root);
+    snprintf(frames_path, sizeof(frames_path), "%s/frames.csv", g_ctx.output_root);
+
+    g_ctx.events_file = fopen(events_path, "w");
+    g_ctx.frames_file = fopen(frames_path, "w");
+
+    if (!g_ctx.events_file || !g_ctx.frames_file) {
+        if (g_ctx.events_file) fclose(g_ctx.events_file);
+        if (g_ctx.frames_file) fclose(g_ctx.frames_file);
+        return false;
+    }
+
+    // Write headers with schema version
+    fprintf(g_ctx.events_file, "# PNE Telemetry Schema v1\n");
+    fprintf(g_ctx.events_file, "# timestamp_cpu,timestamp_gpu,type,frame_id,title_id,d0,d1,d2,d3,d4,d5,d6,d7\n");
+    fprintf(g_ctx.events_file, "timestamp_cpu,timestamp_gpu,type,frame_id,title_id,d0,d1,d2,d3,d4,d5,d6,d7\n");
+    fprintf(g_ctx.frames_file, "# PNE Telemetry Schema v1\n");
+    fprintf(g_ctx.frames_file, "# frame_id,cpu_start,cpu_end,gpu_start,gpu_end,title_id,display_buffer,frame_ms,gpu_ms,neural_ms,num_dispatches,vram_used\n");
+    fprintf(g_ctx.frames_file, "frame_id,cpu_start,cpu_end,gpu_start,gpu_end,title_id,display_buffer,frame_ms,gpu_ms,neural_ms,num_dispatches,vram_used\n");
+
+    g_ctx.recording = true;
+    g_ctx.total_events = 0;
+    g_ctx.total_frames = 0;
+    g_ctx.event_head = g_ctx.event_tail = g_ctx.event_count = 0;
+    g_ctx.frame_head = g_ctx.frame_tail = g_ctx.frame_count = 0;
+
+    return true;
+>>>>>>> 3de53b5 (fix: commit remaining code changes)
 }
 bool Writer::write_rgba8_bmp(const char* filename, const uint8_t* pixels,
                              uint32_t w, uint32_t h, size_t pitch) {
