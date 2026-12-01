@@ -1,5 +1,6 @@
 name: PS4 PRX Readback QA 010
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
