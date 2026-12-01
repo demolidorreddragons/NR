@@ -76,13 +76,17 @@ jobs:
           sudo ln -sf "$(command -v ld.lld-18)" /usr/local/bin/ld.lld
 
       # ------------------------------------------------------------
-      # 3. Install legacy LibOrbisPkg runtime dependencies
+      # 3. Install legacy LibOrbisPkg runtime dependencies (Ubuntu 20.04 packages on 24.04)
       # ------------------------------------------------------------
-      - name: Install legacy LibOrbisPkg runtime dependency
+      - name: Install legacy LibOrbisPkg runtime dependencies
         run: |
-          echo "deb [arch=amd64] https://archive.ubuntu.com/ubuntu focal-updates main" | sudo tee /etc/apt/sources.list.d/focal-updates.list
-          sudo apt-get update
-          sudo apt-get install -y libssl1.1=1.1.1f-1ubuntu2.24 libicu66=66.1-2ubuntu2.1
+          set -e
+          cd /tmp
+          # Download libssl1.1 and libicu66 from Ubuntu 20.04 (focal) archives
+          curl -fL -O http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+          curl -fL -O http://archive.ubuntu.com/ubuntu/pool/main/i/icu/libicu66_66.1-2ubuntu2.1_amd64.deb
+          sudo dpkg -i libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb libicu66_66.1-2ubuntu2.1_amd64.deb
+          rm -f libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb libicu66_66.1-2ubuntu2.1_amd64.deb
 
       # ------------------------------------------------------------
       # 4. Download pinned OpenOrbis toolchain
@@ -342,11 +346,14 @@ jobs:
           sudo ln -sf "$(command -v clang++-18)" /usr/local/bin/clang++
           sudo ln -sf "$(command -v ld.lld-18)" /usr/local/bin/ld.lld
 
-      - name: Install legacy LibOrbisPkg runtime dependency
+      - name: Install legacy LibOrbisPkg runtime dependencies
         run: |
-          echo "deb [arch=amd64] https://archive.ubuntu.com/ubuntu focal-updates main" | sudo tee /etc/apt/sources.list.d/focal-updates.list
-          sudo apt-get update
-          sudo apt-get install -y libssl1.1=1.1.1f-1ubuntu2.24 libicu66=66.1-2ubuntu2.1
+          set -e
+          cd /tmp
+          curl -fL -O http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+          curl -fL -O http://archive.ubuntu.com/ubuntu/pool/main/i/icu/libicu66_66.1-2ubuntu2.1_amd64.deb
+          sudo dpkg -i libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb libicu66_66.1-2ubuntu2.1_amd64.deb
+          rm -f libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb libicu66_66.1-2ubuntu2.1_amd64.deb
 
       - name: Download pinned OpenOrbis toolchain
         run: |
