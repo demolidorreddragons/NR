@@ -262,10 +262,6 @@ jobs:
           PKG="${{ steps.pkg.outputs.pkg_name || 'N/A' }}"
           echo "Build $STATUS - PKG: $PKG"
 
-    outputs:
-      pkg_name: ${{ steps.pkg.outputs.pkg_name }}
-      pkg_file: ${{ steps.pkg.outputs.pkg_file }}
-
   # ------------------------------------------------------------
   # Deploy job - runs on Windows bridge runner (separate job)
   # ------------------------------------------------------------
