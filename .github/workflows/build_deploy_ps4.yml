@@ -49,6 +49,10 @@ jobs:
       DO_DEPLOY: ${{ github.event.inputs.deploy || 'true' }}
       BUILD_ONLY: ${{ github.event.inputs.build_only || 'false' }}
 
+    outputs:
+      pkg_name: ${{ steps.pkg.outputs.pkg_name }}
+      pkg_file: ${{ steps.pkg.outputs.pkg_file }}
+
     steps:
       # ------------------------------------------------------------
       # 1. Checkout code
@@ -249,32 +253,54 @@ jobs:
           retention-days: 30
 
       # ------------------------------------------------------------
-      # 12. Deploy to PS4 via FTP (conditional) - runs on Windows bridge
+      # 12. Notify completion
       # ------------------------------------------------------------
-      - name: Deploy to PS4 via FTP
-        if: ${{ env.DO_DEPLOY == 'true' && env.BUILD_ONLY != 'true' && steps.pkg.outputs.pkg_file != '' }}
+      - name: Notify completion
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          PKG="${{ steps.pkg.outputs.pkg_name || 'N/A' }}"
+          echo "Build $STATUS - PKG: $PKG"
+
+    outputs:
+      pkg_name: ${{ steps.pkg.outputs.pkg_name }}
+      pkg_file: ${{ steps.pkg.outputs.pkg_file }}
+
+  # ------------------------------------------------------------
+  # Deploy job - runs on Windows bridge runner (separate job)
+  # ------------------------------------------------------------
+  deploy-to-ps4:
+    name: Deploy PKG to PS4
+    if: ${{ github.event.inputs.deploy == 'true' && github.event.inputs.build_only != 'true' && needs.build-and-deploy.outputs.pkg_name != '' }}
+    needs: build-and-deploy
+    runs-on: [self-hosted, Windows, X64, ps4-lan]
+    timeout-minutes: 15
+
+    env:
+      PS4_IP: ${{ github.event.inputs.ps4_ip || '192.168.0.17' }}
+      FTP_USER: ${{ github.event.inputs.ftp_user || 'ftp' }}
+      FTP_PASS: ${{ github.event.inputs.ftp_pass || '' }}
+
+    steps:
+      - name: Download build artifact
         uses: actions/download-artifact@v4
         with:
-          name: ps4-neural-engine-${{ steps.pkg.outputs.pkg_name }}
+          name: ps4-neural-engine-${{ needs.build-and-deploy.outputs.pkg_name }}
           path: deploy_artifact
 
-      - name: Deploy PKG to PS4
-        if: ${{ env.DO_DEPLOY == 'true' && env.BUILD_ONLY != 'true' && steps.pkg.outputs.pkg_file != '' }}
-        runs-on: [self-hosted, Windows, X64, ps4-lan]
-        env:
-          PS4_IP: ${{ github.event.inputs.ps4_ip || '192.168.0.17' }}
-          FTP_USER: ${{ github.event.inputs.ftp_user || 'ftp' }}
-          FTP_PASS: ${{ github.event.inputs.ftp_pass || '' }}
+      - name: Deploy PKG to PS4 via FTP
         shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          PKG_NAME: ${{ needs.build-and-deploy.outputs.pkg_name }}
         run: |
           $ErrorActionPreference = "Stop"
-          $pkgPath = Join-Path $env:GITHUB_WORKSPACE "deploy_artifact/${{ steps.pkg.outputs.pkg_name }}"
+          $pkgPath = Join-Path $env:GITHUB_WORKSPACE "deploy_artifact/$env:PKG_NAME"
           if (-not (Test-Path $pkgPath)) { throw "PKG not found at $pkgPath" }
 
           $base = "ftp://$($env:PS4_IP):2121/"
           $dir = $base + "data/pkg/"
           $creds = "$($env:FTP_USER):$($env:FTP_PASS)"
-          $name = Split-Path $pkgPath -Leaf
+          $name = $env:PKG_NAME
           $dest = $dir + $name
 
           Write-Host "Uploading $name to PS4 at $dest"
@@ -287,15 +313,10 @@ jobs:
           if ($null -eq $line) { throw "VERIFY_FAILED: PKG not in directory listing" }
           Write-Host "Deploy verified: $line"
 
-      # ------------------------------------------------------------
-      # 13. Notify completion
-      # ------------------------------------------------------------
-      - name: Notify completion
+      - name: Notify deploy complete
         if: always()
         run: |
-          STATUS="${{ job.status }}"
-          PKG="${{ steps.pkg.outputs.pkg_name || 'N/A' }}"
-          echo "Build $STATUS - PKG: $PKG"
+          echo "Deploy ${{ job.status }} - PKG: $env:PKG_NAME"
 
   # ------------------------------------------------------------
   # Separate job for PR validation (no deploy, no PKG)
