@@ -39,13 +39,10 @@ on:
 jobs:
   build-and-deploy:
     name: Build PRX + PKG + Deploy
-    runs-on: self-hosted
-    # Requires: Linux runner with OpenOrbis v0.5.4 + GoldHEN Plugins SDK bcea3c7
-    # Suggested labels: [self-hosted, linux, ps4, openorbis, goldhen]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
 
     env:
-      OPENORBIS_PATH: /opt/openorbis
-      GOLDHEN_PLUGIN_SDK: /opt/gh_plugins
       PS4_IP: ${{ github.event.inputs.ps4_ip || '192.168.0.17' }}
       FTP_USER: ${{ github.event.inputs.ftp_user || 'ftp' }}
       FTP_PASS: ${{ github.event.inputs.ftp_pass || '' }}
@@ -63,22 +60,54 @@ jobs:
           fetch-depth: 0
 
       # ------------------------------------------------------------
-      # 2. Verify toolchain on runner
+      # 2. Install LLVM/Clang 18
       # ------------------------------------------------------------
-      - name: Verify OpenOrbis toolchain
+      - name: Install LLVM
         run: |
-          set -e
-          source ${{ env.OPENORBIS_PATH }}/environment.sh
-          echo "=== Toolchain Verification ==="
-          echo "Clang target:" $(clang --version | head -1)
-          echo "PSBC:" $(ls -la ${{ env.OPENORBIS_PATH }}/bin/psbc)
-          echo "create-fself:" $(ls -la ${{ env.OPENORBIS_PATH }}/bin/create-fself)
-          echo "glslangValidator:" $(glslangValidator --version 2>&1 | head -1)
-          echo "GoldHEN SDK:" $(ls -la ${{ env.GOLDHEN_PLUGIN_SDK }}/include 2>/dev/null | head -3)
-          echo "CMake:" $(cmake --version | head -1)
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18 make libc6-dev cmake
+          echo "$(dirname "$(readlink -f "$(command -v clang-18)")")" >> "$GITHUB_PATH"
+          sudo ln -sf "$(command -v clang-18)" /usr/local/bin/clang
+          sudo ln -sf "$(command -v clang++-18)" /usr/local/bin/clang++
+          sudo ln -sf "$(command -v ld.lld-18)" /usr/local/bin/ld.lld
 
       # ------------------------------------------------------------
-      # 3. Verify model files
+      # 3. Install legacy LibOrbisPkg runtime dependencies
+      # ------------------------------------------------------------
+      - name: Install legacy LibOrbisPkg runtime dependency
+        run: |
+          echo "deb [arch=amd64] https://archive.ubuntu.com/ubuntu focal-updates main" | sudo tee /etc/apt/sources.list.d/focal-updates.list
+          sudo apt-get update
+          sudo apt-get install -y libssl1.1=1.1.1f-1ubuntu2.24 libicu66=66.1-2ubuntu2.1
+
+      # ------------------------------------------------------------
+      # 4. Download pinned OpenOrbis toolchain
+      # ------------------------------------------------------------
+      - name: Download pinned OpenOrbis toolchain
+        run: |
+          curl -fL --retry 3 -o /tmp/openorbis.tar.gz https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
+          echo "3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526  /tmp/openorbis.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/openorbis.tar.gz -C "$GITHUB_WORKSPACE"
+          echo "OPENORBIS_PATH=$GITHUB_WORKSPACE/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------
+      # 5. Checkout and build GoldHEN Plugin SDK
+      # ------------------------------------------------------------
+      - name: Checkout GoldHEN Plugin SDK
+        uses: actions/checkout@v4
+        with:
+          repository: GoldHEN/GoldHEN_Plugins_SDK
+          ref: bcea3c7ef01dac6d7f9f49ebf9e90fe66d86f5f7
+          path: GoldHEN_Plugins_SDK
+
+      - name: Build GoldHEN hook library
+        run: |
+          echo "GOLDHEN_PLUGIN_SDK=$GITHUB_WORKSPACE/GoldHEN_Plugins_SDK" >> "$GITHUB_ENV"
+          sed -i 's|-isystem $(TOOLCHAIN)/include|-isystem $(TOOLCHAIN)/include -isystem /usr/include/x86_64-linux-gnu|' GoldHEN_Plugins_SDK/Makefile
+          make -C GoldHEN_Plugins_SDK PRINTF=1 DEBUGFLAGS=1
+
+      # ------------------------------------------------------------
+      # 6. Verify model files
       # ------------------------------------------------------------
       - name: Check model files
         run: |
@@ -113,7 +142,7 @@ jobs:
           "
 
       # ------------------------------------------------------------
-      # 4. Build PRX + Shaders
+      # 7. Build PRX + Shaders using CMake + OpenOrbis
       # ------------------------------------------------------------
       - name: Build PRX + Shaders
         run: |
@@ -132,7 +161,7 @@ jobs:
           cmake --build . --target package -j$(nproc)
 
       # ------------------------------------------------------------
-      # 5. Verify build artifacts
+      # 8. Verify build artifacts
       # ------------------------------------------------------------
       - name: Verify build artifacts
         run: |
@@ -140,8 +169,12 @@ jobs:
           cd platform/ps4/goldhen/plugin/build
           echo "=== Build Artifacts ==="
           ls -la ps4_neural_engine.prx
+          PRX_SIZE=$(stat -c%s ps4_neural_engine.prx)
+          PRX_HASH=$(sha256sum ps4_neural_engine.prx | cut -d' ' -f1)
+          echo "PRX size: $PRX_SIZE"
+          echo "PRX SHA-256: $PRX_HASH"
           echo "Shader binaries:"
-          ls -la shaders/*.sb
+          ls -la shaders/*.sb 2>/dev/null || echo "No .sb files found"
           SHADER_COUNT=$(ls shaders/*.sb 2>/dev/null | wc -l)
           echo "Shader count: $SHADER_COUNT"
           if [ "$SHADER_COUNT" -lt 11 ]; then
@@ -149,7 +182,7 @@ jobs:
           fi
 
       # ------------------------------------------------------------
-      # 6. Run host unit tests (if not build_only)
+      # 9. Run host unit tests (if not build_only)
       # ------------------------------------------------------------
       - name: Run host unit tests
         if: ${{ env.BUILD_ONLY != 'true' }}
@@ -173,7 +206,7 @@ jobs:
           fi
 
       # ------------------------------------------------------------
-      # 7. Build PKG (skip if build_only or no orbis-pub-cmd)
+      # 10. Build PKG (skip if build_only)
       # ------------------------------------------------------------
       - name: Build PKG
         if: ${{ env.BUILD_ONLY != 'true' }}
@@ -201,7 +234,7 @@ jobs:
           fi
 
       # ------------------------------------------------------------
-      # 8. Upload artifacts
+      # 11. Upload artifacts
       # ------------------------------------------------------------
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -216,35 +249,46 @@ jobs:
           retention-days: 30
 
       # ------------------------------------------------------------
-      # 9. Deploy to PS4 via FTP (conditional)
+      # 12. Deploy to PS4 via FTP (conditional) - runs on Windows bridge
       # ------------------------------------------------------------
       - name: Deploy to PS4 via FTP
         if: ${{ env.DO_DEPLOY == 'true' && env.BUILD_ONLY != 'true' && steps.pkg.outputs.pkg_file != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ps4-neural-engine-${{ steps.pkg.outputs.pkg_name }}
+          path: deploy_artifact
+
+      - name: Deploy PKG to PS4
+        if: ${{ env.DO_DEPLOY == 'true' && env.BUILD_ONLY != 'true' && steps.pkg.outputs.pkg_file != '' }}
+        runs-on: [self-hosted, Windows, X64, ps4-lan]
+        env:
+          PS4_IP: ${{ github.event.inputs.ps4_ip || '192.168.0.17' }}
+          FTP_USER: ${{ github.event.inputs.ftp_user || 'ftp' }}
+          FTP_PASS: ${{ github.event.inputs.ftp_pass || '' }}
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
         run: |
-          set -e
-          source ${{ env.OPENORBIS_PATH }}/environment.sh
-          cd ${{ github.workspace }}
-          chmod +x tools/deploy_pkg.sh
+          $ErrorActionPreference = "Stop"
+          $pkgPath = Join-Path $env:GITHUB_WORKSPACE "deploy_artifact/${{ steps.pkg.outputs.pkg_name }}"
+          if (-not (Test-Path $pkgPath)) { throw "PKG not found at $pkgPath" }
 
-          PKG_FILE="${{ steps.pkg.outputs.pkg_file }}"
+          $base = "ftp://$($env:PS4_IP):2121/"
+          $dir = $base + "data/pkg/"
+          $creds = "$($env:FTP_USER):$($env:FTP_PASS)"
+          $name = Split-Path $pkgPath -Leaf
+          $dest = $dir + $name
 
-          echo "=== Deploying to PS4: ${{ env.PS4_IP }} ==="
-          echo "PKG: $PKG_FILE"
+          Write-Host "Uploading $name to PS4 at $dest"
+          $upload = & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $pkgPath $dest 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "UPLOAD_FAILED=$upload" }
 
-          # Install lftp if needed
-          if ! command -v lftp &> /dev/null; then
-            sudo apt-get update && sudo apt-get install -y lftp
-          fi
-
-          # Execute deploy
-          ./tools/deploy_pkg.sh "${{ env.PS4_IP }}" "$PKG_FILE"
-
-          echo "=== Deploy Complete ==="
-          echo "PKG installed to: /data/pkg/${{ steps.pkg.outputs.pkg_name }}"
-          echo "Old PKGs moved to: /data/pkg/old/"
+          # Verify upload
+          $listing = & curl.exe --fail --silent --show-error --ftp-pasv --user $creds $dir 2>&1
+          $line = @($listing | Where-Object { [string]$_ -match [regex]::Escape($name) }) | Select-Object -First 1
+          if ($null -eq $line) { throw "VERIFY_FAILED: PKG not in directory listing" }
+          Write-Host "Deploy verified: $line"
 
       # ------------------------------------------------------------
-      # 10. Notify completion
+      # 13. Notify completion
       # ------------------------------------------------------------
       - name: Notify completion
         if: always()
@@ -252,7 +296,6 @@ jobs:
           STATUS="${{ job.status }}"
           PKG="${{ steps.pkg.outputs.pkg_name || 'N/A' }}"
           echo "Build $STATUS - PKG: $PKG"
-          # Add Discord/Slack/Telegram webhook here if needed
 
   # ------------------------------------------------------------
   # Separate job for PR validation (no deploy, no PKG)
@@ -260,11 +303,8 @@ jobs:
   pr-validation:
     name: PR Validation Build
     if: github.event_name == 'pull_request'
-    runs-on: self-hosted
-
-    env:
-      OPENORBIS_PATH: /opt/openorbis
-      GOLDHEN_PLUGIN_SDK: /opt/gh_plugins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -272,6 +312,41 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 0
+
+      - name: Install LLVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18 make libc6-dev cmake
+          echo "$(dirname "$(readlink -f "$(command -v clang-18)")")" >> "$GITHUB_PATH"
+          sudo ln -sf "$(command -v clang-18)" /usr/local/bin/clang
+          sudo ln -sf "$(command -v clang++-18)" /usr/local/bin/clang++
+          sudo ln -sf "$(command -v ld.lld-18)" /usr/local/bin/ld.lld
+
+      - name: Install legacy LibOrbisPkg runtime dependency
+        run: |
+          echo "deb [arch=amd64] https://archive.ubuntu.com/ubuntu focal-updates main" | sudo tee /etc/apt/sources.list.d/focal-updates.list
+          sudo apt-get update
+          sudo apt-get install -y libssl1.1=1.1.1f-1ubuntu2.24 libicu66=66.1-2ubuntu2.1
+
+      - name: Download pinned OpenOrbis toolchain
+        run: |
+          curl -fL --retry 3 -o /tmp/openorbis.tar.gz https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
+          echo "3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526  /tmp/openorbis.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/openorbis.tar.gz -C "$GITHUB_WORKSPACE"
+          echo "OPENORBIS_PATH=$GITHUB_WORKSPACE/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
+
+      - name: Checkout GoldHEN Plugin SDK
+        uses: actions/checkout@v4
+        with:
+          repository: GoldHEN/GoldHEN_Plugins_SDK
+          ref: bcea3c7ef01dac6d7f9f49ebf9e90fe66d86f5f7
+          path: GoldHEN_Plugins_SDK
+
+      - name: Build GoldHEN hook library
+        run: |
+          echo "GOLDHEN_PLUGIN_SDK=$GITHUB_WORKSPACE/GoldHEN_Plugins_SDK" >> "$GITHUB_ENV"
+          sed -i 's|-isystem $(TOOLCHAIN)/include|-isystem $(TOOLCHAIN)/include -isystem /usr/include/x86_64-linux-gnu|' GoldHEN_Plugins_SDK/Makefile
+          make -C GoldHEN_Plugins_SDK PRINTF=1 DEBUGFLAGS=1
 
       - name: Verify toolchain
         run: |
