@@ -108,7 +108,8 @@ jobs:
         run: |
           echo "GOLDHEN_PLUGIN_SDK=$GITHUB_WORKSPACE/GoldHEN_Plugins_SDK" >> "$GITHUB_ENV"
           sed -i 's|-isystem $(TOOLCHAIN)/include|-isystem $(TOOLCHAIN)/include -isystem /usr/include/x86_64-linux-gnu|' GoldHEN_Plugins_SDK/Makefile
-          make -C GoldHEN_Plugins_SDK PRINTF=1 DEBUGFLAGS=1
+          # Set TOOLCHAIN to OpenOrbis path for the Makefile
+          make -C GoldHEN_Plugins_SDK PRINTF=1 DEBUGFLAGS=1 TOOLCHAIN=${{ env.OPENORBIS_PATH }}
 
       # ------------------------------------------------------------
       # 6. Verify model files
@@ -363,7 +364,8 @@ jobs:
         run: |
           echo "GOLDHEN_PLUGIN_SDK=$GITHUB_WORKSPACE/GoldHEN_Plugins_SDK" >> "$GITHUB_ENV"
           sed -i 's|-isystem $(TOOLCHAIN)/include|-isystem $(TOOLCHAIN)/include -isystem /usr/include/x86_64-linux-gnu|' GoldHEN_Plugins_SDK/Makefile
-          make -C GoldHEN_Plugins_SDK PRINTF=1 DEBUGFLAGS=1
+          # Set TOOLCHAIN to OpenOrbis path for the Makefile
+          make -C GoldHEN_Plugins_SDK PRINTF=1 DEBUGFLAGS=1 TOOLCHAIN=${{ env.OPENORBIS_PATH }}
 
       - name: Verify toolchain
         run: |
