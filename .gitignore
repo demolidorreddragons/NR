@@ -1,0 +1,42 @@
+# Build artifacts
+build/
+build_host/
+*.o
+*.obj
+*.prx
+*.pkg
+*.elf
+*.sb
+*.spv
+
+# Model weights (handled by LFS)
+models/weights.bin
+models/WEIGHTS_HT_1033.bin
+
+# RenoDX proprietary binaries
+RenoDX/
+*.dll
+*.exe
+
+# Python cache
+__pycache__/
+*.pyc
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+*.csv
+*.bmp
+
+# Temporary
+*.tmp
+*.temp

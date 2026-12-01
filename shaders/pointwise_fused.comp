@@ -1,0 +1,54 @@
+/**
+ * @file pointwise_fused.comp
+ * @brief Fused Pointwise Operations
+ *
+ * Combines: Add, Mul, Add+ReLU, Mul+ReLU, Sigmoid, Tanh, GeLU, SiLU
+ * Reduces kernel launch overhead for element-wise ops.
+ */
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputA { half a[]; };
+layout(set = 0, binding = 1) readonly buffer InputB { half b[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { half out[]; };
+
+layout(push_constant) uniform PwParams {
+    uint num_elements;
+    uint op_type;  // 0=Add, 1=Mul, 2=AddRelu, 3=MulRelu, 4=Sigmoid, 5=Tanh, 6=GeLU, 7=SiLU
+    float alpha;   // Scale factor
+    float beta;    // Bias factor
+} params;
+
+float activation(float x, uint op) {
+    switch (op) {
+        case 4: return 1.0f / (1.0f + exp(-x));  // Sigmoid
+        case 5: return tanh(x);                   // Tanh
+        case 6: return 0.5f * x * (1.0f + tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));  // GeLU
+        case 7: return x / (1.0f + exp(-x));      // SiLU (Swish)
+        default: return max(x, 0.0f);             // ReLU
+    }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= params.num_elements) return;
+
+    float a_val = f16tof32(a[idx]);
+    float b_val = (params.op_type <= 3) ? f16tof32(b[idx]) : 0.0f;
+    float result = 0.0f;
+
+    switch (params.op_type) {
+        case 0: result = a_val + b_val; break;           // Add
+        case 1: result = a_val * b_val; break;           // Mul
+        case 2: result = max(a_val + b_val, 0.0f); break; // Add + ReLU
+        case 3: result = max(a_val * b_val, 0.0f); break; // Mul + ReLU
+        default: result = activation(a_val, params.op_type); break;
+    }
+
+    // Apply alpha/beta scaling
+    result = result * params.alpha + params.beta;
+
+    out[idx] = f32tof16(result);
+}

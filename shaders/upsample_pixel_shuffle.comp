@@ -1,0 +1,54 @@
+/**
+ * @file upsample_pixel_shuffle.comp
+ * @brief Pixel Shuffle Upsampling (Sub-pixel Convolution)
+ *
+ * Rearranges channels into spatial dimensions: [N, C*r*r, H, W] -> [N, C, H*r, W*r]
+ * Used in DLSS-NR for learned upsampling.
+ */
+
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { half input[]; };   // [N, C*r*r, H, W]
+layout(set = 0, binding = 1) writeonly buffer Output { half output[]; }; // [N, C, H*r, W*r]
+
+layout(push_constant) uniform PSParams {
+    uint N, C, H, W;
+    uint upscale_factor;  // r
+} params;
+
+void main() {
+    uint ow = gl_GlobalInvocationID.x;
+    uint oh = gl_GlobalInvocationID.y;
+    uint nc = gl_GlobalInvocationID.z;
+
+    if (nc >= params.N * params.C) return;
+    if (oh >= params.H * params.upscale_factor) return;
+    if (ow >= params.W * params.upscale_factor) return;
+
+    uint n = nc / params.C;
+    uint c = nc % params.C;
+
+    uint ih = oh / params.upscale_factor;
+    uint iw = ow / params.upscale_factor;
+
+    // Channel offset in input
+    uint c_in = c
+              + (oh % params.upscale_factor) * params.C * params.upscale_factor
+              + (ow % params.upscale_factor) * params.C;
+
+    uint in_channels = params.C * params.upscale_factor * params.upscale_factor;
+
+    uint in_idx = n * in_channels * params.H * params.W
+                + c_in * params.H * params.W
+                + ih * params.W
+                + iw;
+
+    uint out_idx = n * params.C * params.H * params.upscale_factor * params.W * params.upscale_factor
+                 + c * params.H * params.upscale_factor * params.W * params.upscale_factor
+                 + oh * params.W * params.upscale_factor
+                 + ow;
+
+    output[out_idx] = input[in_idx];
+}

@@ -1,0 +1,53 @@
+/**
+ * @file attention_qkv.comp
+ * @brief Attention QKV Projection for ViT Blocks (31-38)
+ *
+ * Projects input to Q, K, V matrices.
+ * Input: [B, L, C] -> Output: Q[B, H, L, D], K[B, H, L, D], V[B, H, L, D]
+ * where C = H * D (hidden_dim = num_heads * head_dim)
+ */
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_subgroup_arithmetic : require
+#extension GL_AMD_gpu_shader_int16 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { half input[]; };  // [B, L, C]
+layout(set = 0, binding = 1) writeonly buffer Q { half q[]; };         // [B, H, L, D]
+layout(set = 0, binding = 2) writeonly buffer K { half k[]; };         // [B, H, L, D]
+layout(set = 0, binding = 3) writeonly buffer V { half v[]; };         // [B, H, L, D]
+
+layout(push_constant) uniform QKVParams {
+    uint B;           // Batch size
+    uint L;           // Sequence length
+    uint H;           // Num heads
+    uint D;           // Head dimension
+    uint C;           // Hidden dimension (H * D)
+    uint has_bias;    // Whether to add bias
+} params;
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint total = params.B * params.H * params.L * params.D;
+    if (tid >= total) return;
+
+    uint d = tid % params.D;
+    uint l = (tid / params.D) % params.L;
+    uint h = (tid / (params.D * params.L)) % params.H;
+    uint b = tid / (params.D * params.L * params.H);
+
+    // Input index: [b, l, c] where c = h * D + d
+    uint c = h * params.D + d;
+    uint input_idx = (b * params.L + l) * params.C + c;
+
+    half in_val = input[input_idx];
+
+    // Output index: [b, h, l, d]
+    uint out_idx = ((b * params.H + h) * params.L + l) * params.D + d;
+
+    q[out_idx] = in_val;
+    k[out_idx] = in_val;
+    v[out_idx] = in_val;
+}

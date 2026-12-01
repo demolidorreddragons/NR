@@ -1,0 +1,103 @@
+/**
+ * @file conv2d_im2col.comp
+ * @brief Convolution via Direct Implementation (optimized for small kernels)
+ *
+ * For 3x3/1x1 convolutions common in DLSS-NR.
+ * Uses shared memory for weight caching.
+ */
+
+#version 450
+#extension GL_AMD_gpu_shader_int16 : enable
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { half input[]; };      // [N, C, H, W] NCHW
+layout(set = 0, binding = 1) readonly buffer Weight { half weight[]; };    // [OC, C, KH, KW] OIHW
+layout(set = 0, binding = 2) readonly buffer Bias { half bias[]; };        // [OC]
+layout(set = 0, binding = 3) writeonly buffer Output { half output[]; };   // [N, OC, OH, OW]
+
+layout(push_constant) uniform ConvParams {
+    uint N, C, H, W;
+    uint OC, KH, KW;
+    uint stride_h, stride_w;
+    uint pad_h, pad_w;
+    uint dilation_h, dilation_w;
+    uint groups;
+    // Derived (computed on host)
+    uint OH, OW;
+    uint input_stride_n, input_stride_c, input_stride_h;
+    uint weight_stride_oc, weight_stride_c, weight_stride_kh;
+    uint output_stride_n, output_stride_oc, output_stride_oh;
+    // Activation
+    uint activation;  // 0=none, 1=ReLU, 2=SiLU, 3=GELU
+} params;
+
+float apply_activation(float x, uint act) {
+    switch (act) {
+        case 1: return max(x, 0.0f);  // ReLU
+        case 2: return x / (1.0f + exp(-x));  // SiLU
+        case 3: return 0.5f * x * (1.0f + tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));  // GELU
+        default: return x;
+    }
+}
+
+void main() {
+    uint ow = gl_GlobalInvocationID.x;
+    uint oh = gl_GlobalInvocationID.y;
+    uint oc = gl_GlobalInvocationID.z / params.N;
+    uint n = gl_GlobalInvocationID.z % params.N;
+
+    if (n >= params.N || oc >= params.OC || oh >= params.OH || ow >= params.OW) return;
+
+    // Group handling
+    uint c_per_group = params.C / params.groups;
+    uint oc_per_group = params.OC / params.groups;
+    uint g = oc / oc_per_group;
+    uint c_start = g * c_per_group;
+    uint c_end = c_start + c_per_group;
+
+    float acc = 0.0f;
+
+    for (uint kh = 0; kh < params.KH; ++kh) {
+        for (uint kw = 0; kw < params.KW; ++kw) {
+            uint ih = oh * params.stride_h + kh * params.dilation_h;
+            uint iw = ow * params.stride_w + kw * params.dilation_w;
+
+            // Padding check
+            if (ih < params.pad_h || ih >= params.H + params.pad_h ||
+                iw < params.pad_w || iw >= params.W + params.pad_w) continue;
+
+            ih -= params.pad_h;
+            iw -= params.pad_w;
+
+            for (uint c = c_start; c < c_end; ++c) {
+                uint input_idx = n * params.input_stride_n
+                               + c * params.input_stride_c
+                               + ih * params.input_stride_h
+                               + iw;
+
+                uint weight_idx = oc * params.weight_stride_oc
+                                + (c - c_start) * params.weight_stride_c
+                                + kh * params.weight_stride_kh
+                                + kw;
+
+                float in_val = f16tof32(input[input_idx]);
+                float w_val = f16tof32(weight[weight_idx]);
+                acc += in_val * w_val;
+            }
+        }
+    }
+
+    // Add bias
+    acc += f16tof32(bias[oc]);
+
+    // Activation
+    acc = apply_activation(acc, params.activation);
+
+    uint out_idx = n * params.output_stride_n
+                 + oc * params.output_stride_oc
+                 + oh * params.output_stride_oh
+                 + ow;
+
+    output[out_idx] = f32tof16(acc);
+}

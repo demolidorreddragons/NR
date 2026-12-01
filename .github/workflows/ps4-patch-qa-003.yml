@@ -1,0 +1,197 @@
+name: PS4 Patch QA 003
+
+on:
+  workflow_run:
+    workflows: ["PS4 Patch Candidate Build 003"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  independent-package-audit:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Neural Engine
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Checkout independent package inspector
+        uses: actions/checkout@v4
+        with:
+          repository: pearlxcore/OrbisPkgTool
+          ref: 3de6da849b64a8ad0d5ba00dd4e8919934b868b0
+          path: OrbisPkgTool-src
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Download candidate from completed build
+        uses: actions/download-artifact@v4
+        with:
+          name: PS4-Neural-Engine-003-patch-candidate
+          path: qa-candidate
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Build independent inspector
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet build OrbisPkgTool-src/OrbisPkgTool/OrbisPkgTool.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw "Independent inspector build failed." }
+          $tool = "OrbisPkgTool-src/OrbisPkgTool/bin/Release/net10.0-windows/OrbisPkgTool.dll"
+          if (-not (Test-Path $tool)) { throw "Independent inspector DLL missing." }
+          "TOOL=$tool" | Out-File "$env:RUNNER_TEMP\qa-tool.txt"
+
+      - name: Independently audit patch relationship, metadata, payload and hashes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tool = (Get-Content "$env:RUNNER_TEMP\qa-tool.txt" | Select-Object -First 1).Substring(5)
+          $pkg = Join-Path $env:GITHUB_WORKSPACE "qa-candidate/PS4-Neural-Engine-003-CANDIDATE.pkg"
+          $gp4 = Join-Path $env:GITHUB_WORKSPACE "qa-candidate/PS4-Neural-Engine-003.gp4"
+          $report = Join-Path $env:GITHUB_WORKSPACE "qa-candidate/build-report.txt"
+          $base = Join-Path $env:GITHUB_WORKSPACE "qa-candidate/PS4-Neural-Engine-Installed-Base.pkg"
+          $originalBase = Join-Path $env:GITHUB_WORKSPACE "qa-candidate/PS4-Neural-Engine-Installed-Original.pkg"
+          if (-not (Test-Path $pkg) -or -not (Test-Path $gp4) -or -not (Test-Path $base) -or -not (Test-Path $originalBase)) { throw "Required patch, GP4, or exact installed original base PKG missing." }
+          New-Item -ItemType Directory -Force -Path qa-output | Out-Null
+
+          $baseHash = (Get-FileHash -Algorithm SHA256 $base).Hash
+          $candidateHash = (Get-FileHash -Algorithm SHA256 $pkg).Hash
+          $reportText = Get-Content $report -Raw
+          $expectedHash = [regex]::Match($reportText, "CANDIDATE_PKG_SHA256=([A-Fa-f0-9]{64})").Groups[1].Value
+          if (-not $expectedHash -or $candidateHash -ne $expectedHash) { throw "Candidate SHA-256 does not match engineering report." }
+          "ASSOCIATED_INSTALLED_BASE_PKG_SHA256=$baseHash" | Out-File qa-output/qa-report.txt
+          $expectedBaseHash = [regex]::Match($reportText, "PATCH_ASSOCIATED_BASE_PKG_SHA256=([A-Fa-f0-9]{64})").Groups[1].Value
+          if (-not $expectedBaseHash -or $baseHash -ne $expectedBaseHash) { throw "Patch association base PKG SHA-256 does not match engineering report." }
+          "CANDIDATE_PKG_SHA256=$candidateHash" | Out-File qa-output/qa-report.txt -Append
+          $originalHash = (Get-FileHash -Algorithm SHA256 $originalBase).Hash
+          $expectedOriginalHash = [regex]::Match($reportText, "INSTALLED_BASE_PKG_SHA256=([A-Fa-f0-9]{64})").Groups[1].Value
+          if (-not $expectedOriginalHash -or $originalHash -ne $expectedOriginalHash) { throw "Exact installed original PKG hash mismatch." }
+          dotnet "$tool" validate "$originalBase" 2>&1 | Tee-Object qa-output/original-base-validation.txt
+          if ($LASTEXITCODE -ne 0) { throw "Exact installed original PKG validation failed." }
+          $originalOut = Join-Path $env:RUNNER_TEMP "qa-original-installed-base"
+          dotnet "$tool" extract "$originalBase" "$originalOut" --verbose 2>&1 | Tee-Object qa-output/original-base-extract.txt
+          if ($LASTEXITCODE -ne 0) { throw "Exact installed original PKG extraction failed." }
+          $originalSfo = Get-ChildItem $originalOut -Recurse -File -Filter param.sfo | Select-Object -First 1
+          if (-not $originalSfo) { throw "Exact installed original PARAM.SFO missing." }
+          $originalText = (dotnet "$tool" sfo read "$($originalSfo.FullName)" 2>&1) -join "`n"
+          foreach ($required in @("CATEGORY = gd","APP_VER = 1.00","TITLE_ID = PNEU00001","CONTENT_ID = IV0000-PNEU00001_00-PS4NEURALENG0000")) {
+            if ($originalText -notmatch [regex]::Escape($required)) { throw "Exact installed original SFO does not match console audit: $required" }
+          }
+          "INSTALLED_ORIGINAL_PKG_SHA256=$originalHash" | Out-File qa-output/qa-report.txt -Append
+
+          [xml]$project = Get-Content $gp4
+          $volume = $project.psproject.volume.volume_type
+          $storage = $project.psproject.volume.package.storage_type
+          $appPath = $project.psproject.volume.package.app_path
+          if ($volume -ne "pkg_ps4_patch") { throw "GP4 is not pkg_ps4_patch." }
+          if ($storage -ne "digital25") { throw "Patch GP4 storage type mismatch." }
+          if ([IO.Path]::GetFileName($appPath) -ne "PS4-Neural-Engine-Installed-Base.pkg") { throw "GP4 does not reference the Sony-rebuilt installed base association package: $appPath" }
+          "GP4_VOLUME_TYPE=$volume" | Out-File qa-output/qa-report.txt -Append
+          "GP4_STORAGE_TYPE=$storage" | Out-File qa-output/qa-report.txt -Append
+          "GP4_APP_PATH=$appPath" | Out-File qa-output/qa-report.txt -Append
+          "GP4_FILE_COUNT=$($project.psproject.files.file.Count)" | Out-File qa-output/qa-report.txt -Append
+          if ($project.psproject.files.file.Count -lt 3) { throw "GP4 payload is incomplete." }
+
+          dotnet "$tool" validate "$base" 2>&1 | Tee-Object qa-output/base-validation.txt
+          if ($LASTEXITCODE -ne 0) { throw "Independent base PKG validation failed." }
+          dotnet "$tool" validate "$pkg" 2>&1 | Tee-Object qa-output/candidate-validation.txt
+          if ($LASTEXITCODE -ne 0) { throw "Independent candidate PKG validation failed." }
+
+          $baseOut = Join-Path $env:RUNNER_TEMP "qa-base-extracted"
+          $patchOut = Join-Path $env:RUNNER_TEMP "qa-patch-extracted"
+          dotnet "$tool" extract "$base" "$baseOut" --verbose 2>&1 | Tee-Object qa-output/base-extract.txt
+          if ($LASTEXITCODE -ne 0) { throw "Base extraction failed." }
+          dotnet "$tool" extract "$pkg" "$patchOut" --verbose 2>&1 | Tee-Object qa-output/candidate-extract.txt
+          if ($LASTEXITCODE -ne 0) { throw "Candidate extraction failed." }
+
+          $baseSfo = Get-ChildItem $baseOut -Recurse -File -Filter param.sfo | Select-Object -First 1
+          $patchSfo = Get-ChildItem $patchOut -Recurse -File -Filter param.sfo | Select-Object -First 1
+          if (-not $baseSfo -or -not $patchSfo) { throw "Base or patch PARAM.SFO missing." }
+          $baseText = (dotnet "$tool" sfo read "$($baseSfo.FullName)" 2>&1) -join "`n"
+          $patchText = (dotnet "$tool" sfo read "$($patchSfo.FullName)" 2>&1) -join "`n"
+          foreach ($required in @("CATEGORY = gd","APP_VER = 01.00","CONTENT_ID = IV0000-PNEU00001_00-PS4NEURALENG0000","TITLE_ID = PNEU00001","st_type=digital50")) {
+            if ($baseText -notmatch [regex]::Escape($required)) { throw "Exact installed base SFO missing expected metadata: $required" }
+          }
+          foreach ($required in @("CATEGORY = gp","APP_VER = 01.01","CONTENT_ID = IV0000-PNEU00001_00-PS4NEURALENG0000","TITLE_ID = PNEU00001","st_type=digital25")) {
+            if ($patchText -notmatch [regex]::Escape($required)) { throw "Patch SFO missing expected metadata: $required" }
+          }
+          if ($patchText -notmatch "FORMAT\s*=\s*obs") { throw "Patch SFO must include Sony-required FORMAT=obs." }
+          foreach ($relative in @("ps4_neural_engine.prx")) {
+            if (-not (Get-ChildItem $patchOut -Recurse -File | Where-Object { $_.FullName.EndsWith($relative,[StringComparison]::OrdinalIgnoreCase) })) { throw "Patch payload missing: $relative" }
+          }
+          $changeInfo = Get-ChildItem $patchOut -Recurse -File | Where-Object {
+            $normalizedPath = $_.FullName.Replace('\','/')
+            $normalizedPath.EndsWith("Sc0/changeinfo/changeinfo.xml",[StringComparison]::OrdinalIgnoreCase) -or
+            $normalizedPath.EndsWith("Image0/sce_sys/changeinfo/changeinfo.xml",[StringComparison]::OrdinalIgnoreCase)
+          } | Select-Object -First 1
+          if (-not $changeInfo) { throw "Patch changeinfo.xml missing from Sc0 or Image0/sce_sys." }
+
+          $baseEboot = Get-ChildItem $baseOut -Recurse -File | Where-Object { $_.Name -eq "eboot.bin" } | Select-Object -First 1
+          $patchEboot = Get-ChildItem $patchOut -Recurse -File | Where-Object { $_.Name -eq "eboot.bin" } | Select-Object -First 1
+          $basePrx = Get-ChildItem $baseOut -Recurse -File | Where-Object { $_.Name -eq "ps4_neural_engine.prx" } | Select-Object -First 1
+          $patchPrx = Get-ChildItem $patchOut -Recurse -File | Where-Object { $_.Name -eq "ps4_neural_engine.prx" } | Select-Object -First 1
+          foreach ($item in @($baseEboot,$basePrx,$patchPrx)) { if (-not $item) { throw "Executable payload comparison input missing." } }
+          if ($patchEboot) { throw "Unchanged eboot.bin must not be redundantly included in the patch payload." }
+          $baseEbootHash = (Get-FileHash -Algorithm SHA256 $baseEboot.FullName).Hash
+          $basePrxHash = (Get-FileHash -Algorithm SHA256 $basePrx.FullName).Hash
+          $patchPrxHash = (Get-FileHash -Algorithm SHA256 $patchPrx.FullName).Hash
+          $reportText = Get-Content $report -Raw
+          $expectedEbootHash = [regex]::Match($reportText, "PATCH_SOURCE_EBOOT_SHA256=([A-Fa-f0-9]{64})").Groups[1].Value
+          $expectedPrxHash = [regex]::Match($reportText, "PATCH_SOURCE_PRX_SHA256=([A-Fa-f0-9]{64})").Groups[1].Value
+          if (-not $expectedEbootHash -or $baseEbootHash -ne $expectedEbootHash) { throw "Base eboot does not match the exact unchanged source eboot." }
+          if (-not $expectedPrxHash -or $patchPrxHash -ne $expectedPrxHash) { throw "Patch PRX does not match the exact intended source PRX." }
+          if ($basePrxHash -eq $patchPrxHash) { throw "Patch PRX is byte-identical to base; no executable update exists." }
+          "BASE_EBOOT_SHA256=$baseEbootHash" | Out-File qa-output/qa-report.txt -Append
+          "PATCH_EBOOT_PRESENT=False_UNCHANGED_FILE_OMITTED" | Out-File qa-output/qa-report.txt -Append
+          "BASE_PRX_SHA256=$basePrxHash" | Out-File qa-output/qa-report.txt -Append
+          "PATCH_PRX_SHA256=$patchPrxHash" | Out-File qa-output/qa-report.txt -Append
+          "BASE_CATEGORY=gd" | Out-File qa-output/qa-report.txt -Append
+          "BASE_APP_VER=1.00_EXACT_INSTALLED_BASE" | Out-File qa-output/qa-report.txt -Append
+          "PATCH_CATEGORY=gp" | Out-File qa-output/qa-report.txt -Append
+          "PATCH_APP_VER=01.01" | Out-File qa-output/qa-report.txt -Append
+          "QA_STATUS=PASS_PC_ONLY_NOT_HARDWARE_TESTED" | Out-File qa-output/qa-report.txt -Append
+          Get-Content qa-output/qa-report.txt | Out-File $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Prepare QA-approved package artifact
+        if: success()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = Join-Path $env:GITHUB_WORKSPACE "qa-candidate/PS4-Neural-Engine-003-CANDIDATE.pkg"
+          if (-not (Test-Path $pkg)) { throw "QA-approved candidate package is missing." }
+          $report = Join-Path $env:GITHUB_WORKSPACE "qa-output/qa-report.txt"
+          if (-not (Test-Path $report)) { throw "Independent QA report is missing." }
+          $candidateHash = (Get-FileHash -Algorithm SHA256 $pkg).Hash
+          $reportText = Get-Content $report -Raw
+          if ($reportText -notmatch [regex]::Escape("CANDIDATE_PKG_SHA256=$candidateHash")) { throw "QA report does not attest to the candidate package hash." }
+          Copy-Item $pkg "qa-output/PS4-Neural-Engine-003-QA-APPROVED.pkg"
+          Write-Host "QA_APPROVED_PACKAGE_SHA256=$candidateHash"
+
+      - name: Upload QA-approved package for PS4 staging
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS4-Neural-Engine-003-QA-APPROVED
+          path: |
+            qa-output/PS4-Neural-Engine-003-QA-APPROVED.pkg
+            qa-output/qa-report.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload independent QA evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS4-Neural-Engine-003-independent-QA
+          path: qa-output/*
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,0 +1,126 @@
+name: PS4 Isolated Patch Toolchain Probe
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/ps4-isolated-patch-toolchain-probe.yml"
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  probe:
+    # Disposable GitHub-hosted VM: never use the self-hosted PS4 bridge for third-party binaries.
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Download known base PKG artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ps4-neural-engine-build
+          path: ${{ runner.temp }}/base-artifact
+          repository: demolidorreddragons/NR
+          run-id: 44623808730
+          github-token: ${{ github.token }}
+
+      - name: Download pinned Fake PKG Tools release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/CyB1K/PS4-Fake-PKG-Tools-3.87/releases/download/v7/PS4_Fake_PKG_Tools_3.87_V7.rar"
+          $archive = Join-Path $env:RUNNER_TEMP "fake-pkg-tools-v7.rar"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $item = Get-Item $archive
+          if ($item.Length -ne 6674278) { throw "Unexpected release asset size: $($item.Length)" }
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash
+          "ASSET_URL=$url" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "ASSET_SIZE=$($item.Length)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "ASSET_SHA256=$hash" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "ASSET_SHA256=$hash" | Out-File "$env:RUNNER_TEMP\asset-evidence.txt"
+
+      - name: Extract tools in disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sevenZip = @(
+            "$env:ProgramFiles\7-Zip\7z.exe",
+            "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $sevenZip) { throw "7-Zip was not found on the hosted runner." }
+          $dest = Join-Path $env:RUNNER_TEMP "fake-pkg-tools"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          & $sevenZip x (Join-Path $env:RUNNER_TEMP "fake-pkg-tools-v7.rar") "-o$dest" -y
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip extraction failed: $LASTEXITCODE" }
+          $tools = Get-ChildItem -Path $dest -Recurse -File |
+            Where-Object { $_.Name -in @("orbis-pub-cmd.exe", "gengp4_patch.exe", "orbis-pub-gen.exe") }
+          if (-not $tools) { throw "No expected patch tools were found in the release archive." }
+          $tools | ForEach-Object {
+            "FOUND=$($_.FullName)" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-evidence.txt" -Append
+            "SIZE=$($_.Length)" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-evidence.txt" -Append
+            "SHA256=$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-evidence.txt" -Append
+            "VERSION=$($_.VersionInfo.FileVersion)" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-evidence.txt" -Append
+          }
+          $cmd = $tools | Where-Object Name -eq "orbis-pub-cmd.exe" | Select-Object -First 1
+          $patch = $tools | Where-Object Name -eq "gengp4_patch.exe" | Select-Object -First 1
+          if (-not $cmd -or -not $patch) { throw "Both orbis-pub-cmd.exe and gengp4_patch.exe are required." }
+
+          function Invoke-BoundedProbe([string]$exe, [string[]]$arguments, [string]$label) {
+            $outFile = Join-Path $env:RUNNER_TEMP ("probe-" + [guid]::NewGuid().ToString("N") + ".out")
+            $errFile = "$outFile.err"
+            "=== $label ===" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append
+            $p = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            if (-not $p.WaitForExit(15000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              "PROBE_TIMEOUT=15s (process terminated)" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append
+            } else {
+              "EXIT=$($p.ExitCode)" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append
+            }
+            if (Test-Path $outFile) { Get-Content $outFile | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append }
+            if (Test-Path $errFile) { Get-Content $errFile | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append }
+          }
+          $basePkg = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP "base-artifact") -Recurse -File -Filter "PS4-Neural-Engine-002.pkg" | Select-Object -First 1
+          if (-not $basePkg) { throw "Known base PKG was not found in downloaded artifact." }
+          $gp4 = Join-Path $env:RUNNER_TEMP "PNEU00001-patch-association-probe.gp4"
+          $zeroKey = "00000000000000000000000000000000"
+          "BASE_PKG=$($basePkg.FullName)" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append
+          $createArgs = @("gp4_proj_create", "--volume_type", "pkg_ps4_patch", "--content_id", "IV0000-PNEU00001_00-PS4NEURALENG0000", "--passcode", $zeroKey, "--entitlement_key", $zeroKey, "--storage_type", "digital25", "--app_path", $basePkg.FullName, $gp4)
+          Invoke-BoundedProbe $cmd.FullName $createArgs "CREATE PATCH GP4 ASSOCIATED WITH REAL BASE PKG"
+          if (Test-Path $gp4) {
+            "GENERATED_GP4_SIZE=$((Get-Item $gp4).Length)" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append
+            Get-Content $gp4 | Select-String -Pattern "volume_type|content_id|app_path|app_type|storage_type|version" | ForEach-Object { $_.Line } | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append
+            Copy-Item $gp4 (Join-Path $env:RUNNER_TEMP "association-probe.gp4")
+          } else {
+            "GENERATED_GP4=NO" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append
+          }
+          Invoke-BoundedProbe $cmd.FullName @("gp4_proj_create", "--volume_type", "pkg_ps4_patch") "ORBIS-PUB-CMD PATCH PROJECT REQUIRED ARGUMENTS"
+          Invoke-BoundedProbe $patch.FullName @("--help") "GENGP4_PATCH HELP SWITCH PROBE"
+          Invoke-BoundedProbe $patch.FullName @("/?") "GENGP4_PATCH QUESTION SWITCH PROBE"
+
+          # Static ASCII string triage only; do not execute additional binaries or alter files.
+          foreach ($tool in @($cmd, $patch)) {
+            $bytes = [IO.File]::ReadAllBytes($tool.FullName)
+            $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+            $matches = [regex]::Matches($ascii, '[ -~]{5,}') | ForEach-Object { $_.Value } |
+              Where-Object { $_ -match '(?i)(app_path|volume_type|content_id|title_id|gp4|patch|usage|param.sfo|output|\.pkg)' } |
+              Select-Object -Unique -First 100
+            "=== STATIC STRINGS: $($tool.Name) ===" | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append
+            $matches | Tee-Object -FilePath "$env:RUNNER_TEMP\tool-help.txt" -Append
+          }
+
+      - name: Publish probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps4-patch-toolchain-probe-evidence
+          path: |
+            ${{ runner.temp }}/asset-evidence.txt
+            ${{ runner.temp }}/tool-evidence.txt
+            ${{ runner.temp }}/tool-help.txt
+            ${{ runner.temp }}/association-probe.gp4
+          if-no-files-found: warn
+          retention-days: 7

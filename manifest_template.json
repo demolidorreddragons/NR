@@ -1,0 +1,113 @@
+{
+  "version_major": 310,
+  "version_minor": 8,
+  "version_patch": 3,
+  "model_name": "DLSS-NR-PS4",
+  "source_commit": "9d08f41",
+  "weights_sha256": [
+    "0x36c005a300000000",
+    "0x0000000000000000",
+    "0x0000000000000000",
+    "0x0000000000000000"
+  ],
+  "total_weights_size": 147683778,
+  "max_intermediate_size": 52428800,
+  "max_dispatch_threads": 1024,
+  "tensors": [
+    {
+      "name": "input_color",
+      "offset": 0,
+      "size": 1048576,
+      "dtype": "float16",
+      "layout": "nchw",
+      "shape": [1, 3, 540, 960],
+      "block_id": 0,
+      "is_input": true,
+      "is_output": false,
+      "is_weight": false,
+      "is_intermediate": false
+    },
+    {
+      "name": "input_mv",
+      "offset": 1048576,
+      "size": 699050,
+      "dtype": "float16",
+      "layout": "nchw",
+      "shape": [1, 2, 540, 960],
+      "block_id": 0,
+      "is_input": true,
+      "is_output": false,
+      "is_weight": false,
+      "is_intermediate": false
+    },
+    {
+      "name": "input_depth",
+      "offset": 1747626,
+      "size": 1048576,
+      "dtype": "float32",
+      "layout": "nchw",
+      "shape": [1, 1, 540, 960],
+      "block_id": 0,
+      "is_input": true,
+      "is_output": false,
+      "is_weight": false,
+      "is_intermediate": false
+    },
+    {
+      "name": "block0_conv_weight",
+      "offset": 2796202,
+      "size": 18432,
+      "dtype": "float16",
+      "layout": "oihw",
+      "shape": [64, 3, 3, 3],
+      "block_id": 0,
+      "is_input": false,
+      "is_output": false,
+      "is_weight": true,
+      "is_intermediate": false
+    },
+    {
+      "name": "block0_conv_bias",
+      "offset": 2814634,
+      "size": 128,
+      "dtype": "float16",
+      "layout": "vector",
+      "shape": [64],
+      "block_id": 0,
+      "is_input": false,
+      "is_output": false,
+      "is_weight": true,
+      "is_intermediate": false
+    },
+    {
+      "name": "block0_output",
+      "offset": 2814762,
+      "size": 4194304,
+      "dtype": "float16",
+      "layout": "nchw",
+      "shape": [1, 64, 540, 960],
+      "block_id": 0,
+      "is_input": false,
+      "is_output": false,
+      "is_weight": false,
+      "is_intermediate": true
+    }
+  ],
+  "blocks": [
+    {
+      "name": "block0_conv",
+      "op_type": "Conv",
+      "block_id": 0,
+      "inputs": ["input_color", "block0_conv_weight", "block0_conv_bias"],
+      "outputs": ["block0_output"],
+      "attrs": [
+        {"key": "stride", "value": [1, 1], "type": 3},
+        {"key": "padding", "value": [1, 1], "type": 3},
+        {"key": "dilation", "value": [1, 1], "type": 3},
+        {"key": "groups", "value": 1, "type": 0},
+        {"key": "activation", "value": 1, "type": 0}
+      ]
+    }
+  ],
+  "topo_order": [0]
+}

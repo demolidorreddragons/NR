@@ -1,0 +1,58 @@
+/**
+ * @file attention_output.comp
+ * @brief Attention Output Computation (Scores * V) for ViT Blocks
+ *
+ * Computes weighted sum: output = softmax(scores) * V
+ * Input: Scores[B, H, L, L], V[B, H, L, D]
+ * Output: Out[B, H, L, D]
+ */
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_subgroup_arithmetic : require
+#extension GL_AMD_gpu_shader_int16 : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Scores { half scores[]; }  // [B, H, L, L]
+layout(set = 0, binding = 1) readonly buffer V { half v[]; };          // [B, H, L, D]
+layout(set = 0, binding = 2) writeonly buffer Out { half out[]; };     // [B, H, L, D]
+
+layout(push_constant) uniform AttnOutputParams {
+    uint B;       // Batch size
+    uint H;       // Num heads
+    uint L;       // Sequence length
+    uint D;       // Head dimension
+    uint C;       // Output dimension (H * D)
+} params;
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint total = params.B * params.H * params.L * params.D;
+    if (tid >= total) return;
+
+    uint d = tid % params.D;
+    uint l = (tid / params.D) % params.L;
+    uint h = (tid / (params.D * params.L)) % params.H;
+    uint b = tid / (params.D * params.L * params.H);
+
+    // Online softmax + weighted sum
+    float max_val = -INFINITY;
+    float denom = 0.0f;
+    float acc = 0.0f;
+
+    for (uint l_k = 0; l_k < params.L; ++l_k) {
+        uint score_idx = ((b * params.H + h) * params.L + l) * params.L + l_k;
+        float score = f16tof32(scores[score_idx]);
+
+        // Online softmax
+        float old_max = max_val;
+        max_val = max(max_val, score);
+        float exp_diff = exp(old_max - max_val);
+        denom = denom * exp_diff + exp(score - max_val);
+        acc = acc * exp_diff + exp(score - max_val) * f16tof32(v[((b * params.H + h) * params.L + l_k) * params.D + d]);
+    }
+
+    float out_val = acc / denom;
+    out[tid] = f32tof16(out_val);
+}
