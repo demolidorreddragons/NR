@@ -44,8 +44,8 @@ jobs:
 
       - name: Clone and build PSBC
         run: |
-          git clone https://github.com/OpenOrbis/psbc.git
-          cd psbc
+          git clone https://github.com/PS4-OpenGNM/opengnm-psbc.git
+          cd opengnm-psbc
           git checkout 28697f007862427ebec54388ec972ce6e3545912
           mkdir build && cd build
           cmake -G Ninja -DCMAKE_BUILD_TYPE=Release ..
@@ -54,8 +54,8 @@ jobs:
 
       - name: Clone OpenGNM headers
         run: |
-          git clone https://github.com/OpenOrbis/OpenGNM.git
-          cd OpenGNM
+          git clone https://github.com/PS4-OpenGNM/opengnm.git
+          cd opengnm
           git checkout 4b295ca54c82c83acf308d1c646a2dfa9ae57350
           echo "OPENGNM_ROOT=$PWD" >> $GITHUB_ENV
 
