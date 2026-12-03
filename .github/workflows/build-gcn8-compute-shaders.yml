@@ -32,23 +32,12 @@ jobs:
             clang-18 lld-18 llvm-18 \
             cmake ninja-build \
             python3 python3-pip \
-            git
+            git \
+            glslang-tools \
+            spirv-tools
 
-      - name: Install glslang and SPIRV-Tools
+      - name: Verify glslang and SPIRV-Tools installations
         run: |
-          # Install glslang and SPIRV-Tools from official repositories
-          # glslang and spirv-tools are not available as Python packages
-          # Use official GitHub releases or build from source
-
-          # Install glslang from official release
-          wget -q https://github.com/KhronosGroup/glslang/releases/download/15.1.0/glslang-linux-Release.zip -O /tmp/glslang.zip
-          unzip -q /tmp/glslang.zip -d /usr/local
-
-          # Install SPIRV-Tools from official release
-          wget -q https://github.com/KhronosGroup/SPIRV-Tools/releases/download/v2025.1/SPIRV-Tools-linux.zip -O /tmp/spirv-tools.zip
-          unzip -q /tmp/spirv-tools.zip -d /usr/local
-
-          # Verify installations
           glslangValidator --version
           spirv-val --help
           llvm-mc-18 --version
