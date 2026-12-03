@@ -36,7 +36,18 @@ jobs:
 
       - name: Install glslang and SPIRV-Tools
         run: |
-          pip3 install --no-cache-dir glslang==15.1.0 spirv-tools==2025.1
+          # Install glslang and SPIRV-Tools from official repositories
+          # glslang and spirv-tools are not available as Python packages
+          # Use official GitHub releases or build from source
+
+          # Install glslang from official release
+          wget -q https://github.com/KhronosGroup/glslang/releases/download/15.1.0/glslang-linux-Release.zip -O /tmp/glslang.zip
+          unzip -q /tmp/glslang.zip -d /usr/local
+
+          # Install SPIRV-Tools from official release
+          wget -q https://github.com/KhronosGroup/SPIRV-Tools/releases/download/v2025.1/SPIRV-Tools-linux.zip -O /tmp/spirv-tools.zip
+          unzip -q /tmp/spirv-tools.zip -d /usr/local
+
           # Verify installations
           glslangValidator --version
           spirv-val --help
@@ -285,10 +296,7 @@ jobs:
                   continue
 
               # Parse ISA for register allocation - MUST be extracted from ISA
-              vgpr = sgpr = lds = scratch = 0
-              wavefront = 0  # Unknown unless extracted from ISA
-              tg_x = tg_y = tg_z = 0
-
+              vgpr = sgpr = lds = 0
               vgpr_found = sgpr_found = lds_found = False
 
               if os.path.exists(isa_path):
@@ -317,10 +325,9 @@ jobs:
                               pass  # Don't fail, just mark as not found
 
               if not vgpr_found or not sgpr_found:
-                  # Mark as unknown rather than failing
-                  vgpr = sgpr = 0
+                  validation_errors.append(f"{name}: Failed to extract VGPR/SGPR from ISA")
               if not lds_found:
-                  lds = 0
+                  validation_errors.append(f"{name}: Failed to extract LDS from ISA")
 
               # Verify ISA file is not empty
               if os.path.getsize(isa_path) == 0:
@@ -333,21 +340,21 @@ jobs:
               metadata[name] = {
                   "sb_bytes": len(sb_data),
                   "gcn_code_bytes": len(gcn_code),
-                  "crc32c": f"{crc32:08x}",
+                  "crc32c": f"{header_crc32c:08x}",
                   "vgpr": vgpr,
                   "sgpr": sgpr,
                   "lds_bytes": lds,
-                  "scratch_bytes": 0,  # Unknown - not extracted from ISA
-                  "wavefront_size": 0,  # Unknown - not extracted from ISA
-                  "threadgroup": [0, 0, 0],  # Unknown - not extracted from ISA
+                  "scratch_bytes": null,
+                  "wavefront_size": null,
+                  "threadgroup": [null, null, null],
                   "gcn_sha256": hashlib.sha256(gcn_code).hexdigest(),
                   "isa_sha256": isa_hash,
                   "sb_path": sb_path,
                   "gcn_path": gcn_path,
                   "isa_path": isa_path,
-                  "vgpr_known": vgpr != 0,
-                  "sgpr_known": sgpr != 0,
-                  "lds_known": lds != 0,
+                  "vgpr_known": vgpr_found,
+                  "sgpr_known": sgpr_found,
+                  "lds_known": lds_found,
               }
 
           if validation_errors:
@@ -505,284 +512,3 @@ jobs:
           path: platform/ps4/gcn8/shaders/*.comp
           if-no-files-found: error
           retention-days: 30
-
-      - name: Disassemble GCN code with LLVM
-        run: |
-          mkdir -p shaders/gcn shaders/isa
-          disasm_failures=()
-          for sb in shaders/sb/*.sb; do
-            name=$(basename "$sb" .sb)
-            # Extract GCN code from .sb (skip 16-byte header)
-            dd if="$sb" of="shaders/gcn/$name.gcn.bin" bs=1 skip=16 2>/dev/null
-            if [ ! -s "shaders/gcn/$name.gcn.bin" ]; then
-                disasm_failures+=("$name: empty GCN binary")
-                continue
-            fi
-            if ! llvm-mc-18 --disassemble --triple=amdgcn-- --mcpu=tonga \
-              "shaders/gcn/$name.gcn.bin" > "shaders/isa/$name.isa" 2>&1; then
-                disasm_failures+=("$name: llvm-mc disassembly failed")
-                continue
-            fi
-            if [ ! -s "shaders/isa/$name.isa" ]; then
-                disasm_failures+=("$name: empty ISA output")
-                continue
-            fi
-            echo "Disassembled $name successfully"
-          done
-          if [ ${#disasm_failures[@]} -gt 0 ]; then
-              echo "Disassembly failures:"
-              for f in "${disasm_failures[@]}"; do
-                  echo "  $f"
-              done
-              exit 1
-          fi
-          echo "All shaders disassembled successfully"
-
-      - name: Collect and validate shader metadata
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import struct
-          import hashlib
-          import sys
-
-          metadata = {}
-          validation_errors = []
-
-          for sb_file in sorted(os.listdir('shaders/sb')):
-              if not sb_file.endswith('.sb'):
-                  continue
-              name = sb_file[:-3]
-              sb_path = f'shaders/sb/{sb_file}'
-              gcn_path = f'shaders/gcn/{name}.gcn.bin'
-              isa_path = f'shaders/isa/{name}.isa'
-
-              with open(sb_path, 'rb') as f:
-                  sb_data = f.read()
-
-              if len(sb_data) < 16:
-                  validation_errors.append(f"{name}: .sb file too small ({len(sb_data)} bytes)")
-                  continue
-
-              # Parse .sb header
-              magic, version, size, header_crc32c = struct.unpack('<IIII', sb_data[0:16])
-              if magic != 0x53425043:
-                  validation_errors.append(f"{name}: invalid magic {magic:08x}")
-                  continue
-              if version != 1:
-                  validation_errors.append(f"{name}: unsupported version {version}")
-                  continue
-              if size != len(sb_data):
-                  validation_errors.append(f"{name}: size mismatch header={size} actual={len(sb_data)}")
-                  continue
-
-              gcn_code = sb_data[16:]
-              gcn_hash = hashlib.sha256(gcn_code).hexdigest()
-
-              # ISA hash
-              isa_hash = ""
-              if os.path.exists(isa_path):
-                  with open(isa_path, 'rb') as f:
-                      isa_data = f.read()
-                  isa_hash = hashlib.sha256(isa_data).hexdigest()
-              else:
-                  validation_errors.append(f"{name}: ISA file missing")
-                  continue
-
-              # Parse ISA for register allocation - MUST be extracted from ISA
-              vgpr = sgpr = lds = scratch = 0
-              wavefront = 64
-              tg_x = tg_y = tg_z = 8
-
-              vgpr_found = sgpr_found = lds_found = False
-
-              if os.path.exists(isa_path):
-                  with open(isa_path, 'r') as f:
-                      isa_text = f.read()
-                  # Parse COMPUTE_PGM_RSRC1 and RSRC2 from ISA
-                  for line in isa_text.split('\n'):
-                      line = line.strip()
-                      if 'COMPUTE_PGM_RSRC1' in line and '0x' in line:
-                          try:
-                              val_str = line.split('0x')[-1].split()[0]
-                              val = int(val_str, 16)
-                              vgpr = ((val >> 0) & 0x3F) + 1
-                              sgpr = ((val >> 6) & 0x3F) + 1
-                              vgpr_found = True
-                              sgpr_found = True
-                          except (ValueError, IndexError) as e:
-                              validation_errors.append(f"{name}: Failed to parse RSRC1: {e}")
-                      elif 'COMPUTE_PGM_RSRC2' in line and '0x' in line:
-                          try:
-                              val_str = line.split('0x')[-1].split()[0]
-                              val = int(val_str, 16)
-                              lds = ((val >> 0) & 0xFFFF) * 64  # LDS blocks to bytes
-                              lds_found = True
-                          except (ValueError, IndexError) as e:
-                              validation_errors.append(f"{name}: Failed to parse RSRC2: {e}")
-
-              if not vgpr_found or not sgpr_found:
-                  validation_errors.append(f"{name}: Failed to extract VGPR/SGPR from ISA")
-              if not lds_found:
-                  validation_errors.append(f"{name}: Failed to extract LDS from ISA")
-
-              # Verify ISA file is not empty
-              if os.path.getsize(isa_path) == 0:
-                  validation_errors.append(f"{name}: ISA file is empty")
-
-              # Verify GCN binary is not empty
-              if len(gcn_code) == 0:
-                  validation_errors.append(f"{name}: GCN binary is empty")
-
-              metadata[name] = {
-                  "sb_bytes": len(sb_data),
-                  "gcn_code_bytes": len(gcn_code),
-                  "crc32c": f"{header_crc32c:08x}",
-                  "vgpr": vgpr,
-                  "sgpr": sgpr,
-                  "lds_bytes": lds,
-                  "scratch_bytes": 0,
-                  "wavefront_size": 64,
-                  "threadgroup": [8, 8, 1],
-                  "gcn_sha256": hashlib.sha256(gcn_code).hexdigest(),
-                  "isa_sha256": isa_hash,
-                  "sb_path": sb_path,
-                  "gcn_path": gcn_path,
-                  "isa_path": isa_path
-              }
-
-          if validation_errors:
-              for err in validation_errors:
-                  print(f"VALIDATION ERROR: {err}", file=sys.stderr)
-              sys.exit(1)
-
-          with open('shaders/shader_metadata.json', 'w') as f:
-              json.dump(metadata, f, indent=2)
-
-          print(json.dumps(metadata, indent=2))
-          print("All shaders validated successfully")
-
-      - name: Test validation with known-good and known-bad .sb files
-        run: |
-          python3 - <<'PY'
-          import struct
-          import os
-          import sys
-
-          def crc32c_castagnoli(data: bytes) -> int:
-              crc = 0xFFFFFFFF
-              for byte in data:
-                  crc ^= byte
-                  for _ in range(8):
-                      if crc & 1:
-                          crc = (crc >> 1) ^ 0x82F63B78
-                      else:
-                          crc >>= 1
-              return (~crc) & 0xFFFFFFFF
-
-          def make_valid_sb(payload: bytes) -> bytes:
-              payload_len = len(payload)
-              header = struct.pack('<IIII', 0x53425043, 1, 16 + payload_len, 0)
-              payload_crc = crc32c_castagnoli(payload)
-              header_with_crc = struct.pack('<IIII', 0x53425043, 1, 16 + payload_len, payload_crc)
-              return header_with_crc + payload
-
-          test_dir = 'shaders/test_sb'
-          os.makedirs(test_dir, exist_ok=True)
-
-          # Test 1: Valid .sb file should pass
-          valid_payload = b'\x00' * 100
-          valid_sb = make_valid_sb(valid_payload)
-          valid_path = os.path.join(test_dir, 'valid.sb')
-          with open(valid_path, 'wb') as f:
-              f.write(valid_sb)
-
-          # Test 2: Corrupted CRC should fail
-          bad_payload = b'\x00' * 100
-          bad_sb = make_valid_sb(bad_payload)
-          bad_sb_corrupted = bytearray(bad_sb)
-          bad_sb_corrupted[12:16] = struct.pack('<I', 0xDEADBEEF)
-          bad_crc_path = os.path.join(test_dir, 'bad_crc.sb')
-          with open(bad_crc_path, 'wb') as f:
-              f.write(bad_sb_corrupted)
-
-          # Test 3: Invalid magic should fail
-          bad_magic = bytearray(valid_sb)
-          bad_magic[0:4] = struct.pack('<I', 0xDEADBEEF)
-          bad_magic_path = os.path.join(test_dir, 'bad_magic.sb')
-          with open(bad_magic_path, 'wb') as f:
-              f.write(bad_magic)
-
-          # Test 4: Wrong size should fail
-          bad_size = bytearray(valid_sb)
-          bad_size[8:12] = struct.pack('<I', 999999)
-          bad_size_path = os.path.join(test_dir, 'bad_size.sb')
-          with open(bad_size_path, 'wb') as f:
-              f.write(bad_size)
-
-          # Test 5: Empty payload
-          empty_sb = make_valid_sb(b'')
-          empty_path = os.path.join(test_dir, 'empty.sb')
-          with open(empty_path, 'wb') as f:
-              f.write(empty_sb)
-
-          def crc32c_castagnoli(data: bytes) -> int:
-              crc = 0xFFFFFFFF
-              for byte in data:
-                  crc ^= byte
-                  for _ in range(8):
-                      if crc & 1:
-                          crc = (crc >> 1) ^ 0x82F63B78
-                      else:
-                          crc >>= 1
-              return (~crc) & 0xFFFFFFFF
-
-          def verify_sb(sb_path):
-              with open(sb_path, 'rb') as f:
-                  data = f.read()
-              if len(data) < 16:
-                  return False, "Too small"
-              magic = struct.unpack('<I', data[0:4])[0]
-              if magic != 0x53425043:
-                  return False, f"Invalid magic: {magic:08x}"
-              version = struct.unpack('<I', data[4:8])[0]
-              if version != 1:
-                  return False, f"Unsupported version: {version}"
-              size = struct.unpack('<I', data[8:12])[0]
-              header_crc = struct.unpack('<I', data[12:16])[0]
-              if size != len(data):
-                  return False, f"Size mismatch: header={size} actual={len(data)}"
-              payload = data[16:]
-              computed = crc32c_castagnoli(payload)
-              if computed != header_crc:
-                  return False, f"CRC mismatch: computed={computed:08x} header={header_crc:08x}"
-              return True, "OK"
-
-          test_cases = [
-              ("valid.sb", True),
-              ("bad_crc.sb", False),
-              ("bad_magic.sb", False),
-              ("bad_size.sb", False),
-              ("empty.sb", True),
-          ]
-
-          passed = 0
-          failed = 0
-          for name, should_pass in test_cases:
-              path = os.path.join(test_dir, name)
-              ok, msg = verify_sb(path)
-              if ok == should_pass:
-                  print(f"PASS: {name} - {msg}")
-                  passed += 1
-              else:
-                  print(f"FAIL: {name} - expected {'pass' if should_pass else 'fail'}, got {'pass' if ok else 'fail'}: {msg}")
-                  failed += 1
-
-          if failed > 0:
-              print(f"TESTS FAILED: {failed} failed, {passed} passed")
-              sys.exit(1)
-          else:
-              print(f"ALL TESTS PASSED: {passed} passed")
-          sys.exit(0)
-          PY

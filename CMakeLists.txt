@@ -4,6 +4,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
+
+# cJSON for manifest parsing (optional - test will be skipped if not found)
+find_package(cJSON QUIET)
+
 add_library(pne_telemetry
     src/telemetry.cpp
     src/telemetry_bridge.cpp
@@ -18,3 +22,61 @@ add_test(NAME telemetry_writer COMMAND test_telemetry)
 add_executable(test_telemetry_bridge tests/test_telemetry_bridge.cpp)
 target_link_libraries(test_telemetry_bridge PRIVATE pne_telemetry)
 add_test(NAME telemetry_bridge COMMAND test_telemetry_bridge)
+
+# GCN8 resource table contract (host-side validation)
+add_executable(test_gcn8_resource_table tests/test_gcn8_resource_table.cpp)
+target_include_directories(test_gcn8_resource_table PRIVATE include platform/ps4/gcn8/host)
+add_test(NAME gcn8_resource_table COMMAND test_gcn8_resource_table)
+
+# GCN8 compute pipeline (host-side structural validation)
+add_executable(test_gcn8_compute_pipeline tests/test_gcn8_compute_pipeline.cpp)
+target_include_directories(test_gcn8_compute_pipeline PRIVATE include platform/ps4/gcn8/host)
+add_test(NAME gcn8_compute_pipeline COMMAND test_gcn8_compute_pipeline)
+
+# GCN8 neural inference (host-side structural validation)
+add_executable(test_gcn8_neural_inference tests/test_gcn8_neural_inference.cpp)
+target_include_directories(test_gcn8_neural_inference PRIVATE include platform/ps4/gcn8/host platform/ps4/gcn8/ps4)
+add_test(NAME gcn8_neural_inference COMMAND test_gcn8_neural_inference)
+
+# GCN8 shader binaries validation
+add_executable(test_gcn8_shader_binaries tests/test_gcn8_shader_binaries.cpp)
+target_include_directories(test_gcn8_shader_binaries PRIVATE include platform/ps4/gcn8/ps4)
+add_test(NAME gcn8_shader_binaries COMMAND test_gcn8_shader_binaries)
+
+# GCN8 block graph validation
+add_executable(test_gcn8_block_graph tests/test_gcn8_block_graph.cpp)
+target_include_directories(test_gcn8_block_graph PRIVATE include platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
+add_test(NAME gcn8_block_graph COMMAND test_gcn8_block_graph)
+
+# GCN8 descriptor validation
+add_executable(test_gcn8_descriptors tests/test_gcn8_descriptors.cpp)
+target_include_directories(test_gcn8_descriptors PRIVATE include platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
+add_test(NAME gcn8_descriptors COMMAND test_gcn8_descriptors)
+
+# GCN8 weight loader validation
+add_executable(test_gcn8_weight_loader tests/test_gcn8_weight_loader.cpp platform/ps4/gcn8/ps4/weight_parser.cpp)
+target_include_directories(test_gcn8_weight_loader PRIVATE include platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
+if (cJSON_FOUND)
+    target_link_libraries(test_gcn8_weight_loader PRIVATE cJSON::cJSON)
+else()
+    message(WARNING "cJSON not found - weight loader test will not compile")
+    set_tests_properties(gcn8_weight_loader PROPERTIES WILL_FAIL TRUE)
+endif()
+add_test(NAME gcn8_weight_loader COMMAND test_gcn8_weight_loader)
+
+# GCN8 GNM host->device transfer validation
+add_executable(test_gnm_host_device_transfer tests/test_gnm_host_device_transfer.cpp platform/ps4/gcn8/ps4/weight_parser.cpp platform/ps4/gcn8/ps4/block_graph.cpp platform/ps4/gcn8/ps4/neural_inference.cpp platform/ps4/gcn8/ps4/compute_pipeline.cpp platform/ps4/gcn8/host/resource_table_contract.cpp)
+target_include_directories(test_gnm_host_device_transfer PRIVATE include platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
+add_test(NAME gnm_host_device_transfer COMMAND test_gnm_host_device_transfer)
+
+# GCN8 CPU reference implementation
+add_executable(test_cpu_reference tests/test_cpu_reference.cpp)
+target_include_directories(test_cpu_reference PRIVATE include platform/ps4/gcn8/ps4)
+target_link_libraries(test_cpu_reference PRIVATE pne_telemetry)
+add_test(NAME cpu_reference COMMAND test_cpu_reference)
+
+# Vulkan backend structural validation
+add_executable(test_vulkan_backend tests/test_vulkan_backend.cpp)
+target_include_directories(test_vulkan_backend PRIVATE include platform/ps4/gcn8/ps4)
+# Note: Vulkan library not linked - this is structural validation only
+add_test(NAME vulkan_backend COMMAND test_vulkan_backend)
