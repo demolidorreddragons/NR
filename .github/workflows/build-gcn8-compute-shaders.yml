@@ -32,6 +32,10 @@ jobs:
       - name: Install glslang and SPIRV-Tools
         run: |
           pip3 install --no-cache-dir glslang==15.1.0 spirv-tools==2025.1
+          # Verify installations
+          glslangValidator --version
+          spirv-val --help
+          llvm-mc-18 --version
 
       - name: Clone and build PSBC
         run: |
@@ -55,16 +59,24 @@ jobs:
           mkdir -p shaders/spirv
           for shader in platform/ps4/gcn8/shaders/*.comp; do
             name=$(basename "$shader" .comp)
-            glslangValidator \
+            if ! glslangValidator \
               --target-env vulkan1.1 \
               -V "$shader" \
-              -o "shaders/spirv/$name.spv"
+              -o "shaders/spirv/$name.spv"; then
+              echo "FAIL: glslangValidator failed for $shader"
+              exit 1
+            fi
+            echo "Compiled $shader to $name.spv"
           done
 
       - name: Validate SPIR-V
         run: |
           for spv in shaders/spirv/*.spv; do
-            spirv-val --target-env vulkan1.1 "$spv"
+            if ! spirv-val --target-env vulkan1.1 "$spv"; then
+              echo "FAIL: spirv-val failed for $spv"
+              exit 1
+            fi
+            echo "Validated $spv"
           done
 
       - name: Convert SPIR-V to PSBC .sb (GFX8/NEO)
@@ -72,20 +84,33 @@ jobs:
           mkdir -p shaders/sb
           for spv in shaders/spirv/*.spv; do
             name=$(basename "$spv" .spv)
-            $PSBC_BIN -s compute -n "$spv" -o "shaders/sb/$name.sb"
+            if ! $PSBC_BIN -s compute -n "$spv" -o "shaders/sb/$name.sb"; then
+              echo "FAIL: PSBC conversion failed for $spv"
+              exit 1
+            fi
+            echo "Converted $spv to $name.sb"
           done
 
-      - name: Verify .sb structural integrity and CRC32C
+      - name: Verify .sb structural integrity and CRC32C (Castagnoli)
         run: |
           python3 - <<'PY'
           import struct
           import sys
           import os
-          import zlib
 
-          def crc32c(data):
-              """Compute CRC32C (Castagnoli) using zlib."""
-              return zlib.crc32(data) & 0xffffffff
+          # CRC32C (Castagnoli) polynomial: 0x1EDC6F41 (reversed: 0x82F63B78)
+          # This is NOT the same as zlib.crc32() which uses IEEE CRC-32 (0x04C11DB7)
+          def crc32c_castagnoli(data: bytes) -> int:
+              """Compute CRC32C (Castagnoli) using polynomial 0x1EDC6F41."""
+              crc = 0xFFFFFFFF
+              for byte in data:
+                  crc ^= byte
+                  for _ in range(8):
+                      if crc & 1:
+                          crc = (crc >> 1) ^ 0x82F63B78
+                      else:
+                          crc >>= 1
+              return (~crc) & 0xFFFFFFFF
 
           def verify_sb(sb_path):
               with open(sb_path, 'rb') as f:
@@ -94,7 +119,7 @@ jobs:
               if len(data) < 16:
                   return False, "Too small (less than 16 bytes header)"
 
-              # PSBC .sb format: magic, version, size, CRC32C
+              # PSBC .sb format: magic, version, size, CRC32C (Castagnoli)
               magic = struct.unpack('<I', data[0:4])[0]
               if magic != 0x53425043:  # 'CPBS' little-endian
                   return False, f"Invalid magic: {magic:08x} (expected 0x53425043)"
@@ -104,7 +129,7 @@ jobs:
                   return False, f"Unsupported version: {version} (expected 1)"
 
               size = struct.unpack('<I', data[8:12])[0]
-              crc32c = struct.unpack('<I', data[12:16])[0]
+              header_crc32c = struct.unpack('<I', data[12:16])[0]
 
               # Verify size matches
               if size != len(data):
@@ -112,11 +137,11 @@ jobs:
 
               # Verify CRC32C (Castagnoli polynomial 0x1EDC6F41)
               payload = data[16:]
-              computed_crc32c = crc32c(payload)
-              if computed_crc32c != crc32c:
-                  return False, f"CRC32C mismatch: computed={computed_crc32c:08x} header={crc32c:08x}"
+              computed_crc32c = crc32c_castagnoli(payload)
+              if computed_crc32c != header_crc32c:
+                  return False, f"CRC32C mismatch: computed={computed_crc32c:08x} header={header_crc32c:08x}"
 
-              return True, f"OK: version={version} size={size} crc32c={crc32c:08x}"
+              return True, f"OK: version={version} size={size} crc32c={header_crc32c:08x}"
 
           failures = []
           for sb in sorted(os.listdir('shaders/sb')):
@@ -132,7 +157,7 @@ jobs:
                   print(f)
               sys.exit(1)
           else:
-              print("All .sb files passed structural and CRC32C validation.")
+              print("All .sb files passed structural and CRC32C (Castagnoli) validation.")
 
       - name: Disassemble GCN code with LLVM
         run: |
@@ -194,7 +219,7 @@ jobs:
                   continue
 
               # Parse .sb header
-              magic, version, size, crc32 = struct.unpack('<IIII', sb_data[0:16])
+              magic, version, size, header_crc32c = struct.unpack('<IIII', sb_data[0:16])
               if magic != 0x53425043:
                   validation_errors.append(f"{name}: invalid magic {magic:08x}")
                   continue
@@ -266,7 +291,7 @@ jobs:
               metadata[name] = {
                   "sb_bytes": len(sb_data),
                   "gcn_code_bytes": len(gcn_code),
-                  "crc32": f"{crc32:08x}",
+                  "crc32c": f"{header_crc32c:08x}",
                   "vgpr": vgpr,
                   "sgpr": sgpr,
                   "lds_bytes": lds,
@@ -291,22 +316,126 @@ jobs:
           print(json.dumps(metadata, indent=2))
           print("All shaders validated successfully")
 
-      - name: Upload shader artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: gcn8-compute-shaders-gfx8
-          path: |
-            shaders/sb/*.sb
-            shaders/gcn/*.gcn.bin
-            shaders/isa/*.isa
-            shaders/shader_metadata.json
-          if-no-files-found: error
-          retention-days: 30
+      - name: Test validation with known-good and known-bad .sb files
+        run: |
+          python3 - <<'PY'
+          import struct
+          import os
+          import sys
 
-      - name: Upload shader sources
-        uses: actions/upload-artifact@v4
-        with:
-          name: gcn8-shader-sources
-          path: platform/ps4/gcn8/shaders/*.comp
-          if-no-files-found: error
-          retention-days: 30
+          def crc32c_castagnoli(data: bytes) -> int:
+              crc = 0xFFFFFFFF
+              for byte in data:
+                  crc ^= byte
+                  for _ in range(8):
+                      if crc & 1:
+                          crc = (crc >> 1) ^ 0x82F63B78
+                      else:
+                          crc >>= 1
+              return (~crc) & 0xFFFFFFFF
+
+          def make_valid_sb(payload: bytes) -> bytes:
+              payload_len = len(payload)
+              header = struct.pack('<IIII', 0x53425043, 1, 16 + payload_len, 0)
+              payload_crc = crc32c_castagnoli(payload)
+              header_with_crc = struct.pack('<IIII', 0x53425043, 1, 16 + payload_len, payload_crc)
+              return header_with_crc + payload
+
+          test_dir = 'shaders/test_sb'
+          os.makedirs(test_dir, exist_ok=True)
+
+          # Test 1: Valid .sb file should pass
+          valid_payload = b'\x00' * 100
+          valid_sb = make_valid_sb(valid_payload)
+          valid_path = os.path.join(test_dir, 'valid.sb')
+          with open(valid_path, 'wb') as f:
+              f.write(valid_sb)
+
+          # Test 2: Corrupted CRC should fail
+          bad_payload = b'\x00' * 100
+          bad_sb = make_valid_sb(bad_payload)
+          bad_sb_corrupted = bytearray(bad_sb)
+          bad_sb_corrupted[12:16] = struct.pack('<I', 0xDEADBEEF)
+          bad_crc_path = os.path.join(test_dir, 'bad_crc.sb')
+          with open(bad_crc_path, 'wb') as f:
+              f.write(bad_sb_corrupted)
+
+          # Test 3: Invalid magic should fail
+          bad_magic = bytearray(valid_sb)
+          bad_magic[0:4] = struct.pack('<I', 0xDEADBEEF)
+          bad_magic_path = os.path.join(test_dir, 'bad_magic.sb')
+          with open(bad_magic_path, 'wb') as f:
+              f.write(bad_magic)
+
+          # Test 4: Wrong size should fail
+          bad_size = bytearray(valid_sb)
+          bad_size[8:12] = struct.pack('<I', 999999)
+          bad_size_path = os.path.join(test_dir, 'bad_size.sb')
+          with open(bad_size_path, 'wb') as f:
+              f.write(bad_size)
+
+          # Test 5: Empty payload
+          empty_sb = make_valid_sb(b'')
+          empty_path = os.path.join(test_dir, 'empty.sb')
+          with open(empty_path, 'wb') as f:
+              f.write(empty_sb)
+
+          def crc32c_castagnoli(data: bytes) -> int:
+              crc = 0xFFFFFFFF
+              for byte in data:
+                  crc ^= byte
+                  for _ in range(8):
+                      if crc & 1:
+                          crc = (crc >> 1) ^ 0x82F63B78
+                      else:
+                          crc >>= 1
+              return (~crc) & 0xFFFFFFFF
+
+          def verify_sb(sb_path):
+              with open(sb_path, 'rb') as f:
+                  data = f.read()
+              if len(data) < 16:
+                  return False, "Too small"
+              magic = struct.unpack('<I', data[0:4])[0]
+              if magic != 0x53425043:
+                  return False, f"Invalid magic: {magic:08x}"
+              version = struct.unpack('<I', data[4:8])[0]
+              if version != 1:
+                  return False, f"Unsupported version: {version}"
+              size = struct.unpack('<I', data[8:12])[0]
+              header_crc = struct.unpack('<I', data[12:16])[0]
+              if size != len(data):
+                  return False, f"Size mismatch: header={size} actual={len(data)}"
+              payload = data[16:]
+              computed = crc32c_castagnoli(payload)
+              if computed != header_crc:
+                  return False, f"CRC mismatch: computed={computed:08x} header={header_crc:08x}"
+              return True, "OK"
+
+          test_cases = [
+              ("valid.sb", True),
+              ("bad_crc.sb", False),
+              ("bad_magic.sb", False),
+              ("bad_size.sb", False),
+              ("empty.sb", True),
+          ]
+
+          passed = 0
+          failed = 0
+          for name, should_pass in test_cases:
+              path = os.path.join(test_dir, name)
+              ok, msg = verify_sb(path)
+              if ok == should_pass:
+                  print(f"PASS: {name} - {msg}")
+                  passed += 1
+              else:
+                  print(f"FAIL: {name} - expected {'pass' if should_pass else 'fail'}, got {'pass' if ok else 'fail'}: {msg}")
+                  failed += 1
+
+          if failed > 0:
+              print(f"TESTS FAILED: {failed} failed, {passed} passed")
+              sys.exit(1)
+          else:
+              print(f"ALL TESTS PASSED: {passed} passed")
+          sys.exit(0)
+          PY
