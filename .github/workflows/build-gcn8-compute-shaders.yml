@@ -122,7 +122,7 @@ jobs:
           # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
           ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
           # Generate format headers required by Mesa util
-          # u_format_table.py reads from YAML and outputs to stdout
+          # u_format_table.py outputs to stdout
           # Without --header: outputs full pipe_format enum definition
           # With --header: outputs forward declarations only
           python3 src/util/format/u_format_table.py src/util/format/u_format.yaml > src/util/format/u_format_table.h
@@ -133,8 +133,9 @@ jobs:
           cp -v src/util/format/u_format_table.h src/util/format/u_format_gen.h
           # Now run with --header for forward declarations (this overwrites u_format_table.h)
           python3 src/util/format/u_format_table.py --header src/util/format/u_format.yaml > src/util/format/u_format_table.h
-          # Generate packed format data
-          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml
+          # Generate packed format data (u_format_pack.py also outputs to stdout)
+          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml > src/util/format/u_format_pack.h
+          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml > src/util/format/u_format_pack.c
           # Verify format headers were generated
           ls -la src/util/format/u_format_*.h src/util/format/u_format_*.c
           make -j$(nproc)
