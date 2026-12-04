@@ -1,6 +1,7 @@
 #include "platform/ps4/gcn8/host/resource_table_contract.h"
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 using namespace pne::gcn8;

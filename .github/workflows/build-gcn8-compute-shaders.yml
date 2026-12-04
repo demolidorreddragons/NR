@@ -46,6 +46,13 @@ jobs:
         run: |
           git clone https://github.com/KhronosGroup/SPIRV-Headers.git
 
+      - name: Clone OpenGNM headers
+        run: |
+          git clone https://github.com/PS4-OpenGNM/opengnm.git
+          cd opengnm
+          git checkout 4b295ca54c82c83acf308d1c646a2dfa9ae57350
+          echo "OPENGNM_ROOT=$PWD" >> $GITHUB_ENV
+
       - name: Clone and build PSBC
         run: |
           git clone https://github.com/PS4-OpenGNM/opengnm-psbc.git
@@ -116,13 +123,6 @@ jobs:
           ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
           make -j$(nproc)
           echo "PSBC_BIN=$PWD/opengnm-psbc" >> $GITHUB_ENV
-
-      - name: Clone OpenGNM headers
-        run: |
-          git clone https://github.com/PS4-OpenGNM/opengnm.git
-          cd opengnm
-          git checkout 4b295ca54c82c83acf308d1c646a2dfa9ae57350
-          echo "OPENGNM_ROOT=$PWD" >> $GITHUB_ENV
 
       - name: Compile GLSL to SPIR-V
         run: |
