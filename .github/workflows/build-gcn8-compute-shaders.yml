@@ -122,7 +122,8 @@ jobs:
           # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
           ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
           # Generate format headers required by Mesa util
-          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml > src/util/format/u_format_pack.h
+          # u_format_gen.h is required by u_formats.h (generated from u_format_pack.py)
+          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml > src/util/format/u_format_gen.h
           python3 src/util/format/u_format_table.py --header src/util/format/u_format.yaml > src/util/format/u_format_table.h
           python3 src/util/format/u_format_table.py src/util/format/u_format.yaml > src/util/format/u_format_table.c
           python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml > src/util/format/u_format_pack.c

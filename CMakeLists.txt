@@ -33,7 +33,7 @@ add_test(NAME gcn8_resource_table COMMAND test_gcn8_resource_table)
 
 # GCN8 compute pipeline (host-side structural validation)
 # test_gcn8_compute_pipeline only tests resource_table_contract.h functions, not compute_pipeline.cpp
-add_executable(test_gcn8_compute_pipeline tests/test_gcn8_compute_pipeline.cpp)
+add_executable(test_gcn8_compute_pipeline tests/test_gcn8_compute_pipeline.cpp platform/ps4/gcn8/host/resource_table_contract.cpp)
 target_include_directories(test_gcn8_compute_pipeline PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/host)
 add_test(NAME gcn8_compute_pipeline COMMAND test_gcn8_compute_pipeline)
 
