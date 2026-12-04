@@ -122,9 +122,11 @@ jobs:
           # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
           ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
           # Generate format headers required by Mesa util
-          # u_format_table.py accepts positional args: yaml_file [out_header out_c]
-          # Run it to generate u_format_table.h with full pipe_format enum
-          python3 src/util/format/u_format_table.py src/util/format/u_format.yaml src/util/format/u_format_table.h src/util/format/u_format_table.c
+          # u_format_table.py reads from YAML and outputs to stdout
+          # Without --header: outputs full pipe_format enum definition
+          # With --header: outputs forward declarations only
+          python3 src/util/format/u_format_table.py src/util/format/u_format.yaml > src/util/format/u_format_table.h
+          python3 src/util/format/u_format_table.py src/util/format/u_format.yaml > src/util/format/u_format_table.c
           # Verify u_format_table.h was generated
           ls -la src/util/format/u_format_table.h src/util/format/u_format_table.c
           # u_format_table.h now has full enum - copy it to u_format_gen.h
