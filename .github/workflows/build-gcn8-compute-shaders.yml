@@ -133,9 +133,9 @@ jobs:
           cp -v src/util/format/u_format_table.h src/util/format/u_format_gen.h
           # Now run with --header for forward declarations (this overwrites u_format_table.h)
           python3 src/util/format/u_format_table.py --header src/util/format/u_format.yaml > src/util/format/u_format_table.h
-          # Generate packed format data (u_format_pack.py may read from stdin)
-          python3 src/util/format/u_format_pack.py < src/util/format/u_format.yaml > src/util/format/u_format_pack.h
-          python3 src/util/format/u_format_pack.py < src/util/format/u_format.yaml > src/util/format/u_format_pack.c
+          # Generate packed format data (u_format_pack.py with YAML as argument)
+          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml > src/util/format/u_format_pack.h
+          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml > src/util/format/u_format_pack.c
           # Verify format headers were generated
           ls -la src/util/format/u_format_*.h src/util/format/u_format_*.c
           make -j$(nproc)
