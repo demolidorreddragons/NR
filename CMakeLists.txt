@@ -41,6 +41,9 @@ add_test(NAME gcn8_compute_pipeline COMMAND test_gcn8_compute_pipeline)
 # test_gcn8_neural_inference only tests shader_binaries, block_graph, resource_table_contract - not PS4 code
 add_executable(test_gcn8_neural_inference tests/test_gcn8_neural_inference.cpp)
 target_include_directories(test_gcn8_neural_inference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
+if(NOT PNE_HOST_TEST)
+    target_link_libraries(test_gcn8_neural_inference PRIVATE pne_telemetry)
+endif()
 add_test(NAME gcn8_neural_inference COMMAND test_gcn8_neural_inference)
 
 # GCN8 shader binaries validation
@@ -54,9 +57,12 @@ target_include_directories(test_gcn8_block_graph PRIVATE ${CMAKE_CURRENT_SOURCE_
 add_test(NAME gcn8_block_graph COMMAND test_gcn8_block_graph)
 
 # GCN8 descriptor validation
-add_executable(test_gcn8_descriptors tests/test_gcn8_descriptors.cpp platform/ps4/gcn8/ps4/weight_parser.cpp platform/ps4/gcn8/ps4/block_graph.cpp platform/ps4/gcn8/ps4/neural_inference.cpp platform/ps4/gcn8/ps4/compute_pipeline.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp platform/ps4/gcn8/host/resource_table_contract.cpp)
-target_include_directories(test_gcn8_descriptors PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
-add_test(NAME gcn8_descriptors COMMAND test_gcn8_descriptors)
+# Only built when NOT in host-test mode (depends on PS4 headers)
+if(NOT PNE_HOST_TEST)
+    add_executable(test_gcn8_descriptors tests/test_gcn8_descriptors.cpp platform/ps4/gcn8/ps4/weight_parser.cpp platform/ps4/gcn8/ps4/block_graph.cpp platform/ps4/gcn8/ps4/neural_inference.cpp platform/ps4/gcn8/ps4/compute_pipeline.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp platform/ps4/gcn8/host/resource_table_contract.cpp)
+    target_include_directories(test_gcn8_descriptors PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
+    add_test(NAME gcn8_descriptors COMMAND test_gcn8_descriptors)
+endif()
 
 # GCN8 weight loader validation
 # The weight_parser.cpp uses a manual JSON parser (no cJSON dependency required)
@@ -65,14 +71,19 @@ target_include_directories(test_gcn8_weight_loader PRIVATE ${CMAKE_CURRENT_SOURC
 add_test(NAME gcn8_weight_loader COMMAND test_gcn8_weight_loader)
 
 # GCN8 GNM host->device transfer validation
-add_executable(test_gnm_host_device_transfer tests/test_gnm_host_device_transfer.cpp platform/ps4/gcn8/ps4/weight_parser.cpp platform/ps4/gcn8/ps4/block_graph.cpp platform/ps4/gcn8/ps4/neural_inference.cpp platform/ps4/gcn8/ps4/compute_pipeline.cpp platform/ps4/gcn8/host/resource_table_contract.cpp)
-target_include_directories(test_gnm_host_device_transfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
-add_test(NAME gnm_host_device_transfer COMMAND test_gnm_host_device_transfer)
+# Only built when NOT in host-test mode (depends on PS4 headers)
+if(NOT PNE_HOST_TEST)
+    add_executable(test_gnm_host_device_transfer tests/test_gnm_host_device_transfer.cpp platform/ps4/gcn8/ps4/weight_parser.cpp platform/ps4/gcn8/ps4/block_graph.cpp platform/ps4/gcn8/ps4/neural_inference.cpp platform/ps4/gcn8/ps4/compute_pipeline.cpp platform/ps4/gcn8/host/resource_table_contract.cpp)
+    target_include_directories(test_gnm_host_device_transfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
+    add_test(NAME gnm_host_device_transfer COMMAND test_gnm_host_device_transfer)
+endif()
 
 # GCN8 CPU reference implementation
 add_executable(test_cpu_reference tests/test_cpu_reference.cpp)
 target_include_directories(test_cpu_reference PRIVATE include platform/ps4/gcn8/ps4)
-target_link_libraries(test_cpu_reference PRIVATE pne_telemetry)
+if(NOT PNE_HOST_TEST)
+    target_link_libraries(test_cpu_reference PRIVATE pne_telemetry)
+endif()
 add_test(NAME cpu_reference COMMAND test_cpu_reference)
 
 # Vulkan backend structural validation
