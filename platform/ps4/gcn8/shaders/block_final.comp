@@ -1,0 +1,160 @@
+#version 450
+#include "dlss_nr_common.glsl"
+
+// Final Block - DLSS-NR 310.8.3 (Block 70)
+// Final blend with original input, output projection
+// Thread group: 8x8x1 = 64 threads (wave64)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Resource bindings
+layout(set = 0, binding = 0, rgba32f) uniform image2D input_image;      // Original input
+layout(set = 0, binding = 1, rgba32f) uniform image2D output_image;    // Final output
+
+// Weight buffers (8 per block)
+layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Weight1 { float w1[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Weight2 { float w2[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Weight3 { float w3[]; };
+layout(set = 0, binding = 7, std430) readonly buffer Weight4 { float w4[]; };
+layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
+layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
+layout(set = 0, binding = 10, std430) readonly buffer Weight7 { float w7[]; };
+
+// Intermediate tensor
+layout(set = 0, binding = 11, std430) buffer Intermediate { float intermediate[]; };
+
+// Shared memory
+shared float smem_mean[64];
+shared float smem_var[64];
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+    uint lid_x = gl_LocalInvocationID.x;
+    uint lid_y = gl_LocalInvocationID.y;
+    uint lane_id = gl_SubgroupInvocationID;
+    uint subgroup_id = gl_SubgroupID;
+
+    uint spatial_size = push.spatial_size;
+    uint channels = push.channels;  // 32 for final block
+    uint total_elements = spatial_size * channels;
+
+    uint spatial_idx = gid_y * push.width + gid_x;
+
+    if (gid_x >= push.width || gid_y >= push.height) return;
+
+    // ================================================================
+    // STAGE 1: Read upsampled features + original input
+    // ================================================================
+    float upsampled[4];  // 32 channels / 8 groups = 4 per thread? No, 32/64=0.5
+    // 32 channels, 64 threads -> each thread handles 0.5 channels
+    // So we need pairs of threads to handle 1 channel each
+    // Better: each thread handles 1 output pixel with 32 channels
+
+    // Each thread handles one spatial position, all 32 channels
+    // But we only have 64 threads, so we process multiple pixels
+
+    // Let's use a different approach: each thread processes 1 spatial position
+    // 64 threads * 8x8 = 512 pixels per dispatch
+    // Image is 1024x1024 = 1M pixels, so we need multiple dispatches
+    // But for this shader, we assume one dispatch covers full image
+
+    // Actually, the thread group should match the output resolution
+    // For 1024x1024 output: need 1024*1024/64 = 16384 thread groups
+    // But local_size is 8x8=64, so grid would be 128x128 = 16384 groups
+    // Each thread handles 1 pixel
+
+    if (gid_x >= push.width || gid_y >= push.height) return;
+
+    uint base_offset = (gid_y * push.width + gid_x) * channels;
+
+    // Read upsampled features from previous block (Block 69)
+    float upsampled_features[32];
+    for (uint c = 0; c < channels; ++c) {
+        upsampled_features[c] = intermediate[base_offset + c];
+    }
+
+    // Read original input (binding 0)
+    vec4 orig_pixel = imageLoad(input_image, ivec2(int(gid_x), int(gid_y)));
+    float original[4] = {orig_pixel.r, orig_pixel.g, orig_pixel.b, orig_pixel.a};
+
+    // ================================================================
+    // STAGE 2: LayerNorm on upsampled features
+    // ================================================================
+    float mean = 0.0;
+    for (uint c = 0; c < channels; ++c) {
+        mean += upsampled_features[c];
+    }
+    mean /= float(channels);
+
+    float var = 0.0;
+    for (uint c = 0; c < channels; ++c) {
+        float diff = upsampled_features[c] - mean;
+        var += diff * diff;
+    }
+    var /= float(channels);
+
+    float ln_out[32];
+    float inv_std = inversesqrt(var + push.ln_eps);
+    for (uint c = 0; c < channels; ++c) {
+        ln_out[c] = (upsampled_features[c] - mean) * inv_std * w0[c] + w1[c];
+    }
+
+    barrier();
+
+    // ================================================================
+    // STAGE 3: Output Projection
+    // ================================================================
+    // Weight2: [32, 32] output projection
+    float proj_out[32];
+    for (uint c = 0; c < channels; ++c) {
+        float acc = 0.0;
+        for (uint k = 0; k < channels; ++k) {
+            acc += ln_out[k] * w2[c * channels + k];
+        }
+        proj_out[c] = acc;
+    }
+
+    // ================================================================
+    // STAGE 4: Blend with Original Input
+    // ================================================================
+    // Blend formula: out = upscaled * blend_scale + original * (1 - blend_scale)
+    // Original has 4 channels (RGBA), upscaled has 32 -> take first 4
+    float final_out[32];
+    float blend_weight = push.blend_weight;
+
+    for (uint c = 0; c < channels; ++c) {
+        if (c < 4) {
+            final_out[c] = proj_out[c] * blend_weight + original[c] * (1.0 - blend_weight);
+        } else {
+            final_out[c] = proj_out[c];
+        }
+    }
+
+    // ================================================================
+    // STAGE 5: Final Output Activation (optional)
+    // ================================================================
+    // Apply clamp or tone mapping
+    for (uint c = 0; c < channels; ++c) {
+        final_out[c] = clamp(final_out[c], 0.0, 1.0);
+    }
+
+    // ================================================================
+    // WRITE OUTPUT
+    // ================================================================
+    // Write to output image (first 4 channels = RGBA)
+    vec4 out_rgba = vec4(final_out[0], final_out[1], final_out[2], final_out[3]);
+    imageStore(output_image, ivec2(int(gid_x), int(gid_y)), out_rgba);
+
+    // Store all 32 channels to intermediate for potential debugging
+    for (uint c = 0; c < channels; ++c) {
+        intermediate[base_offset + c] = final_out[c];
+    }
+
+    // Blend scale (2 bytes) - Block 70 specific
+    // The DLSS-NR graph includes block70.layer0.blend_scale (2 bytes)
+    if (lane_id == 0 && subgroup_id == 0) {
+        intermediate[base_offset + 32] = blend_weight;  // blend_scale
+    }
+}

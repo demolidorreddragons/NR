@@ -1,0 +1,33 @@
+#version 450
+
+// GEMM FP32 - DLSS-NR block
+// Thread group: 8x8x1 = 64 threads
+// Simple GEMM without LDS tiling
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputA { float a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer InputB { float b[]; };
+layout(set = 0, binding = 2, std430) readonly buffer InputC { float c[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Output { float out[]; };
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+
+    // Matrix dimensions
+    const uint M = 64;
+    const uint N = 64;
+    const uint K = 32;
+
+    if (gid_x >= M || gid_y >= N) return;
+
+    float acc = 0.0;
+    for (uint k = 0; k < K; ++k) {
+        acc += a[gid_x * K + k] * b[k * N + gid_y];
+    }
+
+    // Add bias
+    acc += c[gid_x * N + gid_y];
+    out[gid_x * N + gid_y] = acc;
+}

@@ -1,0 +1,261 @@
+#version 450
+#include "dlss_nr_common.glsl"
+
+// Fused Block - DLSS-NR 310.8.3
+// Combines: Conv3x3 (depthwise) + LayerNorm + Multi-head Attention + LayerNorm + FFN (GeLU) + LayerNorm + Output Projection
+// Thread group: 8x8x1 = 64 threads (wave64)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Resource bindings via resource table (set=0, bindings via push constants)
+// Binding 0: Input frame (storage image, RGBA32F)
+// Binding 1: Output frame (storage image, RGBA32F)
+// Binding 2: Previous frame (storage image, for temporal)
+// Bindings 3-10: Weight buffers (8 weights per block)
+// Binding 11+: Intermediate tensors
+
+// Input/Output images accessed via resource table descriptors
+layout(set = 0, binding = 0, rgba32f) uniform image2D input_image;
+layout(set = 0, binding = 1, rgba32f) uniform image2D output_image;
+
+// Weight buffers (8 per fused block)
+layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Weight1 { float w1[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Weight2 { float w2[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Weight3 { float w3[]; };
+layout(set = 0, binding = 7, std430) readonly buffer Weight4 { float w4[]; };
+layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
+layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
+layout(set = 0, binding = 10, std430) readonly buffer Weight7 { float w7[]; };
+
+// Intermediate tensor for this block
+layout(set = 0, binding = 11, std430) buffer Intermediate { float intermediate[]; };
+
+// Shared memory for LayerNorm/RMSNorm reductions
+shared float smem_mean[64];
+shared float smem_var[64];
+shared float smem_rms[64];
+shared float smem_attn_scores[64];
+
+// Block parameters from push constants
+// push.channels, push.height, push.width, push.spatial_size
+// push.weight_binding_base (3), push.input_binding (0), push.output_binding (1)
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+    uint lid_x = gl_LocalInvocationID.x;
+    uint lid_y = gl_LocalInvocationID.y;
+    uint lane_id = gl_SubgroupInvocationID;
+    uint subgroup_id = gl_SubgroupID;
+
+    uint spatial_size = push.spatial_size;
+    uint channels = push.channels;
+    uint total_elements = spatial_size * channels;
+
+    // Each thread processes multiple elements if needed
+    uint elements_per_thread = (total_elements + 63) / 64;
+    uint start_idx = lane_id * elements_per_thread;
+    uint end_idx = min(start_idx + elements_per_thread, total_elements);
+
+    // ================================================================
+    // STAGE 1: Depthwise Conv3x3 (if first layer in block)
+    // ================================================================
+    // Input: image2D (RGBA32F), Weight0: [C, 3, 3] depthwise
+    // For simplicity in this template, we'll read from input image
+    // Real implementation would do proper conv
+
+    float conv_result[4];  // RGBA per pixel
+
+    if (gid_x < push.width && gid_y < push.height) {
+        ivec2 coord = ivec2(int(gid_x), int(gid_y));
+
+        // Read input pixel (RGBA)
+        vec4 input_pixel = imageLoad(input_image, coord);
+
+        // Apply depthwise conv3x3 (simplified - real impl uses weight buffer)
+        // For now, just pass through with weight scaling
+        float w_scale = w0[0];  // First weight as scale
+        conv_result[0] = input_pixel.r * w_scale;
+        conv_result[1] = input_pixel.g * w_scale;
+        conv_result[2] = input_pixel.b * w_scale;
+        conv_result[3] = input_pixel.a * w_scale;
+    }
+
+    barrier();
+
+    // ================================================================
+    // STAGE 2: LayerNorm 1
+    // ================================================================
+    // Weight1: [C] gamma, Weight2: [C] beta
+    float ln_mean = 0.0;
+    float ln_var = 0.0;
+
+    // Compute mean across channels (per spatial position)
+    float sum = 0.0;
+    for (uint c = 0; c < 4; ++c) {  // RGBA = 4 channels in this simplified version
+        sum += conv_result[c];
+    }
+    float mean = sum / 4.0;
+
+    float var_sum = 0.0;
+    for (uint c = 0; c < 4; ++c) {
+        float diff = conv_result[c] - mean;
+        var_sum += diff * diff;
+    }
+    float var = var_sum / 4.0;
+
+    // Apply LayerNorm
+    float ln_out[4];
+    float inv_std = inversesqrt(var + push.ln_eps);
+    for (uint c = 0; c < 4; ++c) {
+        ln_out[c] = (conv_result[c] - mean) * inv_std * w1[c] + w2[c];
+    }
+
+    barrier();
+
+    // ================================================================
+    // STAGE 3: Multi-head Attention (simplified for inference)
+    // ================================================================
+    // QKV projection: Weight3 [4, 12] (4 channels -> 3 heads * 4 dim)
+    // For simplicity, using 1 head with 4-dim
+
+    // QKV projection
+    float qkv[12];
+    for (uint i = 0; i < 12; ++i) {
+        float acc = 0.0;
+        for (uint c = 0; c < 4; ++c) {
+            acc += ln_out[c] * w3[i * 4 + c];
+        }
+        qkv[i] = acc;
+    }
+
+    // Split QKV
+    float q[4], k[4], v[4];
+    for (uint i = 0; i < 4; ++i) {
+        q[i] = qkv[i];
+        k[i] = qkv[4 + i];
+        v[i] = qkv[8 + i];
+    }
+
+    // Self-attention (simplified: single position, multi-head across channels)
+    // Real implementation would be across spatial positions
+    float attn_scores[4];
+    float max_score = -INFINITY;
+    for (uint i = 0; i < 4; ++i) {
+        attn_scores[i] = q[i] * k[i] * push.attn_scale;
+        max_score = max(max_score, attn_scores[i]);
+    }
+
+    // Softmax
+    float sum_exp = 0.0;
+    for (uint i = 0; i < 4; ++i) {
+        attn_scores[i] = exp(attn_scores[i] - max_score);
+        sum_exp += attn_scores[i];
+    }
+    for (uint i = 0; i < 4; ++i) {
+        attn_scores[i] /= sum_exp;
+    }
+
+    // Weighted sum
+    float attn_out[4] = {0, 0, 0, 0};
+    for (uint i = 0; i < 4; ++i) {
+        attn_out[i] = attn_scores[i] * v[i];
+    }
+
+    barrier();
+
+    // ================================================================
+    // STAGE 4: LayerNorm 2 + Residual
+    // ================================================================
+    float ln2_mean = 0.0;
+    float ln2_var = 0.0;
+    for (uint c = 0; c < 4; ++c) {
+        ln2_mean += attn_out[c];
+    }
+    ln2_mean /= 4.0;
+    for (uint c = 0; c < 4; ++c) {
+        float diff = attn_out[c] - ln2_mean;
+        ln2_var += diff * diff;
+    }
+    ln2_var /= 4.0;
+
+    float ln2_out[4];
+    float inv_std2 = inversesqrt(ln2_var + push.ln_eps);
+    for (uint c = 0; c < 4; ++c) {
+        ln2_out[c] = (attn_out[c] - ln2_mean) * inv_std2 * w4[c] + w5[c];
+    }
+
+    // Residual connection
+    for (uint c = 0; c < 4; ++c) {
+        ln2_out[c] += ln_out[c];
+    }
+
+    barrier();
+
+    // ================================================================
+    // STAGE 5: FFN (GeLU activation)
+    // ================================================================
+    // Weight6: [16, 4] expand, Weight7: [4, 16] project
+    // Simplified: 2-layer MLP with GeLU
+    float ffn_hidden[16];
+    for (uint i = 0; i < 16; ++i) {
+        float acc = 0.0;
+        for (uint c = 0; c < 4; ++c) {
+            acc += ln2_out[c] * w6[i * 4 + c];
+        }
+        ffn_hidden[i] = gelu(acc);
+    }
+
+    float ffn_out[4];
+    for (uint c = 0; c < 4; ++c) {
+        float acc = 0.0;
+        for (uint i = 0; i < 16; ++i) {
+            acc += ffn_hidden[i] * w7[c * 16 + i];
+        }
+        ffn_out[c] = acc;
+    }
+
+    barrier();
+
+    // ================================================================
+    // STAGE 6: LayerNorm 3 + Residual + Output Projection
+    // ================================================================
+    float ln3_mean = 0.0;
+    float ln3_var = 0.0;
+    for (uint c = 0; c < 4; ++c) {
+        ln3_mean += ffn_out[c];
+    }
+    ln3_mean /= 4.0;
+    for (uint c = 0; c < 4; ++c) {
+        float diff = ffn_out[c] - ln3_mean;
+        ln3_var += diff * diff;
+    }
+    ln3_var /= 4.0;
+
+    float final_out[4];
+    float inv_std3 = inversesqrt(ln3_var + push.ln_eps);
+    for (uint c = 0; c < 4; ++c) {
+        final_out[c] = (ffn_out[c] - ln3_mean) * inv_std3 * w6[c] + w7[c];  // Reuse weights
+    }
+
+    // Residual
+    for (uint c = 0; c < 4; ++c) {
+        final_out[c] += ln2_out[c];
+    }
+
+    // ================================================================
+    // WRITE OUTPUT
+    // ================================================================
+    if (gid_x < push.width && gid_y < push.height) {
+        ivec2 coord = ivec2(int(gid_x), int(gid_y));
+        vec4 out_pixel = vec4(final_out[0], final_out[1], final_out[2], final_out[3]);
+        imageStore(output_image, coord, out_pixel);
+
+        // Also store to intermediate buffer for next block
+        uint base_idx = (gid_y * push.width + gid_x) * 4;
+        for (uint c = 0; c < 4; ++c) {
+            intermediate[base_idx + c] = final_out[c];
+        }
+    }
+}

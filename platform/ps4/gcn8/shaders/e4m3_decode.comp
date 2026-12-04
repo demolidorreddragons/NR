@@ -1,0 +1,26 @@
+#version 450
+#include "dlss_nr_common.glsl"
+
+// E4M3 Decode - DLSS-NR 310.8.3
+// Decodes FP8 E4M3 quantized weights to FP32 for computation
+// Thread group: 8x8x1 = 64 threads (wave64)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Resource bindings
+layout(set = 0, binding = 3, std430) readonly buffer InputE4M3 { uint8_t data[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer OutputFP32 { float out[]; };
+
+// No weight buffers needed for pure decode
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+
+    if (gid >= 1000000) return;  // Safety bound
+
+    // Decode E4M3 to FP32
+    uint8_t x = data[gid];
+    float val = e4m3_to_fp32(x);
+
+    out[gid] = val;
+}

@@ -1,0 +1,34 @@
+#version 450
+#extension GL_KHR_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+// GEMM FP16 Accum - DLSS-NR block
+// Thread group: 8x8x1 = 64 threads
+// Uses FP16 storage with FP32 accumulation
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputA { half a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer InputB { half b[]; };
+layout(set = 0, binding = 2, std430) readonly buffer InputC { half c[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Output { half out[]; };
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+
+    const uint M = 64;
+    const uint N = 64;
+    const uint K = 32;
+
+    if (gid_x >= M || gid_y >= N) return;
+
+    float acc = 0.0;
+    for (uint k = 0; k < K; ++k) {
+        acc += float(a[gid_x * K + k]) * float(b[k * N + gid_y]);
+    }
+
+    // Add bias and convert back to FP16
+    acc += float(c[gid_x * N + gid_y]);
+    out[gid_x * N + gid_y] = half(acc);
+}
