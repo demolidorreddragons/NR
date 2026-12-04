@@ -125,13 +125,14 @@ jobs:
           # u_format_table.py outputs to stdout
           # Without --header: outputs full pipe_format enum definition
           # With --header: outputs forward declarations only
+          # Order matters: u_format_pack.py needs u_format_table.h with full enum
           python3 src/util/format/u_format_table.py src/util/format/u_format.yaml > src/util/format/u_format_table.h
           python3 src/util/format/u_format_table.py src/util/format/u_format.yaml > src/util/format/u_format_table.c
           # Verify u_format_table.h was generated
           ls -la src/util/format/u_format_table.h src/util/format/u_format_table.c
-          # u_format_table.h now has full enum - copy it to u_format_gen.h
+          # u_format_table.h now has full enum - copy it to u_format_gen.h (save before --header)
           cp -v src/util/format/u_format_table.h src/util/format/u_format_gen.h
-          # u_format_pack.py needs u_format_table.h as second argument (Mesa pattern)
+          # u_format_pack.py needs u_format_table.h with full enum to generate packed data
           # Try with --help first to see arguments
           python3 src/util/format/u_format_pack.py --help 2>&1 || true
           # Mesa pattern: u_format_pack.py <yaml> <table.h> [--header <out.h>] [--source <out.c>]
