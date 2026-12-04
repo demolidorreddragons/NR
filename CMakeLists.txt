@@ -5,6 +5,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 
+# Define PNE_HOST_TEST for host-side testing (disables PS4-specific headers)
+option(PNE_HOST_TEST "Enable host-side testing with mock PS4 types" OFF)
+if(PNE_HOST_TEST)
+    add_compile_definitions(PNE_HOST_TEST)
+endif()
+
 add_library(pne_telemetry
     src/telemetry.cpp
     src/telemetry_bridge.cpp
@@ -26,13 +32,15 @@ target_include_directories(test_gcn8_resource_table PRIVATE include platform/ps4
 add_test(NAME gcn8_resource_table COMMAND test_gcn8_resource_table)
 
 # GCN8 compute pipeline (host-side structural validation)
-add_executable(test_gcn8_compute_pipeline tests/test_gcn8_compute_pipeline.cpp platform/ps4/gcn8/ps4/compute_pipeline.cpp)
-target_include_directories(test_gcn8_compute_pipeline PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4)
+# test_gcn8_compute_pipeline only tests resource_table_contract.h functions, not compute_pipeline.cpp
+add_executable(test_gcn8_compute_pipeline tests/test_gcn8_compute_pipeline.cpp)
+target_include_directories(test_gcn8_compute_pipeline PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/host)
 add_test(NAME gcn8_compute_pipeline COMMAND test_gcn8_compute_pipeline)
 
 # GCN8 neural inference (host-side structural validation)
-add_executable(test_gcn8_neural_inference tests/test_gcn8_neural_inference.cpp platform/ps4/gcn8/ps4/neural_inference.cpp)
-target_include_directories(test_gcn8_neural_inference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4)
+# test_gcn8_neural_inference only tests shader_binaries, block_graph, resource_table_contract - not PS4 code
+add_executable(test_gcn8_neural_inference tests/test_gcn8_neural_inference.cpp)
+target_include_directories(test_gcn8_neural_inference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
 add_test(NAME gcn8_neural_inference COMMAND test_gcn8_neural_inference)
 
 # GCN8 shader binaries validation

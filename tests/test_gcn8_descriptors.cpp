@@ -1,12 +1,27 @@
-#include "platform/ps4/gcn8/ps4/compute_pipeline.h"
 #include "platform/ps4/gcn8/ps4/shader_binaries.h"
 #include "platform/ps4/gcn8/host/resource_table_contract.h"
 #include <cassert>
 #include <cstring>
+#include <cstddef>
 
 using namespace pne::gcn8;
 
-// Mock GNM types for host testing
+// Mock GNM types for host testing (define locally to avoid PS4 headers)
+enum class DescriptorType : uint32_t {
+    kDescriptorTypeBuffer = 0,
+    kDescriptorTypeStorageImage = 1,
+    kDescriptorTypeSampledImage = 2,
+    kDescriptorTypeSampler = 3,
+};
+
+enum GnmDataFormat : uint32_t {
+    kDataFormatR32Float = 0x2C,
+    kDataFormatR32Uint  = 0x4C,
+    kDataFormatR16Float = 0x2B,
+    kDataFormatR8Unorm  = 0x14,
+    kDataFormatRgba8Unorm = 0x87,
+};
+
 struct MockBufferAllocation {
     bool valid = false;
     void* gpu_address = nullptr;

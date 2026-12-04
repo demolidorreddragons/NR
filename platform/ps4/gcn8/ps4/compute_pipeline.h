@@ -2,9 +2,51 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+// PS4-specific headers are only available on PS4 SDK
+// For host-side testing, we use mock types
+#ifndef PNE_HOST_TEST
 #include <orbis/libkernel.h>
 #include <gnm.h>
 #include <gnmx.h>
+#else
+// Mock GNM types for host testing
+namespace sce {
+namespace Gnm {
+    struct Buffer {};
+    struct ComputePipeline {};
+    struct Fence {};
+    enum BufferFlags : uint32_t { kCoherent = 1, kUncached = 2 };
+    enum BufferType : uint32_t { kBufferTypeBuffer = 0 };
+    enum DataFormat : uint32_t { kDataFormatInvalid = 0 };
+    enum ResourceMemoryType : uint32_t { kResourceMemoryTypeSystem = 0 };
+    enum BufferUsage : uint32_t { kBufferUsageBuffer = 0, kBufferUsageResourceTable = 1, kBufferUsageStorageImage = 2 };
+    enum Result : int32_t { kSuccess = 0 };
+}
+namespace Gnmx {
+    struct ComputeShader {};
+    struct Toolkit {
+        ComputeShader* createComputeShader(const void*, size_t) { return nullptr; }
+        void destroyComputeShader(ComputeShader*) {}
+        int32_t registerComputePipeline(Gnm::ComputePipeline*, Toolkit*) { return Gnm::kSuccess; }
+        int32_t unregisterComputePipeline(Gnm::ComputePipeline*, Toolkit*) { return Gnm::kSuccess; }
+        int32_t createBuffer(Gnm::Buffer*, Toolkit*) { return Gnm::kSuccess; }
+        int32_t mapBuffer(void**, Gnm::Buffer*) { return Gnm::kSuccess; }
+        int32_t unmapBuffer(Gnm::Buffer*) { return Gnm::kSuccess; }
+        int32_t destroyBuffer(Gnm::Buffer*, Toolkit*) { return Gnm::kSuccess; }
+        int32_t createFence(Gnm::Fence*, Toolkit*, uint32_t, const char*) { return Gnm::kSuccess; }
+        int32_t destroyFence(Gnm::Fence*, Toolkit*) { return Gnm::kSuccess; }
+        int32_t waitOnFence(Gnm::CommandBuffer*, Gnm::Fence*) { return Gnm::kSuccess; }
+        int32_t bindComputePipeline(Gnm::CommandBuffer*, Gnm::ComputePipeline*) { return Gnm::kSuccess; }
+        int32_t setComputeUserDataBuffer(Gnm::CommandBuffer*, uint32_t, Gnm::BufferUsage) { return Gnm::kSuccess; }
+        int32_t dispatchCompute(Gnm::CommandBuffer*, uint32_t, uint32_t, uint32_t) { return Gnm::kSuccess; }
+        int32_t flushBufferCache(void*, size_t) { return Gnm::kSuccess; }
+        int32_t invalidateBufferCache(void*, size_t) { return Gnm::kSuccess; }
+    };
+    struct CommandBuffer {};
+}
+}
+#endif
 
 namespace pne::gcn8 {
 
