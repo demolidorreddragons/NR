@@ -126,8 +126,11 @@ jobs:
           # u_format_table.py with --header generates u_format_table.h with forward declarations only
           python3 src/util/format/u_format_table.py src/util/format/u_format.yaml > src/util/format/u_format_table.c
           # u_format_table.h now has full enum - copy it to u_format_gen.h BEFORE running --header
-          cp src/util/format/u_format_table.h src/util/format/u_format_gen.h
-          # Now run with --header for other headers that need forward declarations
+          echo "Copying u_format_table.h to u_format_gen.h..."
+          cp -v src/util/format/u_format_table.h src/util/format/u_format_gen.h
+          echo "Copied successfully"
+          ls -la src/util/format/u_format_gen.h
+          # Now run with --header for other headers that need forward declarations (this overwrites u_format_table.h)
           python3 src/util/format/u_format_table.py --header src/util/format/u_format.yaml > src/util/format/u_format_table.h
           # Generate packed format data
           python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml 2>&1 || true
