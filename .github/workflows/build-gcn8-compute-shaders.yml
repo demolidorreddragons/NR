@@ -42,6 +42,10 @@ jobs:
           spirv-val --help
           llvm-mc-18 --version
 
+      - name: Clone SPIRV-Headers (required by PSBC)
+        run: |
+          git clone https://github.com/KhronosGroup/SPIRV-Headers.git
+
       - name: Clone and build PSBC
         run: |
           git clone https://github.com/PS4-OpenGNM/opengnm-psbc.git
@@ -108,6 +112,8 @@ jobs:
 
           LDFLAGS=-lm -lpthread -ldl
           EOF
+          # Link SPIRV-Headers to where PSBC expects it
+          ln -sf /home/runner/work/NR/NR/SPIRV-Headers /home/runner/work/NR/NR/opengnm-psbc/../SPIRV-Headers
           make -j$(nproc)
           echo "PSBC_BIN=$PWD/opengnm-psbc" >> $GITHUB_ENV
 

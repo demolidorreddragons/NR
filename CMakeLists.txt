@@ -27,7 +27,7 @@ add_test(NAME gcn8_resource_table COMMAND test_gcn8_resource_table)
 
 # GCN8 compute pipeline (host-side structural validation)
 add_executable(test_gcn8_compute_pipeline tests/test_gcn8_compute_pipeline.cpp platform/ps4/gcn8/ps4/compute_pipeline.cpp)
-target_include_directories(test_gcn8_compute_pipeline PRIVATE include platform/ps4/gcn8/host platform/ps4/gcn8/ps4)
+target_include_directories(test_gcn8_compute_pipeline PRIVATE . platform/ps4/gcn8/ps4)
 add_test(NAME gcn8_compute_pipeline COMMAND test_gcn8_compute_pipeline)
 
 # GCN8 neural inference (host-side structural validation)
