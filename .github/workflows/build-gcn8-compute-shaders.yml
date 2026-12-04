@@ -122,6 +122,8 @@ jobs:
           # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
           ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
           # Generate format headers required by Mesa util
+          # First check u_format_pack.py usage
+          python3 src/util/format/u_format_pack.py --help 2>&1 || true
           # u_format_table.py outputs to stdout
           # Without --header: outputs full pipe_format enum definition
           # With --header: outputs forward declarations only
