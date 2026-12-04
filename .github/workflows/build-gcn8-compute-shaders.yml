@@ -112,8 +112,8 @@ jobs:
 
           LDFLAGS=-lm -lpthread -ldl
           EOF
-          # Link SPIRV-Headers to where PSBC expects it
-          ln -sf /home/runner/work/NR/NR/SPIRV-Headers /home/runner/work/NR/NR/opengnm-psbc/../SPIRV-Headers
+          # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
+          ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
           make -j$(nproc)
           echo "PSBC_BIN=$PWD/opengnm-psbc" >> $GITHUB_ENV
 
