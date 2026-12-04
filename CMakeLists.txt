@@ -5,9 +5,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 
-# cJSON for manifest parsing (optional - test will be skipped if not found)
-find_package(cJSON QUIET)
-
 add_library(pne_telemetry
     src/telemetry.cpp
     src/telemetry_bridge.cpp
@@ -54,14 +51,9 @@ target_include_directories(test_gcn8_descriptors PRIVATE include platform/ps4/gc
 add_test(NAME gcn8_descriptors COMMAND test_gcn8_descriptors)
 
 # GCN8 weight loader validation
+# The weight_parser.cpp uses a manual JSON parser (no cJSON dependency required)
 add_executable(test_gcn8_weight_loader tests/test_gcn8_weight_loader.cpp platform/ps4/gcn8/ps4/weight_parser.cpp)
 target_include_directories(test_gcn8_weight_loader PRIVATE include platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
-if (cJSON_FOUND)
-    target_link_libraries(test_gcn8_weight_loader PRIVATE cJSON::cJSON)
-else()
-    message(WARNING "cJSON not found - weight loader test will not compile")
-    set_tests_properties(gcn8_weight_loader PROPERTIES WILL_FAIL TRUE)
-endif()
 add_test(NAME gcn8_weight_loader COMMAND test_gcn8_weight_loader)
 
 # GCN8 GNM host->device transfer validation
