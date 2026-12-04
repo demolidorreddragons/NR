@@ -135,10 +135,12 @@ jobs:
           # u_format_pack.py needs u_format_table.h with full enum to generate packed data
           # Try with --help first to see arguments
           python3 src/util/format/u_format_pack.py --help 2>&1 || true
+          # Run u_format_pack.py and capture its stdout to see what it produces
+          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml src/util/format/u_format_table.h 2>&1 | head -20
           # Mesa pattern: u_format_pack.py <yaml> <table.h> [--header <out.h>] [--source <out.c>]
-          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml src/util/format/u_format_table.h --header src/util/format/u_format_pack.h --source src/util/format/u_format_pack.c 2>&1 || true
-          # Fallback: try with positional output args
-          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml src/util/format/u_format_table.h src/util/format/u_format_pack.h src/util/format/u_format_pack.c 2>&1 || true
+          python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml src/util/format/u_format_table.h --header src/util/format/u_format_pack.h --source src/util/format/u_format_pack.c 2>&1
+          # Verify u_format_pack.h was generated
+          ls -la src/util/format/u_format_pack.h src/util/format/u_format_pack.c
           # Now run with --header for forward declarations (this overwrites u_format_table.h)
           python3 src/util/format/u_format_table.py --header src/util/format/u_format.yaml > src/util/format/u_format_table.h
           # Verify format headers were generated
