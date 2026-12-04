@@ -136,6 +136,8 @@ jobs:
           # Now run with --header for forward declarations (this overwrites u_format_table.h)
           python3 src/util/format/u_format_table.py --header src/util/format/u_format.yaml > src/util/format/u_format_table.h
           # Generate packed format data (u_format_pack.py also outputs to stdout)
+          # Check if u_format_pack.py needs different arguments
+          python3 src/util/format/u_format_pack.py --help 2>&1 || true
           python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml > src/util/format/u_format_pack.h
           python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml > src/util/format/u_format_pack.c
           # Verify format headers were generated
