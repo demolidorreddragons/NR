@@ -129,8 +129,12 @@ jobs:
           python3 src/util/format/u_format_table.py src/util/format/u_format.yaml > src/util/format/u_format_table.c
           python3 src/util/format/u_format_table.py --header src/util/format/u_format.yaml > src/util/format/u_format_pack.h
           python3 src/util/format/u_format_table.py --enums src/util/format/u_format.yaml > src/util/format/u_format_gen.h
+          # Generate shader_stats.h (required by aco_interface.h)
+          python3 src/util/process_shader_stats.py src/util/shader_stats.rnc src/util/shader_stats.xml > src/util/shader_stats.h
+          # Generate builtin_types.h (required by glsl_types.h)
+          python3 src/compiler/builtin_types_h.py src/compiler/builtin_types.h
           # Verify format headers were generated
-          ls -la src/util/format/u_format_*.h src/util/format/u_format_*.c
+          ls -la src/util/format/u_format_*.h src/util/format/u_format_*.c src/util/shader_stats.h src/compiler/builtin_types.h
           make -j$(nproc)
           echo "PSBC_BIN=$PWD/opengnm-psbc" >> $GITHUB_ENV
 
