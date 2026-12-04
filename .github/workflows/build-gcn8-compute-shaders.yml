@@ -47,6 +47,67 @@ jobs:
           git clone https://github.com/PS4-OpenGNM/opengnm-psbc.git
           cd opengnm-psbc
           git checkout 28697f007862427ebec54388ec972ce6e3545912
+          # Generate config.mak for host build (not committed in repo)
+          cat > config.mak << 'EOF'
+          # config.mak — Host build configuration for opengnm-psbc
+          # Generated for GitHub Actions ubuntu-24.04 runner
+
+          DESTDIR=/usr/local
+          BINDIR=/bin
+
+          # Path to opengnm headers (for GnmShaderFileHeader, GnmVsShader, etc.)
+          OPENGNM_INCLUDE=/home/runner/work/NR/NR/opengnm/include
+
+          SHARED_FLAGS=\
+          	-Iinclude/ \
+          	-Ilibpsbc/ \
+          	-I$(OPENGNM_INCLUDE) \
+          	-Isrc/ \
+          	-Isrc/amd \
+          	-Isrc/amd/common \
+          	-Isrc/amd/common/nir \
+          	-Isrc/amd/compiler \
+          	-Isrc/amd/vulkan \
+          	-Isrc/amd/vulkan/nir \
+          	-Isrc/vulkan/runtime \
+          	-Isrc/vulkan/runtime/bvh \
+          	-Isrc/vulkan/util \
+          	-Isrc/compiler \
+          	-Isrc/compiler/nir \
+          	-Isrc/compiler/spirv \
+          	-Isrc/gallium/include \
+          	-Isrc/mesa \
+          	-Isrc/mesa/main \
+          	-Isrc/util \
+          	-Icmd/psbc \
+          	-Iinclude/mesa \
+          	-D_XOPEN_SOURCE=500 \
+          	-DUTIL_ARCH_LITTLE_ENDIAN=1 \
+          	-DUTIL_ARCH_BIG_ENDIAN=0 \
+          	-DHAVE_STRUCT_TIMESPEC=1 \
+          	-DHAVE_PTHREAD=1
+
+          # Host compiler (Linux x86_64)
+          CC=clang-18
+          CXX=clang++-18
+          LD=clang++-18
+          PYTHON=python3
+          AR=llvm-ar-18
+
+          CFLAGS=-std=gnu11 -Wall -O2 -g $(SHARED_FLAGS) \
+                 -Wno-macro-redefined -Wno-typedef-redefinition \
+                 -Wno-unused-function -Wno-unused-variable \
+                 -Dalloca=__builtin_alloca \
+                 -DHAVE_SYSCONF=1
+
+          CXXFLAGS=-std=c++17 -Wall -O2 -g $(SHARED_FLAGS) \
+                   -Wno-macro-redefined -Wno-typedef-redefinition \
+                   -Wno-unused-function -Wno-unused-variable \
+                   -Dalloca=__builtin_alloca \
+                   -DHAVE_SYSCONF=1
+
+          LDFLAGS=-lm -lpthread -ldl
+          EOF
           make -j$(nproc)
           echo "PSBC_BIN=$PWD/opengnm-psbc" >> $GITHUB_ENV
 
