@@ -122,10 +122,13 @@ jobs:
           # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
           ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
           # Generate format headers required by Mesa util
-          # u_format_table.py generates both .h and .c with proper flags
-          python3 src/util/format/u_format_table.py --out-header src/util/format/u_format_table.h --out-c src/util/format/u_format_table.c src/util/format/u_format.yaml 2>&1 || python3 src/util/format/u_format_table.py -h src/util/format/u_format_table.h -c src/util/format/u_format_table.c src/util/format/u_format.yaml 2>&1 || python3 src/util/format/u_format_table.py src/util/format/u_format.yaml --out-header src/util/format/u_format_table.h --out-c src/util/format/u_format_table.c 2>&1 || true
+          # First check what arguments u_format_table.py accepts
+          python3 src/util/format/u_format_table.py --help 2>&1 || true
+          # Run u_format_table.py to generate both .h and .c files
+          # Based on Mesa source, it takes: yaml_file [out_header out_c]
+          python3 src/util/format/u_format_table.py src/util/format/u_format.yaml src/util/format/u_format_table.h src/util/format/u_format_table.c 2>&1 || true
           # Verify u_format_table.h was generated
-          ls -la src/util/format/u_format_table.h
+          ls -la src/util/format/u_format_table.h src/util/format/u_format_table.c
           # u_format_table.h now has full enum - copy it to u_format_gen.h
           cp -v src/util/format/u_format_table.h src/util/format/u_format_gen.h
           # Now run with --header for forward declarations (this overwrites u_format_table.h)
