@@ -137,7 +137,9 @@ jobs:
           python3 src/util/format/u_format_pack.py --help 2>&1 || true
           # Run u_format_pack.py and capture its stdout to see what it produces
           python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml src/util/format/u_format_table.h 2>&1 | head -20
-          # Mesa pattern: u_format_pack.py <yaml> <table.h> [--header <out.h>] [--source <out.c>]
+          # Try piping YAML to stdin
+          cat src/util/format/u_format.yaml | python3 src/util/format/u_format_pack.py src/util/format/u_format_table.h 2>&1 | head -20
+          # Try Mesa pattern with explicit output files
           python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml src/util/format/u_format_table.h --header src/util/format/u_format_pack.h --source src/util/format/u_format_pack.c 2>&1
           # Check if files were created
           ls -la src/util/format/u_format_pack.h src/util/format/u_format_pack.c 2>&1 || true
@@ -146,6 +148,9 @@ jobs:
           # Try redirecting stdout to files
           python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml src/util/format/u_format_table.h > src/util/format/u_format_pack.h 2>&1
           python3 src/util/format/u_format_pack.py src/util/format/u_format.yaml src/util/format/u_format_table.h > src/util/format/u_format_pack.c 2>&1
+          # Try piping YAML to stdin
+          cat src/util/format/u_format.yaml | python3 src/util/format/u_format_pack.py src/util/format/u_format_table.h > src/util/format/u_format_pack.h 2>&1
+          cat src/util/format/u_format.yaml | python3 src/util/format/u_format_pack.py src/util/format/u_format_table.h > src/util/format/u_format_pack.c 2>&1
           # Verify u_format_pack.h was generated
           ls -la src/util/format/u_format_pack.h src/util/format/u_format_pack.c
           # Now run with --header for forward declarations (this overwrites u_format_table.h)
