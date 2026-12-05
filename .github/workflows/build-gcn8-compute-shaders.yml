@@ -135,11 +135,20 @@ jobs:
           python3 src/compiler/builtin_types_h.py src/compiler/builtin_types.h
           # Generate vk_struct_type_cast.h (required by vk_util.h)
           python3 src/vulkan/util/vk_struct_type_cast_gen.py --xml ../SPIRV-Headers/include/spirv/spir-v.xml --out include/mesa/vulkan/vk_struct_type_cast.h --beta false
-          # Add missing vk_video headers from Mesa (required by vulkan_core.h)
+          # Add missing vk_video headers from Khronos Vulkan-Headers (required by vulkan_core.h)
+          # Khronos Vulkan-Headers has them at include/vk_video/
           mkdir -p include/mesa/vulkan/vk_video
-          curl -sfL https://raw.githubusercontent.com/mesa/mesa/main/include/vulkan/vk_video/vulkan_video_codec_h264std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h264std.h
-          curl -sfL https://raw.githubusercontent.com/mesa/mesa/main/include/vulkan/vk_video/vulkan_video_codec_h265std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h265std.h
-          curl -sfL https://raw.githubusercontent.com/mesa/mesa/main/include/vulkan/vk_video/vulkan_video_codec_av1std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_av1std.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h264std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h264std.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h265std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h265std.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_av1std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_av1std.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h264std_decode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h264std_decode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h264std_encode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h264std_encode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h265std_decode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h265std_decode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h265std_encode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h265std_encode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_av1std_decode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_av1std_decode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_av1std_encode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_av1std_encode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_vp9std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_vp9std.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_vp9std_decode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_vp9std_decode.h
           # Verify format headers were generated
           ls -la src/util/format/u_format_*.h src/util/format/u_format_*.c src/util/shader_stats.h src/compiler/builtin_types.h include/mesa/vulkan/vk_struct_type_cast.h include/mesa/vulkan/vk_video/
           make -j$(nproc)
