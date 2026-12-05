@@ -5,9 +5,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 
+# Allow command-line variables to override cached variables
+cmake_policy(SET CMP0158 NEW)
+
 # Define PNE_HOST_TEST for host-side testing (disables PS4-specific headers)
-# Use set() with CACHE to allow command-line override, default OFF
-# Force the value from command line or env var
+# Use a variable that can be overridden from command line
 if(NOT DEFINED PNE_HOST_TEST)
     if(DEFINED ENV{PNE_HOST_TEST})
         set(PNE_HOST_TEST $ENV{PNE_HOST_TEST})
