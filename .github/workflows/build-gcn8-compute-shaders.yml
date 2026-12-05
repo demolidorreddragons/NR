@@ -722,6 +722,8 @@ with open('Makefile', 'w') as f:
             throw "RPI readiness probe PowerShell syntax validation failed: $details"
           }
           Write-Host "PS4 RPI readiness probe PowerShell syntax: PASS"
+      - name: Clean build directory
+        run: rm -rf build
       - name: Configure
         run: cmake -S . -B build -DPNE_HOST_TEST=ON
       - name: Build
