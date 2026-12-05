@@ -132,7 +132,7 @@ jobs:
           # The pattern ends with: \tsrc/amd/common/ac_ib_parser.c \\\n\t,$(wildcard src/amd/common/*.c))
           # We insert problematic files before the wildcard
           old = '\t,$(wildcard src/amd/common/*.c))'
-          new = '\tsrc/amd/common/sid.c \\\n\tsrc/amd/common/ac_cmdbuf_cp.c \\\n\tsrc/amd/common/ac_gather_context_rolls.c \\\n\tsrc/amd/common/ac_parse_ib.c \\\n\tsrc/amd/common/ac_shadowed_regs.c \\\n\tsrc/amd/common/ac_perfcounter_gfx10.c \\\n\tsrc/amd/common/ac_perfcounter_gfx103.c \\\n\tsrc/amd/common/ac_perfcounter_gfx11.c \\\n\tsrc/amd/common/ac_perfcounter_gfx12.c \\\n\tsrc/amd/common/ac_rgp_elf_object_pack.c \\\n\t,$(wildcard src/amd/common/*.c))'
+          new = '\tsrc/amd/common/sid.c \\\n\tsrc/amd/common/ac_cmdbuf_cp.c \\\n\tsrc/amd/common/ac_gather_context_rolls.c \\\n\tsrc/amd/common/ac_parse_ib.c \\\n\tsrc/amd/common/ac_shadowed_regs.c \\\n\tsrc/amd/common/ac_perfcounter_gfx10.c \\\n\tsrc/amd/common/ac_perfcounter_gfx103.c \\\n\tsrc/amd/common/ac_perfcounter_gfx11.c \\\n\tsrc/amd/common/ac_perfcounter_gfx12.c \\\n\tsrc/amd/common/ac_rgp_elf_object_pack.c \\\n\tsrc/amd/common/ac_spm.c \\\n\tsrc/amd/common/ac_sqtt.c \\\n\tsrc/amd/common/ac_spm_config.c \\\n\tsrc/amd/common/ac_uvd_dec.c \\\n\tsrc/amd/common/ac_uvd_enc.c \\\n\tsrc/amd/common/ac_vce.c \\\n\tsrc/amd/common/ac_vcn_dec.c \\\n\tsrc/amd/common/ac_vcn_enc.c \\\n\tsrc/amd/common/ac_surface.c \\\n\tsrc/amd/common/ac_pm4.c \\\n\t,$(wildcard src/amd/common/*.c))'
           # Only replace in AMD_COMMON_SRCS section
           start = content.find('AMD_COMMON_SRCS =')
           if start >= 0:
