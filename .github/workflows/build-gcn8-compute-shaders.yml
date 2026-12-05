@@ -132,6 +132,7 @@ jobs:
           # The pattern ends with: \tsrc/amd/common/ac_ib_parser.c \\\n\t,$(wildcard src/amd/common/*.c))
           # We insert problematic files before the wildcard
           # Only exclude files that directly cause compilation errors due to GFX11+ register fields
+          # Keep NIR files (they need nir_op_infos/nir_intrinsic_infos for linking)
           old = '\t,$(wildcard src/amd/common/*.c))'
           new = '\tsrc/amd/common/sid.c \\\n\tsrc/amd/common/ac_cmdbuf_cp.c \\\n\tsrc/amd/common/ac_gather_context_rolls.c \\\n\tsrc/amd/common/ac_parse_ib.c \\\n\tsrc/amd/common/ac_shadowed_regs.c \\\n\tsrc/amd/common/ac_spm.c \\\n\tsrc/amd/common/ac_sqtt.c \\\n\tsrc/amd/common/ac_spm_config.c \\\n\t,$(wildcard src/amd/common/*.c))'
           # Only replace in AMD_COMMON_SRCS section
@@ -326,6 +327,28 @@ jobs:
           curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_vp9std_decode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_vp9std_decode.h
           # Verify format headers were generated
           ls -la src/util/format/u_format_*.h src/util/format/u_format_*.c src/util/shader_stats.h src/compiler/builtin_types.h include/mesa/vulkan/vk_struct_type_cast.h include/mesa/vulkan/vk_video/
+          # Generate NIR/ACO/SPIRV codegen tables required for linking
+          # These generate nir_op_infos, nir_intrinsic_infos, and other required tables
+          python3 src/compiler/nir/nir_opcodes_h.py > src/compiler/nir/nir_opcodes.h
+          python3 src/compiler/nir/nir_opcodes_c.py > src/compiler/nir/nir_opcodes.c
+          python3 src/compiler/nir/nir_intrinsics_h.py --out src/compiler/nir/nir_intrinsics.h
+          python3 src/compiler/nir/nir_intrinsics_c.py --out src/compiler/nir/nir_intrinsics.c
+          python3 src/compiler/nir/nir_intrinsics_indices_h.py --out src/compiler/nir/nir_intrinsics_indices.h
+          python3 src/compiler/nir/nir_constant_expressions.py > src/compiler/nir/nir_constant_expressions.c
+          python3 src/compiler/nir/nir_opt_algebraic.py --out src/compiler/nir/nir_opt_algebraic.c
+          python3 src/compiler/nir/nir_builder_opcodes_h.py > src/compiler/nir/nir_builder_opcodes.h
+          python3 src/amd/compiler/aco_opcodes_h.py > src/amd/compiler/aco_opcodes.h
+          python3 src/amd/compiler/aco_opcodes_cpp.py > src/amd/compiler/aco_opcodes.cpp
+          python3 src/amd/compiler/aco_builder_h.py > src/amd/compiler/aco_builder.h
+          python3 src/compiler/spirv/spirv_info_gen.py --out-c src/compiler/spirv/spirv_info.c --out-h src/compiler/spirv/spirv_info.h --json src/compiler/spirv/spirv.core.grammar.json
+          python3 src/compiler/spirv/vtn_generator_ids_h.py ../SPIRV-Headers/include/spirv/spir-v.xml src/compiler/spirv/vtn_generator_ids.h
+          python3 src/compiler/spirv/vtn_gather_types_c.py src/compiler/spirv/spirv.core.grammar.json src/compiler/spirv/vtn_gather_types.c
+          # Generate NIR constant expressions
+          python3 src/compiler/nir/nir_constant_expressions.py > src/compiler/nir/nir_constant_expressions.c
+          # Generate NIR algebraic optimizations
+          python3 src/compiler/nir/nir_opt_algebraic.py --out src/compiler/nir/nir_opt_algebraic.c
+          # Verify NIR/ACO/SPIRV codegen files were generated
+          ls -la src/compiler/nir/nir_opcodes.h src/compiler/nir/nir_opcodes.c src/compiler/nir/nir_intrinsics.h src/compiler/nir/nir_intrinsics.c src/compiler/nir/nir_intrinsics_indices.h src/compiler/nir/nir_constant_expressions.c src/compiler/nir/nir_opt_algebraic.c src/compiler/nir/nir_builder_opcodes.h src/amd/compiler/aco_opcodes.h src/amd/compiler/aco_opcodes.cpp src/amd/compiler/aco_builder.h src/compiler/spirv/spirv_info.c src/compiler/spirv/spirv_info.h src/compiler/spirv/vtn_generator_ids.h src/compiler/spirv/vtn_gather_types.c
           make -j$(nproc)
           echo "PSBC_BIN=$PWD/opengnm-psbc" >> $GITHUB_ENV
 
