@@ -187,6 +187,42 @@ jobs:
           EOF
           # Include the stubs in sid.h after the existing includes
           sed -i '12a#include "sid_stubs.h"' src/amd/common/sid.h
+          # Generate AMD register headers (amdgfxregs.h) from JSON definitions
+          # This is required for S_* and V_* register field macros used in ac_cmdbuf.c
+          python3 src/amd/registers/makeregheader.py --sort address --guard AMDGPUregs \
+            src/amd/registers/gfx6.json \
+            src/amd/registers/gfx7.json \
+            src/amd/registers/gfx8.json \
+            src/amd/registers/gfx81.json \
+            src/amd/registers/gfx9.json \
+            src/amd/registers/gfx940.json \
+            src/amd/registers/gfx10.json \
+            src/amd/registers/gfx10-rsrc.json \
+            src/amd/registers/gfx103.json \
+            src/amd/registers/gfx11.json \
+            src/amd/registers/gfx11-rsrc.json \
+            src/amd/registers/gfx115.json \
+            src/amd/registers/gfx12.json \
+            src/amd/registers/gfx12-rsrc.json \
+            src/amd/registers/registers-manually-defined.json \
+            src/amd/registers/pkt3.json > src/amd/common/amdgfxregs.h
+          # Generate sid_tables.h from pkt3.json and register definitions
+          python3 src/amd/common/sid_tables.py src/amd/registers/pkt3.json \
+            src/amd/registers/gfx6.json \
+            src/amd/registers/gfx7.json \
+            src/amd/registers/gfx8.json \
+            src/amd/registers/gfx81.json \
+            src/amd/registers/gfx9.json \
+            src/amd/registers/gfx940.json \
+            src/amd/registers/gfx10.json \
+            src/amd/registers/gfx10-rsrc.json \
+            src/amd/registers/gfx103.json \
+            src/amd/registers/gfx11.json \
+            src/amd/registers/gfx11-rsrc.json \
+            src/amd/registers/gfx115.json \
+            src/amd/registers/gfx12.json \
+            src/amd/registers/gfx12-rsrc.json \
+            src/amd/registers/registers-manually-defined.json > src/amd/common/sid_tables.h
           # Generate format headers required by Mesa util
           # u_format_table.py generates three outputs by redirecting stdout streams:
           # - stdout (no flag): u_format_table.c (full table with data)
