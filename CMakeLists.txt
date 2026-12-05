@@ -52,9 +52,12 @@ target_include_directories(test_gcn8_shader_binaries PRIVATE ${CMAKE_CURRENT_SOU
 add_test(NAME gcn8_shader_binaries COMMAND test_gcn8_shader_binaries)
 
 # GCN8 block graph validation
-add_executable(test_gcn8_block_graph tests/test_gcn8_block_graph.cpp platform/ps4/gcn8/ps4/block_graph.cpp)
-target_include_directories(test_gcn8_block_graph PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
-add_test(NAME gcn8_block_graph COMMAND test_gcn8_block_graph)
+# Only built when NOT in host-test mode (depends on PS4 headers via block_graph.h -> weight_loader.h -> compute_pipeline.h)
+if(NOT PNE_HOST_TEST)
+    add_executable(test_gcn8_block_graph tests/test_gcn8_block_graph.cpp platform/ps4/gcn8/ps4/block_graph.cpp)
+    target_include_directories(test_gcn8_block_graph PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
+    add_test(NAME gcn8_block_graph COMMAND test_gcn8_block_graph)
+endif()
 
 # GCN8 descriptor validation
 # Only built when NOT in host-test mode (depends on PS4 headers)
@@ -66,9 +69,12 @@ endif()
 
 # GCN8 weight loader validation
 # The weight_parser.cpp uses a manual JSON parser (no cJSON dependency required)
-add_executable(test_gcn8_weight_loader tests/test_gcn8_weight_loader.cpp platform/ps4/gcn8/ps4/weight_parser.cpp)
-target_include_directories(test_gcn8_weight_loader PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
-add_test(NAME gcn8_weight_loader COMMAND test_gcn8_weight_loader)
+# Only built when NOT in host-test mode (depends on PS4 headers via weight_parser.h -> weight_loader.h -> compute_pipeline.h)
+if(NOT PNE_HOST_TEST)
+    add_executable(test_gcn8_weight_loader tests/test_gcn8_weight_loader.cpp platform/ps4/gcn8/ps4/weight_parser.cpp)
+    target_include_directories(test_gcn8_weight_loader PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
+    add_test(NAME gcn8_weight_loader COMMAND test_gcn8_weight_loader)
+endif()
 
 # GCN8 GNM host->device transfer validation
 # Only built when NOT in host-test mode (depends on PS4 headers)
@@ -79,15 +85,19 @@ if(NOT PNE_HOST_TEST)
 endif()
 
 # GCN8 CPU reference implementation
-add_executable(test_cpu_reference tests/test_cpu_reference.cpp)
-target_include_directories(test_cpu_reference PRIVATE include platform/ps4/gcn8/ps4)
+# Only built when NOT in host-test mode (depends on PS4 headers via platform/ps4/gcn8/ps4)
 if(NOT PNE_HOST_TEST)
+    add_executable(test_cpu_reference tests/test_cpu_reference.cpp)
+    target_include_directories(test_cpu_reference PRIVATE include platform/ps4/gcn8/ps4)
     target_link_libraries(test_cpu_reference PRIVATE pne_telemetry)
+    add_test(NAME cpu_reference COMMAND test_cpu_reference)
 endif()
-add_test(NAME cpu_reference COMMAND test_cpu_reference)
 
 # Vulkan backend structural validation
-add_executable(test_vulkan_backend tests/test_vulkan_backend.cpp)
-target_include_directories(test_vulkan_backend PRIVATE include platform/ps4/gcn8/ps4)
-# Note: Vulkan library not linked - this is structural validation only
-add_test(NAME vulkan_backend COMMAND test_vulkan_backend)
+# Only built when NOT in host-test mode (depends on PS4 headers via platform/ps4/gcn8/ps4)
+if(NOT PNE_HOST_TEST)
+    add_executable(test_vulkan_backend tests/test_vulkan_backend.cpp)
+    target_include_directories(test_vulkan_backend PRIVATE include platform/ps4/gcn8/ps4)
+    # Note: Vulkan library not linked - this is structural validation only
+    add_test(NAME vulkan_backend COMMAND test_vulkan_backend)
+endif()
