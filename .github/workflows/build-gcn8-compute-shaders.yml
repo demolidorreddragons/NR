@@ -223,9 +223,8 @@ jobs:
             src/amd/registers/gfx12.json \
             src/amd/registers/gfx12-rsrc.json \
             src/amd/registers/registers-manually-defined.json > src/amd/common/sid_tables.h
-          # Add additional stub register field definitions for GFX11+ fields used by ac_cmdbuf.c
-          # The ac_cmdbuf.c code uses GFX11+ register fields (V_371_MEM_MAPPED_REGISTER, S_371_ENGINE_SEL, V_371_MICRO_ENGINE)
-          # which are not present in GFX8. Add them as stubs with compatible values.
+          # Add additional stub register field definitions for GFX11+ fields used by ac_cmdbuf.c and ac_cmdbuf_cp.c
+          # These files use GFX11+ register fields which are not present in GFX8. Add them as stubs.
           cat >> src/amd/common/sid_stubs.h << 'EOF'
           /* Additional GFX11+ register field stubs for ac_cmdbuf.c compatibility
            * These are used in ac_cmdbuf.c for GFX9+ path but only defined in GFX11+
@@ -236,6 +235,19 @@ jobs:
 
           #ifndef V_371_MEM_MAPPED_REGISTER
           #define V_371_MEM_MAPPED_REGISTER 2  /* GFX11+ value, compatible with GFX8 usage */
+          #endif
+
+          #ifndef V_371_MICRO_ENGINE
+          #define V_371_MICRO_ENGINE 0
+          #endif
+
+          /* Additional GFX11+ register field stubs for ac_cmdbuf_cp.c compatibility */
+          #ifndef S_371_WR_CONFIRM
+          #define S_371_WR_CONFIRM(x) ((x) << 20)
+          #endif
+
+          #ifndef V_371_MEMORY
+          #define V_371_MEMORY 0
           #endif
 
           #ifndef V_371_MICRO_ENGINE
