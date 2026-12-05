@@ -99,6 +99,11 @@ jobs:
           	-DUTIL_ARCH_BIG_ENDIAN=0 \
           	-DHAVE_STRUCT_TIMESPEC=1 \
           	-DHAVE_PTHREAD=1
+          EOF
+          # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
+          ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
+          # Exclude sid.c from AMD common sources since it includes GFX11/12 headers not available for PS4
+          sed -i 's|AMD_COMMON_SRCS = $(filter-out \\|AMD_COMMON_SRCS = $(filter-out \\\\n\tsrc/amd/common/sid.c \\|' Makefile
 
           # Host compiler (Linux x86_64)
           CC=clang-18
