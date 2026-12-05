@@ -729,11 +729,8 @@ with open('Makefile', 'w') as f:
           rm -rf CMakeFiles
           rm -rf CMakeCache.txt.bak
       - name: Configure
-        env:
-          PNE_HOST_TEST: "ON"
         run: |
-          echo "ENV PNE_HOST_TEST=$PNE_HOST_TEST"
-          cmake -S . -B build -DPNE_HOST_TEST=ON
+          cmake -S . -B build -DPNE_HOST_TEST:BOOL=ON
           echo "=== CMakeCache.txt PNE_HOST_TEST ==="
           cat build/CMakeCache.txt | grep PNE_HOST_TEST
       - name: Build
