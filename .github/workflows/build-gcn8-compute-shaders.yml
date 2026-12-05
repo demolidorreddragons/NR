@@ -253,6 +253,31 @@ jobs:
           #ifndef V_371_MICRO_ENGINE
           #define V_371_MICRO_ENGINE 0
           #endif
+
+          /* Additional GFX11+ register field stubs for ac_gather_context_rolls.c and other files */
+          #ifndef G_581B_PWS_ENA2
+          #define G_581B_PWS_ENA2(x) (((x) >> 16) & 0x1)
+          #endif
+
+          #ifndef G_491_EVENT_TYPE
+          #define G_491_EVENT_TYPE(x) (((x) >> 0) & 0x3F)
+          #endif
+
+          #ifndef V_028A90_PS_PARTIAL_FLUSH
+          #define V_028A90_PS_PARTIAL_FLUSH 4
+          #endif
+
+          #ifndef S_491_EVENT_TYPE
+          #define S_491_EVENT_TYPE(x) ((x) << 0)
+          #endif
+
+          #ifndef V_491_MICRO_ENGINE
+          #define V_491_MICRO_ENGINE 0
+          #endif
+
+          #ifndef S_491_WR_CONFIRM
+          #define S_491_WR_CONFIRM(x) ((x) << 20)
+          #endif
           EOF
           # Generate format headers required by Mesa util
           # u_format_table.py generates three outputs by redirecting stdout streams:
