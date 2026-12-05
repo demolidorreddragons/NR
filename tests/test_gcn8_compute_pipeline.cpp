@@ -35,7 +35,8 @@ int main() {
         assert(layout.bindings[1].byte_offset == 64);
         assert(layout.bindings[2].byte_offset == 128);
         assert(layout.bindings[3].byte_offset == 192);
-        for (const auto& binding : layout.bindings) {
+        for (size_t i = 0; i < layout.binding_count; ++i) {
+            const auto& binding = layout.bindings[i];
             assert(binding.descriptor_bytes == 16);
             assert(binding.array_count == 1);
         }
