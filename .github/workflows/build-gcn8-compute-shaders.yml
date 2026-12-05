@@ -223,6 +223,25 @@ jobs:
             src/amd/registers/gfx12.json \
             src/amd/registers/gfx12-rsrc.json \
             src/amd/registers/registers-manually-defined.json > src/amd/common/sid_tables.h
+          # Add additional stub register field definitions for GFX11+ fields used by ac_cmdbuf.c
+          # The ac_cmdbuf.c code uses GFX11+ register fields (V_371_MEM_MAPPED_REGISTER, S_371_ENGINE_SEL, V_371_MICRO_ENGINE)
+          # which are not present in GFX8. Add them as stubs with compatible values.
+          cat >> src/amd/common/sid_stubs.h << 'EOF'
+          /* Additional GFX11+ register field stubs for ac_cmdbuf.c compatibility
+           * These are used in ac_cmdbuf.c for GFX9+ path but only defined in GFX11+
+           */
+          #ifndef S_371_ENGINE_SEL
+          #define S_371_ENGINE_SEL(x) (((x) & 0x3) << 16)
+          #endif
+
+          #ifndef V_371_MEM_MAPPED_REGISTER
+          #define V_371_MEM_MAPPED_REGISTER 2  /* GFX11+ value, compatible with GFX8 usage */
+          #endif
+
+          #ifndef V_371_MICRO_ENGINE
+          #define V_371_MICRO_ENGINE 0
+          #endif
+          EOF
           # Generate format headers required by Mesa util
           # u_format_table.py generates three outputs by redirecting stdout streams:
           # - stdout (no flag): u_format_table.c (full table with data)
