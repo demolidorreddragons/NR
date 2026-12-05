@@ -124,21 +124,22 @@ jobs:
           # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
           ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
           # Exclude sid.c from AMD common sources since it includes GFX11/12 headers not available for PS4
-          python3 -c "
-import re
-with open('Makefile', 'r') as f:
-    content = f.read()
-# Add sid.c to the filter-out list for AMD_COMMON_SRCS
-# The Makefile uses format without backslash continuation in the filter-out list
-content = re.sub(
-    r'(AMD_COMMON_SRCS = \$\\(filter-out\s+.*?)(\s*,\$\\(wildcard src/amd/common/\*\.c\\))',
-    r'\1\n\tsrc/amd/common/sid.c \\\\\n\2',
-    content,
-    flags=re.DOTALL
-)
-with open('Makefile', 'w') as f:
-    f.write(content)
-"
+          cat > /tmp/fix_sid.py << 'PYEOF'
+          import re
+          with open('Makefile', 'r') as f:
+              content = f.read()
+          # Add sid.c to the filter-out list for AMD_COMMON_SRCS
+          # The Makefile uses format without backslash continuation in the filter-out list
+          content = re.sub(
+              r'(AMD_COMMON_SRCS = \$\(filter-out\s+.*?)(\s*,\$\(wildcard src/amd/common/\*\.c\))',
+              r'\1\n\tsrc/amd/common/sid.c \\\\\n\2',
+              content,
+              flags=re.DOTALL
+          )
+          with open('Makefile', 'w') as f:
+              f.write(content)
+          PYEOF
+          python3 /tmp/fix_sid.py
           # Generate format headers required by Mesa util
           # u_format_table.py generates three outputs by redirecting stdout streams:
           # - stdout (no flag): u_format_table.c (full table with data)
