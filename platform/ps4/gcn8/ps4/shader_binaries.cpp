@@ -145,13 +145,6 @@ const ShaderBinary kShaderE4m3Encode = {
     8, 8, 1
 };
 
-static const ShaderBinary* kShaderBinaries[] = {
-    &kShaderGemmFp32Wave64Tiled,
-    &kShaderGemmFp32,
-    &kShaderGemmFp16Accum,
-    &kShaderE4m3Decode,
-    &kShaderE4m3Encode,
-};
 
 // DLSS-NR 310.8.3 Block Shader Placeholders
 // These will be populated from CI artifacts when the shaders are compiled via PSBC

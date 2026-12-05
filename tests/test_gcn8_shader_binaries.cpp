@@ -5,11 +5,11 @@
 using namespace pne::gcn8;
 
 int main() {
-    // Test 1: All 5 shader binaries are registered
+    // Test 1: All 13 shader binaries are registered (5 original + 8 DLSS-NR block shaders)
     {
         size_t count = 0;
         const ShaderBinary* binaries = get_shader_binaries(&count);
-        assert(count == 5);
+        assert(count == 13);
         assert(binaries != nullptr);
     }
 
@@ -21,17 +21,30 @@ int main() {
             find_shader_binary("gemm_fp16_accum"),
             find_shader_binary("e4m3_decode"),
             find_shader_binary("e4m3_encode"),
+            // DLSS-NR 310.8.3 Block Shaders
+            find_shader_binary("block_input"),
+            find_shader_binary("block_fused"),
+            find_shader_binary("block_split_512"),
+            find_shader_binary("block_vit"),
+            find_shader_binary("block_upsample"),
+            find_shader_binary("block_final"),
+            // E4M3 Batch Blocks
+            find_shader_binary("e4m3_decode_block"),
+            find_shader_binary("e4m3_encode_block"),
         };
 
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 13; ++i) {
             assert(shaders[i] != nullptr);
             assert(shaders[i]->data != nullptr);
             assert(shaders[i]->size > 0);
-            assert(shaders[i]->crc32 != 0);
+            // Note: DLSS-NR block shaders have CRC32 placeholder (0)
+            if (i < 5) {
+                assert(shaders[i]->crc32 != 0);
+            }
         }
     }
 
-    // Test 3: Verify specific metadata for each shader
+    // Test 3: Verify specific metadata for each of the 5 original shaders
     {
         const ShaderBinary* tiled = find_shader_binary("gemm_fp32_wave64_tiled");
         assert(std::strcmp(tiled->name, "gemm_fp32_wave64_tiled") == 0);
@@ -96,6 +109,63 @@ int main() {
         assert(enc->lds_size_bytes == 0);
     }
 
+    // Test 3b: Verify DLSS-NR block shaders exist with correct sizes
+    {
+        const ShaderBinary* block_input = find_shader_binary("block_input");
+        assert(std::strcmp(block_input->name, "block_input") == 0);
+        assert(block_input->size == 2048);
+        assert(block_input->vgpr_count == 12);
+    }
+
+    {
+        const ShaderBinary* block_fused = find_shader_binary("block_fused");
+        assert(std::strcmp(block_fused->name, "block_fused") == 0);
+        assert(block_fused->size == 4096);
+        assert(block_fused->vgpr_count == 16);
+    }
+
+    {
+        const ShaderBinary* block_split = find_shader_binary("block_split_512");
+        assert(std::strcmp(block_split->name, "block_split_512") == 0);
+        assert(block_split->size == 8192);
+        assert(block_split->vgpr_count == 16);
+    }
+
+    {
+        const ShaderBinary* block_vit = find_shader_binary("block_vit");
+        assert(std::strcmp(block_vit->name, "block_vit") == 0);
+        assert(block_vit->size == 16384);
+        assert(block_vit->vgpr_count == 20);
+    }
+
+    {
+        const ShaderBinary* block_upsample = find_shader_binary("block_upsample");
+        assert(std::strcmp(block_upsample->name, "block_upsample") == 0);
+        assert(block_upsample->size == 4096);
+        assert(block_upsample->vgpr_count == 12);
+    }
+
+    {
+        const ShaderBinary* block_final = find_shader_binary("block_final");
+        assert(std::strcmp(block_final->name, "block_final") == 0);
+        assert(block_final->size == 2048);
+        assert(block_final->vgpr_count == 10);
+    }
+
+    {
+        const ShaderBinary* e4m3_decode_block = find_shader_binary("e4m3_decode_block");
+        assert(std::strcmp(e4m3_decode_block->name, "e4m3_decode_block") == 0);
+        assert(e4m3_decode_block->size == 1024);
+        assert(e4m3_decode_block->vgpr_count == 8);
+    }
+
+    {
+        const ShaderBinary* e4m3_encode_block = find_shader_binary("e4m3_encode_block");
+        assert(std::strcmp(e4m3_encode_block->name, "e4m3_encode_block") == 0);
+        assert(e4m3_encode_block->size == 1024);
+        assert(e4m3_encode_block->vgpr_count == 8);
+    }
+
     // Test 4: Not found returns null
     {
         assert(find_shader_binary("nonexistent") == nullptr);
@@ -109,25 +179,31 @@ int main() {
         assert(binaries != nullptr);
     }
 
-    // Test 6: Verify all arrays have correct sizes (no buffer overrun)
+    // Test 6: Verify all arrays have correct sizes (no buffer overrun) for all 13 shaders
     {
-        const ShaderBinary* tiled = find_shader_binary("gemm_fp32_wave64_tiled");
-        assert(tiled->data + tiled->size >= tiled->data);  // No overflow
+        const ShaderBinary* all_shaders[] = {
+            find_shader_binary("gemm_fp32_wave64_tiled"),
+            find_shader_binary("gemm_fp32"),
+            find_shader_binary("gemm_fp16_accum"),
+            find_shader_binary("e4m3_decode"),
+            find_shader_binary("e4m3_encode"),
+            find_shader_binary("block_input"),
+            find_shader_binary("block_fused"),
+            find_shader_binary("block_split_512"),
+            find_shader_binary("block_vit"),
+            find_shader_binary("block_upsample"),
+            find_shader_binary("block_final"),
+            find_shader_binary("e4m3_decode_block"),
+            find_shader_binary("e4m3_encode_block"),
+        };
 
-        const ShaderBinary* fp32 = find_shader_binary("gemm_fp32");
-        assert(fp32->data + fp32->size >= fp32->data);
-
-        const ShaderBinary* fp16 = find_shader_binary("gemm_fp16_accum");
-        assert(fp16->data + fp16->size >= fp16->data);
-
-        const ShaderBinary* dec = find_shader_binary("e4m3_decode");
-        assert(dec->data + dec->size >= dec->data);
-
-        const ShaderBinary* enc = find_shader_binary("e4m3_encode");
-        assert(enc->data + enc->size >= enc->data);
+        for (int i = 0; i < 13; ++i) {
+            const ShaderBinary* s = all_shaders[i];
+            assert(s->data + s->size >= s->data);  // No overflow
+        }
     }
 
-    // Test 7: Verify CRC32 in header matches struct field
+    // Test 7: Verify CRC32 in header matches struct field for 5 original shaders
     {
         const ShaderBinary* shaders[] = {
             find_shader_binary("gemm_fp32_wave64_tiled"),
@@ -144,7 +220,7 @@ int main() {
         }
     }
 
-    // Test 8: Verify size in header matches struct field
+    // Test 8: Verify size in header matches struct field for all 13 shaders
     {
         const ShaderBinary* shaders[] = {
             find_shader_binary("gemm_fp32_wave64_tiled"),
@@ -152,9 +228,17 @@ int main() {
             find_shader_binary("gemm_fp16_accum"),
             find_shader_binary("e4m3_decode"),
             find_shader_binary("e4m3_encode"),
+            find_shader_binary("block_input"),
+            find_shader_binary("block_fused"),
+            find_shader_binary("block_split_512"),
+            find_shader_binary("block_vit"),
+            find_shader_binary("block_upsample"),
+            find_shader_binary("block_final"),
+            find_shader_binary("e4m3_decode_block"),
+            find_shader_binary("e4m3_encode_block"),
         };
 
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 13; ++i) {
             const ShaderBinary* s = shaders[i];
             uint32_t header_size = *reinterpret_cast<const uint32_t*>(s->data + 8);
             assert(header_size == s->size);
