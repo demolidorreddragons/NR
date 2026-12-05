@@ -92,7 +92,9 @@ jobs:
           	-Isrc/util \
           	-Icmd/psbc \
           	-Iinclude/mesa \
-          	-D_XOPEN_SOURCE=500 \
+          	-Iinclude/mesa/vulkan \
+          	-D_XOPEN_SOURCE=700 \
+          	-D_GNU_SOURCE \
           	-DUTIL_ARCH_LITTLE_ENDIAN=1 \
           	-DUTIL_ARCH_BIG_ENDIAN=0 \
           	-DHAVE_STRUCT_TIMESPEC=1 \
