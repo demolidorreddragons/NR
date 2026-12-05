@@ -123,23 +123,23 @@ jobs:
           EOF
           # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
           ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
-          # Exclude sid.c and ac_cmdbuf_cp.c from AMD common sources since they include GFX11/12 headers not available for PS4
+          # Exclude GFX11+-specific files from AMD common sources since they use register fields not available for PS4/GFX8
           # The Makefile format uses backslash-newline-tab continuation, ending with tab-comma-wildcard
           cat > /tmp/fix_sid.py << 'PYEOF'
           with open('Makefile', 'r') as f:
               content = f.read()
-          # Add sid.c and ac_cmdbuf_cp.c to the filter-out list for AMD_COMMON_SRCS
+          # Add problematic files to the filter-out list for AMD_COMMON_SRCS
           # The pattern ends with: \tsrc/amd/common/ac_ib_parser.c \\\n\t,$(wildcard src/amd/common/*.c))
-          # We insert sid.c and ac_cmdbuf_cp.c lines before the wildcard
+          # We insert problematic files before the wildcard
           old = '\t,$(wildcard src/amd/common/*.c))'
-          new = '\tsrc/amd/common/sid.c \\\n\tsrc/amd/common/ac_cmdbuf_cp.c \\\n\t,$(wildcard src/amd/common/*.c))'
+          new = '\tsrc/amd/common/sid.c \\\n\tsrc/amd/common/ac_cmdbuf_cp.c \\\n\tsrc/amd/common/ac_gather_context_rolls.c \\\n\tsrc/amd/common/ac_parse_ib.c \\\n\tsrc/amd/common/ac_shadowed_regs.c \\\n\tsrc/amd/common/ac_perfcounter_gfx10.c \\\n\tsrc/amd/common/ac_perfcounter_gfx103.c \\\n\tsrc/amd/common/ac_perfcounter_gfx11.c \\\n\tsrc/amd/common/ac_perfcounter_gfx12.c \\\n\tsrc/amd/common/ac_rgp_elf_object_pack.c \\\n\t,$(wildcard src/amd/common/*.c))'
           # Only replace in AMD_COMMON_SRCS section
           start = content.find('AMD_COMMON_SRCS =')
           if start >= 0:
               idx = content.find(old, start)
               if idx >= 0:
                   content = content[:idx] + new + content[idx + len(old):]
-                  print('Added sid.c and ac_cmdbuf_cp.c to AMD_COMMON_SRCS filter-out list')
+                  print('Added problematic files to AMD_COMMON_SRCS filter-out list')
               else:
                   print('WARNING: Pattern not found in AMD_COMMON_SRCS section')
           else:
