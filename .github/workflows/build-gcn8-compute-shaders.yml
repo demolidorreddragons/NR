@@ -732,6 +732,8 @@ with open('Makefile', 'w') as f:
         env:
           PNE_HOST_TEST: "ON"
         run: cmake -S . -B build -DPNE_HOST_TEST=ON
+      - name: Verify PNE_HOST_TEST
+        run: cmake -L build | grep PNE_HOST_TEST
       - name: Build
         run: cmake --build build --parallel 2
       - name: Test
