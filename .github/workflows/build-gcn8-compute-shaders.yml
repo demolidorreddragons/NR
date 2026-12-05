@@ -163,6 +163,30 @@ jobs:
           #define AMD_CP_PACKETS_GFX12_H
           #endif
           EOF
+          # Add stub definitions for S_461_EVENT_TYPE and S_461_EVENT_INDEX
+          # These are referenced by sid.h EVENT_TYPE/EVENT_INDEX macros
+          # but are only defined in GFX11+ register headers. For GFX8/PS4,
+          # we need stub definitions that work with the GFX8 packet format.
+          cat > src/amd/common/sid_stubs.h << 'EOF'
+          /* Stub S_461 register fields for GFX8/PS4 compatibility
+           * sid.h references S_461_EVENT_TYPE and S_461_EVENT_INDEX
+           * which are GFX11+ specific. Provide GFX8-compatible stubs.
+           */
+          #ifndef SID_STUBS_H
+          #define SID_STUBS_H
+
+          #ifndef S_461_EVENT_TYPE
+          #define S_461_EVENT_TYPE(x) ((x) << 0)
+          #endif
+
+          #ifndef S_461_EVENT_INDEX
+          #define S_461_EVENT_INDEX(x) ((x) << 6)
+          #endif
+
+          #endif
+          EOF
+          # Include the stubs in sid.h after the existing includes
+          sed -i '12a#include "sid_stubs.h"' src/amd/common/sid.h
           # Generate format headers required by Mesa util
           # u_format_table.py generates three outputs by redirecting stdout streams:
           # - stdout (no flag): u_format_table.c (full table with data)
