@@ -148,6 +148,21 @@ jobs:
               f.write(content)
           PYEOF
           python3 /tmp/fix_sid.py
+          # Create stub headers for GFX11/12 packet definitions (not available for PS4/GFX8)
+          # sid.h includes these but they're only needed for GFX11+
+          mkdir -p src/amd/common
+          cat > src/amd/common/amd_cp_packets_gfx11.h << 'EOF'
+          /* Stub for GFX11 CP packets - not available on PS4/GFX8 */
+          #ifndef AMD_CP_PACKETS_GFX11_H
+          #define AMD_CP_PACKETS_GFX11_H
+          #endif
+          EOF
+          cat > src/amd/common/amd_cp_packets_gfx12.h << 'EOF'
+          /* Stub for GFX12 CP packets - not available on PS4/GFX8 */
+          #ifndef AMD_CP_PACKETS_GFX12_H
+          #define AMD_CP_PACKETS_GFX12_H
+          #endif
+          EOF
           # Generate format headers required by Mesa util
           # u_format_table.py generates three outputs by redirecting stdout streams:
           # - stdout (no flag): u_format_table.c (full table with data)
