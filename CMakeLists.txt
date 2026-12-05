@@ -7,10 +7,13 @@ find_package(Threads REQUIRED)
 
 # Define PNE_HOST_TEST for host-side testing (disables PS4-specific headers)
 # Use set() with CACHE to allow command-line override, default OFF
-if(DEFINED ENV{PNE_HOST_TEST})
-    set(PNE_HOST_TEST $ENV{PNE_HOST_TEST} CACHE BOOL "Enable host-side testing with mock PS4 types" FORCE)
-else()
-    set(PNE_HOST_TEST OFF CACHE BOOL "Enable host-side testing with mock PS4 types" FORCE)
+# Force the value from command line or env var
+if(NOT DEFINED PNE_HOST_TEST)
+    if(DEFINED ENV{PNE_HOST_TEST})
+        set(PNE_HOST_TEST $ENV{PNE_HOST_TEST})
+    else()
+        set(PNE_HOST_TEST OFF)
+    endif()
 endif()
 message(STATUS "PNE_HOST_TEST = ${PNE_HOST_TEST}")
 if(PNE_HOST_TEST)

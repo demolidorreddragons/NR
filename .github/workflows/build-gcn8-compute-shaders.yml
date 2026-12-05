@@ -727,10 +727,11 @@ with open('Makefile', 'w') as f:
           rm -rf build
           rm -rf CMakeCache.txt
           rm -rf CMakeFiles
+          rm -rf CMakeCache.txt.bak
       - name: Configure
         env:
           PNE_HOST_TEST: "ON"
-        run: cmake -S . -B build
+        run: cmake -S . -B build -DPNE_HOST_TEST=ON
       - name: Build
         run: cmake --build build --parallel 2
       - name: Test
