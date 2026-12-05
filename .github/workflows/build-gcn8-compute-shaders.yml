@@ -124,7 +124,20 @@ jobs:
           # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
           ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
           # Exclude sid.c from AMD common sources since it includes GFX11/12 headers not available for PS4
-          sed -i 's|AMD_COMMON_SRCS = $(filter-out \\|AMD_COMMON_SRCS = $(filter-out \\\\n\tsrc/amd/common/sid.c \\|' Makefile
+          python3 -c "
+import re
+with open('Makefile', 'r') as f:
+    content = f.read()
+# Add sid.c to the filter-out list for AMD_COMMON_SRCS
+content = re.sub(
+    r'(AMD_COMMON_SRCS = \$\\(filter-out \\\\.*?)(\\s*,\$\\(wildcard src/amd/common/\*\.c\\))',
+    r'\1\n\tsrc/amd/common/sid.c \\\\\n\2',
+    content,
+    flags=re.DOTALL
+)
+with open('Makefile', 'w') as f:
+    f.write(content)
+"
           # Generate format headers required by Mesa util
           # u_format_table.py generates three outputs by redirecting stdout streams:
           # - stdout (no flag): u_format_table.c (full table with data)
