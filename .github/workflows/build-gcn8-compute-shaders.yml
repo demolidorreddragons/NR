@@ -278,6 +278,19 @@ jobs:
           #ifndef S_491_WR_CONFIRM
           #define S_491_WR_CONFIRM(x) ((x) << 20)
           #endif
+
+          /* Additional GFX11+ register field stubs for ac_spm.c */
+          #ifndef V_371_WAIT_FOR_WRITE_CONFIRMATION
+          #define V_371_WAIT_FOR_WRITE_CONFIRMATION 0
+          #endif
+
+          #ifndef S_371_ADDR_INCR
+          #define S_371_ADDR_INCR(x) (((x) & 0x1) << 4)
+          #endif
+
+          #ifndef V_371_DO_NOT_INCREMENT_ADDRESS
+          #define V_371_DO_NOT_INCREMENT_ADDRESS 1
+          #endif
           EOF
           # Generate format headers required by Mesa util
           # u_format_table.py generates three outputs by redirecting stdout streams:
