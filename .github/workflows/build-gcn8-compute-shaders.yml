@@ -134,8 +134,9 @@ jobs:
           # Generate builtin_types.h (required by glsl_types.h)
           python3 src/compiler/builtin_types_h.py src/compiler/builtin_types.h
           # Generate vk_struct_type_cast.h (required by vk_util.h)
-          # Use the actual vulkan_core.h from SPIRV-Headers since it has the full VkStructureType enum
-          python3 src/vulkan/util/vk_struct_type_cast_gen.py --xml ../SPIRV-Headers/include/spirv/spir-v.xml --out include/mesa/vulkan/vk_struct_type_cast.h --beta false
+          # Use Khronos Vulkan XML registry (vk.xml) which has the full VkStructureType enum
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/registry/vk.xml -o vk.xml
+          python3 src/vulkan/util/vk_struct_type_cast_gen.py --xml vk.xml --out include/mesa/vulkan/vk_struct_type_cast.h --beta false
           # Add missing vk_video headers from Khronos Vulkan-Headers (required by vulkan_core.h)
           # Khronos Vulkan-Headers has them at include/vk_video/
           mkdir -p include/mesa/vulkan/vk_video
