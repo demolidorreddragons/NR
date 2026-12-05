@@ -124,18 +124,26 @@ jobs:
           # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
           ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
           # Exclude sid.c from AMD common sources since it includes GFX11/12 headers not available for PS4
+          # The Makefile format uses backslash-newline-tab continuation, ending with tab-comma-wildcard
           cat > /tmp/fix_sid.py << 'PYEOF'
-          import re
           with open('Makefile', 'r') as f:
               content = f.read()
           # Add sid.c to the filter-out list for AMD_COMMON_SRCS
-          # The Makefile uses format without backslash continuation in the filter-out list
-          content = re.sub(
-              r'(AMD_COMMON_SRCS = \$\(filter-out\s+.*?)(\s*,\$\(wildcard src/amd/common/\*\.c\))',
-              r'\1\n\tsrc/amd/common/sid.c \\\\\n\2',
-              content,
-              flags=re.DOTALL
-          )
+          # The pattern ends with: \tsrc/amd/common/ac_ib_parser.c \\\n\t,$(wildcard src/amd/common/*.c))
+          # We insert sid.c line before the wildcard
+          old = '\t,$(wildcard src/amd/common/*.c))'
+          new = '\tsrc/amd/common/sid.c \\\n\t,$(wildcard src/amd/common/*.c))'
+          # Only replace in AMD_COMMON_SRCS section
+          start = content.find('AMD_COMMON_SRCS =')
+          if start >= 0:
+              idx = content.find(old, start)
+              if idx >= 0:
+                  content = content[:idx] + new + content[idx + len(old):]
+                  print('Added sid.c to AMD_COMMON_SRCS filter-out list')
+              else:
+                  print('WARNING: Pattern not found in AMD_COMMON_SRCS section')
+          else:
+              print('WARNING: AMD_COMMON_SRCS not found')
           with open('Makefile', 'w') as f:
               f.write(content)
           PYEOF
