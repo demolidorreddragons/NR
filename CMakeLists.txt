@@ -46,17 +46,21 @@ add_test(NAME gcn8_compute_pipeline COMMAND test_gcn8_compute_pipeline)
 
 # GCN8 neural inference (host-side structural validation)
 # test_gcn8_neural_inference only tests shader_binaries, block_graph, resource_table_contract - not PS4 code
-add_executable(test_gcn8_neural_inference tests/test_gcn8_neural_inference.cpp)
-target_include_directories(test_gcn8_neural_inference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
+# Only built when NOT in host-test mode (depends on PS4 headers via platform/ps4/gcn8/ps4)
 if(NOT PNE_HOST_TEST)
+    add_executable(test_gcn8_neural_inference tests/test_gcn8_neural_inference.cpp)
+    target_include_directories(test_gcn8_neural_inference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4 platform/ps4/gcn8/host)
     target_link_libraries(test_gcn8_neural_inference PRIVATE pne_telemetry)
+    add_test(NAME gcn8_neural_inference COMMAND test_gcn8_neural_inference)
 endif()
-add_test(NAME gcn8_neural_inference COMMAND test_gcn8_neural_inference)
 
 # GCN8 shader binaries validation
-add_executable(test_gcn8_shader_binaries tests/test_gcn8_shader_binaries.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
-target_include_directories(test_gcn8_shader_binaries PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4)
-add_test(NAME gcn8_shader_binaries COMMAND test_gcn8_shader_binaries)
+# Only built when NOT in host-test mode (depends on PS4 headers via shader_binaries.h -> compute_pipeline.h)
+if(NOT PNE_HOST_TEST)
+    add_executable(test_gcn8_shader_binaries tests/test_gcn8_shader_binaries.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
+    target_include_directories(test_gcn8_shader_binaries PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4)
+    add_test(NAME gcn8_shader_binaries COMMAND test_gcn8_shader_binaries)
+endif()
 
 # GCN8 block graph validation
 # Only built when NOT in host-test mode (depends on PS4 headers via block_graph.h -> weight_loader.h -> compute_pipeline.h)
