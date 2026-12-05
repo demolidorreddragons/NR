@@ -1,0 +1,237 @@
+#version 450
+#include "dlss_nr_common.glsl"
+
+// Split-512 Block - DLSS-NR 310.8.3 (Blocks 23-30, 40-47)
+// 5 layers per block, each layer processes 512 channels in split fashion
+// Thread group: 8x8x1 = 64 threads (wave64)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Resource bindings
+layout(set = 0, binding = 0, rgba32f) uniform image2D input_image;
+layout(set = 0, binding = 1, rgba32f) uniform image2D output_image;
+
+// Weight buffers (8 per block)
+layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Weight1 { float w1[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Weight2 { float w2[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Weight3 { float w3[]; };
+layout(set = 0, binding = 7, std430) readonly buffer Weight4 { float w4[]; };
+layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
+layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
+layout(set = 0, binding = 10, std430) readonly buffer Weight7 { float w7[]; };
+
+// Intermediate tensor
+layout(set = 0, binding = 11, std430) buffer Intermediate { float intermediate[]; };
+
+// Split-512 specific: process 512 channels in 8 groups of 64
+#define CHANNELS_PER_GROUP 64
+#define NUM_GROUPS 8
+
+// Shared memory for reductions
+shared float smem_mean[64];
+shared float smem_var[64];
+shared float smem_accum[64];
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+    uint lid_x = gl_LocalInvocationID.x;
+    uint lid_y = gl_LocalInvocationID.y;
+    uint lane_id = gl_SubgroupInvocationID;
+    uint subgroup_id = gl_SubgroupID;
+
+    uint spatial_size = push.spatial_size;
+    uint channels = push.channels;  // 512
+    uint total_elements = spatial_size * channels;
+
+    // Each thread group handles one spatial position
+    // Each thread handles CHANNELS_PER_GROUP channels
+    uint group_channels = CHANNELS_PER_GROUP;
+
+    // Input/Output coordinate
+    uint spatial_idx = gid_y * push.width + gid_x;
+
+    if (gid_x >= push.width || gid_y >= push.height) return;
+
+    // ================================================================
+    // LAYER 0: Input projection + LayerNorm
+    // ================================================================
+    // Read input from previous block's intermediate buffer
+    // Weight0: projection [512, 512]
+    float layer_in[CHANNELS_PER_GROUP];
+    uint base_offset = spatial_idx * channels;
+
+    for (uint c = 0; c < group_channels; ++c) {
+        uint global_c = subgroup_id * group_channels + c;
+        layer_in[c] = intermediate[base_offset + global_c];
+    }
+
+    // LayerNorm
+    float mean = 0.0;
+    for (uint c = 0; c < group_channels; ++c) {
+        mean += layer_in[c];
+    }
+    mean /= float(group_channels);
+
+    float var = 0.0;
+    for (uint c = 0; c < group_channels; ++c) {
+        float diff = layer_in[c] - mean;
+        var += diff * diff;
+    }
+    var /= float(group_channels);
+
+    float ln_out[CHANNELS_PER_GROUP];
+    float inv_std = inversesqrt(var + push.ln_eps);
+    for (uint c = 0; c < group_channels; ++c) {
+        ln_out[c] = (layer_in[c] - mean) * inv_std * w0[subgroup_id * group_channels + c] + w1[subgroup_id * group_channels + c];
+    }
+
+    barrier();
+
+    // ================================================================
+    // LAYER 1: Attention (Self-attention across spatial positions)
+    // ================================================================
+    // Weight2: QKV projection [512, 1536] (3 * 512)
+    // This is a simplified single-position attention
+    // Real impl would do cross-position attention
+
+    float qkv[CHANNELS_PER_GROUP * 3];
+    for (uint i = 0; i < group_channels * 3; ++i) {
+        float acc = 0.0;
+        for (uint c = 0; c < group_channels; ++c) {
+            uint weight_idx = (subgroup_id * group_channels + i) * group_channels + c;
+            acc += ln_out[c] * w2[weight_idx];
+        }
+        qkv[i] = acc;
+    }
+
+    // Split QKV
+    float q[CHANNELS_PER_GROUP], k[CHANNELS_PER_GROUP], v[CHANNELS_PER_GROUP];
+    for (uint c = 0; c < group_channels; ++c) {
+        q[c] = qkv[c];
+        k[c] = qkv[group_channels + c];
+        v[c] = qkv[2 * group_channels + c];
+    }
+
+    // Self-attention (simplified: same position)
+    float attn_scores[CHANNELS_PER_GROUP];
+    float max_score = -INFINITY;
+    for (uint c = 0; c < group_channels; ++c) {
+        attn_scores[c] = q[c] * k[c] * push.attn_scale;
+        max_score = max(max_score, attn_scores[c]);
+    }
+
+    float sum_exp = 0.0;
+    for (uint c = 0; c < group_channels; ++c) {
+        attn_scores[c] = exp(attn_scores[c] - max_score);
+        sum_exp += attn_scores[c];
+    }
+    for (uint c = 0; c < group_channels; ++c) {
+        attn_scores[c] /= sum_exp;
+    }
+
+    float attn_out[CHANNELS_PER_GROUP];
+    for (uint c = 0; c < group_channels; ++c) {
+        attn_out[c] = attn_scores[c] * v[c];
+    }
+
+    barrier();
+
+    // ================================================================
+    // LAYER 2: LayerNorm + Residual
+    // ================================================================
+    float ln2_mean = 0.0;
+    float ln2_var = 0.0;
+    for (uint c = 0; c < group_channels; ++c) {
+        ln2_mean += attn_out[c];
+    }
+    ln2_mean /= float(group_channels);
+    for (uint c = 0; c < group_channels; ++c) {
+        float diff = attn_out[c] - ln2_mean;
+        ln2_var += diff * diff;
+    }
+    ln2_var /= float(group_channels);
+
+    float ln2_out[CHANNELS_PER_GROUP];
+    float inv_std2 = inversesqrt(ln2_var + push.ln_eps);
+    for (uint c = 0; c < group_channels; ++c) {
+        ln2_out[c] = (attn_out[c] - ln2_mean) * inv_std2 * w3[subgroup_id * group_channels + c] + w4[subgroup_id * group_channels + c];
+    }
+
+    // Residual
+    for (uint c = 0; c < group_channels; ++c) {
+        ln2_out[c] += ln_out[c];
+    }
+
+    barrier();
+
+    // ================================================================
+    // LAYER 3: FFN (Expand -> GeLU -> Project)
+    // ================================================================
+    // Weight5: [512, 2048] expand, Weight6: [512, 2048] project
+    // Simplified: group_channels -> group_channels * 4 -> group_channels
+
+    float ffn_hidden[CHANNELS_PER_GROUP * 4];
+    for (uint i = 0; i < group_channels * 4; ++i) {
+        float acc = 0.0;
+        for (uint c = 0; c < group_channels; ++c) {
+            uint weight_idx = (subgroup_id * group_channels * 4 + i) * group_channels + c;
+            acc += ln2_out[c] * w5[weight_idx];
+        }
+        ffn_hidden[i] = gelu(acc);
+    }
+
+    float ffn_out[CHANNELS_PER_GROUP];
+    for (uint c = 0; c < group_channels; ++c) {
+        float acc = 0.0;
+        for (uint i = 0; i < group_channels * 4; ++i) {
+            uint weight_idx = (subgroup_id * group_channels + c) * (group_channels * 4) + i;
+            acc += ffn_hidden[i] * w6[weight_idx];
+        }
+        ffn_out[c] = acc;
+    }
+
+    barrier();
+
+    // ================================================================
+    // LAYER 4: LayerNorm + Residual + Output
+    // ================================================================
+    float ln3_mean = 0.0;
+    float ln3_var = 0.0;
+    for (uint c = 0; c < group_channels; ++c) {
+        ln3_mean += ffn_out[c];
+    }
+    ln3_mean /= float(group_channels);
+    for (uint c = 0; c < group_channels; ++c) {
+        float diff = ffn_out[c] - ln3_mean;
+        ln3_var += diff * diff;
+    }
+    ln3_var /= float(group_channels);
+
+    float final_out[CHANNELS_PER_GROUP];
+    float inv_std3 = inversesqrt(ln3_var + push.ln_eps);
+    for (uint c = 0; c < group_channels; ++c) {
+        final_out[c] = (ffn_out[c] - ln3_mean) * inv_std3 * w7[subgroup_id * group_channels + c];
+    }
+
+    // Residual
+    for (uint c = 0; c < group_channels; ++c) {
+        final_out[c] += ln2_out[c];
+    }
+
+    // ================================================================
+    // WRITE OUTPUT
+    // ================================================================
+    for (uint c = 0; c < group_channels; ++c) {
+        uint global_c = subgroup_id * group_channels + c;
+        intermediate[base_offset + global_c] = final_out[c];
+    }
+
+    // Also write to output image if this is the last layer of the block
+    // For split-512, output is typically passed to next block
+    if (subgroup_id == 0 && lane_id == 0) {
+        // Signal completion or write final output
+        // In practice, this would be coordinated across all subgroups
+    }
+}

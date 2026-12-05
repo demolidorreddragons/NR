@@ -1,0 +1,143 @@
+#version 450
+#include "dlss_nr_common.glsl"
+
+// Upsample Block - DLSS-NR 310.8.3 (Blocks 48-69)
+// Progressive upsampling with skip connections from encoder
+// Thread group: 8x8x1 = 64 threads (wave64)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Resource bindings
+layout(set = 0, binding = 0, rgba32f) uniform image2D input_image;
+layout(set = 0, binding = 1, rgba32f) uniform image2D output_image;
+layout(set = 0, binding = 2, rgba32f) uniform image2D skip_image;  // Skip connection from encoder
+
+// Weight buffers (8 per block)
+layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Weight1 { float w1[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Weight2 { float w2[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Weight3 { float w3[]; };
+layout(set = 0, binding = 7, std430) readonly buffer Weight4 { float w4[]; };
+layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
+layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
+layout(set = 0, binding = 10, std430) readonly buffer Weight7 { float w7[]; };
+
+// Intermediate tensor
+layout(set = 0, binding = 11, std430) buffer Intermediate { float intermediate[]; };
+
+// Upsample specific
+// Channels: 256 (blocks 48-55), 128 (56-61), 64 (62-65), 32 (66-69)
+// Upscale factor: 2x
+
+// Shared memory
+shared float smem_mean[64];
+shared float smem_var[64];
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+    uint lid_x = gl_LocalInvocationID.x;
+    uint lid_y = gl_LocalInvocationID.y;
+    uint lane_id = gl_SubgroupInvocationID;
+    uint subgroup_id = gl_SubgroupID;
+
+    uint in_spatial_size = push.spatial_size;
+    uint in_channels = push.channels;
+    uint out_channels = in_channels / 2;  // Halved each upsample stage
+    uint upscale = push.upscale_factor;  // 2
+
+    uint out_width = push.width * upscale;
+    uint out_height = push.height * upscale;
+    uint out_spatial_size = out_width * out_height;
+
+    // Output coordinate
+    uint out_gid_x = gl_GlobalInvocationID.x;
+    uint out_gid_y = gl_GlobalInvocationID.y;
+    // We need to map 64 threads to out_width * out_height
+    // For 2x upscale: each input pixel -> 4 output pixels
+    // Thread mapping: 64 threads handle 4x upscale
+
+    // ================================================================
+    // UPSAMPLE: Pixel Shuffle / Sub-pixel Convolution
+    // ================================================================
+    // Input: [C*4, H, W] -> Output: [C, H*2, W*2]
+    // Each thread handles one output channel at one output position
+
+    // Calculate which output pixel this thread handles
+    uint out_pixels_per_thread = (out_spatial_size * out_channels + 63) / 64;
+    uint start_idx = lane_id * out_pixels_per_thread;
+    uint end_idx = min(start_idx + out_pixels_per_thread, out_spatial_size * out_channels);
+
+    // Input spatial coordinates
+    uint in_h = gid_y;
+    uint in_w = gid_x;
+
+    if (in_h >= push.height || in_w >= push.width) return;
+
+    // ================================================================
+    // STAGE 1: Read input and skip connection
+    // ================================================================
+    // Read from intermediate buffer (previous block output)
+    uint in_base = (in_h * push.width + in_w) * push.channels;
+
+    // Read skip connection from encoder (from corresponding downsample block)
+    // Skip connection has same spatial size as OUTPUT of this upsample block
+    // But we need to read from the encoder's intermediate at same spatial resolution
+
+    // For now, read input image
+    float input_val[4];
+    if (in_h < push.height && in_w < push.width) {
+        ivec2 coord = ivec2(int(in_w), int(in_h));
+        vec4 pixel = imageLoad(input_image, coord);
+        input_val[0] = pixel.r;
+        input_val[1] = pixel.g;
+        input_val[2] = pixel.b;
+        input_val[3] = pixel.a;
+    } else {
+        input_val[0] = input_val[1] = input_val[2] = input_val[3] = 0.0;
+    }
+
+    // ================================================================
+    // STAGE 2: Pixel Shuffle Upsample (Sub-pixel Conv)
+    // ================================================================
+    // Weight0: [C*4, C_out, 3, 3] for sub-pixel conv
+    // This is a simplified implementation
+
+    // Each input channel group of 4 becomes 1 output channel at 2x resolution
+    // For each output channel, we need 4 input channels
+
+    // Simplified: just copy and interpolate
+    // Real implementation would do learned upsampling
+
+    // Read skip connection from encoder block
+    // Skip connection binding would be provided via push.skip_binding
+
+    // ================================================================
+    // STAGE 3: Conv + LayerNorm + GeLU
+    // ================================================================
+    // After upsampling, apply conv3x3 + LayerNorm + GeLU
+
+    // LayerNorm on upsampled features
+    // Weight1: gamma, Weight2: beta
+
+    // GeLU activation
+
+    // ================================================================
+    // STAGE 4: Skip Connection Add
+    // ================================================================
+    // Add skip connection from encoder
+    // Weight3: skip weight
+
+    // ================================================================
+    // STAGE 5: Conv + LayerNorm + Output
+    // ================================================================
+    // Weight4: conv, Weight5: gamma, Weight6: beta, Weight7: output proj
+
+    // ================================================================
+    // WRITE OUTPUT
+    // ================================================================
+    // Write to intermediate buffer and output image
+
+    // This is a template - the actual implementation depends on
+    // the exact upsample architecture from the DLSS-NR graph
+}

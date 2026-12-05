@@ -1,0 +1,24 @@
+#version 450
+#include "dlss_nr_common.glsl"
+
+// E4M3 Encode - DLSS-NR 310.8.3
+// Encodes FP32 to FP8 E4M3 for storage/quantization
+// Thread group: 8x8x1 = 64 threads (wave64)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Resource bindings
+layout(set = 0, binding = 3, std430) readonly buffer InputFP32 { float data[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer OutputE4M3 { uint8_t out[]; };
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+
+    if (gid >= 1000000) return;
+
+    // Encode FP32 to E4M3
+    float x = data[gid];
+    uint8_t val = fp32_to_e4m3(x);
+
+    out[gid] = val;
+}

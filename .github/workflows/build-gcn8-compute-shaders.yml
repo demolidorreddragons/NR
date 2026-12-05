@@ -1,0 +1,917 @@
+name: Build GCN8 Compute Shaders (GFX8)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "platform/ps4/gcn8/shaders/**"
+      - ".github/workflows/build-gcn8-compute-shaders.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "platform/ps4/gcn8/shaders/**"
+      - ".github/workflows/build-gcn8-compute-shaders.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-shaders:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang-18 lld-18 llvm-18 \
+            cmake ninja-build \
+            python3 python3-pip python3-mako \
+            git \
+            glslang-tools \
+            spirv-tools
+
+      - name: Verify glslang and SPIRV-Tools installations
+        run: |
+          glslangValidator --version
+          spirv-val --help
+          llvm-mc-18 --version
+
+      - name: Clone SPIRV-Headers (required by PSBC)
+        run: |
+          git clone https://github.com/KhronosGroup/SPIRV-Headers.git
+
+      - name: Clone OpenGNM headers
+        run: |
+          git clone https://github.com/PS4-OpenGNM/opengnm.git
+          cd opengnm
+          git checkout 4b295ca54c82c83acf308d1c646a2dfa9ae57350
+          echo "OPENGNM_ROOT=$PWD" >> $GITHUB_ENV
+
+      - name: Clone and build PSBC
+        run: |
+          git clone https://github.com/PS4-OpenGNM/opengnm-psbc.git
+          cd opengnm-psbc
+          git checkout 28697f007862427ebec54388ec972ce6e3545912
+          # Generate config.mak for host build (not committed in repo)
+          cat > config.mak << 'EOF'
+          # config.mak — Host build configuration for opengnm-psbc
+          # Generated for GitHub Actions ubuntu-24.04 runner
+
+          DESTDIR=/usr/local
+          BINDIR=/bin
+
+          # Path to opengnm headers (for GnmShaderFileHeader, GnmVsShader, etc.)
+          OPENGNM_INCLUDE=/home/runner/work/NR/NR/opengnm/include
+
+          SHARED_FLAGS=\
+          	-Iinclude/ \
+          	-Ilibpsbc/ \
+          	-I$(OPENGNM_INCLUDE) \
+          	-Isrc/ \
+          	-Isrc/amd \
+          	-Isrc/amd/common \
+          	-Isrc/amd/common/nir \
+          	-Isrc/amd/compiler \
+          	-Isrc/amd/vulkan \
+          	-Isrc/amd/vulkan/nir \
+          	-Isrc/vulkan/runtime \
+          	-Isrc/vulkan/runtime/bvh \
+          	-Isrc/vulkan/util \
+          	-Isrc/compiler \
+          	-Isrc/compiler/nir \
+          	-Isrc/compiler/spirv \
+          	-Isrc/gallium/include \
+          	-Isrc/mesa \
+          	-Isrc/mesa/main \
+          	-Isrc/util \
+          	-Icmd/psbc \
+          	-Iinclude/mesa \
+          	-Iinclude/mesa/vulkan \
+          	-D_XOPEN_SOURCE=700 \
+          	-D_GNU_SOURCE \
+          	-DUTIL_ARCH_LITTLE_ENDIAN=1 \
+          	-DUTIL_ARCH_BIG_ENDIAN=0 \
+          	-DHAVE_STRUCT_TIMESPEC=1 \
+          	-DHAVE_PTHREAD=1
+
+          # Host compiler (Linux x86_64)
+          CC=clang-18
+          CXX=clang++-18
+          LD=clang++-18
+          PYTHON=python3
+          AR=llvm-ar-18
+
+          CFLAGS=-std=gnu11 -Wall -O2 -g $(SHARED_FLAGS) \
+                 -Wno-macro-redefined -Wno-typedef-redefinition \
+                 -Wno-unused-function -Wno-unused-variable \
+                 -Dalloca=__builtin_alloca \
+                 -DHAVE_SYSCONF=1
+
+          CXXFLAGS=-std=c++17 -Wall -O2 -g $(SHARED_FLAGS) \
+                   -Wno-macro-redefined -Wno-typedef-redefinition \
+                   -Wno-unused-function -Wno-unused-variable \
+                   -Dalloca=__builtin_alloca \
+                   -DHAVE_SYSCONF=1
+
+          LDFLAGS=-lm -lpthread -ldl
+          EOF
+          # PSBC expects SPIRV-Headers at ../SPIRV-Headers relative to its directory
+          ln -sf /home/runner/work/NR/NR/SPIRV-Headers ../SPIRV-Headers
+          # Exclude GFX11+-specific files from AMD common sources since they use register fields not available for PS4/GFX8
+          # The Makefile format uses backslash-newline-tab continuation, ending with tab-comma-wildcard
+          cat > /tmp/fix_sid.py << 'PYEOF'
+          with open('Makefile', 'r') as f:
+              content = f.read()
+          # Add problematic files to the filter-out list for AMD_COMMON_SRCS
+          # The pattern ends with: \tsrc/amd/common/ac_ib_parser.c \\\n\t,$(wildcard src/amd/common/*.c))
+          # We insert problematic files before the wildcard
+          # Only exclude files that directly cause compilation errors due to GFX11+ register fields
+          # Keep NIR files (they need nir_op_infos/nir_intrinsic_infos for linking)
+          old = '\t,$(wildcard src/amd/common/*.c))'
+          new = '\tsrc/amd/common/sid.c \\\n\tsrc/amd/common/ac_cmdbuf_cp.c \\\n\tsrc/amd/common/ac_gather_context_rolls.c \\\n\tsrc/amd/common/ac_parse_ib.c \\\n\tsrc/amd/common/ac_shadowed_regs.c \\\n\tsrc/amd/common/ac_spm.c \\\n\tsrc/amd/common/ac_sqtt.c \\\n\tsrc/amd/common/ac_spm_config.c \\\n\t,$(wildcard src/amd/common/*.c))'
+          # Only replace in AMD_COMMON_SRCS section
+          start = content.find('AMD_COMMON_SRCS =')
+          if start >= 0:
+              idx = content.find(old, start)
+              if idx >= 0:
+                  content = content[:idx] + new + content[idx + len(old):]
+                  print('Added problematic files to AMD_COMMON_SRCS filter-out list')
+              else:
+                  print('WARNING: Pattern not found in AMD_COMMON_SRCS section')
+          else:
+              print('WARNING: AMD_COMMON_SRCS not found')
+          with open('Makefile', 'w') as f:
+              f.write(content)
+          PYEOF
+          python3 /tmp/fix_sid.py
+          # Create stub headers for GFX11/12 packet definitions (not available for PS4/GFX8)
+          # sid.h includes these but they're only needed for GFX11+
+          mkdir -p src/amd/common
+          cat > src/amd/common/amd_cp_packets_gfx11.h << 'EOF'
+          /* Stub for GFX11 CP packets - not available on PS4/GFX8 */
+          #ifndef AMD_CP_PACKETS_GFX11_H
+          #define AMD_CP_PACKETS_GFX11_H
+          #endif
+          EOF
+          cat > src/amd/common/amd_cp_packets_gfx12.h << 'EOF'
+          /* Stub for GFX12 CP packets - not available on PS4/GFX8 */
+          #ifndef AMD_CP_PACKETS_GFX12_H
+          #define AMD_CP_PACKETS_GFX12_H
+          #endif
+          EOF
+          # Add stub definitions for S_461_EVENT_TYPE and S_461_EVENT_INDEX
+          # These are referenced by sid.h EVENT_TYPE/EVENT_INDEX macros
+          # but are only defined in GFX11+ register headers. For GFX8/PS4,
+          # we need stub definitions that work with the GFX8 packet format.
+          cat > src/amd/common/sid_stubs.h << 'EOF'
+          /* Stub S_461 register fields for GFX8/PS4 compatibility
+           * sid.h references S_461_EVENT_TYPE and S_461_EVENT_INDEX
+           * which are GFX11+ specific. Provide GFX8-compatible stubs.
+           */
+          #ifndef SID_STUBS_H
+          #define SID_STUBS_H
+
+          #ifndef S_461_EVENT_TYPE
+          #define S_461_EVENT_TYPE(x) ((x) << 0)
+          #endif
+
+          #ifndef S_461_EVENT_INDEX
+          #define S_461_EVENT_INDEX(x) ((x) << 6)
+          #endif
+
+          #endif
+          EOF
+          # Include the stubs in sid.h after the existing includes
+          sed -i '12a#include "sid_stubs.h"' src/amd/common/sid.h
+          # Generate AMD register headers (amdgfxregs.h) from JSON definitions
+          # This is required for S_* and V_* register field macros used in ac_cmdbuf.c
+          python3 src/amd/registers/makeregheader.py --sort address --guard AMDGPUregs \
+            src/amd/registers/gfx6.json \
+            src/amd/registers/gfx7.json \
+            src/amd/registers/gfx8.json \
+            src/amd/registers/gfx81.json \
+            src/amd/registers/gfx9.json \
+            src/amd/registers/gfx940.json \
+            src/amd/registers/gfx10.json \
+            src/amd/registers/gfx10-rsrc.json \
+            src/amd/registers/gfx103.json \
+            src/amd/registers/gfx11.json \
+            src/amd/registers/gfx11-rsrc.json \
+            src/amd/registers/gfx115.json \
+            src/amd/registers/gfx12.json \
+            src/amd/registers/gfx12-rsrc.json \
+            src/amd/registers/registers-manually-defined.json \
+            src/amd/registers/pkt3.json > src/amd/common/amdgfxregs.h
+          # Generate sid_tables.h from pkt3.json and register definitions
+          python3 src/amd/common/sid_tables.py src/amd/registers/pkt3.json \
+            src/amd/registers/gfx6.json \
+            src/amd/registers/gfx7.json \
+            src/amd/registers/gfx8.json \
+            src/amd/registers/gfx81.json \
+            src/amd/registers/gfx9.json \
+            src/amd/registers/gfx940.json \
+            src/amd/registers/gfx10.json \
+            src/amd/registers/gfx10-rsrc.json \
+            src/amd/registers/gfx103.json \
+            src/amd/registers/gfx11.json \
+            src/amd/registers/gfx11-rsrc.json \
+            src/amd/registers/gfx115.json \
+            src/amd/registers/gfx12.json \
+            src/amd/registers/gfx12-rsrc.json \
+            src/amd/registers/registers-manually-defined.json > src/amd/common/sid_tables.h
+          # Add additional stub register field definitions for GFX11+ fields used by ac_cmdbuf.c and ac_cmdbuf_cp.c
+          # These files use GFX11+ register fields which are not present in GFX8. Add them as stubs.
+          cat >> src/amd/common/sid_stubs.h << 'EOF'
+          /* Additional GFX11+ register field stubs for ac_cmdbuf.c compatibility
+           * These are used in ac_cmdbuf.c for GFX9+ path but only defined in GFX11+
+           */
+          #ifndef S_371_ENGINE_SEL
+          #define S_371_ENGINE_SEL(x) (((x) & 0x3) << 16)
+          #endif
+
+          #ifndef V_371_MEM_MAPPED_REGISTER
+          #define V_371_MEM_MAPPED_REGISTER 2  /* GFX11+ value, compatible with GFX8 usage */
+          #endif
+
+          #ifndef V_371_MICRO_ENGINE
+          #define V_371_MICRO_ENGINE 0
+          #endif
+
+          /* Additional GFX11+ register field stubs for ac_cmdbuf_cp.c compatibility */
+          #ifndef S_371_WR_CONFIRM
+          #define S_371_WR_CONFIRM(x) ((x) << 20)
+          #endif
+
+          #ifndef V_371_MEMORY
+          #define V_371_MEMORY 0
+          #endif
+
+          #ifndef V_371_MICRO_ENGINE
+          #define V_371_MICRO_ENGINE 0
+          #endif
+
+          /* Additional GFX11+ register field stubs for ac_gather_context_rolls.c and other files */
+          #ifndef G_581B_PWS_ENA2
+          #define G_581B_PWS_ENA2(x) (((x) >> 16) & 0x1)
+          #endif
+
+          #ifndef G_491_EVENT_TYPE
+          #define G_491_EVENT_TYPE(x) (((x) >> 0) & 0x3F)
+          #endif
+
+          #ifndef V_028A90_PS_PARTIAL_FLUSH
+          #define V_028A90_PS_PARTIAL_FLUSH 4
+          #endif
+
+          #ifndef S_491_EVENT_TYPE
+          #define S_491_EVENT_TYPE(x) ((x) << 0)
+          #endif
+
+          #ifndef V_491_MICRO_ENGINE
+          #define V_491_MICRO_ENGINE 0
+          #endif
+
+          #ifndef S_491_WR_CONFIRM
+          #define S_491_WR_CONFIRM(x) ((x) << 20)
+          #endif
+
+          /* Additional GFX11+ register field stubs for ac_spm.c */
+          #ifndef V_371_WAIT_FOR_WRITE_CONFIRMATION
+          #define V_371_WAIT_FOR_WRITE_CONFIRMATION 0
+          #endif
+
+          #ifndef S_371_ADDR_INCR
+          #define S_371_ADDR_INCR(x) (((x) & 0x1) << 4)
+          #endif
+
+          #ifndef V_371_DO_NOT_INCREMENT_ADDRESS
+          #define V_371_DO_NOT_INCREMENT_ADDRESS 1
+          #endif
+          EOF
+          # Generate format headers required by Mesa util
+          # u_format_table.py generates three outputs by redirecting stdout streams:
+          # - stdout (no flag): u_format_table.c (full table with data)
+          # - stdout2 (--header): u_format_pack.h (forward declarations)
+          # - stdout3 (--enums): u_format_gen.h (pipe_format enum)
+          python3 src/util/format/u_format_table.py src/util/format/u_format.yaml > src/util/format/u_format_table.c
+          python3 src/util/format/u_format_table.py --header src/util/format/u_format.yaml > src/util/format/u_format_pack.h
+          python3 src/util/format/u_format_table.py --enums src/util/format/u_format.yaml > src/util/format/u_format_gen.h
+          # Generate shader_stats.h (required by aco_interface.h)
+          python3 src/util/process_shader_stats.py src/util/shader_stats.rnc src/util/shader_stats.xml > src/util/shader_stats.h
+          # Generate builtin_types.h (required by glsl_types.h)
+          python3 src/compiler/builtin_types_h.py src/compiler/builtin_types.h
+          # Generate vk_struct_type_cast.h (required by vk_util.h)
+          # Use Khronos Vulkan XML registry (vk.xml) which has the full VkStructureType enum
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/registry/vk.xml -o vk.xml
+          python3 src/vulkan/util/vk_struct_type_cast_gen.py --xml vk.xml --out include/mesa/vulkan/vk_struct_type_cast.h --beta false
+          # Add missing vk_video headers from Khronos Vulkan-Headers (required by vulkan_core.h)
+          # Khronos Vulkan-Headers has them at include/vk_video/
+          mkdir -p include/mesa/vulkan/vk_video
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codecs_common.h -o include/mesa/vulkan/vk_video/vulkan_video_codecs_common.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h264std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h264std.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h265std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h265std.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_av1std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_av1std.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h264std_decode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h264std_decode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h264std_encode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h264std_encode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h265std_decode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h265std_decode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_h265std_encode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_h265std_encode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_av1std_decode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_av1std_decode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_av1std_encode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_av1std_encode.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_vp9std.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_vp9std.h
+          curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/include/vk_video/vulkan_video_codec_vp9std_decode.h -o include/mesa/vulkan/vk_video/vulkan_video_codec_vp9std_decode.h
+          # Verify format headers were generated
+          ls -la src/util/format/u_format_*.h src/util/format/u_format_*.c src/util/shader_stats.h src/compiler/builtin_types.h include/mesa/vulkan/vk_struct_type_cast.h include/mesa/vulkan/vk_video/
+          # Generate NIR/ACO/SPIRV codegen tables required for linking
+          # These generate nir_op_infos, nir_intrinsic_infos, and other required tables
+          python3 src/compiler/nir/nir_opcodes_h.py > src/compiler/nir/nir_opcodes.h
+          python3 src/compiler/nir/nir_opcodes_c.py > src/compiler/nir/nir_opcodes.c
+          python3 src/compiler/nir/nir_intrinsics_h.py --out src/compiler/nir/nir_intrinsics.h
+          python3 src/compiler/nir/nir_intrinsics_c.py --out src/compiler/nir/nir_intrinsics.c
+          python3 src/compiler/nir/nir_intrinsics_indices_h.py --out src/compiler/nir/nir_intrinsics_indices.h
+          python3 src/compiler/nir/nir_constant_expressions.py > src/compiler/nir/nir_constant_expressions.c
+          python3 src/compiler/nir/nir_opt_algebraic.py --out src/compiler/nir/nir_opt_algebraic.c
+          python3 src/compiler/nir/nir_builder_opcodes_h.py > src/compiler/nir/nir_builder_opcodes.h
+          python3 src/amd/compiler/aco_opcodes_h.py > src/amd/compiler/aco_opcodes.h
+          python3 src/amd/compiler/aco_opcodes_cpp.py > src/amd/compiler/aco_opcodes.cpp
+          python3 src/amd/compiler/aco_builder_h.py > src/amd/compiler/aco_builder.h
+          python3 src/compiler/spirv/spirv_info_gen.py --out-c src/compiler/spirv/spirv_info.c --out-h src/compiler/spirv/spirv_info.h --json src/compiler/spirv/spirv.core.grammar.json
+          python3 src/compiler/spirv/vtn_generator_ids_h.py ../SPIRV-Headers/include/spirv/spir-v.xml src/compiler/spirv/vtn_generator_ids.h
+          python3 src/compiler/spirv/vtn_gather_types_c.py src/compiler/spirv/spirv.core.grammar.json src/compiler/spirv/vtn_gather_types.c
+          # Generate NIR constant expressions
+          python3 src/compiler/nir/nir_constant_expressions.py > src/compiler/nir/nir_constant_expressions.c
+          # Generate NIR algebraic optimizations
+          python3 src/compiler/nir/nir_opt_algebraic.py --out src/compiler/nir/nir_opt_algebraic.c
+          # Verify NIR/ACO/SPIRV codegen files were generated
+          ls -la src/compiler/nir/nir_opcodes.h src/compiler/nir/nir_opcodes.c src/compiler/nir/nir_intrinsics.h src/compiler/nir/nir_intrinsics.c src/compiler/nir/nir_intrinsics_indices.h src/compiler/nir/nir_constant_expressions.c src/compiler/nir/nir_opt_algebraic.c src/compiler/nir/nir_builder_opcodes.h src/amd/compiler/aco_opcodes.h src/amd/compiler/aco_opcodes.cpp src/amd/compiler/aco_builder.h src/compiler/spirv/spirv_info.c src/compiler/spirv/spirv_info.h src/compiler/spirv/vtn_generator_ids.h src/compiler/spirv/vtn_gather_types.c
+          make -j$(nproc)
+          echo "PSBC_BIN=$PWD/opengnm-psbc" >> $GITHUB_ENV
+
+      - name: Compile GLSL to SPIR-V
+        run: |
+          mkdir -p shaders/spirv
+          for shader in platform/ps4/gcn8/shaders/*.comp; do
+            name=$(basename "$shader" .comp)
+            if ! glslangValidator \
+              --target-env vulkan1.1 \
+              -V "$shader" \
+              -o "shaders/spirv/$name.spv"; then
+              echo "FAIL: glslangValidator failed for $shader"
+              exit 1
+            fi
+            echo "Compiled $shader to $name.spv"
+          done
+
+      - name: Validate SPIR-V
+        run: |
+          for spv in shaders/spirv/*.spv; do
+            if ! spirv-val --target-env vulkan1.1 "$spv"; then
+              echo "FAIL: spirv-val failed for $spv"
+              exit 1
+            fi
+            echo "Validated $spv"
+          done
+
+      - name: Convert SPIR-V to PSBC .sb (GFX8/NEO)
+        run: |
+          mkdir -p shaders/sb
+          for spv in shaders/spirv/*.spv; do
+            name=$(basename "$spv" .spv)
+            if ! $PSBC_BIN -s compute -n "$spv" -o "shaders/sb/$name.sb"; then
+              echo "FAIL: PSBC conversion failed for $spv"
+              exit 1
+            fi
+            echo "Converted $spv to $name.sb"
+          done
+
+      - name: Verify .sb structural integrity and CRC32C (Castagnoli)
+        run: |
+          python3 - <<'PY'
+          import struct
+          import sys
+          import os
+
+          # CRC32C (Castagnoli) polynomial: 0x1EDC6F41 (reversed: 0x82F63B78)
+          # This is NOT the same as zlib.crc32() which uses IEEE CRC-32 (0x04C11DB7)
+          def crc32c_castagnoli(data: bytes) -> int:
+              """Compute CRC32C (Castagnoli) using polynomial 0x1EDC6F41."""
+              crc = 0xFFFFFFFF
+              for byte in data:
+                  crc ^= byte
+                  for _ in range(8):
+                      if crc & 1:
+                          crc = (crc >> 1) ^ 0x82F63B78
+                      else:
+                          crc >>= 1
+              return (~crc) & 0xFFFFFFFF
+
+          def verify_sb(sb_path):
+              with open(sb_path, 'rb') as f:
+                  data = f.read()
+
+              if len(data) < 16:
+                  return False, "Too small (less than 16 bytes header)"
+
+              # PSBC .sb format: magic, version, size, CRC32C (Castagnoli)
+              magic = struct.unpack('<I', data[0:4])[0]
+              if magic != 0x53425043:  # 'CPBS' little-endian
+                  return False, f"Invalid magic: {magic:08x} (expected 0x53425043)"
+
+              version = struct.unpack('<I', data[4:8])[0]
+              if version != 1:
+                  return False, f"Unsupported version: {version} (expected 1)"
+
+              size = struct.unpack('<I', data[8:12])[0]
+              header_crc32c = struct.unpack('<I', data[12:16])[0]
+
+              # Verify size matches
+              if size != len(data):
+                  return False, f"Size mismatch: header={size} actual={len(data)}"
+
+              # Verify CRC32C (Castagnoli polynomial 0x1EDC6F41)
+              payload = data[16:]
+              computed_crc32c = crc32c_castagnoli(payload)
+              if computed_crc32c != header_crc32c:
+                  return False, f"CRC32C mismatch: computed={computed_crc32c:08x} header={header_crc32c:08x}"
+
+              return True, f"OK: version={version} size={size} crc32c={header_crc32c:08x}"
+
+          failures = []
+          for sb in sorted(os.listdir('shaders/sb')):
+              if sb.endswith('.sb'):
+                  ok, msg = verify_sb(f'shaders/sb/{sb}')
+                  if not ok:
+                      failures.append(f"FAIL {sb}: {msg}")
+                  else:
+                      print(f"PASS {sb}: {msg}")
+
+          if failures:
+              for f in failures:
+                  print(f)
+              sys.exit(1)
+          else:
+              print("All .sb files passed structural and CRC32C (Castagnoli) validation.")
+          PY
+
+      - name: Test CRC32C implementation with reference vectors
+        run: |
+          python3 - <<'PY'
+          import sys
+
+          def crc32c_castagnoli(data: bytes) -> int:
+              crc = 0xFFFFFFFF
+              for byte in data:
+                  crc ^= byte
+                  for _ in range(8):
+                      if crc & 1:
+                          crc = (crc >> 1) ^ 0x82F63B78
+                      else:
+                          crc >>= 1
+              return (~crc) & 0xFFFFFFFF
+
+          # Test vectors from RFC 3720 / RFC 3385
+          test_vectors = [
+              (b"", 0x00000000),
+              (b"123456789", 0xE3069283),
+          ]
+
+          passed = 0
+          for data, expected in test_vectors:
+              result = crc32c_castagnoli(data)
+              if result == expected:
+                  print(f"PASS: crc32c({data!r}) = {result:08x}")
+              else:
+                  print(f"FAIL: crc32c({data!r}) = {result:08x}, expected {expected:08x}")
+                  sys.exit(1)
+              passed += 1
+
+          print(f"CRC32C self-test: {passed}/{len(test_vectors)} reference vectors passed")
+          PY
+
+      - name: Disassemble GCN code with LLVM
+        run: |
+          mkdir -p shaders/gcn shaders/isa
+          disasm_failures=()
+          for sb in shaders/sb/*.sb; do
+            name=$(basename "$sb" .sb)
+            # Extract GCN code from .sb (skip 16-byte header)
+            dd if="$sb" of="shaders/gcn/$name.gcn.bin" bs=1 skip=16 2>/dev/null
+            if [ ! -s "shaders/gcn/$name.gcn.bin" ]; then
+                disasm_failures+=("$name: empty GCN binary")
+                continue
+            fi
+            if ! llvm-mc-18 --disassemble --triple=amdgcn-- --mcpu=tonga \
+              "shaders/gcn/$name.gcn.bin" > "shaders/isa/$name.isa" 2>&1; then
+              disasm_failures+=("$name: llvm-mc disassembly failed")
+              continue
+            fi
+            if [ ! -s "shaders/isa/$name.isa" ]; then
+              disasm_failures+=("$name: empty ISA output")
+              continue
+            fi
+            echo "Disassembled $name successfully"
+          done
+          if [ ${#disasm_failures[@]} -gt 0 ]; then
+            echo "Disassembly failures:"
+            for f in "${disasm_failures[@]}"; do
+                echo "  $f"
+            done
+            exit 1
+          fi
+          echo "All shaders disassembled successfully"
+
+      - name: Collect and validate shader metadata
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import struct
+          import hashlib
+          import sys
+
+          metadata = {}
+          validation_errors = []
+
+          for sb_file in sorted(os.listdir('shaders/sb')):
+              if not sb_file.endswith('.sb'):
+                  continue
+              name = sb_file[:-3]
+              sb_path = f'shaders/sb/{sb_file}'
+              gcn_path = f'shaders/gcn/{name}.gcn.bin'
+              isa_path = f'shaders/isa/{name}.isa'
+
+              with open(sb_path, 'rb') as f:
+                  sb_data = f.read()
+
+              if len(sb_data) < 16:
+                  validation_errors.append(f"{name}: .sb file too small ({len(sb_data)} bytes)")
+                  continue
+
+              # Parse .sb header
+              magic, version, size, header_crc32c = struct.unpack('<IIII', sb_data[0:16])
+              if magic != 0x53425043:
+                  validation_errors.append(f"{name}: invalid magic {magic:08x}")
+                  continue
+              if version != 1:
+                  validation_errors.append(f"{name}: unsupported version {version}")
+                  continue
+              if size != len(sb_data):
+                  validation_errors.append(f"{name}: size mismatch header={size} actual={len(sb_data)}")
+                  continue
+
+              gcn_code = sb_data[16:]
+              gcn_hash = hashlib.sha256(gcn_code).hexdigest()
+
+              # ISA hash
+              isa_hash = ""
+              if os.path.exists(isa_path):
+                  with open(isa_path, 'rb') as f:
+                      isa_data = f.read()
+                  isa_hash = hashlib.sha256(isa_data).hexdigest()
+              else:
+                  validation_errors.append(f"{name}: ISA file missing")
+                  continue
+
+              # Parse ISA for register allocation - MUST be extracted from ISA
+              vgpr = sgpr = lds = 0
+              vgpr_found = sgpr_found = lds_found = False
+
+              if os.path.exists(isa_path):
+                  with open(isa_path, 'r') as f:
+                      isa_text = f.read()
+                  # Parse COMPUTE_PGM_RSRC1 and RSRC2 from ISA
+                  for line in isa_text.split('\n'):
+                      line = line.strip()
+                      if 'COMPUTE_PGM_RSRC1' in line and '0x' in line:
+                          try:
+                              val_str = line.split('0x')[-1].split()[0]
+                              val = int(val_str, 16)
+                              vgpr = ((val >> 0) & 0x3F) + 1
+                              sgpr = ((val >> 6) & 0x3F) + 1
+                              vgpr_found = True
+                              sgpr_found = True
+                          except (ValueError, IndexError) as e:
+                              pass  # Don't fail, just mark as not found
+                      elif 'COMPUTE_PGM_RSRC2' in line and '0x' in line:
+                          try:
+                              val_str = line.split('0x')[-1].split()[0]
+                              val = int(val_str, 16)
+                              lds = ((val >> 0) & 0xFFFF) * 64  # LDS blocks to bytes
+                              lds_found = True
+                          except (ValueError, IndexError) as e:
+                              pass  # Don't fail, just mark as not found
+
+              if not vgpr_found or not sgpr_found:
+                  validation_errors.append(f"{name}: Failed to extract VGPR/SGPR from ISA")
+              if not lds_found:
+                  validation_errors.append(f"{name}: Failed to extract LDS from ISA")
+
+              # Verify ISA file is not empty
+              if os.path.getsize(isa_path) == 0:
+                  validation_errors.append(f"{name}: ISA file is empty")
+
+              # Verify GCN binary is not empty
+              if len(gcn_code) == 0:
+                  validation_errors.append(f"{name}: GCN binary is empty")
+
+              metadata[name] = {
+                  "sb_bytes": len(sb_data),
+                  "gcn_code_bytes": len(gcn_code),
+                  "crc32c": f"{header_crc32c:08x}",
+                  "vgpr": vgpr,
+                  "sgpr": sgpr,
+                  "lds_bytes": lds,
+                  "scratch_bytes": None,
+                  "wavefront_size": None,
+                  "threadgroup": [None, None, None],
+                  "gcn_sha256": hashlib.sha256(gcn_code).hexdigest(),
+                  "isa_sha256": isa_hash,
+                  "sb_path": sb_path,
+                  "gcn_path": gcn_path,
+                  "isa_path": isa_path,
+                  "vgpr_known": vgpr_found,
+                  "sgpr_known": sgpr_found,
+                  "lds_known": lds_found,
+              }
+
+          if validation_errors:
+              for err in validation_errors:
+                  print(f"VALIDATION ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+
+          with open('shaders/shader_metadata.json', 'w') as f:
+              json.dump(metadata, f, indent=2)
+
+          print(json.dumps(metadata, indent=2))
+          print("All shaders validated successfully")
+          PY
+
+      - name: Test validation with known-good and known-bad .sb files
+        run: |
+          python3 - <<'PY'
+          import struct
+          import os
+          import sys
+
+          def crc32c_castagnoli(data: bytes) -> int:
+              crc = 0xFFFFFFFF
+              for byte in data:
+                  crc ^= byte
+                  for _ in range(8):
+                      if crc & 1:
+                          crc = (crc >> 1) ^ 0x82F63B78
+                      else:
+                          crc >>= 1
+              return (~crc) & 0xFFFFFFFF
+
+          def make_valid_sb(payload: bytes) -> bytes:
+              payload_len = len(payload)
+              header = struct.pack('<IIII', 0x53425043, 1, 16 + payload_len, 0)
+              payload_crc = crc32c_castagnoli(payload)
+              header_with_crc = struct.pack('<IIII', 0x53425043, 1, 16 + payload_len, payload_crc)
+              return header_with_crc + payload
+
+          test_dir = 'shaders/test_sb'
+          os.makedirs(test_dir, exist_ok=True)
+
+          # Test 1: Valid .sb file should pass
+          valid_payload = b'\x00' * 100
+          valid_sb = make_valid_sb(valid_payload)
+          valid_path = os.path.join(test_dir, 'valid.sb')
+          with open(valid_path, 'wb') as f:
+              f.write(valid_sb)
+
+          # Test 2: Corrupted CRC should fail
+          bad_payload = b'\x00' * 100
+          bad_sb = make_valid_sb(bad_payload)
+          bad_sb_corrupted = bytearray(bad_sb)
+          bad_sb_corrupted[12:16] = struct.pack('<I', 0xDEADBEEF)
+          bad_crc_path = os.path.join(test_dir, 'bad_crc.sb')
+          with open(bad_crc_path, 'wb') as f:
+              f.write(bad_sb_corrupted)
+
+          # Test 3: Invalid magic should fail
+          bad_magic = bytearray(valid_sb)
+          bad_magic[0:4] = struct.pack('<I', 0xDEADBEEF)
+          bad_magic_path = os.path.join(test_dir, 'bad_magic.sb')
+          with open(bad_magic_path, 'wb') as f:
+              f.write(bad_magic)
+
+          # Test 4: Wrong size should fail
+          bad_size = bytearray(valid_sb)
+          bad_size[8:12] = struct.pack('<I', 999999)
+          bad_size_path = os.path.join(test_dir, 'bad_size.sb')
+          with open(bad_size_path, 'wb') as f:
+              f.write(bad_size)
+
+          # Test 5: Empty payload
+          empty_sb = make_valid_sb(b'')
+          empty_path = os.path.join(test_dir, 'empty.sb')
+          with open(empty_path, 'wb') as f:
+              f.write(empty_sb)
+
+          def crc32c_castagnoli(data: bytes) -> int:
+              crc = 0xFFFFFFFF
+              for byte in data:
+                  crc ^= byte
+                  for _ in range(8):
+                      if crc & 1:
+                          crc = (crc >> 1) ^ 0x82F63B78
+                      else:
+                          crc >>= 1
+              return (~crc) & 0xFFFFFFFF
+
+          def verify_sb(sb_path):
+              with open(sb_path, 'rb') as f:
+                  data = f.read()
+              if len(data) < 16:
+                  return False, "Too small"
+              magic = struct.unpack('<I', data[0:4])[0]
+              if magic != 0x53425043:
+                  return False, f"Invalid magic: {magic:08x}"
+              version = struct.unpack('<I', data[4:8])[0]
+              if version != 1:
+                  return False, f"Unsupported version: {version}"
+              size = struct.unpack('<I', data[8:12])[0]
+              header_crc = struct.unpack('<I', data[12:16])[0]
+              if size != len(data):
+                  return False, f"Size mismatch: header={size} actual={len(data)}"
+              payload = data[16:]
+              computed = crc32c_castagnoli(payload)
+              if computed != header_crc:
+                  return False, f"CRC mismatch: computed={computed:08x} header={header_crc:08x}"
+              return True, "OK"
+
+          test_cases = [
+              ("valid.sb", True),
+              ("bad_crc.sb", False),
+              ("bad_magic.sb", False),
+              ("bad_size.sb", False),
+              ("empty.sb", True),
+          ]
+
+          passed = 0
+          failed = 0
+          for name, should_pass in test_cases:
+              path = os.path.join(test_dir, name)
+              ok, msg = verify_sb(path)
+              if ok == should_pass:
+                  print(f"PASS: {name} - {msg}")
+                  passed += 1
+              else:
+                  print(f"FAIL: {name} - expected {'pass' if should_pass else 'fail'}, got {'pass' if ok else 'fail'}: {msg}")
+                  failed += 1
+
+          if failed > 0:
+              print(f"TESTS FAILED: {failed} failed, {passed} passed")
+              sys.exit(1)
+          else:
+              print(f"ALL TESTS PASSED: {passed} passed")
+          sys.exit(0)
+          PY
+
+      - name: Upload shader artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gcn8-compute-shaders-gfx8
+          path: |
+            shaders/sb/*.sb
+            shaders/gcn/*.gcn.bin
+            shaders/isa/*.isa
+            shaders/shader_metadata.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload shader sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: gcn8-shader-sources
+          path: platform/ps4/gcn8/shaders/*.comp
+          if-no-files-found: error
+          retention-days: 30
+
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate CDA PKG 015 log-signal extractor contract
+        run: python3 tests/test_cda_pkg015_log_extractor_contract.py
+      - name: Validate PS4 superseded package archive safety contract
+        run: python3 tests/test_ps4_pkg_archive_contract.py
+      - name: Parse PS4 archive script with PowerShell AST
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "tools/archive_superseded_nr_pkgs.ps1"),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) { throw "PS4 archive script syntax validation failed." }
+      - name: Validate PS4 control-plane collector safety contract
+        run: python3 tests/test_ps4_control_plane_collector_contract.py
+      - name: Parse PS4 control-plane collector with PowerShell AST parser
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "tools/ps4-control-plane-preflight.ps1"),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $details = ($errors | ForEach-Object { $_.Message + " at line " + $_.Extent.StartLineNumber }) -join "`n"
+            throw "PowerShell syntax validation failed: $details"
+          }
+          Write-Host "PS4 control-plane collector PowerShell syntax: PASS"
+      - name: Validate installed package offline inspector contract
+        run: python3 tests/test_ps4_installed_package_inspector_contract.py
+      - name: Parse installed package inspector with PowerShell AST parser
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "tools/inspect_ps4_installed_packages.ps1"),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $details = ($errors | ForEach-Object { $_.Message + " at line " + $_.Extent.StartLineNumber }) -join "`n"
+            throw "Installed package inspector syntax validation failed: $details"
+          }
+          Write-Host "Installed package inspector PowerShell syntax: PASS"
+      - name: Validate installer newline escapes
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('installer/main.c').read_text()
+          assert r'\\n' not in source, 'installer contains double-escaped newline sequences'
+          assert r'\\r' not in source, 'installer contains double-escaped carriage-return sequences'
+          print('Installer C escape sequences are valid')
+          installer = Path('installer/main.c').read_text()
+          assert 'fstat(' not in installer, 'installer must not trust PS4 fstat size values'
+          assert 'PRX read-back verification failed' in installer, 'installer must verify copied PRX bytes'
+          assert 'static ssize_t read_retry' in installer, 'installer must retry EINTR independently for each read'
+          assert 'static ssize_t read_block' in installer, 'verification must accumulate short reads'
+          assert 'read_block(verify_src' in installer and 'read_block(verify_dst' in installer, 'both streams must use full-block reads'
+          print('Installer copy verification checks passed')
+          PY
+      - name: Model manifest validator tests
+        run: python3 -m unittest discover -s tools/tests -v
+      - name: Validate Windows runner service diagnostics safety contract
+        run: python3 tests/test_windows_runner_service_diagnostics_contract.py
+      - name: Parse Windows runner service diagnostics PowerShell AST
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "tools/collect_windows_runner_service_diagnostics.ps1"),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $details = ($errors | ForEach-Object { $_.Message + " at line " + $_.Extent.StartLineNumber }) -join "`n"
+            throw "Windows runner diagnostics PowerShell syntax validation failed: $details"
+          }
+          Write-Host "Windows runner diagnostics PowerShell syntax: PASS"
+      - name: Validate PS4 RPI readiness probe safety contract
+        run: python3 tests/test_ps4_rpi_readiness_probe_contract.py
+      - name: Parse PS4 RPI readiness probe PowerShell AST
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "tools/ps4-rpi-readiness-probe.ps1"),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $details = ($errors | ForEach-Object { $_.Message + " at line " + $_.Extent.StartLineNumber }) -join [Environment]::NewLine
+            throw "RPI readiness probe PowerShell syntax validation failed: $details"
+          }
+          Write-Host "PS4 RPI readiness probe PowerShell syntax: PASS"
+      - name: Clean build directory
+        run: |
+          rm -rf build
+          rm -rf CMakeCache.txt
+          rm -rf CMakeFiles
+          rm -rf CMakeCache.txt.bak
+      - name: Configure
+        run: |
+          cmake -S . -B build -DPNE_HOST_TEST:BOOL=ON
+          echo "=== CMakeCache.txt PNE_HOST_TEST ==="
+          cat build/CMakeCache.txt | grep PNE_HOST_TEST
+      - name: Build
+        run: cmake --build build --parallel 2
+      - name: Test
+        run: ctest --test-dir build --output-on-failure# workflow trigger
