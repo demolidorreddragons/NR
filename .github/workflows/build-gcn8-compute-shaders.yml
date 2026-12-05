@@ -129,8 +129,9 @@ import re
 with open('Makefile', 'r') as f:
     content = f.read()
 # Add sid.c to the filter-out list for AMD_COMMON_SRCS
+# The Makefile uses format without backslash continuation in the filter-out list
 content = re.sub(
-    r'(AMD_COMMON_SRCS = \$\\(filter-out \\\\.*?)(\\s*,\$\\(wildcard src/amd/common/\*\.c\\))',
+    r'(AMD_COMMON_SRCS = \$\\(filter-out\s+.*?)(\s*,\$\\(wildcard src/amd/common/\*\.c\\))',
     r'\1\n\tsrc/amd/common/sid.c \\\\\n\2',
     content,
     flags=re.DOTALL
