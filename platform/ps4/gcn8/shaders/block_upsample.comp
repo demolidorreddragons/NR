@@ -1,7 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_basic : enable
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
 #include "dlss_nr_common.glsl"
 
 // Upsample Block - DLSS-NR 310.8.3 (Blocks 48-69)

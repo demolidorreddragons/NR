@@ -24,11 +24,12 @@ void main() {}
 #endif
 
 // ============================================================================
-// Push Constants Layout (matches PSBC convention: SGPR 2 = resource table)
+// Push Constants Layout (matches PSBC convention: SGPR 2 = resource table lo, SGPR 3 = hi)
 // ============================================================================
 layout(push_constant) uniform PushConstants {
-    // Resource table base address (passed via SGPR 2)
-    uint64_t resource_table_base;
+    // Resource table base address (passed via SGPR 2/3 as two 32-bit words)
+    uint32_t resource_table_base_lo;
+    uint32_t resource_table_base_hi;
 
     // Block-specific parameters
     uint32_t block_id;
@@ -59,7 +60,7 @@ layout(push_constant) uniform PushConstants {
     float blend_weight;
 
     // Padding for alignment
-    uint32_t _pad[8];
+    uint32_t _pad[7];
 } push;
 
 // ============================================================================
@@ -96,7 +97,8 @@ struct StorageImageDescriptor {
 BufferDescriptor read_buffer_descriptor(uint32_t binding) {
     BufferDescriptor desc;
     uint32_t offset = binding * DESCRIPTOR_STRIDE_DWORDS;
-    uint64_t base = push.resource_table_base + offset * 4u;
+    uint32_t base_lo = push.resource_table_base_lo + offset * 4u;
+    uint32_t base_hi = push.resource_table_base_hi;
 
     // In real implementation, this would use buffer_device_address or
     // the resource table would be bound as a storage buffer
