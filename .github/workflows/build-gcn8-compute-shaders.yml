@@ -255,6 +255,10 @@ jobs:
             src/amd/registers/gfx12.json \
             src/amd/registers/gfx12-rsrc.json \
             src/amd/registers/registers-manually-defined.json > src/amd/common/sid_tables.h
+          # Generate GFX10/GFX11 format tables (required for gfx10_format_table and gfx11_format_table symbols)
+          python3 src/amd/common/gfx10_format_table.py src/util/format/u_format.yaml \
+            src/amd/registers/gfx10.json \
+            src/amd/registers/gfx11.json > src/amd/common/gfx10_format_table.c
           # Add additional stub register field definitions for GFX11+ fields used by ac_cmdbuf.c and ac_cmdbuf_cp.c
           # These files use GFX11+ register fields which are not present in GFX8. Add them as stubs.
           cat >> src/amd/common/sid_stubs.h << 'EOF'
