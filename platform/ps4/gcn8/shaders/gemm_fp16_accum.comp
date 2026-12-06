@@ -20,7 +20,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer InputA { half a[]; };
 layout(set = 0, binding = 1, std430) readonly buffer InputB { half b[]; };
 layout(set = 0, binding = 2, std430) readonly buffer InputC { half c[]; };
-layout(set = 0, binding = 3, std430) writeonly buffer Output { half out[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Output { half out_data[]; };
 
 void main() {
     uint gid_x = gl_GlobalInvocationID.x;
@@ -39,5 +39,5 @@ void main() {
 
     // Add bias and convert back to FP16
     acc += float(c[gid_x * N + gid_y]);
-    out[gid_x * N + gid_y] = half(acc);
+    out_data[gid_x * N + gid_y] = half(acc);
 }

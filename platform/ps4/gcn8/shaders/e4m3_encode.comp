@@ -56,7 +56,7 @@ layout(push_constant) uniform PushConstants {
 
 // Resource bindings
 layout(set = 0, binding = 3, std430) readonly buffer InputFP32 { float data[]; };
-layout(set = 0, binding = 4, std430) writeonly buffer OutputE4M3 { uint out[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer OutputE4M3 { uint out_data[]; };
 
 void main() {
     uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_WorkGroupSize.x * gl_NumWorkGroups.x;
@@ -67,5 +67,5 @@ void main() {
     float x = data[gid];
     uint val = fp32_to_e4m3(x);
 
-    out[gid] = val;
+    out_data[gid] = val;
 }
