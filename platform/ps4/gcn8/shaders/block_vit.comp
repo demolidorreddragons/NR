@@ -177,9 +177,6 @@ void main() {
     barrier();
 
     // Now compute attention
-    // Each subgroup of 4 threads handles 1 head (64 channels)
-    uint head_id = subgroup_id / 4;  // 16 subgroups / 4 = 4 heads per workgroup? No, 16 subgroups total
-    // Actually 64 threads / 64 = 1 subgroup. Let's use lane_id for head assignment.
     // 16 heads, 4 threads per head = 64 threads
     uint threads_per_head = 4;
     uint head_id = lane_id / threads_per_head;
