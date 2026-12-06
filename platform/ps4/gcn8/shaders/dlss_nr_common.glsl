@@ -28,21 +28,21 @@ void main() {}
 // ============================================================================
 layout(push_constant) uniform PushConstants {
     // Resource table base address (passed via SGPR 2/3 as two 32-bit words)
-    uint32_t resource_table_base_lo;
-    uint32_t resource_table_base_hi;
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
 
     // Block-specific parameters
-    uint32_t block_id;
-    uint32_t channels;
-    uint32_t height;
-    uint32_t width;
-    uint32_t spatial_size;  // height * width
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;  // height * width
 
     // Weight binding offsets (resource table indices)
-    uint32_t weight_binding_base;
-    uint32_t input_binding;
-    uint32_t output_binding;
-    uint32_t skip_binding;  // For skip connections
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;  // For skip connections
 
     // Normalization parameters
     float ln_eps;
@@ -50,17 +50,17 @@ layout(push_constant) uniform PushConstants {
 
     // Attention parameters
     float attn_scale;
-    uint32_t num_heads;
-    uint32_t head_dim;
+    uint num_heads;
+    uint head_dim;
 
     // Upsample parameters
-    uint32_t upscale_factor;
+    uint upscale_factor;
 
     // Blend parameters
     float blend_weight;
 
     // Padding for alignment
-    uint32_t _pad[7];
+    uint _pad[7];
 };
 
 // ============================================================================
@@ -72,33 +72,33 @@ layout(push_constant) uniform PushConstants {
 
 // Buffer descriptor layout (32 bytes = 8 dwords)
 struct BufferDescriptor {
-    uint32_t base_address_lo;
-    uint32_t base_address_hi;
-    uint32_t size;
-    uint32_t stride;
-    uint32_t format;
-    uint32_t flags;
-    uint32_t reserved[2];
+    uint base_address_lo;
+    uint base_address_hi;
+    uint size;
+    uint stride;
+    uint format;
+    uint flags;
+    uint reserved[2];
 };
 
 // Storage image descriptor layout (32 bytes = 8 dwords)
 struct StorageImageDescriptor {
-    uint32_t base_address_lo;
-    uint32_t base_address_hi;
-    uint32_t width;
-    uint32_t height;
-    uint32_t depth;
-    uint32_t format;
-    uint32_t resource_flags;
-    uint32_t reserved;
+    uint base_address_lo;
+    uint base_address_hi;
+    uint width;
+    uint height;
+    uint depth;
+    uint format;
+    uint resource_flags;
+    uint reserved;
 };
 
 // Read buffer descriptor from resource table
-BufferDescriptor read_buffer_descriptor(uint32_t binding) {
+BufferDescriptor read_buffer_descriptor(uint binding) {
     BufferDescriptor desc;
-    uint32_t offset = binding * DESCRIPTOR_STRIDE_DWORDS;
-    uint32_t base_lo = push.resource_table_base_lo + offset * 4u;
-    uint32_t base_hi = push.resource_table_base_hi;
+    uint offset = binding * DESCRIPTOR_STRIDE_DWORDS;
+    uint base_lo = push.resource_table_base_lo + offset * 4u;
+    uint base_hi = push.resource_table_base_hi;
 
     // In real implementation, this would use buffer_device_address or
     // the resource table would be bound as a storage buffer
@@ -108,9 +108,9 @@ BufferDescriptor read_buffer_descriptor(uint32_t binding) {
 }
 
 // Read storage image descriptor from resource table
-StorageImageDescriptor read_storage_image_descriptor(uint32_t binding) {
+StorageImageDescriptor read_storage_image_descriptor(uint binding) {
     StorageImageDescriptor desc;
-    uint32_t offset = binding * DESCRIPTOR_STRIDE_DWORDS;
+    uint offset = binding * DESCRIPTOR_STRIDE_DWORDS;
     desc = StorageImageDescriptor(0u);
     return desc;
 }
@@ -120,78 +120,82 @@ StorageImageDescriptor read_storage_image_descriptor(uint32_t binding) {
 // ============================================================================
 
 // FP16 to FP32 (for FP16 storage with FP32 accumulation)
-float fp16_to_fp32(uint16_t h) {
-    uint32_t sign = (h >> 15) & 0x1;
-    uint32_t exp = (h >> 10) & 0x1F;
-    uint32_t mant = h & 0x3FF;
+// h is expected to be a 16-bit value stored in a 32-bit uint
+float fp16_to_fp32(uint h) {
+    uint sign = (h >> 15) & 0x1u;
+    uint exp = (h >> 10) & 0x1Fu;
+    uint mant = h & 0x3FFu;
 
-    if (exp == 0x1F) {
-        return sign ? -INFINITY : INFINITY;
+    if (exp == 0x1Fu) {
+        return sign == 1u ? -INFINITY : INFINITY;
     }
-    if (exp == 0) {
-        if (mant == 0) return sign ? -0.0 : 0.0;
-        return sign ? -ldexp(float(mant) / 1024.0, -14) : ldexp(float(mant) / 1024.0, -14);
+    if (exp == 0u) {
+        if (mant == 0u) return sign == 1u ? -0.0 : 0.0;
+        return sign == 1u ? -ldexp(float(mant) / 1024.0, -14) : ldexp(float(mant) / 1024.0, -14);
     }
     float val = (1.0 + float(mant) / 1024.0) * exp2(float(exp) - 15.0);
-    return sign ? -val : val;
+    return sign == 1u ? -val : val;
 }
 
 // FP32 to FP16
-uint16_t fp32_to_fp16(float f) {
-    if (isnan(f) || isinf(f)) return (f < 0.0) ? 0xFC00 : 0x7C00;
-    uint32_t sign = (f < 0.0) ? 1 : 0;
+// Returns 16-bit value in lower 16 bits of uint
+uint fp32_to_fp16(float f) {
+    if (isnan(f) || isinf(f)) return (f < 0.0) ? 0xFC00u : 0x7C00u;
+    uint sign = (f < 0.0) ? 1u : 0u;
     float abs_f = abs(f);
     if (abs_f == 0.0) return sign << 15;
     int exp = int(floor(log2(abs_f)));
     float mantissa = abs_f / exp2(float(exp));
     int biased_exp = exp + 15;
-    if (biased_exp >= 31) return (sign << 15) | 0x7C00;
+    if (biased_exp >= 31) return (sign << 15) | 0x7C00u;
     if (biased_exp <= 0) return sign << 15;
-    uint32_t mant = uint32_t(round((mantissa - 1.0) * 1024.0));
-    if (mant > 1023) mant = 1023;
-    uint32_t biased = uint32_t(biased_exp) & 0x1F;
+    uint mant = uint(round((mantissa - 1.0) * 1024.0));
+    if (mant > 1023u) mant = 1023u;
+    uint biased = uint(biased_exp) & 0x1Fu;
     return (sign << 15) | (biased << 10) | mant;
 }
 
 // E4M3 to FP32
-float e4m3_to_fp32(uint8_t x) {
-    uint32_t sign = (x >> 7) & 0x1;
-    uint32_t exp = (x >> 3) & 0xF;
-    uint32_t mant = x & 0x7;
+// x is expected to be an 8-bit value stored in a 32-bit uint
+float e4m3_to_fp32(uint x) {
+    uint sign = (x >> 7) & 0x1u;
+    uint exp = (x >> 3) & 0xFu;
+    uint mant = x & 0x7u;
 
-    if (exp == 0xF) {
-        return sign ? -INFINITY : INFINITY;
+    if (exp == 0xFu) {
+        return sign == 1u ? -INFINITY : INFINITY;
     }
-    if (exp == 0) {
-        if (mant == 0) return sign ? -0.0 : 0.0;
-        return sign ? -float(mant) / 8.0 * exp2(-6.0) : float(mant) / 8.0 * exp2(-6.0);
+    if (exp == 0u) {
+        if (mant == 0u) return sign == 1u ? -0.0 : 0.0;
+        return sign == 1u ? -float(mant) / 8.0 * exp2(-6.0) : float(mant) / 8.0 * exp2(-6.0);
     }
     float val = (1.0 + float(mant) / 8.0) * exp2(float(exp) - 7.0);
-    return sign ? -val : val;
+    return sign == 1u ? -val : val;
 }
 
 // FP32 to E4M3
-uint8_t fp32_to_e4m3(float f) {
-    if (isnan(f) || isinf(f)) return (f < 0.0) ? 0xFF : 0x7F;
-    uint32_t sign = (f < 0.0) ? 1 : 0;
+// Returns 8-bit value in lower 8 bits of uint
+uint fp32_to_e4m3(float f) {
+    if (isnan(f) || isinf(f)) return (f < 0.0) ? 0xFFu : 0x7Fu;
+    uint sign = (f < 0.0) ? 1u : 0u;
     float abs_f = abs(f);
     if (abs_f == 0.0) return sign << 7;
     int exp = int(floor(log2(abs_f)));
     float mantissa = abs_f / exp2(float(exp));
     int biased_exp = exp + 7;
-    if (biased_exp >= 15) return (sign << 7) | 0x7F;
+    if (biased_exp >= 15) return (sign << 7) | 0x7Fu;
     if (biased_exp <= 0) {
         if (biased_exp < -3) return sign << 7;
         int shift = 1 - biased_exp;
         float sub_mant = mantissa * exp2(-float(shift));
-        uint32_t mant = uint32_t(round(sub_mant * 8.0));
-        if (mant > 7) mant = 7;
+        uint mant = uint(round(sub_mant * 8.0));
+        if (mant > 7u) mant = 7u;
         return (sign << 7) | mant;
     }
     float norm_mant = (mantissa - 1.0) * 8.0;
-    uint32_t mant = uint32_t(round(norm_mant));
-    if (mant > 7) mant = 7;
-    uint32_t biased = uint32_t(biased_exp) & 0xF;
+    uint mant = uint(round(norm_mant));
+    if (mant > 7u) mant = 7u;
+    uint biased = uint(biased_exp) & 0xFu;
     return (sign << 7) | (biased << 3) | mant;
 }
 

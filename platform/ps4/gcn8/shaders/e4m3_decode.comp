@@ -10,7 +10,7 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 // Resource bindings
-layout(set = 0, binding = 3, std430) readonly buffer InputE4M3 { uint8_t data[]; };
+layout(set = 0, binding = 3, std430) readonly buffer InputE4M3 { uint data[]; };
 layout(set = 0, binding = 4, std430) writeonly buffer OutputFP32 { float out[]; };
 
 // No weight buffers needed for pure decode
@@ -18,10 +18,10 @@ layout(set = 0, binding = 4, std430) writeonly buffer OutputFP32 { float out[]; 
 void main() {
     uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_WorkGroupSize.x * gl_NumWorkGroups.x;
 
-    if (gid >= 1000000) return;  // Safety bound
+    if (gid >= 1000000u) return;  // Safety bound
 
     // Decode E4M3 to FP32
-    uint8_t x = data[gid];
+    uint x = data[gid];
     float val = e4m3_to_fp32(x);
 
     out[gid] = val;
