@@ -8,8 +8,6 @@
 #extension GL_KHR_shader_subgroup_ballot : enable
 #extension GL_KHR_shader_subgroup_shuffle_relative : enable
 #extension GL_KHR_shader_subgroup_clustered : enable
-
-
 #include "dlss_nr_common.glsl"
 
 // Split-512 Block - DLSS-NR 310.8.3 (Blocks 23-30, 40-47)
@@ -17,6 +15,44 @@
 // Thread group: 8x8x1 = 64 threads (wave64)
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (matches PSBC convention: SGPR 2 = resource table lo, SGPR 3 = hi)
+layout(push_constant) uniform PushConstants {
+    // Resource table base address (passed via SGPR 2/3 as two 32-bit words)
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+
+    // Block-specific parameters
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;  // height * width
+
+    // Weight binding offsets (resource table indices)
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;  // For skip connections
+
+    // Normalization parameters
+    float ln_eps;
+    float rms_eps;
+
+    // Attention parameters
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+
+    // Upsample parameters
+    uint upscale_factor;
+
+    // Blend parameters
+    float blend_weight;
+
+    // Padding for alignment
+    uint _pad[7];
+} push;
 
 // Resource bindings
 layout(set = 0, binding = 0, rgba32f) uniform image2D input_image;
