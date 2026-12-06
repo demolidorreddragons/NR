@@ -1,5 +1,6 @@
-#version 450
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#version 450
 #include "dlss_nr_common.glsl"
 
 // ViT Block - DLSS-NR 310.8.3 (Blocks 31-38)
