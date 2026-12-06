@@ -308,6 +308,8 @@ jobs:
           python3 src/compiler/builtin_types_h.py src/compiler/builtin_types.h
           # Generate builtin_types.c (required for glsl_type_builtin_* symbols and glsl_type_builtin_names array)
           python3 src/compiler/builtin_types_c.py src/compiler/builtin_types.c
+          # Generate format_srgb.h/c (required for SRGB format conversion tables)
+          python3 src/util/format_srgb.py > src/util/format/format_srgb.h
           # Generate vk_struct_type_cast.h (required by vk_util.h)
           # Use Khronos Vulkan XML registry (vk.xml) which has the full VkStructureType enum
           curl -sfL https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/main/registry/vk.xml -o vk.xml
