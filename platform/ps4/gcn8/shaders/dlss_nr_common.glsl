@@ -1,20 +1,20 @@
-#version 450
-
 // Common utilities and shared functions for DLSS-NR 310.8.3 shaders
 // This file is included by all DLSS-NR compute shaders
 // NOTE: This is a header-like file included by other shaders, no main() function
-
-// Extension requirements
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_quad : require
-#extension GL_KHR_shader_subgroup_shuffle : require
-#extension GL_KHR_shader_subgroup_vote : require
-#extension GL_KHR_shader_subgroup_ballot : require
-#extension GL_KHR_shader_subgroup_shuffle_relative : require
-#extension GL_KHR_shader_subgroup_clustered : require
-#extension GL_KHR_subgroup_quad : require
-#extension GL_KHR_16bit_storage : require
+// NOTE: #version 450 is intentionally NOT here since this file is included by other shaders
+// The including shader must have #version 450 as its first line
+// Extension requirements are declared in the including shaders, not here
+// These extensions are required by the including shaders, not here:
+// #extension GL_KHR_shader_subgroup_basic : require
+// #extension GL_KHR_shader_subgroup_arithmetic : require
+// #extension GL_KHR_shader_subgroup_quad : require
+// #extension GL_KHR_shader_subgroup_shuffle : require
+// #extension GL_KHR_shader_subgroup_vote : require
+// #extension GL_KHR_shader_subgroup_ballot : require
+// #extension GL_KHR_shader_subgroup_shuffle_relative : require
+// #extension GL_KHR_shader_subgroup_clustered : require
+// #extension GL_KHR_subgroup_quad : require
+// #extension GL_KHR_16bit_storage : require
 
 // ============================================================================
 // Dummy main for validation (this file is included, not compiled standalone)
