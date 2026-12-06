@@ -163,7 +163,7 @@ void main() {
 
     // Self-attention (simplified: same position)
     float attn_scores[CHANNELS_PER_GROUP];
-    float max_score = -INFINITY;
+    float max_score = -1.0 / 0.0;  // -INFINITY
     for (uint c = 0; c < group_channels; ++c) {
         attn_scores[c] = q[c] * k[c] * push.attn_scale;
         max_score = max(max_score, attn_scores[c]);

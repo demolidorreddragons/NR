@@ -188,7 +188,7 @@ void main() {
     // Self-attention (simplified: single position, multi-head across channels)
     // Real implementation would be across spatial positions
     float attn_scores[4];
-    float max_score = -INFINITY;
+    float max_score = -1.0 / 0.0;  // -INFINITY
     for (uint i = 0; i < 4; ++i) {
         attn_scores[i] = q[i] * k[i] * push.attn_scale;
         max_score = max(max_score, attn_scores[i]);

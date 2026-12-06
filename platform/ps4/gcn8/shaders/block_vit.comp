@@ -205,7 +205,7 @@ void main() {
 
     // Channel attention: Q[16, 64] * K[64, 16] -> [16, 16]
     float attn_scores[16];  // 16 channels per thread
-    float max_score = -INFINITY;
+    float max_score = -1.0 / 0.0;  // -INFINITY
 
     for (uint j = 0; j < 16; ++j) {
         float score = 0.0;
