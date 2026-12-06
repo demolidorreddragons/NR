@@ -104,7 +104,14 @@ BufferDescriptor read_buffer_descriptor(uint binding, uint resource_table_base_l
     // In real implementation, this would use buffer_device_address or
     // the resource table would be bound as a storage buffer
     // For now, we use the push constant base address
-    desc = BufferDescriptor(0u);
+    desc.base_address_lo = 0u;
+    desc.base_address_hi = 0u;
+    desc.size = 0u;
+    desc.stride = 0u;
+    desc.format = 0u;
+    desc.flags = 0u;
+    desc.reserved[0] = 0u;
+    desc.reserved[1] = 0u;
     return desc;
 }
 
@@ -112,7 +119,14 @@ BufferDescriptor read_buffer_descriptor(uint binding, uint resource_table_base_l
 StorageImageDescriptor read_storage_image_descriptor(uint binding) {
     StorageImageDescriptor desc;
     uint offset = binding * DESCRIPTOR_STRIDE_DWORDS;
-    desc = StorageImageDescriptor(0u);
+    desc.base_address_lo = 0u;
+    desc.base_address_hi = 0u;
+    desc.width = 0u;
+    desc.height = 0u;
+    desc.depth = 0u;
+    desc.format = 0u;
+    desc.resource_flags = 0u;
+    desc.reserved = 0u;
     return desc;
 }
 
