@@ -25,7 +25,10 @@ void main() {}
 
 // ============================================================================
 // Push Constants Layout (matches PSBC convention: SGPR 2 = resource table lo, SGPR 3 = hi)
+// NOTE: This is defined in each shader file, not here, to avoid duplicate definition errors
+// when included via #include. The layout must match exactly in all shaders.
 // ============================================================================
+/*
 layout(push_constant) uniform PushConstants {
     // Resource table base address (passed via SGPR 2/3 as two 32-bit words)
     uint resource_table_base_lo;
@@ -61,7 +64,8 @@ layout(push_constant) uniform PushConstants {
 
     // Padding for alignment
     uint _pad[7];
-};
+} push;
+*/
 
 // ============================================================================
 // Resource Table Access Helpers
