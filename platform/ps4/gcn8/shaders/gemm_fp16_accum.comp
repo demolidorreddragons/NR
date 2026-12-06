@@ -7,17 +7,18 @@
 #extension GL_KHR_shader_subgroup_ballot : enable
 #extension GL_KHR_shader_subgroup_shuffle_relative : enable
 #extension GL_KHR_shader_subgroup_clustered : enable
+#include "dlss_nr_common.glsl"
 
 // GEMM FP16 Accum - DLSS-NR block
 // Thread group: 8x8x1 = 64 threads
-// Uses FP16 storage with FP32 accumulation
+// Uses FP16 storage with FP32 accumulation (stored as uint)
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly buffer InputA { half a[]; };
-layout(set = 0, binding = 1, std430) readonly buffer InputB { half b[]; };
-layout(set = 0, binding = 2, std430) readonly buffer InputC { half c[]; };
-layout(set = 0, binding = 3, std430) writeonly buffer Output { half out_data[]; };
+layout(set = 0, binding = 0, std430) readonly buffer InputA { uint a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer InputB { uint b[]; };
+layout(set = 0, binding = 2, std430) readonly buffer InputC { uint c[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Output { uint out_data[]; };
 
 void main() {
     uint gid_x = gl_GlobalInvocationID.x;
@@ -31,10 +32,10 @@ void main() {
 
     float acc = 0.0;
     for (uint k = 0; k < K; ++k) {
-        acc += float(a[gid_x * K + k]) * float(b[k * N + gid_y]);
+        acc += fp16_to_fp32(a[gid_x * K + k]) * fp16_to_fp32(b[k * N + gid_y]);
     }
 
     // Add bias and convert back to FP16
-    acc += float(c[gid_x * N + gid_y]);
-    out_data[gid_x * N + gid_y] = half(acc);
+    acc += fp16_to_fp32(c[gid_x * N + gid_y]);
+    out_data[gid_x * N + gid_y] = fp32_to_fp16(acc);
 }
