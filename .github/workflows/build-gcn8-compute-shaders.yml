@@ -422,7 +422,7 @@ jobs:
           mkdir -p shaders/sb
           for spv in shaders/spirv/*.spv; do
             name=$(basename "$spv" .spv)
-            if ! $PSBC_BIN -s compute -n "$spv" -o "shaders/sb/$name.sb"; then
+            if ! $PSBC_BIN -f "$spv" -s compute -n -o "shaders/sb/$name.sb"; then
               echo "FAIL: PSBC conversion failed for $spv"
               exit 1
             fi
