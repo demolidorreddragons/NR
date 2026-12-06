@@ -223,7 +223,10 @@ void main() {
     }
 
     // Weighted sum of values
-    float attn_out[CHANNELS_PER_THREAD] = {0};
+    float attn_out[CHANNELS_PER_THREAD];
+    for (uint d = 0; d < CHANNELS_PER_THREAD; ++d) {
+        attn_out[d] = 0.0;
+    }
     for (uint j = 0; j < 16; ++j) {
         for (uint d = 0; d < 16; ++d) {
             attn_out[d] += attn_scores[j] * v[d];
