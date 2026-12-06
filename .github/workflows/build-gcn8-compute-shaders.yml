@@ -398,7 +398,7 @@ jobs:
             name=$(basename "$shader" .comp)
             if ! glslangValidator \
               --target-env vulkan1.1 \
-              -I platform/ps4/gcn8/shaders \
+              -Iplatform/ps4/gcn8/shaders \
               -V "$shader" \
               -o "shaders/spirv/$name.spv"; then
               echo "FAIL: glslangValidator failed for $shader"
