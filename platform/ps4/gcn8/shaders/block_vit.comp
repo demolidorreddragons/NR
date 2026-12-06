@@ -56,7 +56,7 @@ layout(push_constant) uniform PushConstants {
 
 // Resource bindings
 layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };
-layout(set = 0, binding = 1, std430) writeonly buffer OutputImage { float output_image[]; };
+layout(set = 0, binding = 1, std430) buffer OutputImage { float output_image[]; };
 
 // Weight buffers (8 per block)
 layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
