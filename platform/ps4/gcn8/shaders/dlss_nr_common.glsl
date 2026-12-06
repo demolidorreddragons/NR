@@ -94,11 +94,12 @@ struct StorageImageDescriptor {
 };
 
 // Read buffer descriptor from resource table
-BufferDescriptor read_buffer_descriptor(uint binding) {
+// Note: resource table base is accessed via push constants in the calling shader
+BufferDescriptor read_buffer_descriptor(uint binding, uint resource_table_base_lo, uint resource_table_base_hi) {
     BufferDescriptor desc;
     uint offset = binding * DESCRIPTOR_STRIDE_DWORDS;
-    uint base_lo = push.resource_table_base_lo + offset * 4u;
-    uint base_hi = push.resource_table_base_hi;
+    uint base_lo = resource_table_base_lo + offset * 4u;
+    uint base_hi = resource_table_base_hi;
 
     // In real implementation, this would use buffer_device_address or
     // the resource table would be bound as a storage buffer
