@@ -164,6 +164,19 @@ jobs:
           print('Added blake3 assembly files to BLAKE3_SRCS')
           PYEOF
           python3 /tmp/fix_blake3.py
+          # Add assembly file compilation rule (%.o: %.S) since Makefile only has %.o: %.c
+          cat > /tmp/fix_asm_rule.py << 'PYEOF'
+          with open('Makefile', 'r') as f:
+              content = f.read()
+          # Add assembly file compilation rule after the C compilation rule
+          old = '%.o: %.c | $(GENERATED)\n\t$(CC) $(CFLAGS) -c $< -o $@'
+          new = '%.o: %.c | $(GENERATED)\n\t$(CC) $(CFLAGS) -c $< -o $@\n\n%.o: %.S | $(GENERATED)\n\t$(CC) $(CFLAGS) -c $< -o $@'
+          content = content.replace(old, new)
+          with open('Makefile', 'w') as f:
+              f.write(content)
+          print('Added assembly file compilation rule')
+          PYEOF
+          python3 /tmp/fix_asm_rule.py
           # Create stub headers for GFX11/12 packet definitions (not available for PS4/GFX8)
           # sid.h includes these but they're only needed for GFX11+
           mkdir -p src/amd/common
