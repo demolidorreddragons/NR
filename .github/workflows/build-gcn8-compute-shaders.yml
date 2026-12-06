@@ -150,18 +150,21 @@ jobs:
               f.write(content)
           PYEOF
           python3 /tmp/fix_sid.py
-          # Add blake3 assembly files to BLAKE3_SRCS for x86-64 Unix build
-          # These provide the AVX/SSE optimized implementations
+          # Fix BLAKE3_SRCS and BLAKE3_OBJS to include assembly files and handle .S -> .o conversion
           cat > /tmp/fix_blake3.py << 'PYEOF'
           with open('Makefile', 'r') as f:
               content = f.read()
-          # Add blake3 assembly files for x86-64 Unix
+          # 1. Add blake3 assembly files to BLAKE3_SRCS for x86-64 Unix
           old = 'BLAKE3_SRCS = \\\n\tsrc/util/blake3/blake3.c \\\n\tsrc/util/blake3/blake3_dispatch.c \\\n\tsrc/util/blake3/blake3_portable.c'
           new = 'BLAKE3_SRCS = \\\n\tsrc/util/blake3/blake3.c \\\n\tsrc/util/blake3/blake3_dispatch.c \\\n\tsrc/util/blake3/blake3_portable.c \\\n\tsrc/util/blake3/blake3_sse2_x86-64_unix.S \\\n\tsrc/util/blake3/blake3_sse41_x86-64_unix.S \\\n\tsrc/util/blake3/blake3_avx2_x86-64_unix.S \\\n\tsrc/util/blake3/blake3_avx512_x86-64_unix.S'
           content = content.replace(old, new)
+          # 2. Fix BLAKE3_OBJS to handle .S files (convert both .c and .S to .o)
+          old2 = 'BLAKE3_OBJS = $(BLAKE3_SRCS:.c=.o)'
+          new2 = 'BLAKE3_OBJS = $(patsubst %.c,%.o,$(filter %.c,$(BLAKE3_SRCS))) $(patsubst %.S,%.o,$(filter %.S,$(BLAKE3_SRCS)))'
+          content = content.replace(old2, new2)
           with open('Makefile', 'w') as f:
               f.write(content)
-          print('Added blake3 assembly files to BLAKE3_SRCS')
+          print('Fixed BLAKE3_SRCS and BLAKE3_OBJS for assembly files')
           PYEOF
           python3 /tmp/fix_blake3.py
           # Add assembly file compilation rule (%.o: %.S) since Makefile only has %.o: %.c
