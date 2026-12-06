@@ -61,7 +61,7 @@ layout(push_constant) uniform PushConstants {
 
     // Padding for alignment
     uint32_t _pad[7];
-} push;
+};
 
 // ============================================================================
 // Resource Table Access Helpers
