@@ -150,6 +150,20 @@ jobs:
               f.write(content)
           PYEOF
           python3 /tmp/fix_sid.py
+          # Add blake3 assembly files to BLAKE3_SRCS for x86-64 Unix build
+          # These provide the AVX/SSE optimized implementations
+          cat > /tmp/fix_blake3.py << 'PYEOF'
+          with open('Makefile', 'r') as f:
+              content = f.read()
+          # Add blake3 assembly files for x86-64 Unix
+          old = 'BLAKE3_SRCS = \\\n\tsrc/util/blake3/blake3.c \\\n\tsrc/util/blake3/blake3_dispatch.c \\\n\tsrc/util/blake3/blake3_portable.c'
+          new = 'BLAKE3_SRCS = \\\n\tsrc/util/blake3/blake3.c \\\n\tsrc/util/blake3/blake3_dispatch.c \\\n\tsrc/util/blake3/blake3_portable.c \\\n\tsrc/util/blake3/blake3_sse2_x86-64_unix.S \\\n\tsrc/util/blake3/blake3_sse41_x86-64_unix.S \\\n\tsrc/util/blake3/blake3_avx2_x86-64_unix.S \\\n\tsrc/util/blake3/blake3_avx512_x86-64_unix.S'
+          content = content.replace(old, new)
+          with open('Makefile', 'w') as f:
+              f.write(content)
+          print('Added blake3 assembly files to BLAKE3_SRCS')
+          PYEOF
+          python3 /tmp/fix_blake3.py
           # Create stub headers for GFX11/12 packet definitions (not available for PS4/GFX8)
           # sid.h includes these but they're only needed for GFX11+
           mkdir -p src/amd/common
