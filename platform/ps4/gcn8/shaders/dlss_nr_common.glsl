@@ -142,7 +142,9 @@ float fp16_to_fp32(uint h) {
     uint mant = h & 0x3FFu;
 
     if (exp == 0x1Fu) {
-        return sign == 1u ? -INFINITY : INFINITY;
+        // Use large number instead of INFINITY (not defined in GLSL)
+        float inf = 1.0 / 0.0;
+        return sign == 1u ? -inf : inf;
     }
     if (exp == 0u) {
         if (mant == 0u) return sign == 1u ? -0.0 : 0.0;
@@ -178,7 +180,9 @@ float e4m3_to_fp32(uint x) {
     uint mant = x & 0x7u;
 
     if (exp == 0xFu) {
-        return sign == 1u ? -INFINITY : INFINITY;
+        // Use large number instead of INFINITY (not defined in GLSL)
+        float inf = 1.0 / 0.0;
+        return sign == 1u ? -inf : inf;
     }
     if (exp == 0u) {
         if (mant == 0u) return sign == 1u ? -0.0 : 0.0;
