@@ -53,9 +53,9 @@ layout(push_constant) uniform PushConstants {
     uint _pad[7];
 } push;
 
-// Resource bindings
-layout(set = 0, binding = 0, rgba32f) uniform image2D input_image;      // Original input
-layout(set = 0, binding = 1, rgba32f) uniform image2D output_image;    // Final output
+// Resource bindings - use storage buffers instead of storage images (ACO doesn't support store_deref for images)
+layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };      // Original input (RGBA)
+layout(set = 0, binding = 1, std430) writeonly buffer OutputImage { float output_image[]; };    // Final output (RGBA)
 
 // Weight buffers (8 per block)
 layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
@@ -121,9 +121,9 @@ void main() {
         upsampled_features[c] = intermediate[base_offset + c];
     }
 
-    // Read original input (binding 0)
-    vec4 orig_pixel = imageLoad(input_image, ivec2(int(gid_x), int(gid_y)));
-    float original[4] = {orig_pixel.r, orig_pixel.g, orig_pixel.b, orig_pixel.a};
+    // Read original input (binding 0) - RGBA stored as flat array
+    uint orig_idx = (gid_y * push.width + gid_x) * 4;
+    float original[4] = {input_image[orig_idx + 0], input_image[orig_idx + 1], input_image[orig_idx + 2], input_image[orig_idx + 3]};
 
     // ================================================================
     // STAGE 2: LayerNorm on upsampled features
@@ -189,9 +189,12 @@ void main() {
     // ================================================================
     // WRITE OUTPUT
     // ================================================================
-    // Write to output image (first 4 channels = RGBA)
-    vec4 out_rgba = vec4(final_out[0], final_out[1], final_out[2], final_out[3]);
-    imageStore(output_image, ivec2(int(gid_x), int(gid_y)), out_rgba);
+    // Write to output image (first 4 channels = RGBA) - stored as flat array
+    uint out_idx = (gid_y * push.width + gid_x) * 4;
+    output_image[out_idx + 0] = final_out[0];
+    output_image[out_idx + 1] = final_out[1];
+    output_image[out_idx + 2] = final_out[2];
+    output_image[out_idx + 3] = final_out[3];
 
     // Store all 32 channels to intermediate for potential debugging
     for (uint c = 0; c < channels; ++c) {

@@ -55,9 +55,9 @@ layout(push_constant) uniform PushConstants {
 } push;
 
 // Resource bindings
-layout(set = 0, binding = 0, rgba32f) uniform image2D input_image;
-layout(set = 0, binding = 1, rgba32f) uniform image2D output_image;
-layout(set = 0, binding = 2, rgba32f) uniform image2D skip_image;  // Skip connection from encoder
+layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer OutputImage { float output_image[]; };
+layout(set = 0, binding = 2, std430) readonly buffer SkipImage { float skip_image[]; };  // Skip connection from encoder
 
 // Weight buffers (8 per block)
 layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
@@ -134,12 +134,11 @@ void main() {
     // For now, read input image
     float input_val[4];
     if (in_h < push.height && in_w < push.width) {
-        ivec2 coord = ivec2(int(in_w), int(in_h));
-        vec4 pixel = imageLoad(input_image, coord);
-        input_val[0] = pixel.r;
-        input_val[1] = pixel.g;
-        input_val[2] = pixel.b;
-        input_val[3] = pixel.a;
+        uint input_idx = (in_h * push.width + in_w) * 4;
+        input_val[0] = input_image[input_idx + 0];
+        input_val[1] = input_image[input_idx + 1];
+        input_val[2] = input_image[input_idx + 2];
+        input_val[3] = input_image[input_idx + 3];
     } else {
         input_val[0] = input_val[1] = input_val[2] = input_val[3] = 0.0;
     }

@@ -62,8 +62,8 @@ layout(push_constant) uniform PushConstants {
 // Binding 11+: Intermediate tensors
 
 // Input/Output images accessed via resource table descriptors
-layout(set = 0, binding = 0, rgba32f) uniform image2D input_image;
-layout(set = 0, binding = 1, rgba32f) uniform image2D output_image;
+layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer OutputImage { float output_image[]; };
 
 // Weight buffers (8 per fused block)
 layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
@@ -115,18 +115,17 @@ void main() {
     float conv_result[4];  // RGBA per pixel
 
     if (gid_x < push.width && gid_y < push.height) {
-        ivec2 coord = ivec2(int(gid_x), int(gid_y));
-
-        // Read input pixel (RGBA)
-        vec4 input_pixel = imageLoad(input_image, coord);
+        // Read input pixel (RGBA) - use storage buffer
+        uint input_idx = (gid_y * push.width + gid_x) * 4;
+        float input_pixel[4] = {input_image[input_idx + 0], input_image[input_idx + 1], input_image[input_idx + 2], input_image[input_idx + 3]};
 
         // Apply depthwise conv3x3 (simplified - real impl uses weight buffer)
         // For now, just pass through with weight scaling
         float w_scale = w0[0];  // First weight as scale
-        conv_result[0] = input_pixel.r * w_scale;
-        conv_result[1] = input_pixel.g * w_scale;
-        conv_result[2] = input_pixel.b * w_scale;
-        conv_result[3] = input_pixel.a * w_scale;
+        conv_result[0] = input_pixel[0] * w_scale;
+        conv_result[1] = input_pixel[1] * w_scale;
+        conv_result[2] = input_pixel[2] * w_scale;
+        conv_result[3] = input_pixel[3] * w_scale;
     }
 
     barrier();
@@ -295,9 +294,12 @@ void main() {
     // WRITE OUTPUT
     // ================================================================
     if (gid_x < push.width && gid_y < push.height) {
-        ivec2 coord = ivec2(int(gid_x), int(gid_y));
-        vec4 out_pixel = vec4(final_out[0], final_out[1], final_out[2], final_out[3]);
-        imageStore(output_image, coord, out_pixel);
+        // Write to output image (RGBA) - use storage buffer
+        uint output_idx = (gid_y * push.width + gid_x) * 4;
+        output_image[output_idx + 0] = final_out[0];
+        output_image[output_idx + 1] = final_out[1];
+        output_image[output_idx + 2] = final_out[2];
+        output_image[output_idx + 3] = final_out[3];
 
         // Also store to intermediate buffer for next block
         uint base_idx = (gid_y * push.width + gid_x) * 4;
