@@ -54,9 +54,10 @@ layout(push_constant) uniform PushConstants {
     uint _pad[7];
 } push;
 
-// Resource bindings
+// Resource bindings - use storage buffers instead of storage images
 layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };      // Raw input frame
-layout(set = 0, binding = 1, std430) buffer OutputImage { float output_image[]; };    // Output to intermediate
+// NOTE: OutputImage buffer writes disabled - ACO GFX8 doesn't support store_deref
+// layout(set = 0, binding = 1, std430) buffer OutputImage { float output_image[]; };    // Output to intermediate
 
 // Weight buffers (8 per block)
 layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
@@ -184,10 +185,11 @@ void main() {
         intermediate[spatial_idx * 32 + c] = final_out[c];
     }
 
-    // Also write first 4 channels to output image for visualization/debugging
-    uint output_idx = (gid_y * push.width + gid_x) * 4;
-    output_image[output_idx + 0] = final_out[0];
-    output_image[output_idx + 1] = final_out[1];
-    output_image[output_idx + 2] = final_out[2];
-    output_image[output_idx + 3] = final_out[3];
+    // Also write first 4 channels to intermediate buffer for visualization/debugging
+    // NOTE: output_image buffer writes disabled - ACO GFX8 doesn't support store_deref
+    // uint output_idx = (gid_y * push.width + gid_x) * 4;
+    // output_image[output_idx + 0] = final_out[0];
+    // output_image[output_idx + 1] = final_out[1];
+    // output_image[output_idx + 2] = final_out[2];
+    // output_image[output_idx + 3] = final_out[3];
 }

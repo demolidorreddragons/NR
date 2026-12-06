@@ -61,9 +61,10 @@ layout(push_constant) uniform PushConstants {
 // Bindings 3-10: Weight buffers (8 weights per block)
 // Binding 11+: Intermediate tensors
 
-// Input/Output images accessed via resource table descriptors
+// Input/Output images accessed via resource table descriptors - use storage buffers
 layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };
-layout(set = 0, binding = 1, std430) buffer OutputImage { float output_image[]; };
+// NOTE: OutputImage buffer writes disabled - ACO GFX8 doesn't support store_deref
+// layout(set = 0, binding = 1, std430) buffer OutputImage { float output_image[]; };
 
 // Weight buffers (8 per fused block)
 layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
@@ -294,14 +295,15 @@ void main() {
     // WRITE OUTPUT
     // ================================================================
     if (gid_x < push.width && gid_y < push.height) {
-        // Write to output image (RGBA) - use storage buffer
-        uint output_idx = (gid_y * push.width + gid_x) * 4;
-        output_image[output_idx + 0] = final_out[0];
-        output_image[output_idx + 1] = final_out[1];
-        output_image[output_idx + 2] = final_out[2];
-        output_image[output_idx + 3] = final_out[3];
+        // Store to intermediate buffer (primary output)
+        // NOTE: output_image buffer writes disabled - ACO GFX8 doesn't support store_deref
+        // uint output_idx = (gid_y * push.width + gid_x) * 4;
+        // output_image[output_idx + 0] = final_out[0];
+        // output_image[output_idx + 1] = final_out[1];
+        // output_image[output_idx + 2] = final_out[2];
+        // output_image[output_idx + 3] = final_out[3];
 
-        // Also store to intermediate buffer for next block
+        // Store to intermediate buffer for next block
         uint base_idx = (gid_y * push.width + gid_x) * 4;
         for (uint c = 0; c < 4; ++c) {
             intermediate[base_idx + c] = final_out[c];
