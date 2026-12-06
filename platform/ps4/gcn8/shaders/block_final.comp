@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
 #include "dlss_nr_common.glsl"
 
 // Final Block - DLSS-NR 310.8.3 (Block 70)
