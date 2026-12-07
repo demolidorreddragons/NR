@@ -69,8 +69,11 @@ layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
 layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
 layout(set = 0, binding = 9, std430) readonly buffer Weight7 { float w7[]; };
 
-// Intermediate tensor
-layout(set = 0, binding = 11, std430) buffer Intermediate { float intermediate[]; };
+// Input intermediate tensor (from previous block)
+layout(set = 0, binding = 11, std430) readonly buffer InputIntermediate { float input_intermediate[]; };
+
+// Output intermediate tensor (to next block)
+layout(set = 0, binding = 12, std430) buffer OutputIntermediate { float output_intermediate[]; };
 
 // ViT specific: 1024 channels, 16 heads, 64 head_dim
 #define NUM_HEADS 16
@@ -109,7 +112,7 @@ void main() {
 
     for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
         uint c = lane_id * CHANNELS_PER_THREAD + i;
-        layer_in[i] = intermediate[base_offset + c];
+        layer_in[i] = input_intermediate[base_offset + c];
     }
 
     // LayerNorm
@@ -333,6 +336,6 @@ void main() {
     // ================================================================
     for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
         uint c = lane_id * CHANNELS_PER_THREAD + i;
-        intermediate[base_offset + c] = final_out[i];
+        output_intermediate[base_offset + c] = final_out[i];
     }
 }

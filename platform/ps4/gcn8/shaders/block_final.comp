@@ -55,7 +55,7 @@ layout(push_constant) uniform PushConstants {
 
 // Resource bindings - input as storage buffer (read-only)
 // NOTE: Output image disabled - ACO GFX8 store_deref not implemented for imageStore
-// Output is written to Intermediate buffer (binding 11) instead
+// Output is written to OutputIntermediate buffer (binding 12) instead
 layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };      // Original input (RGBA)
 
 // Weight buffers (8 per block)
@@ -68,8 +68,11 @@ layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
 layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
 layout(set = 0, binding = 10, std430) readonly buffer Weight7 { float w7[]; };
 
-// Intermediate tensor
-layout(set = 0, binding = 11, std430) buffer Intermediate { float intermediate[]; };
+// Input intermediate tensor (from previous block, e.g., Block 69 upsample)
+layout(set = 0, binding = 11, std430) readonly buffer InputIntermediate { float input_intermediate[]; };
+
+// Output intermediate tensor (to next block or final output)
+layout(set = 0, binding = 12, std430) buffer OutputIntermediate { float output_intermediate[]; };
 
 // Shared memory
 shared float smem_mean[64];
@@ -119,7 +122,7 @@ void main() {
     // Read upsampled features from previous block (Block 69)
     float upsampled_features[32];
     for (uint c = 0; c < channels; ++c) {
-        upsampled_features[c] = intermediate[base_offset + c];
+        upsampled_features[c] = input_intermediate[base_offset + c];
     }
 
     // Read original input (binding 0) - RGBA stored as flat array
@@ -190,15 +193,15 @@ void main() {
     // ================================================================
     // WRITE OUTPUT
     // ================================================================
-    // Store all 32 channels to intermediate (primary output)
+    // Store all 32 channels to output intermediate (primary output)
     // NOTE: imageStore disabled - ACO GFX8 doesn't support store_deref for imageStore
     for (uint c = 0; c < channels; ++c) {
-        intermediate[base_offset + c] = final_out[c];
+        output_intermediate[base_offset + c] = final_out[c];
     }
 
     // Blend scale (2 bytes) - Block 70 specific
     // The DLSS-NR graph includes block70.layer0.blend_scale (2 bytes)
     if (lane_id == 0 && subgroup_id == 0) {
-        intermediate[base_offset + 32] = blend_weight;  // blend_scale
+        output_intermediate[base_offset + 32] = blend_weight;  // blend_scale
     }
 }

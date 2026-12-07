@@ -69,8 +69,8 @@ layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
 layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
 layout(set = 0, binding = 10, std430) readonly buffer Weight7 { float w7[]; };
 
-// Intermediate tensor
-layout(set = 0, binding = 11, std430) buffer Intermediate { float intermediate[]; };
+// Output intermediate tensor (to next block)
+layout(set = 0, binding = 11, std430) buffer OutputIntermediate { float output_intermediate[]; };
 
 // Shared memory
 shared float smem_mean[64];
@@ -180,9 +180,9 @@ void main() {
     // ================================================================
     // WRITE OUTPUT
     // ================================================================
-    // Store to intermediate buffer for Block 1
+    // Store to output intermediate buffer for Block 1
     for (uint c = 0; c < 32; ++c) {
-        intermediate[spatial_idx * 32 + c] = final_out[c];
+        output_intermediate[spatial_idx * 32 + c] = final_out[c];
     }
 
     // Also write first 4 channels to intermediate buffer for visualization/debugging
