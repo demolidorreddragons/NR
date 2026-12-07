@@ -101,13 +101,10 @@ void main() {
     uint subgroup_id = gl_SubgroupID;
 
     uint spatial_size = push.spatial_size;
-    uint channels = push.channels;
+    const uint channels = 4;  // Fixed RGBA for fused block
     uint total_elements = spatial_size * channels;
 
-    // Each thread processes multiple elements if needed
-    uint elements_per_thread = (total_elements + 63) / 64;
-    uint start_idx = lane_id * elements_per_thread;
-    uint end_idx = min(start_idx + elements_per_thread, total_elements);
+    if (gid_x >= push.width || gid_y >= push.height) return;
 
     // ================================================================
     // STAGE 1: Depthwise Conv3x3 (if first layer in block)
