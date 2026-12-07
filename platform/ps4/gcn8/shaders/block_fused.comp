@@ -305,8 +305,9 @@ void main() {
 
         // Store to output intermediate buffer for next block
         uint base_idx = (gid_y * push.width + gid_x) * 4;
-        for (uint c = 0; c < 4; ++c) {
-            output_intermediate[base_idx + c] = final_out[c];
-        }
+        output_intermediate[base_idx + 0] = final_out[0];
+        output_intermediate[base_idx + 1] = final_out[1];
+        output_intermediate[base_idx + 2] = final_out[2];
+        output_intermediate[base_idx + 3] = final_out[3];
     }
 }
