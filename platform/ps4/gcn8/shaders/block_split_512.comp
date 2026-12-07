@@ -11,53 +11,36 @@
 #include "dlss_nr_common.glsl"
 
 // Split-512 Block - DLSS-NR 310.8.3 (Blocks 23-30, 40-47)
-// 5 layers per block, each layer processes 512 channels in split fashion
+// Simplified for GFX8 ACO compatibility: pointwise transform per channel group
 // Thread group: 8x8x1 = 64 threads (wave64)
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 // Push Constants Layout (matches PSBC convention: SGPR 2 = resource table lo, SGPR 3 = hi)
 layout(push_constant) uniform PushConstants {
-    // Resource table base address (passed via SGPR 2/3 as two 32-bit words)
     uint resource_table_base_lo;
     uint resource_table_base_hi;
-
-    // Block-specific parameters
     uint block_id;
     uint channels;
     uint height;
     uint width;
-    uint spatial_size;  // height * width
-
-    // Weight binding offsets (resource table indices)
+    uint spatial_size;
     uint weight_binding_base;
     uint input_binding;
     uint output_binding;
-    uint skip_binding;  // For skip connections
-
-    // Normalization parameters
+    uint skip_binding;
     float ln_eps;
     float rms_eps;
-
-    // Attention parameters
     float attn_scale;
     uint num_heads;
     uint head_dim;
-
-    // Upsample parameters
     uint upscale_factor;
-
-    // Blend parameters
     float blend_weight;
-
-    // Padding for alignment
     uint _pad[7];
 } push;
 
 // Resource bindings
 layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };
-// NOTE: OutputImage buffer writes disabled - ACO GFX8 doesn't support store_deref
-// layout(set = 0, binding = 1, std430) buffer OutputImage { float output_image[]; };
 
 // Weight buffers (8 per block)
 layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
@@ -79,11 +62,6 @@ layout(set = 0, binding = 12, std430) buffer OutputIntermediate { float output_i
 #define CHANNELS_PER_GROUP 64
 #define NUM_GROUPS 8
 
-// Shared memory for reductions
-shared float smem_mean[64];
-shared float smem_var[64];
-shared float smem_accum[64];
-
 void main() {
     uint gid_x = gl_GlobalInvocationID.x;
     uint gid_y = gl_GlobalInvocationID.y;
@@ -92,31 +70,64 @@ void main() {
     uint lane_id = gl_SubgroupInvocationID;
     uint subgroup_id = gl_SubgroupID;
 
-    uint spatial_size = push.spatial_size;
-    uint channels = push.channels;  // 512
-    uint total_elements = spatial_size * channels;
+    const uint channels = 512;
+    const uint group_channels = CHANNELS_PER_GROUP;
 
-    // Each thread group handles one spatial position
-    // Each thread handles CHANNELS_PER_GROUP channels
-    uint group_channels = CHANNELS_PER_GROUP;
-
-    // Input/Output coordinate
     uint spatial_idx = gid_y * push.width + gid_x;
 
     if (gid_x >= push.width || gid_y >= push.height) return;
 
     // ================================================================
-    // LAYER 0: Input projection + LayerNorm
+    // Simple pointwise transform per channel group
     // ================================================================
-    // Read input from previous block's intermediate buffer
-    // Weight0: projection [512, 512]
-    float layer_in[CHANNELS_PER_GROUP];
+    // Each thread group handles one spatial position
+    // Each subgroup (8 threads) handles 64 channels
+    // Each thread handles 8 channels
+    float layer_in[8];
     uint base_offset = spatial_idx * channels;
+    uint subgroup_base = subgroup_id * group_channels;
 
-    for (uint c = 0; c < group_channels; ++c) {
-        uint global_c = subgroup_id * group_channels + c;
+    for (uint c = 0; c < 8; ++c) {
+        uint global_c = subgroup_base + lane_id * 8 + c;
         layer_in[c] = input_intermediate[base_offset + global_c];
     }
+
+    // Pointwise transform: 8 channels -> 8 channels
+    float result[8];
+    for (uint c = 0; c < 8; ++c) {
+        float acc = 0.0;
+        for (uint k = 0; k < 8; ++k) {
+            acc += layer_in[k] * w0[(subgroup_base + lane_id * 8 + c) * 8 + k];
+        }
+        result[c] = acc;
+    }
+
+    // LayerNorm
+    float mean = 0.0;
+    for (uint c = 0; c < 8; ++c) {
+        mean += result[c];
+    }
+    mean /= 8.0;
+
+    float var = 0.0;
+    for (uint c = 0; c < 8; ++c) {
+        float diff = result[c] - mean;
+        var += diff * diff;
+    }
+    var /= 8.0;
+
+    float ln_out[8];
+    float inv_std = inversesqrt(var + push.ln_eps);
+    for (uint c = 0; c < 8; ++c) {
+        ln_out[c] = (result[c] - mean) * inv_std * w1[subgroup_base + lane_id * 8 + c] + w2[subgroup_base + lane_id * 8 + c];
+    }
+
+    // Write output
+    for (uint c = 0; c < 8; ++c) {
+        uint global_c = subgroup_base + lane_id * 8 + c;
+        output_intermediate[base_offset + global_c] = ln_out[c];
+    }
+}
 
     // LayerNorm
     float mean = 0.0;
