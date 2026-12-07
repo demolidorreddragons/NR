@@ -400,8 +400,7 @@ jobs:
               --target-env vulkan1.1 \
               -Iplatform/ps4/gcn8/shaders \
               -V "$shader" \
-              -o "shaders/spirv/$name.spv" \
-              --spirv 1.1; then
+              -o "shaders/spirv/$name.spv"; then
               echo "FAIL: glslangValidator failed for $shader"
               exit 1
             fi
