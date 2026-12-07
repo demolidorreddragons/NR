@@ -87,7 +87,7 @@ void main() {
     uint subgroup_id = gl_SubgroupID;
 
     uint spatial_size = push.spatial_size;
-    uint channels = push.channels;  // 32 for final block
+    const uint channels = 32;  // Fixed for final block (Block 70)
     uint total_elements = spatial_size * channels;
 
     uint spatial_idx = gid_y * push.width + gid_x;
@@ -117,11 +117,11 @@ void main() {
 
     if (gid_x >= push.width || gid_y >= push.height) return;
 
-    uint base_offset = (gid_y * push.width + gid_x) * channels;
+    uint base_offset = (gid_y * push.width + gid_x) * 32;
 
     // Read upsampled features from previous block (Block 69)
     float upsampled_features[32];
-    for (uint c = 0; c < channels; ++c) {
+    for (uint c = 0; c < 32; ++c) {
         upsampled_features[c] = input_intermediate[base_offset + c];
     }
 
@@ -133,21 +133,21 @@ void main() {
     // STAGE 2: LayerNorm on upsampled features
     // ================================================================
     float mean = 0.0;
-    for (uint c = 0; c < channels; ++c) {
+    for (uint c = 0; c < 32; ++c) {
         mean += upsampled_features[c];
     }
-    mean /= float(channels);
+    mean /= 32.0;
 
     float var = 0.0;
-    for (uint c = 0; c < channels; ++c) {
+    for (uint c = 0; c < 32; ++c) {
         float diff = upsampled_features[c] - mean;
         var += diff * diff;
     }
-    var /= float(channels);
+    var /= 32.0;
 
     float ln_out[32];
     float inv_std = inversesqrt(var + push.ln_eps);
-    for (uint c = 0; c < channels; ++c) {
+    for (uint c = 0; c < 32; ++c) {
         ln_out[c] = (upsampled_features[c] - mean) * inv_std * w0[c] + w1[c];
     }
 
@@ -158,10 +158,10 @@ void main() {
     // ================================================================
     // Weight2: [32, 32] output projection
     float proj_out[32];
-    for (uint c = 0; c < channels; ++c) {
+    for (uint c = 0; c < 32; ++c) {
         float acc = 0.0;
-        for (uint k = 0; k < channels; ++k) {
-            acc += ln_out[k] * w2[c * channels + k];
+        for (uint k = 0; k < 32; ++k) {
+            acc += ln_out[k] * w2[c * 32 + k];
         }
         proj_out[c] = acc;
     }
@@ -174,7 +174,7 @@ void main() {
     float final_out[32];
     float blend_weight = push.blend_weight;
 
-    for (uint c = 0; c < channels; ++c) {
+    for (uint c = 0; c < 32; ++c) {
         if (c < 4) {
             final_out[c] = proj_out[c] * blend_weight + original[c] * (1.0 - blend_weight);
         } else {
@@ -186,7 +186,7 @@ void main() {
     // STAGE 5: Final Output Activation (optional)
     // ================================================================
     // Apply clamp or tone mapping
-    for (uint c = 0; c < channels; ++c) {
+    for (uint c = 0; c < 32; ++c) {
         final_out[c] = clamp(final_out[c], 0.0, 1.0);
     }
 
@@ -195,7 +195,7 @@ void main() {
     // ================================================================
     // Store all 32 channels to output intermediate (primary output)
     // NOTE: imageStore disabled - ACO GFX8 doesn't support store_deref for imageStore
-    for (uint c = 0; c < channels; ++c) {
+    for (uint c = 0; c < 32; ++c) {
         output_intermediate[base_offset + c] = final_out[c];
     }
 
