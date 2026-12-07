@@ -400,7 +400,8 @@ jobs:
               --target-env vulkan1.1 \
               -Iplatform/ps4/gcn8/shaders \
               -V "$shader" \
-              -o "shaders/spirv/$name.spv"; then
+              -o "shaders/spirv/$name.spv" \
+              --spirv 1.1; then
               echo "FAIL: glslangValidator failed for $shader"
               exit 1
             fi
@@ -422,7 +423,7 @@ jobs:
           mkdir -p shaders/sb
           for spv in shaders/spirv/*.spv; do
             name=$(basename "$spv" .spv)
-            if ! $PSBC_BIN -f "$spv" -s compute -n -Od -o "shaders/sb/$name.sb"; then
+            if ! $PSBC_BIN -f "$spv" -s compute -o "shaders/sb/$name.sb"; then
               echo "FAIL: PSBC conversion failed for $spv"
               exit 1
             fi
