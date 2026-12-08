@@ -68,14 +68,23 @@ add_executable(test_plugin_runtime_contract tests/test_plugin_runtime_contract.c
 target_include_directories(test_plugin_runtime_contract PRIVATE platform/ps4/gcn8/host)
 add_test(NAME plugin_runtime_contract COMMAND test_plugin_runtime_contract)
 
-<<<<<<< HEAD
-=======
 # Framebuffer adapter + temporal reconstruction contract (Fase 3, host-side)
 add_executable(test_framebuffer_adapter tests/test_framebuffer_adapter.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_framebuffer_adapter PRIVATE platform/ps4/gcn8/host)
 add_test(NAME framebuffer_adapter COMMAND test_framebuffer_adapter)
 
->>>>>>> 10e31badfb8616a261e49973add1b42085b710ac
+# First-title adapter profile (God of War Ragnarok; host-side,
+# device-observed evidence only, observe-only until qualified)
+add_executable(test_title_adapter_profile tests/test_title_adapter_profile.cpp platform/ps4/gcn8/host/title_adapter_profile.cpp)
+target_include_directories(test_title_adapter_profile PRIVATE platform/ps4/gcn8/host)
+add_test(NAME title_adapter_profile COMMAND test_title_adapter_profile)
+
+# Neural rendering controller toggle (host-side contract; OFF at
+# boot, hold-to-enable, immediate OFF + temporal-cache flush)
+add_executable(test_neural_toggle tests/test_neural_toggle.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_neural_toggle PRIVATE platform/ps4/gcn8/host)
+add_test(NAME neural_toggle COMMAND test_neural_toggle)
+
 # block_final monolithic vs staged decomposition equivalence (host QA)
 add_executable(test_block_final_stage_equivalence tests/test_block_final_stage_equivalence.cpp platform/ps4/gcn8/host/block_final_reference.cpp)
 target_include_directories(test_block_final_stage_equivalence PRIVATE platform/ps4/gcn8/host)

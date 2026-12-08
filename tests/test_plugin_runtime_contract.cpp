@@ -86,8 +86,6 @@ int main() {
     plan = build_plugin_frame_plan(ready_input(), obs, 0.9f, blocks, 2,
                                    steps, 1);
     assert(plan.kind == PluginFramePlanKind::observe_only);
-<<<<<<< HEAD
-=======
 
     // Scaffold bridge: evidenced hook metadata converts, junk fails.
     ScaffoldFlipMetadata meta;
@@ -125,6 +123,5 @@ int main() {
     assert(checklist.all_passed);
     checklist = build_preflight_checklist(PluginPreflightInput{}, artifacts);
     assert(!checklist.all_passed);
->>>>>>> 10e31badfb8616a261e49973add1b42085b710ac
     return 0;
 }

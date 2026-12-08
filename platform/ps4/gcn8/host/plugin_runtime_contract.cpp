@@ -57,8 +57,6 @@ PluginFramePlan build_plugin_frame_plan(
     return plan;
 }
 
-<<<<<<< HEAD
-=======
 
 bool scaffold_flip_to_observation(const ScaffoldFlipMetadata& meta,
                                   PluginFlipObservation* out) noexcept {
@@ -115,5 +113,4 @@ PreflightChecklist build_preflight_checklist(
     return list;
 }
 
->>>>>>> 10e31badfb8616a261e49973add1b42085b710ac
 }  // namespace pne::gcn8

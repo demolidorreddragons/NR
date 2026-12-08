@@ -99,8 +99,6 @@ PluginFramePlan build_plugin_frame_plan(
     PlanStep* steps,
     std::size_t step_capacity) noexcept;
 
-<<<<<<< HEAD
-=======
 
 // --- Scaffold bridge (evidenced hook metadata only) ---
 // Mirrors exactly what main.c's flip hook observes today:
@@ -159,7 +157,6 @@ PreflightChecklist build_preflight_checklist(
 
 bool is_sha256_hex(const char* text) noexcept;
 
->>>>>>> 10e31badfb8616a261e49973add1b42085b710ac
 }  // namespace pne::gcn8
 
 #endif
