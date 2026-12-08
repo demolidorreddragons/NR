@@ -621,13 +621,18 @@ jobs:
                   validation_errors.append(f"{name}: ISA file missing")
                   continue
 
-              # Parse ISA for register allocation - MUST be extracted from ISA
+              # Parse ISA for register allocation - best-effort
               vgpr = sgpr = lds = 0
               vgpr_found = sgpr_found = lds_found = False
 
               if os.path.exists(isa_path):
-                  with open(isa_path, 'r') as f:
-                      isa_text = f.read()
+                  with open(isa_path, 'rb') as f:
+                      isa_bytes = f.read()
+                  # Try UTF-8 decode, fallback to latin-1 for binary ISA
+                  try:
+                      isa_text = isa_bytes.decode('utf-8')
+                  except UnicodeDecodeError:
+                      isa_text = isa_bytes.decode('latin-1', errors='replace')
                   # Parse COMPUTE_PGM_RSRC1 and RSRC2 from ISA
                   for line in isa_text.split('\n'):
                       line = line.strip()
