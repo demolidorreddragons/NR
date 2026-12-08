@@ -15,6 +15,9 @@ jobs:
           $ErrorActionPreference = "Stop"
           $repo = "C:\Users\Deniz\Desktop\NR"
           Set-Location $repo
+          git config --global --add safe.directory C:/Users/Deniz/Desktop/NR
+          git config user.name "Deniz"
+          git config user.email "46227899+demolidorreddragons@users.noreply.github.com"
           git fetch origin
           git checkout $env:GITHUB_REF_NAME
           git pull --ff-only
