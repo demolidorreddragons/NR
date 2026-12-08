@@ -42,6 +42,10 @@ RGBA8 CPU staging buffer (host-tested). No evidenced device
 raster path exists in the plugin (only `NotifyStatic`);
 blitting staging into the title frame depends on stage 8's
 qualified adapter. Text labels need a device font path.
+`gnm_device_layer` now plans the blit itself: row-wise
+DMA_DATA CopyMemory packets (7 dwords per <=0x1ffffc-byte
+chunk, CP_SYNC) into a linear frame; tiled/checkerboard
+frames are rejected until stage 8 qualifies their layout.
 
 ## 7. GNM backend — register construction done host-side
 `gnm_cs_backend` (host, fail-closed, tested) parses each
@@ -54,9 +58,19 @@ COMPUTE_USER_DATA_2, 32-bit address) and the
 `sceGnmDispatchDirect` thread counts + cmdbuf budget
 (41 dwords/stage). Evidence: pinned opengnm headers +
 driver_generic.c + drawcommandbuffer.c; validated against
-all 19 real `.sb` blobs. Still blocked: fence/scratch
-semantics, GPU allocation/coherency and command-buffer
-submission from the plugin — no dispatch is issued yet.
+all 19 real `.sb` blobs. `gnm_device_layer` (host,
+fail-closed, tested) adds the evidenced device plan: one
+WC_GARLIC direct-memory arena (cmdbuf/code/table/staging/
+fence, 2 MiB alignment, mapped VA as GPU address per the
+OpenGNM hardware smoke test), CS_DONE EOP fence label the
+CPU polls (6 dwords, data64), WaitMem/ACQUIRE budgets
+(7 dwords), whole-frame submission budget for
+sceGnmSubmitCommandBuffers + sceGnmSubmitDone, and the
+DMA blit plan above. Still blocked: scratch base
+programming (no evidenced register path; nonzero scratch
+fails closed), submitting from inside the plugin hook
+(thread/queue ownership unproven), and title framebuffer
+identity/tiling. No dispatch is issued yet.
 
 ## 8. God of War Ragnarök adapter — device checklist
 Per `docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md`: observe

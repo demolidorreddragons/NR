@@ -26,9 +26,10 @@ namespace pne::gcn8 {
 //   address therefore goes to COMPUTE_USER_DATA_2
 //   (R_00B908; user-data base R_00B900 in drawcommandbuffer.c)
 //   as one 32-bit dword (resource_table_contract.h).
-// Not evidenced, still blocked: fence/scratch semantics,
-// command-buffer submission from the plugin, GPU memory
-// allocation/coherency. Nothing here dispatches.
+// Fence/arena/submission/blit planning lives in
+// gnm_device_layer.h. Still blocked: scratch programming
+// and submitting from inside the plugin hook. Nothing here
+// dispatches.
 
 struct SbCsRegisters {
     std::uint32_t rsrc1 = 0;

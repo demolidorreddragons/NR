@@ -100,6 +100,10 @@ add_executable(test_gnm_cs_backend tests/test_gnm_cs_backend.cpp platform/ps4/gc
 target_include_directories(test_gnm_cs_backend PRIVATE platform/ps4/gcn8/host)
 add_test(NAME gnm_cs_backend COMMAND test_gnm_cs_backend)
 
+add_executable(test_gnm_device_layer tests/test_gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp)
+target_include_directories(test_gnm_device_layer PRIVATE platform/ps4/gcn8/host)
+add_test(NAME gnm_device_layer COMMAND test_gnm_device_layer)
+
 # PRX bridge seam (host contracts behind the plugin C ABI)
 add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/goldhen/plugin)
