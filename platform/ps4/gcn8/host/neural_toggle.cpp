@@ -58,6 +58,11 @@ NeuralToggleVerdict neural_toggle_update(NeuralToggleState* state,
                     state->enabled = true;
                     return verdict(*state, true, false);
                 }
+                // Observe-only press: stay OFF, but report the
+                // press as changed so the plugin notifies
+                // "OFF (observe-only)" instead of staying silent
+                // (the on-device bug Deniz hit: no message at all).
+                return verdict(*state, true, false);
             }
         }
     }

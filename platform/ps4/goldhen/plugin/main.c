@@ -114,15 +114,14 @@ static void *input_thread(void *arg) {
     else NotifyStatic(TEX_ICON_SYSTEM, "PNE: autorize, verifique o lote ou aguarde o envio atual");
    }
    upload_was_down = upload_down;
-   // Neural toggle combo chosen by Deniz: D-pad Right +
-   // Touchpad, plain press. (The earlier Right + Options combo
+   // Neural toggle combo chosen by Deniz: D-pad Up + Cross (X), plain press. (The earlier Right + Options combo
    // conflicted on device: Options opens the God of War
    // Ragnarok menu.) Constants from OpenOrbis orbis/Pad.h
    // (same header as the chords above). Fail-closed: the bridge
    // only enables neural planning when every preflight gate is
    // green; today it stays observe-only. Validate the new combo
    // against the title's own bindings on device.
-   const uint32_t nr_combo = ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_TOUCH_PAD;
+   const uint32_t nr_combo = ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_CROSS;
    const bool nr_combo_down = (data.buttons & nr_combo) == nr_combo;
    if (nr_combo_down != nr_combo_was_down) {
     const uint64_t now_us = g_frequency

@@ -1,5 +1,5 @@
 // Neural toggle shortcut contract: OFF at boot, plain press
-// (D-pad Right + Options) toggles on the edge with gates green,
+// (D-pad Up + Cross (X)) toggles on the edge with gates green,
 // immediate OFF with temporal-cache flush, debounce,
 // once-per-press, fail-closed clock/gates.
 #include "framebuffer_adapter.h"
@@ -16,6 +16,16 @@ int main() {
     // Boot state: OFF / observe-only, plain flip.
     auto v = neural_toggle_update(&state, config, false, true, 1000000);
     assert(!v.enabled && v.plain_flip && !v.changed);
+
+    // Observe-only press (gates not green): stays OFF but reports
+    // changed so the plugin notifies instead of staying silent.
+    {
+        NeuralToggleState observe;
+        v = neural_toggle_update(&observe, config, true, false, 1000000);
+        assert(!v.enabled && v.plain_flip && v.changed);
+        v = neural_toggle_update(&observe, config, true, false, 2000000);
+        assert(!v.enabled && !v.changed);  // holding: no repeat
+    }
 
     // Plain press turns ON at once; holding does not re-toggle.
     v = neural_toggle_update(&state, config, true, true, 2000000);
@@ -40,9 +50,10 @@ int main() {
     v = neural_toggle_update(&state, config, false, true, 7100000);
     assert(!v.enabled);
 
-    // Gates not green: press does not enable and does not latch.
+    // Gates not green: press does not enable/latch, but reports
+    // changed so the plugin notifies OFF (observe-only).
     v = neural_toggle_update(&state, config, true, false, 8000000);
-    assert(!v.enabled && !v.changed);
+    assert(!v.enabled && v.changed);
     v = neural_toggle_update(&state, config, false, true, 8200000);
     v = neural_toggle_update(&state, config, true, true, 9000000);
     assert(v.enabled && v.changed);
