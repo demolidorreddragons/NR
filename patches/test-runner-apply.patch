@@ -1,0 +1,7 @@
+diff --git a/docs/RUNNER_TEST.md b/docs/RUNNER_TEST.md
+new file mode 100644
+index 0000000..84a2b88
+--- /dev/null
++++ b/docs/RUNNER_TEST.md
+@@ -0,0 +1 @@
++Runner apply-patch test.
