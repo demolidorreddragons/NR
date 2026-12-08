@@ -76,6 +76,8 @@ jobs:
           PY
       - name: Model manifest validator tests
         run: python3 -m unittest discover -s tools/tests -v
+      - name: FP16 conversion equivalence tests
+        run: python3 tests/test_fp16_conversion_equivalence.py
       - name: Validate Windows runner service diagnostics safety contract
         run: python3 tests/test_windows_runner_service_diagnostics_contract.py
       - name: Parse Windows runner service diagnostics PowerShell AST
