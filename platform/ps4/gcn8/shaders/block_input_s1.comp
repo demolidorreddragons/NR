@@ -1,0 +1,105 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_quad : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_KHR_shader_subgroup_clustered : enable
+#extension GL_EXT_control_flow_attributes : enable
+#include "dlss_nr_common.glsl"
+
+// block_input (Block 0) stage 1 of 2 -- split for the ~1016 B GCN code ceiling.
+// Sequence: block_input_s1 -> block_input_s2 (ping-pong intermediates).
+//   s1: input_image[0] + w0..w4[3..7] -> output_intermediate[12]
+//       writes gelu(conv) for all 32 channels per spatial position.
+//   s2: output_intermediate[12] + w5,w6[8,9] -> input_intermediate[11]
+// Final block_input output (32 channels) is in binding 11 after s2,
+// matching the original block_input.comp output binding.
+// w7[10] is unused by the original and is not declared.
+// Thread per spatial position, 32 channels, ascending summation order
+// preserved. Per-thread LDS slice; no local arrays (ACO GFX8 store_deref).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (same as block_input.comp)
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;
+    float ln_eps;
+    float rms_eps;
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+    uint upscale_factor;
+    float blend_weight;
+    uint _pad[7];
+} push;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Weight1 { float w1[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Weight2 { float w2[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Weight3 { float w3[]; };
+layout(set = 0, binding = 7, std430) readonly buffer Weight4 { float w4[]; };
+layout(set = 0, binding = 12, std430) buffer OutputIntermediate { float output_intermediate[]; };
+
+shared float s_proj[64 * 32];
+
+void main() {
+    if (gl_GlobalInvocationID.x >= push.width ||
+        gl_GlobalInvocationID.y >= push.height) return;
+
+    uint spatial = gl_GlobalInvocationID.y * push.width + gl_GlobalInvocationID.x;
+    uint input_idx = spatial * 4u;
+    float in0 = input_image[input_idx];
+    float in1 = input_image[input_idx + 1u];
+    float in2 = input_image[input_idx + 2u];
+    float in3 = input_image[input_idx + 3u];
+
+    uint sbase = gl_LocalInvocationIndex * 32u;
+
+    // Projection 4 -> 32; mean accumulated in ascending channel order.
+    float mean = 0.0;
+    [[dont_unroll]]
+    for (uint c = 0u; c < 32u; ++c) {
+        uint wbase = c * 4u;
+        float acc = 0.0;
+        acc += in0 * w0[wbase];
+        acc += in1 * w0[wbase + 1u];
+        acc += in2 * w0[wbase + 2u];
+        acc += in3 * w0[wbase + 3u];
+        s_proj[sbase + c] = acc;
+        mean += acc;
+    }
+    mean /= 32.0;
+
+    float var = 0.0;
+    [[dont_unroll]]
+    for (uint c = 0u; c < 32u; ++c) {
+        float diff = s_proj[sbase + c] - mean;
+        var += diff * diff;
+    }
+    var /= 32.0;
+
+    // LayerNorm (w1/w2), pointwise conv (w3/w4), GeLU; write stage output.
+    float inv_std = inversesqrt(var + push.ln_eps);
+    uint base = spatial * 32u;
+    [[dont_unroll]]
+    for (uint c = 0u; c < 32u; ++c) {
+        float ln = (s_proj[sbase + c] - mean) * inv_std * w1[c] + w2[c];
+        float conv = ln * w3[c] + w4[c];
+        output_intermediate[base + c] = gelu(conv);
+    }
+}
