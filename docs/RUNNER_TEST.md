@@ -1,1 +1,0 @@
-Runner apply-patch test.
