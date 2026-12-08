@@ -1,0 +1,102 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_quad : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_KHR_shader_subgroup_clustered : enable
+#extension GL_EXT_control_flow_attributes : enable
+#include "dlss_nr_common.glsl"
+
+// Fused Block stage 1 of 3 - DLSS-NR 310.8.3
+// Split of block_fused.comp so each stage fits the ~1016-byte GCN code
+// ceiling (uint8 chunkusagebaseoffsetdwords in the OrbShdr trailer).
+// Sequence: s1 -> s2 -> s3, alternating the intermediate buffers:
+//   s1 (this file): projection + LayerNorm.
+//       reads 4 channels/position from binding 11 (input_intermediate),
+//       writes ln[4]/position to binding 12 (output_intermediate).
+//   s2: attention + LayerNorm2, reads binding 12, writes ln2[4] to 11.
+//   s3: FFN + LayerNorm3, reads binding 11, writes the final 4 channels
+//       to binding 12 (same buffer as the original block_fused output).
+// Intermediate layout (all stages): float[spatial_idx * 4 + c], c < 4.
+// Thread per spatial position; local size 8x8x1 = 64 threads (wave64).
+// Per-thread LDS slice (64 x 8): input[0..3], projected[4..7]. Rolled
+// loops with [[dont_unroll]] keep the code small; no dynamically indexed
+// local arrays (ACO GFX8 has no store_deref for them). Summation order is
+// ascending, exactly as in block_fused.comp.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (matches PSBC convention: SGPR 2 = resource table lo, SGPR 3 = hi)
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;
+    float ln_eps;
+    float rms_eps;
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+    uint upscale_factor;
+    float blend_weight;
+    uint _pad[7];
+} push;
+
+// Only the bindings this stage uses, at their original numbers.
+layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Weight1 { float w1[]; };
+layout(set = 0, binding = 11, std430) readonly buffer InputIntermediate { float input_intermediate[]; };
+layout(set = 0, binding = 12, std430) buffer OutputIntermediate { float output_intermediate[]; };
+
+shared float s[64 * 8];
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+    if (gid_x >= push.width || gid_y >= push.height) return;
+
+    uint base = gl_LocalInvocationIndex * 8u;
+    uint spatial_idx = gid_y * push.width + gid_x;
+
+    [[dont_unroll]] for (uint c = 0u; c < 4u; ++c)
+        s[base + c] = input_intermediate[spatial_idx * 4u + c];
+
+    // projected[c] = sum_j input[j] * w0[c * 4 + j] + w1[c].
+    // The LayerNorm mean is accumulated here in ascending c order, the
+    // same order a separate mean loop over projected[] would use.
+    float mean = 0.0;
+    [[dont_unroll]] for (uint c = 0u; c < 4u; ++c) {
+        float acc = 0.0;
+        [[dont_unroll]] for (uint j = 0u; j < 4u; ++j)
+            acc += s[base + j] * w0[c * 4u + j];
+        float projected = acc + w1[c];
+        s[base + 4u + c] = projected;
+        mean += projected;
+    }
+    mean *= 0.25;
+
+    float var = 0.0;
+    [[dont_unroll]] for (uint c = 0u; c < 4u; ++c) {
+        float d = s[base + 4u + c] - mean;
+        var += d * d;
+    }
+    var *= 0.25;
+
+    // ln[c] = (projected[c] - mean) * inversesqrt(var + ln_eps),
+    // no weight/bias, written to binding 12 for stage 2.
+    float inv_std = inversesqrt(var + push.ln_eps);
+    [[dont_unroll]] for (uint c = 0u; c < 4u; ++c)
+        output_intermediate[spatial_idx * 4u + c] =
+            (s[base + 4u + c] - mean) * inv_std;
+}
