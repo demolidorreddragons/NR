@@ -85,6 +85,12 @@ add_executable(test_neural_toggle tests/test_neural_toggle.cpp platform/ps4/gcn8
 target_include_directories(test_neural_toggle PRIVATE platform/ps4/gcn8/host)
 add_test(NAME neural_toggle COMMAND test_neural_toggle)
 
+# Per-title render config menu (multiplier/mode/FPS/dynamic/
+# temporal/budget/sharpness/cleanup/counter/prediction, host)
+add_executable(test_render_config_menu tests/test_render_config_menu.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_render_config_menu PRIVATE platform/ps4/gcn8/host)
+add_test(NAME render_config_menu COMMAND test_render_config_menu)
+
 # block_final monolithic vs staged decomposition equivalence (host QA)
 add_executable(test_block_final_stage_equivalence tests/test_block_final_stage_equivalence.cpp platform/ps4/gcn8/host/block_final_reference.cpp)
 target_include_directories(test_block_final_stage_equivalence PRIVATE platform/ps4/gcn8/host)
