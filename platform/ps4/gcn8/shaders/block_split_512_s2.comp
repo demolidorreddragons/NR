@@ -1,0 +1,91 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// block_split_512, stage 2 of 3: LayerNorm2 (w4/w5) over attn_proj plus the
+// ln_out residual, producing ln2. Split from block_split_512.comp so the GCN
+// code fits the ~1016-byte .sb chunk-offset cap; semantics, indexing quirks
+// and ascending summation order are preserved exactly.
+//
+// Dispatch sequence (same grid/workgroup/push constants as the original,
+// host barrier between stages; buffer descriptors never move):
+//   s1: binding 11 = X (original input, 1 plane), binding 12 = Y (2 planes)
+//   s2: binding 12 = Y (read),  binding 11 = X (write ln2, plane 0)
+//   s3: binding 11 = X (read ln2), binding 12 = Y (write final, plane 0)
+// Final result is in Y plane 0, i.e. binding 12 as in the original shader.
+// X needs spatial_size*channels floats; Y needs 2*spatial_size*channels
+// floats (plane stride = spatial_size*channels; spatial_size must be
+// >= width*height, normally equal). This stage reads Y plane 0 = ln_out and
+// Y plane 1 = attn_proj and writes ln2 to X plane 0 (the original input in
+// X is dead after s1), all at spatial*channels + subgroup_id*64 + c.
+//
+// One thread per spatial position; the thread owns the 64-channel slice at
+// subgroup_id*64 inside push.channels (original quirk, preserved) and its
+// own LDS slice (tid*64). All loops are rolled with [[dont_unroll]]; no
+// dynamically indexed local arrays (ACO GFX8 store_deref limitation).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (identical to block_split_512.comp)
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;
+    float ln_eps;
+    float rms_eps;
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+    uint upscale_factor;
+    float blend_weight;
+    uint _pad[7];
+} push;
+
+// Only the bindings this stage uses, at their original numbers. Note the
+// roles: input is binding 12 and output is binding 11 in this stage.
+layout(set = 0, binding = 7, std430) readonly buffer Weight4 { float w4[]; };
+layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
+layout(set = 0, binding = 12, std430) readonly buffer InputIntermediate { float input_intermediate[]; };
+layout(set = 0, binding = 11, std430) buffer OutputIntermediate { float output_intermediate[]; };
+
+shared float s_stage[64 * 64];
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+    if (gid_x >= push.width || gid_y >= push.height) return;
+    uint sg64 = gl_SubgroupID * 64;
+    uint base = (gid_y * push.width + gid_x) * push.channels + sg64;
+    uint plane = push.spatial_size * push.channels;
+    uint sbase = gl_LocalInvocationIndex * 64;
+
+    // LayerNorm2 over attn_proj (Y plane 1), over this thread's own 64
+    // channels (mean/var divided by 64).
+    float mean = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 64; ++c) {
+        float x = input_intermediate[plane + base + c];
+        s_stage[sbase + c] = x;
+        mean += x;
+    }
+    mean /= 64.0;
+    float var = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 64; ++c) {
+        float d = s_stage[sbase + c] - mean;
+        var += d * d;
+    }
+    var /= 64.0;
+    float inv_std = inversesqrt(var + push.ln_eps);
+    [[dont_unroll]] for (uint c = 0; c < 64; ++c) {
+        float ln2 = (s_stage[sbase + c] - mean) * inv_std * w4[sg64 + c] + w5[sg64 + c];
+        ln2 += input_intermediate[base + c];
+        output_intermediate[base + c] = ln2;
+    }
+}
