@@ -25,10 +25,13 @@ CXXFLAGS := $(COMMON_FLAGS) -std=c++17 -isystem $(TOOLCHAIN)/include/c++/v1 -c
 LIBS := -lSceLibcInternal -lSceGnmDriver -lScePad -lGoldHEN_Hook -lkernel -lSceSystemService -lSceUserService -lSceHttp -lSceSsl -lSceNet -lSceSysmodule -lc++
 HOSTDIR := $(ROOT)/platform/ps4/gcn8/host
 # Host contracts linked into the PRX behind nr_runtime_bridge
-# (preflight/toggle/menu/framebuffer/scheduler/stage sequence).
-# They decide observe-only vs neural planning; no GNM dispatch,
-# framebuffer access, pad combo or overlay draw exists yet.
-OBJS := $(OBJDIR)/main.o $(OBJDIR)/plugin_common.o $(OBJDIR)/telemetry.o $(OBJDIR)/telemetry_bridge.o $(OBJDIR)/github_client.o $(OBJDIR)/nr_runtime_bridge.o $(OBJDIR)/plugin_runtime_contract.o $(OBJDIR)/stage_sequence.o $(OBJDIR)/render_config_menu.o $(OBJDIR)/neural_toggle.o $(OBJDIR)/framebuffer_adapter.o $(OBJDIR)/adaptive_sr_scheduler.o
+# (preflight/toggle/menu/framebuffer/scheduler/stage sequence,
+# GNM backend/device/submit-gate, pacing/calibration, overlay
+# raster + embedded .sb registry). Prepared observe-only:
+# registers parsed and plans built, but no GNM dispatch,
+# submission, framebuffer access or overlay blit runs until
+# device evidence qualifies each gate.
+OBJS := $(OBJDIR)/main.o $(OBJDIR)/plugin_common.o $(OBJDIR)/telemetry.o $(OBJDIR)/telemetry_bridge.o $(OBJDIR)/github_client.o $(OBJDIR)/nr_runtime_bridge.o $(OBJDIR)/plugin_runtime_contract.o $(OBJDIR)/stage_sequence.o $(OBJDIR)/render_config_menu.o $(OBJDIR)/neural_toggle.o $(OBJDIR)/framebuffer_adapter.o $(OBJDIR)/adaptive_sr_scheduler.o $(OBJDIR)/gnm_cs_backend.o $(OBJDIR)/gnm_device_layer.o $(OBJDIR)/gnm_submit_gate.o $(OBJDIR)/flip_pacing_calibration.o $(OBJDIR)/fps_bubble_raster.o $(OBJDIR)/shader_binaries.o
 
 .PHONY: all clean
 all: $(TARGET_PRX)
@@ -47,7 +50,9 @@ $(OBJDIR)/telemetry_bridge.o: $(ROOT)/src/telemetry_bridge.cpp $(ROOT)/include/p
 $(OBJDIR)/github_client.o: github_client.cpp $(ROOT)/include/pne/github_oauth.hpp plugin_common.h | $(OBJDIR)
 	$(CXX) $(CXXFLAGS) -o $@ $<
 $(OBJDIR)/nr_runtime_bridge.o: nr_runtime_bridge.cpp nr_runtime_bridge.h | $(OBJDIR)
-	$(CXX) $(CXXFLAGS) -I$(HOSTDIR) -o $@ $<
+	$(CXX) $(CXXFLAGS) -I$(HOSTDIR) -I$(ROOT)/platform/ps4/gcn8/ps4 -o $@ $<
+$(OBJDIR)/shader_binaries.o: $(ROOT)/platform/ps4/gcn8/ps4/shader_binaries.cpp $(ROOT)/platform/ps4/gcn8/ps4/shader_binaries.h | $(OBJDIR)
+	$(CXX) $(CXXFLAGS) -o $@ $<
 $(OBJDIR)/%.o: $(HOSTDIR)/%.cpp $(HOSTDIR)/%.h | $(OBJDIR)
 	$(CXX) $(CXXFLAGS) -I$(HOSTDIR) -o $@ $<
 

@@ -155,6 +155,10 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // stay unproven until device evidence sets them.
  pne_nr_runtime_reset();
  pne_nr_runtime_set_preflight(1, 0, 0, 0, 0, 0, 0, 0);
+ // Observe-only preparation: parse embedded .sb registers,
+ // assess scratch, plan arena/submission. No allocation, no
+ // dispatch, no submission; gates stay unproven on device.
+ (void)pne_nr_runtime_prepare();
  atomic_store(&g_running, true);
  HOOK32(sceGnmSubmitAndFlipCommandBuffers);
  if (scePthreadCreate(&g_input_thread, NULL, input_thread, NULL, "pne_input") != 0) {
@@ -169,6 +173,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
 s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  (void)argc; (void)argv;
  UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
+ pne_nr_runtime_reset();
  atomic_store(&g_running, false);
  scePthreadJoin(g_input_thread, NULL);
  if (atomic_exchange(&g_recording, false)) pne_telemetry_stop();

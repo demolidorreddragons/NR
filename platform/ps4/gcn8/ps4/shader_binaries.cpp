@@ -1235,9 +1235,9 @@ static const ShaderBinary* kShaderBinaries[] = {
 
 constexpr size_t kShaderBinaryCount = 19;
 
-const ShaderBinary* get_shader_binaries(size_t* count) noexcept {
+const ShaderBinary* const* get_shader_binaries(size_t* count) noexcept {
     if (count) *count = kShaderBinaryCount;
-    return kShaderBinaries[0];
+    return kShaderBinaries;
 }
 
 const ShaderBinary* find_shader_binary(const char* name) noexcept {

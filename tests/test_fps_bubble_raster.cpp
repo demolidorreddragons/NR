@@ -32,5 +32,26 @@ int main() {
     const std::uint8_t* sel =
         &px[((360 / 16) * 640 + 640 / 32) * 4];
     assert(sel[2] == 200 && sel[3] == 255);  // selected blue
+    // Row labels are drawn (white glyph pixels in label area).
+    bool label_white = false;
+    for (std::uint32_t y = 360 / 16; y < 360 / 16 + 360 / 24; ++y)
+        for (std::uint32_t x = 640 / 32; x < 640 / 32 + 100; ++x) {
+            const std::uint8_t* q = &px[(y * 640 + x) * 4];
+            if (q[0] == 255 && q[1] == 255 && q[2] == 255)
+                label_white = true;
+        }
+    assert(label_white);
+    // Bitmap font: width, clipping, unknown glyph = space.
+    assert(overlay_text_width("FPS", 2) == 3 * 4 * 2 - 2);
+    assert(overlay_text_width("", 2) == 0);
+    std::fill(px.begin(), px.end(), 0);
+    assert(overlay_text_rasterize(&s, 0, 0, 2, "NR 4X", 255,
+                                  255, 255) > 0);
+    assert(overlay_text_rasterize(&s, 639, 359, 2, "FPS", 255,
+                                  255, 255) >= 0);
+    assert(overlay_text_rasterize(&bad, 0, 0, 2, "FPS", 255,
+                                  255, 255) == 0);
+    assert(overlay_text_rasterize(&s, 0, 0, 0, "FPS", 255, 255,
+                                  255) == 0);
     return 0;
 }

@@ -62,7 +62,7 @@ extern const ShaderBinary kShaderBlockFinalS2;
 extern const ShaderBinary kShaderBlockUpsample;
 
 // Get all available shader binaries
-const ShaderBinary* get_shader_binaries(size_t* count) noexcept;
+const ShaderBinary* const* get_shader_binaries(size_t* count) noexcept;
 
 // Find shader by name
 const ShaderBinary* find_shader_binary(const char* name) noexcept;

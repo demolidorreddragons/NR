@@ -12,7 +12,7 @@ using namespace pne::gcn8;
 
 int main() {
     size_t count = 0;
-    const ShaderBinary* binaries = get_shader_binaries(&count);
+    const ShaderBinary* const* binaries = get_shader_binaries(&count);
     assert(binaries != nullptr);
     assert(count == 19);
     assert(get_shader_binaries(nullptr) != nullptr);

@@ -3,23 +3,55 @@
 // no device calls. See nr_runtime_bridge.h for the contract.
 #include "nr_runtime_bridge.h"
 
+#include "flip_pacing_calibration.h"
+#include "fps_bubble_raster.h"
 #include "framebuffer_adapter.h"
+#include "gnm_cs_backend.h"
+#include "gnm_device_layer.h"
+#include "gnm_submit_gate.h"
 #include "neural_toggle.h"
 #include "plugin_runtime_contract.h"
 #include "render_config_menu.h"
+#include "shader_binaries.h"
 
 namespace {
 
 using namespace pne::gcn8;
+
+constexpr std::uint32_t kMaxShaders = 32;
+constexpr std::uint32_t kFlipRing = 512;
 
 struct BridgeState {
   PluginPreflightInput preflight{};
   NeuralToggleState toggle{};
   NeuralToggleConfig toggle_config{};
   RenderConfigStore configs{};
+  RenderMenuState menu{};
   FpsCounterState fps{};
   std::uint32_t cost_per_budget_unit_us = 0;  // uncalibrated
   std::uint32_t tile_budget = 0;
+  // Observe-only device preparation (prepare()).
+  bool prepared = false;
+  std::uint32_t parsed_shaders = 0;
+  SbCsRegisters regs[kMaxShaders]{};
+  ScratchAssessment scratch{};
+  SubmissionPlan submission{};
+  DeviceArenaLayout arena{};
+  FencePlan fence{};
+  std::uint64_t arena_base = 0;
+  bool arena_qualified = false;
+  bool fence_qualified = false;
+  bool submits_allowed = false;
+  bool hook_reentrancy_proven = false;
+  bool flip_ordering_proven = false;
+  bool queue_full_fallback_proven = false;
+  SubmitFlightGuard flight_guard{};
+  // Flip pacing ring (observe-only stage-8 evidence).
+  FlipSample flips[kFlipRing]{};
+  std::uint32_t flip_head = 0;
+  std::uint32_t flip_count = 0;
+  CalibrationSample calibration[kMaxCalibrationSamples]{};
+  std::uint32_t calibration_count = 0;
 };
 
 BridgeState g_state{};
@@ -27,6 +59,24 @@ BridgeState g_state{};
 bool gates_ok() {
   return evaluate_plugin_preflight(g_state.preflight).neural_allowed;
 }
+
+SubmitGateVerdict submit_verdict() {
+  SubmitGateEvidence ev{};
+  ev.preflight_green = gates_ok();
+  ev.activation_confirmed =
+      g_state.preflight.user_confirmed_activation;
+  ev.scratch_clear = (g_state.prepared &&
+                      !g_state.scratch.dispatch_blocked);
+  ev.arena_qualified = g_state.arena_qualified;
+  ev.fence_qualified = g_state.fence_qualified;
+  ev.submits_allowed = g_state.submits_allowed;
+  ev.hook_reentrancy_proven = g_state.hook_reentrancy_proven;
+  ev.flip_ordering_proven = g_state.flip_ordering_proven;
+  ev.queue_full_fallback_proven =
+      g_state.queue_full_fallback_proven;
+  return evaluate_submit_gate(ev, g_state.flight_guard);
+}
+
 
 }  // namespace
 
@@ -117,6 +167,16 @@ int pne_nr_runtime_on_flip(uint64_t process_counter,
   meta.recording_enabled = recording != 0;
   PluginFlipObservation observation{};
   if (!scaffold_flip_to_observation(meta, &observation)) return 0;
+  // Observe-only pacing evidence, recorded regardless of gates.
+  if (counter_frequency_hz != 0) {
+    FlipSample sample{};
+    sample.timestamp_us = process_counter * 1000000ull /
+                          counter_frequency_hz;
+    sample.display_buffer_index = display_buffer_index;
+    g_state.flips[g_state.flip_head] = sample;
+    g_state.flip_head = (g_state.flip_head + 1) % kFlipRing;
+    if (g_state.flip_count < kFlipRing) ++g_state.flip_count;
+  }
   if (!gates_ok() || !g_state.toggle.enabled) return 0;
 
   FbAdapterConfig base{};
@@ -143,6 +203,203 @@ PneNrFpsOverlay pne_nr_runtime_fps_overlay(uint64_t title_key,
   out.fps_x10 = overlay.fps_x10;
   out.frame_time_us = overlay.frame_time_us;
   return out;
+}
+
+
+// --- Observe-only device preparation ---
+
+uint32_t pne_nr_runtime_prepare(void) {
+  if (g_state.prepared) return g_state.parsed_shaders;
+  std::size_t count = 0;
+  const ShaderBinary* const* binaries = get_shader_binaries(&count);
+  if (!binaries || count == 0 || count > kMaxShaders) return 0;
+  std::uint64_t code_bytes = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    const ShaderBinary* b = binaries[i];
+    if (!b || !b->data || b->size == 0) return 0;
+    if (parse_sb_cs_registers(b->data, b->size,
+                              &g_state.regs[i]) !=
+        GnmCsError::none)
+      return 0;
+    code_bytes += g_state.regs[i].code_bytes;
+  }
+  if (assess_scratch(g_state.regs, count, &g_state.scratch) !=
+      ScratchError::none)
+    return 0;
+  // Whole-frame submission budget; scratch use blocks here
+  // (unqualified) exactly as it blocks the submit gate.
+  if (build_submission_plan(
+          static_cast<std::uint32_t>(count), 1u << 20,
+          g_state.scratch.max_scratch_bytes_per_thread,
+          /*scratch_qualified=*/false, &g_state.submission) !=
+      GnmDeviceError::none)
+    return 0;
+  DeviceArenaRequest req{};
+  req.cmdbuf_bytes = g_state.submission.dcb_size_bytes;
+  req.code_bytes = code_bytes;
+  // Capacity choices for our own arena, not ABI: one indirect
+  // table page per stage and a 256x256 RGBA8 overlay staging.
+  req.table_bytes = count * 4096;
+  req.staging_bytes = 256ull * 256 * 4;
+  if (build_device_arena(req, &g_state.arena) !=
+      GnmDeviceError::none)
+    return 0;
+  g_state.parsed_shaders = static_cast<std::uint32_t>(count);
+  g_state.prepared = true;
+  return g_state.parsed_shaders;
+}
+
+int pne_nr_runtime_scratch_clear(void) {
+  return (g_state.prepared && !g_state.scratch.dispatch_blocked)
+             ? 1
+             : 0;
+}
+
+uint64_t pne_nr_runtime_arena_bytes(void) {
+  return g_state.prepared ? g_state.arena.total_bytes : 0;
+}
+
+int pne_nr_runtime_set_arena_base(uint64_t base_addr) {
+  if (!g_state.prepared || base_addr == 0 ||
+      (base_addr & 0xffu) != 0)
+    return 0;
+  FencePlan fence{};
+  if (build_fence_plan(base_addr + g_state.arena.fence_offset,
+                       /*sequence=*/1, &fence) !=
+      GnmDeviceError::none)
+    return 0;
+  g_state.fence = fence;
+  g_state.arena_base = base_addr;
+  g_state.arena_qualified = true;
+  g_state.fence_qualified = true;
+  return 1;
+}
+
+void pne_nr_runtime_set_submit_evidence(
+    int submits_allowed, int hook_reentrancy_proven,
+    int flip_ordering_proven, int queue_full_fallback_proven) {
+  g_state.submits_allowed = submits_allowed != 0;
+  g_state.hook_reentrancy_proven = hook_reentrancy_proven != 0;
+  g_state.flip_ordering_proven = flip_ordering_proven != 0;
+  g_state.queue_full_fallback_proven =
+      queue_full_fallback_proven != 0;
+}
+
+
+uint32_t pne_nr_runtime_submit_blockers(void) {
+  return submit_verdict().blockers;
+}
+
+int pne_nr_runtime_may_submit(void) {
+  return submit_verdict().may_submit_own_dcb ? 1 : 0;
+}
+
+int pne_nr_runtime_submit_guard_acquire(void) {
+  return submit_guard_try_acquire(&g_state.flight_guard) ? 1 : 0;
+}
+
+void pne_nr_runtime_submit_guard_release(void) {
+  submit_guard_release(&g_state.flight_guard);
+}
+
+PneNrPacing pne_nr_runtime_pacing(void) {
+  PneNrPacing out{};
+  if (g_state.flip_count < kMinPacingFlips) return out;
+  // Chronological copy out of the ring.
+  FlipSample ordered[kFlipRing];
+  const std::uint32_t n = g_state.flip_count;
+  const std::uint32_t start =
+      (g_state.flip_head + kFlipRing - n) % kFlipRing;
+  for (std::uint32_t i = 0; i < n; ++i)
+    ordered[i] = g_state.flips[(start + i) % kFlipRing];
+  FlipPacing pacing{};
+  if (analyze_flip_pacing(ordered, n, &pacing) !=
+      PacingError::none)
+    return out;
+  out.valid = 1;
+  out.sample_count = pacing.sample_count;
+  out.frame_time_p50_us = pacing.frame_time_p50_us;
+  out.frame_time_p95_us = pacing.frame_time_p95_us;
+  out.frame_time_max_us = pacing.frame_time_max_us;
+  out.distinct_buffers = pacing.distinct_buffers;
+  out.repeated_buffer_seen = pacing.repeated_buffer_seen ? 1 : 0;
+  return out;
+}
+
+void pne_nr_runtime_add_calibration_sample(uint32_t budget_units,
+                                           uint32_t elapsed_us) {
+  if (g_state.calibration_count >= kMaxCalibrationSamples)
+    return;
+  g_state.calibration[g_state.calibration_count++] =
+      CalibrationSample{budget_units, elapsed_us};
+}
+
+int pne_nr_runtime_apply_calibration(uint32_t frame_time_p95_us,
+                                     uint32_t reserve_us) {
+  CostCalibration cal{};
+  if (calibrate_cost(g_state.calibration,
+                     g_state.calibration_count, &cal) !=
+          CalibrationError::none ||
+      !cal.qualified)
+    return 0;
+  const std::uint32_t budget =
+      budget_units_for_frame(cal, frame_time_p95_us, reserve_us);
+  if (budget == 0) return 0;
+  g_state.cost_per_budget_unit_us = cal.cost_per_budget_unit_us;
+  g_state.tile_budget = budget;
+  return 1;
+}
+
+int pne_nr_runtime_menu_open(uint64_t title_key) {
+  return render_menu_open(&g_state.menu, &g_state.configs,
+                          title_key)
+             ? 1
+             : 0;
+}
+
+uint32_t pne_nr_runtime_menu_action(uint32_t action) {
+  if (action > 6) return 8;
+  const RenderMenuVerdict v = render_menu_update(
+      &g_state.menu, &g_state.configs,
+      static_cast<RenderMenuAction>(action));
+  uint32_t flags = 0;
+  if (v.open) flags |= 1u;
+  if (v.saved) flags |= 2u;
+  if (v.flush_temporal_cache) flags |= 4u;
+  if (v.plain_flip) flags |= 8u;
+  return flags;
+}
+
+uint32_t pne_nr_runtime_rasterize_overlay(uint64_t title_key,
+                                          uint32_t frame_time_us,
+                                          uint8_t* pixels,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint32_t stride_bytes) {
+  Rgba8Staging staging{pixels, width, height, stride_bytes};
+  if (g_state.menu.open)
+    return render_menu_rasterize(g_state.menu, &staging);
+  const TitleRenderConfig title =
+      render_config_for_title(&g_state.configs, title_key);
+  const FpsOverlay overlay =
+      fps_counter_update(&g_state.fps, title, frame_time_us);
+  return fps_bubble_rasterize(overlay, &staging);
+}
+
+int pne_nr_runtime_blit_plan(uint32_t width_px, uint32_t height_px,
+                             uint32_t staging_pitch_bytes,
+                             uint32_t frame_pitch_bytes,
+                             int frame_linear,
+                             uint32_t* packets_out,
+                             uint32_t* cmdbuf_dwords_out) {
+  BlitPlan plan{};
+  if (build_blit_plan(width_px, height_px, staging_pitch_bytes,
+                      frame_pitch_bytes, frame_linear != 0,
+                      &plan) != GnmDeviceError::none)
+    return 0;
+  if (packets_out) *packets_out = plan.packets;
+  if (cmdbuf_dwords_out) *cmdbuf_dwords_out = plan.cmdbuf_dwords;
+  return 1;
 }
 
 }  // extern "C"

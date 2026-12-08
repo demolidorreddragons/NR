@@ -38,10 +38,11 @@ War Ragnarök bindings (Options opens in-game menus).
 `fps_bubble_raster` draws the round top-left badge + FPS
 digits and `render_menu_rasterize` draws the per-title menu
 panel (17 rows, selection, pending value bars) into the same
-RGBA8 CPU staging buffer (host-tested). No evidenced device
-raster path exists in the plugin (only `NotifyStatic`);
-blitting staging into the title frame depends on stage 8's
-qualified adapter. Text labels need a device font path.
+RGBA8 CPU staging buffer (host-tested), now with a 3x5
+bitmap font: menu rows carry text labels and the bubble an
+FPS label when large enough. No evidenced device raster path
+exists in the plugin (only `NotifyStatic`); blitting staging
+into the title frame depends on stage 8's qualified adapter.
 `gnm_device_layer` now plans the blit itself: row-wise
 DMA_DATA CopyMemory packets (7 dwords per <=0x1ffffc-byte
 chunk, CP_SYNC) into a linear frame; tiled/checkerboard
@@ -79,6 +80,16 @@ allowed) with a single-flight guard and the invariant that
 the title's buffers/flip args stay untouched; default is
 observe-only. Still blocked: those device proofs and title
 framebuffer identity/tiling. No dispatch is issued yet.
+All of it is now linked into the PRX behind
+`nr_runtime_bridge` (Makefile objects + embedded `.sb`
+registry): `plugin_load` calls `pne_nr_runtime_prepare()`
+(parse 19 register blocks, assess scratch, plan arena +
+submission) and every flip records pacing observe-only;
+menu state, overlay raster, blit plan, calibration samples
+and the submit gate are reachable through the C ABI, all
+fail-closed until device evidence sets arena base / submit
+proofs / calibration. Behaviour on console is unchanged:
+observe-only plain flip.
 
 ## 8. God of War Ragnarök adapter — device checklist
 Per `docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md`: observe

@@ -11,15 +11,15 @@ int main() {
     // The embedded 19-shader set needs no scratch programming:
     // every .sb parses with scratch_bytes == 0 and SCRATCH_EN == 0.
     std::size_t count = 0;
-    const ShaderBinary* binaries = get_shader_binaries(&count);
+    const ShaderBinary* const* binaries = get_shader_binaries(&count);
     assert(binaries && count == 19);
     std::vector<SbCsRegisters> regs(count);
     for (std::size_t i = 0; i < count; ++i) {
-        assert(parse_sb_cs_registers(binaries[i].data, binaries[i].size,
+        assert(parse_sb_cs_registers(binaries[i]->data, binaries[i]->size,
                                      &regs[i]) == GnmCsError::none);
         assert(regs[i].scratch_bytes == 0);
         assert((regs[i].rsrc2 & 1u) == 0);
-        assert(binaries[i].scratch_bytes_per_thread == 0);
+        assert(binaries[i]->scratch_bytes_per_thread == 0);
     }
     ScratchAssessment assessment{};
     assert(assess_scratch(regs.data(), count, &assessment) ==
