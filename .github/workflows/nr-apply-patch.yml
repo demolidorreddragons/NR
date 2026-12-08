@@ -1,0 +1,30 @@
+name: NR apply patch (self-hosted)
+on:
+  push:
+    paths:
+      - "patches/*.patch"
+permissions:
+  contents: read
+jobs:
+  apply:
+    runs-on: [self-hosted, Windows, X64, ps4-lan]
+    steps:
+      - name: Apply patch in Desktop NR and push
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repo = "C:\Users\Deniz\Desktop\NR"
+          Set-Location $repo
+          git fetch origin
+          git checkout $env:GITHUB_REF_NAME
+          git pull --ff-only
+          $patches = Get-ChildItem patches -Filter *.patch | Sort-Object Name
+          if (-not $patches) { Write-Host "no patch"; exit 0 }
+          foreach ($p in $patches) {
+            $msg = [IO.Path]::GetFileNameWithoutExtension($p.Name) -replace '-', ' '
+            git apply $p.FullName
+            Remove-Item $p.FullName
+            git add -A -- .github CMakeLists.txt docs platform tests tools include src patches
+            git commit -m $msg
+          }
+          git push
