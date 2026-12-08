@@ -1,7 +1,5 @@
 #include "adaptive_sr_scheduler.h"
 
-#include <algorithm>
-
 namespace pne::gcn8 {
 namespace {
 
@@ -53,12 +51,24 @@ SrScheduleError schedule_adaptive_sr_tiles(const SrTileInput* tiles,
     for (std::size_t i = 0; i < tile_count; ++i) {
         if (!tiles[i].cache_valid) order[order_count++] = i;
     }
-    std::sort(order, order + order_count, [&](std::size_t a, std::size_t b) {
+    // Insertion sort (small fixed N): descending importance, ties
+    // by index. Avoids <algorithm>, whose libc++ chain needs
+    // nanosleep, absent from the OpenOrbis headers.
+    auto comes_first = [&](std::size_t a, std::size_t b) {
         const float ia = sr_tile_importance(tiles[a]);
         const float ib = sr_tile_importance(tiles[b]);
         if (ia != ib) return ia > ib;
         return a < b;
-    });
+    };
+    for (std::size_t i = 1; i < order_count; ++i) {
+        const std::size_t key = order[i];
+        std::size_t j = i;
+        while (j > 0 && comes_first(key, order[j - 1])) {
+            order[j] = order[j - 1];
+            --j;
+        }
+        order[j] = key;
+    }
 
     std::uint32_t remaining = config.budget;
     std::uint32_t spent = 0;
