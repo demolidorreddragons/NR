@@ -1,0 +1,420 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 921932e..5a0ebac 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -100,6 +100,10 @@ add_executable(test_gnm_cs_backend tests/test_gnm_cs_backend.cpp platform/ps4/gc
+ target_include_directories(test_gnm_cs_backend PRIVATE platform/ps4/gcn8/host)
+ add_test(NAME gnm_cs_backend COMMAND test_gnm_cs_backend)
+ 
++add_executable(test_gnm_device_layer tests/test_gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp)
++target_include_directories(test_gnm_device_layer PRIVATE platform/ps4/gcn8/host)
++add_test(NAME gnm_device_layer COMMAND test_gnm_device_layer)
++
+ # PRX bridge seam (host contracts behind the plugin C ABI)
+ add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+ target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/goldhen/plugin)
+diff --git a/docs/NR_PLAN_STAGES_2_9.md b/docs/NR_PLAN_STAGES_2_9.md
+index 9bf4eda..5e0e8ca 100644
+--- a/docs/NR_PLAN_STAGES_2_9.md
++++ b/docs/NR_PLAN_STAGES_2_9.md
+@@ -42,6 +42,10 @@ RGBA8 CPU staging buffer (host-tested). No evidenced device
+ raster path exists in the plugin (only `NotifyStatic`);
+ blitting staging into the title frame depends on stage 8's
+ qualified adapter. Text labels need a device font path.
++`gnm_device_layer` now plans the blit itself: row-wise
++DMA_DATA CopyMemory packets (7 dwords per <=0x1ffffc-byte
++chunk, CP_SYNC) into a linear frame; tiled/checkerboard
++frames are rejected until stage 8 qualifies their layout.
+ 
+ ## 7. GNM backend — register construction done host-side
+ `gnm_cs_backend` (host, fail-closed, tested) parses each
+@@ -54,9 +58,19 @@ COMPUTE_USER_DATA_2, 32-bit address) and the
+ `sceGnmDispatchDirect` thread counts + cmdbuf budget
+ (41 dwords/stage). Evidence: pinned opengnm headers +
+ driver_generic.c + drawcommandbuffer.c; validated against
+-all 19 real `.sb` blobs. Still blocked: fence/scratch
+-semantics, GPU allocation/coherency and command-buffer
+-submission from the plugin — no dispatch is issued yet.
++all 19 real `.sb` blobs. `gnm_device_layer` (host,
++fail-closed, tested) adds the evidenced device plan: one
++WC_GARLIC direct-memory arena (cmdbuf/code/table/staging/
++fence, 2 MiB alignment, mapped VA as GPU address per the
++OpenGNM hardware smoke test), CS_DONE EOP fence label the
++CPU polls (6 dwords, data64), WaitMem/ACQUIRE budgets
++(7 dwords), whole-frame submission budget for
++sceGnmSubmitCommandBuffers + sceGnmSubmitDone, and the
++DMA blit plan above. Still blocked: scratch base
++programming (no evidenced register path; nonzero scratch
++fails closed), submitting from inside the plugin hook
++(thread/queue ownership unproven), and title framebuffer
++identity/tiling. No dispatch is issued yet.
+ 
+ ## 8. God of War Ragnarök adapter — device checklist
+ Per `docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md`: observe
+diff --git a/platform/ps4/gcn8/host/gnm_cs_backend.h b/platform/ps4/gcn8/host/gnm_cs_backend.h
+index 76ef1c5..22bfc12 100644
+--- a/platform/ps4/gcn8/host/gnm_cs_backend.h
++++ b/platform/ps4/gcn8/host/gnm_cs_backend.h
+@@ -26,9 +26,10 @@ namespace pne::gcn8 {
+ //   address therefore goes to COMPUTE_USER_DATA_2
+ //   (R_00B908; user-data base R_00B900 in drawcommandbuffer.c)
+ //   as one 32-bit dword (resource_table_contract.h).
+-// Not evidenced, still blocked: fence/scratch semantics,
+-// command-buffer submission from the plugin, GPU memory
+-// allocation/coherency. Nothing here dispatches.
++// Fence/arena/submission/blit planning lives in
++// gnm_device_layer.h. Still blocked: scratch programming
++// and submitting from inside the plugin hook. Nothing here
++// dispatches.
+ 
+ struct SbCsRegisters {
+     std::uint32_t rsrc1 = 0;
+diff --git a/platform/ps4/gcn8/host/gnm_device_layer.cpp b/platform/ps4/gcn8/host/gnm_device_layer.cpp
+new file mode 100644
+index 0000000..46ed6c7
+--- /dev/null
++++ b/platform/ps4/gcn8/host/gnm_device_layer.cpp
+@@ -0,0 +1,130 @@
++#include "gnm_device_layer.h"
++
++namespace pne::gcn8 {
++namespace {
++
++constexpr std::uint64_t kArenaAlignment = 2ull * 1024 * 1024;
++constexpr std::uint64_t kArenaCap = 64ull * 1024 * 1024;
++constexpr std::uint32_t kStageDwords = 41;  // gnm_cs_backend budget
++constexpr std::uint32_t kEopDwords = 6;
++constexpr std::uint32_t kWaitDwords = 7;
++constexpr std::uint32_t kDmaChunkMax = 0x1ffffc;
++
++bool align_up(std::uint64_t v, std::uint64_t a, std::uint64_t* out) noexcept {
++    if (v > ~0ull - (a - 1)) return false;
++    *out = (v + a - 1) & ~(a - 1);
++    return true;
++}
++
++}  // namespace
++
++GnmDeviceError build_device_arena(const DeviceArenaRequest& req,
++                                  DeviceArenaLayout* out) noexcept {
++    if (!out) return GnmDeviceError::null_input;
++    if (!req.cmdbuf_bytes || !req.code_bytes)
++        return GnmDeviceError::bad_size;
++    DeviceArenaLayout layout{};
++    std::uint64_t cursor = 0;
++    auto place = [&](std::uint64_t size, std::uint64_t alignment,
++                     std::uint64_t* offset) {
++        if (!align_up(cursor, alignment, offset)) return false;
++        if (size > ~0ull - *offset) return false;
++        cursor = *offset + size;
++        return true;
++    };
++    if (!place(req.cmdbuf_bytes, 256, &layout.cmdbuf_offset) ||
++        !place(req.code_bytes, 256, &layout.code_offset) ||
++        !place(req.table_bytes, 256, &layout.table_offset) ||
++        !place(req.staging_bytes, 64, &layout.staging_offset) ||
++        !place(8, 8, &layout.fence_offset))
++        return GnmDeviceError::overflow;
++    if (!align_up(cursor, kArenaAlignment, &layout.total_bytes))
++        return GnmDeviceError::overflow;
++    if (layout.total_bytes > kArenaCap) return GnmDeviceError::bad_size;
++    *out = layout;
++    return GnmDeviceError::none;
++}
++
++GnmDeviceError build_fence_plan(std::uint64_t label_gpu_addr,
++                                std::uint64_t sequence,
++                                FencePlan* out) noexcept {
++    if (!out) return GnmDeviceError::null_input;
++    if (!label_gpu_addr || (label_gpu_addr & 7) ||
++        (label_gpu_addr >> 48))
++        return GnmDeviceError::bad_address;
++    if (!sequence) return GnmDeviceError::bad_size;
++    FencePlan plan{};
++    plan.label_gpu_addr = label_gpu_addr;
++    plan.expected_value = sequence;
++    *out = plan;
++    return GnmDeviceError::none;
++}
++
++GnmDeviceError build_submission_plan(std::uint32_t stage_count,
++                                     std::uint32_t cmdbuf_capacity_dwords,
++                                     std::uint32_t scratch_bytes_max,
++                                     bool scratch_qualified,
++                                     SubmissionPlan* out) noexcept {
++    if (!out) return GnmDeviceError::null_input;
++    if (!stage_count) return GnmDeviceError::bad_size;
++    if (scratch_bytes_max && !scratch_qualified)
++        return GnmDeviceError::scratch_unqualified;
++    const std::uint64_t total =
++        static_cast<std::uint64_t>(stage_count) * kStageDwords +
++        static_cast<std::uint64_t>(stage_count - 1) *
++            (kEopDwords + kWaitDwords) +
++        kEopDwords;
++    if (total > cmdbuf_capacity_dwords)
++        return GnmDeviceError::cmdbuf_too_small;
++    SubmissionPlan plan{};
++    plan.stage_count = stage_count;
++    plan.total_dwords = static_cast<std::uint32_t>(total);
++    plan.dcb_size_bytes = plan.total_dwords * 4;
++    *out = plan;
++    return GnmDeviceError::none;
++}
++
++GnmDeviceError build_blit_plan(std::uint32_t width_px,
++                               std::uint32_t height_px,
++                               std::uint32_t staging_pitch_bytes,
++                               std::uint32_t frame_pitch_bytes,
++                               bool frame_linear,
++                               BlitPlan* out) noexcept {
++    if (!out) return GnmDeviceError::null_input;
++    if (!frame_linear) return GnmDeviceError::bad_blit_geometry;
++    const std::uint64_t row_bytes = static_cast<std::uint64_t>(width_px) * 4;
++    if (!width_px || !height_px || (row_bytes & 3) ||
++        staging_pitch_bytes < row_bytes || frame_pitch_bytes < row_bytes ||
++        (staging_pitch_bytes & 3) || (frame_pitch_bytes & 3))
++        return GnmDeviceError::bad_blit_geometry;
++    const std::uint64_t chunks_per_row =
++        (row_bytes + kDmaChunkMax - 1) / kDmaChunkMax;
++    const std::uint64_t packets = chunks_per_row * height_px;
++    if (packets > 0xffffffffull / 7) return GnmDeviceError::overflow;
++    BlitPlan plan{};
++    plan.row_count = height_px;
++    plan.packets = static_cast<std::uint32_t>(packets);
++    plan.cmdbuf_dwords = plan.packets * 7;
++    plan.bytes_copied = row_bytes * height_px;
++    *out = plan;
++    return GnmDeviceError::none;
++}
++
++const char* gnm_device_error_string(GnmDeviceError error) noexcept {
++    switch (error) {
++        case GnmDeviceError::none: return "none";
++        case GnmDeviceError::null_input: return "null_input";
++        case GnmDeviceError::bad_size: return "bad_size";
++        case GnmDeviceError::bad_alignment: return "bad_alignment";
++        case GnmDeviceError::overflow: return "overflow";
++        case GnmDeviceError::bad_address: return "bad_address";
++        case GnmDeviceError::cmdbuf_too_small: return "cmdbuf_too_small";
++        case GnmDeviceError::scratch_unqualified:
++            return "scratch_unqualified";
++        case GnmDeviceError::bad_blit_geometry:
++            return "bad_blit_geometry";
++    }
++    return "unknown";
++}
++
++}  // namespace pne::gcn8
+diff --git a/platform/ps4/gcn8/host/gnm_device_layer.h b/platform/ps4/gcn8/host/gnm_device_layer.h
+new file mode 100644
+index 0000000..6ea6c01
+--- /dev/null
++++ b/platform/ps4/gcn8/host/gnm_device_layer.h
+@@ -0,0 +1,125 @@
++#pragma once
++#include <cstddef>
++#include <cstdint>
++
++namespace pne::gcn8 {
++
++// Host-side GNM device-layer contract, built only from the
++// pinned OpenGNM sources in opengnm/. It plans exactly what the
++// device layer will do; it issues nothing itself.
++//
++// Evidence:
++// - Direct memory: sceGnmDirectMemoryAllocate aligns size up to
++//   a power-of-two alignment, type WC_GARLIC (3), protection
++//   CPU_GPU_RW bits (gnm_helpers.h, src/helpers.c). The Orbis
++//   path is sceKernelAllocateDirectMemory +
++//   sceKernelMapDirectMemory; the mapped VA is what the smoke
++//   test hands to the GPU as an address (tests/hardware_smoke.c:
++//   2 MiB garlic block, 2 MiB alignment, cmdbuf at mapped base,
++//   EOP label at the tail, CPU polls the label).
++// - Fence: sceGnmDrawCmdEventWriteEop emits 6 dwords; CS_DONE
++//   is event 0x2f, CACHE_FLUSH_AND_INV_TS_EVENT 0x14; data64
++//   needs an 8-byte aligned address < 2^48
++//   (src/drawcommandbuffer.c, gnm_types.h). WaitMem and
++//   WaitGraphicsWrite (ACQUIRE_MEM) emit 7 dwords each.
++// - Blit: sceGnmDrawCmdCopyMemory is DMA_DATA, 7 dwords per
++//   chunk of at most 0x1ffffc bytes, CP_SYNC set; addresses and
++//   size must be 4-byte multiples.
++// - Submission: sceGnmSubmitCommandBuffers(1, dcb_addrs,
++//   dcb_sizes_in_bytes, NULL, NULL) then sceGnmSubmitDone
++//   (gnmdriver.h, hardware_smoke.c).
++// Still blocked: scratch base programming (no evidenced
++// register path in the pinned sources), submitting from inside
++// the GoldHEN plugin hook (thread/queue ownership unproven),
++// and the title framebuffer identity/tiling (stage 8).
++
++enum class GnmDeviceError {
++    none,
++    null_input,
++    bad_size,
++    bad_alignment,
++    overflow,
++    bad_address,
++    cmdbuf_too_small,
++    scratch_unqualified,
++    bad_blit_geometry,
++};
++
++struct DeviceArenaRequest {
++    std::uint64_t cmdbuf_bytes = 0;
++    std::uint64_t code_bytes = 0;     // all stage .sb code
++    std::uint64_t table_bytes = 0;    // indirect resource tables
++    std::uint64_t staging_bytes = 0;  // bubble/menu RGBA8 staging
++};
++
++struct DeviceArenaLayout {
++    std::uint64_t cmdbuf_offset = 0;
++    std::uint64_t code_offset = 0;     // 256-byte aligned (pgmlo)
++    std::uint64_t table_offset = 0;
++    std::uint64_t staging_offset = 0;
++    std::uint64_t fence_offset = 0;    // 8-byte EOP label
++    std::uint64_t total_bytes = 0;     // aligned up to 2 MiB
++    std::uint32_t memory_type = 3;     // WC_GARLIC
++    std::uint32_t protection = 0x33;   // CPU_GPU_RW bits
++};
++
++// One garlic direct-memory block holding everything, mirroring
++// the smoke test's single allocation. Fail-closed on zero
++// cmdbuf/code, overflow, or an arena over the sanity cap.
++GnmDeviceError build_device_arena(const DeviceArenaRequest& req,
++                                  DeviceArenaLayout* out) noexcept;
++
++struct FencePlan {
++    std::uint32_t event_type = 0x2f;  // CS_DONE
++    std::uint32_t data_sel = 2;       // SEND_DATA64
++    std::uint64_t label_gpu_addr = 0;
++    std::uint64_t expected_value = 0;
++    std::uint32_t eop_dwords = 6;
++    std::uint32_t wait_mem_dwords = 7;
++    std::uint32_t acquire_dwords = 7;
++};
++
++// EOP fence the CPU polls (smoke-test pattern). Sequence must
++// be nonzero so a stale label can never read as done.
++GnmDeviceError build_fence_plan(std::uint64_t label_gpu_addr,
++                                std::uint64_t sequence,
++                                FencePlan* out) noexcept;
++
++struct SubmissionPlan {
++    std::uint32_t stage_count = 0;
++    std::uint32_t total_dwords = 0;
++    std::uint32_t dcb_size_bytes = 0;  // for SubmitCommandBuffers
++    bool submit_done_required = true;
++};
++
++// Whole-frame command stream budget: per stage the backend's
++// 41 dwords, an EOP fence + WaitMem between stages, and a
++// final EOP fence the CPU polls before reading results.
++// scratch_bytes_max > 0 blocks unless the caller carries
++// device evidence qualifying scratch programming.
++GnmDeviceError build_submission_plan(std::uint32_t stage_count,
++                                     std::uint32_t cmdbuf_capacity_dwords,
++                                     std::uint32_t scratch_bytes_max,
++                                     bool scratch_qualified,
++                                     SubmissionPlan* out) noexcept;
++
++struct BlitPlan {
++    std::uint32_t row_count = 0;
++    std::uint32_t packets = 0;       // DMA_DATA packets
++    std::uint32_t cmdbuf_dwords = 0; // 7 per packet
++    std::uint64_t bytes_copied = 0;
++};
++
++// Row-wise DMA copy of linear RGBA8 staging into a linear
++// frame (bubble/menu blit). Tiled/checkerboard frames are
++// rejected: their layout is stage-8 device evidence.
++GnmDeviceError build_blit_plan(std::uint32_t width_px,
++                               std::uint32_t height_px,
++                               std::uint32_t staging_pitch_bytes,
++                               std::uint32_t frame_pitch_bytes,
++                               bool frame_linear,
++                               BlitPlan* out) noexcept;
++
++const char* gnm_device_error_string(GnmDeviceError error) noexcept;
++
++}  // namespace pne::gcn8
+diff --git a/tests/test_gnm_device_layer.cpp b/tests/test_gnm_device_layer.cpp
+new file mode 100644
+index 0000000..2caeba4
+--- /dev/null
++++ b/tests/test_gnm_device_layer.cpp
+@@ -0,0 +1,76 @@
++#include "gnm_device_layer.h"
++
++#include <cassert>
++#include <cstdio>
++
++using namespace pne::gcn8;
++
++int main() {
++    // Arena: single garlic block, code 256-aligned, 2 MiB total.
++    DeviceArenaRequest req{};
++    req.cmdbuf_bytes = 4096 * 4;
++    req.code_bytes = 15460;
++    req.table_bytes = 4096;
++    req.staging_bytes = 256 * 256 * 4;
++    DeviceArenaLayout arena{};
++    assert(build_device_arena(req, &arena) == GnmDeviceError::none);
++    assert(arena.cmdbuf_offset == 0);
++    assert((arena.code_offset & 255) == 0);
++    assert((arena.fence_offset & 7) == 0);
++    assert(arena.total_bytes == 2ull * 1024 * 1024);
++    assert(arena.memory_type == 3 && arena.protection == 0x33);
++    req.cmdbuf_bytes = 0;
++    assert(build_device_arena(req, &arena) == GnmDeviceError::bad_size);
++    req.cmdbuf_bytes = 64ull * 1024 * 1024;
++    assert(build_device_arena(req, &arena) == GnmDeviceError::bad_size);
++    assert(build_device_arena(req, nullptr) ==
++           GnmDeviceError::null_input);
++
++    // Fence: CS_DONE data64, nonzero sequence, address rules.
++    FencePlan fence{};
++    assert(build_fence_plan(0x100000, 7, &fence) == GnmDeviceError::none);
++    assert(fence.event_type == 0x2f && fence.data_sel == 2);
++    assert(fence.eop_dwords == 6 && fence.wait_mem_dwords == 7);
++    assert(build_fence_plan(0x100004, 7, &fence) ==
++           GnmDeviceError::bad_address);
++    assert(build_fence_plan(1ull << 48, 7, &fence) ==
++           GnmDeviceError::bad_address);
++    assert(build_fence_plan(0x100000, 0, &fence) ==
++           GnmDeviceError::bad_size);
++
++    // Submission: 19 stages, fences between, final EOP.
++    SubmissionPlan sub{};
++    assert(build_submission_plan(19, 4096, 0, false, &sub) ==
++           GnmDeviceError::none);
++    assert(sub.total_dwords == 19 * 41 + 18 * 13 + 6);
++    assert(sub.dcb_size_bytes == sub.total_dwords * 4);
++    assert(sub.submit_done_required);
++    assert(build_submission_plan(19, 100, 0, false, &sub) ==
++           GnmDeviceError::cmdbuf_too_small);
++    assert(build_submission_plan(0, 4096, 0, false, &sub) ==
++           GnmDeviceError::bad_size);
++    // Scratch blocks until device-qualified.
++    assert(build_submission_plan(19, 4096, 256, false, &sub) ==
++           GnmDeviceError::scratch_unqualified);
++    assert(build_submission_plan(19, 4096, 256, true, &sub) ==
++           GnmDeviceError::none);
++
++    // Blit: bubble staging rows into a linear 1080p frame.
++    BlitPlan blit{};
++    assert(build_blit_plan(96, 96, 96 * 4, 1920 * 4, true, &blit) ==
++           GnmDeviceError::none);
++    assert(blit.packets == 96 && blit.cmdbuf_dwords == 96 * 7);
++    assert(blit.bytes_copied == 96ull * 96 * 4);
++    assert(build_blit_plan(96, 96, 96 * 4, 1920 * 4, false, &blit) ==
++           GnmDeviceError::bad_blit_geometry);
++    assert(build_blit_plan(1920, 1080, 1920 * 4, 1920 * 4, true,
++                           &blit) == GnmDeviceError::none);
++    assert(blit.packets == 1080);
++    assert(build_blit_plan(0, 96, 384, 7680, true, &blit) ==
++           GnmDeviceError::bad_blit_geometry);
++    assert(build_blit_plan(96, 96, 100, 7680, true, &blit) ==
++           GnmDeviceError::bad_blit_geometry);
++
++    std::printf("gnm_device_layer ok\n");
++    return 0;
++}
