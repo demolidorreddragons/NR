@@ -86,5 +86,45 @@ int main() {
     plan = build_plugin_frame_plan(ready_input(), obs, 0.9f, blocks, 2,
                                    steps, 1);
     assert(plan.kind == PluginFramePlanKind::observe_only);
+<<<<<<< HEAD
+=======
+
+    // Scaffold bridge: evidenced hook metadata converts, junk fails.
+    ScaffoldFlipMetadata meta;
+    meta.process_counter = 2000000;
+    meta.counter_frequency_hz = 1000000;
+    meta.display_buffer_index = 1;
+    meta.submit_count = 2;
+    meta.recording_enabled = true;
+    PluginFlipObservation converted;
+    assert(scaffold_flip_to_observation(meta, &converted));
+    assert(converted.timestamp_us == 2000000);
+    assert(converted.display_buffer_index == 1 && converted.dcb_count == 2);
+    meta.counter_frequency_hz = 0;
+    assert(!scaffold_flip_to_observation(meta, &converted));
+    meta.counter_frequency_hz = 1000000;
+    meta.submit_count = 0;
+    assert(!scaffold_flip_to_observation(meta, &converted));
+    assert(!scaffold_flip_to_observation(meta, nullptr));
+
+    // Checklist: today's real state stays observe-only; hashes must
+    // be full SHA-256 hex and PRX identity must be qualified.
+    const char* hash =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert(is_sha256_hex(hash));
+    assert(!is_sha256_hex("abc"));
+    assert(!is_sha256_hex(nullptr));
+    ArtifactIdentityEvidence artifacts;
+    artifacts.prx_sha256 = hash;
+    artifacts.pkg_sha256 = hash;
+    artifacts.shader_manifest_sha256 = hash;
+    auto checklist = build_preflight_checklist(ready_input(), artifacts);
+    assert(!checklist.all_passed);  // identity not qualified yet
+    artifacts.prx_identity_qualified = true;
+    checklist = build_preflight_checklist(ready_input(), artifacts);
+    assert(checklist.all_passed);
+    checklist = build_preflight_checklist(PluginPreflightInput{}, artifacts);
+    assert(!checklist.all_passed);
+>>>>>>> 10e31badfb8616a261e49973add1b42085b710ac
     return 0;
 }

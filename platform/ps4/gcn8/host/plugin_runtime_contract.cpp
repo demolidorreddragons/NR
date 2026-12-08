@@ -57,4 +57,63 @@ PluginFramePlan build_plugin_frame_plan(
     return plan;
 }
 
+<<<<<<< HEAD
+=======
+
+bool scaffold_flip_to_observation(const ScaffoldFlipMetadata& meta,
+                                  PluginFlipObservation* out) noexcept {
+    if (out == nullptr || meta.process_counter == 0 ||
+        meta.counter_frequency_hz == 0 || meta.submit_count == 0 ||
+        meta.submit_count > 1024)
+        return false;
+    PluginFlipObservation obs;
+    obs.timestamp_us = static_cast<std::uint64_t>(
+        (static_cast<unsigned __int128>(meta.process_counter) * 1000000u) /
+        meta.counter_frequency_hz);
+    if (obs.timestamp_us == 0) return false;
+    obs.display_buffer_index = meta.display_buffer_index;
+    obs.dcb_count = meta.submit_count;
+    obs.ccb_count = meta.submit_count;
+    obs.recording_enabled = meta.recording_enabled;
+    *out = obs;
+    return true;
+}
+
+bool is_sha256_hex(const char* text) noexcept {
+    if (text == nullptr) return false;
+    for (std::size_t i = 0; i < 64; ++i) {
+        const char ch = text[i];
+        const bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        if (!ok) return false;
+    }
+    return text[64] == '\0';
+}
+
+PreflightChecklist build_preflight_checklist(
+    const PluginPreflightInput& input,
+    const ArtifactIdentityEvidence& artifacts) noexcept {
+    PreflightChecklist list;
+    auto set = [&list](PreflightCheck check, bool ok) {
+        list.passed[static_cast<std::size_t>(check)] = ok;
+    };
+    set(PreflightCheck::plugin_loaded, input.goldhen_plugin_loaded);
+    set(PreflightCheck::firmware_identified, input.firmware_identified);
+    set(PreflightCheck::title_adapter, input.title_adapter_present);
+    set(PreflightCheck::readback_fence, input.readback_fence_qualified);
+    set(PreflightCheck::gnm_backend, input.gnm_backend_present);
+    set(PreflightCheck::embedded_shaders,
+        input.embedded_shader_count == kExpectedEmbeddedShaders);
+    set(PreflightCheck::embedded_hashes, input.embedded_hashes_verified);
+    set(PreflightCheck::prx_artifact_hash, is_sha256_hex(artifacts.prx_sha256));
+    set(PreflightCheck::pkg_artifact_hash, is_sha256_hex(artifacts.pkg_sha256));
+    set(PreflightCheck::shader_manifest_hash,
+        is_sha256_hex(artifacts.shader_manifest_sha256));
+    set(PreflightCheck::prx_identity, artifacts.prx_identity_qualified);
+    set(PreflightCheck::user_activation, input.user_confirmed_activation);
+    list.all_passed = true;
+    for (bool ok : list.passed) list.all_passed = list.all_passed && ok;
+    return list;
+}
+
+>>>>>>> 10e31badfb8616a261e49973add1b42085b710ac
 }  // namespace pne::gcn8

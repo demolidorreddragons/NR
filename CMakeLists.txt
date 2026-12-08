@@ -68,6 +68,14 @@ add_executable(test_plugin_runtime_contract tests/test_plugin_runtime_contract.c
 target_include_directories(test_plugin_runtime_contract PRIVATE platform/ps4/gcn8/host)
 add_test(NAME plugin_runtime_contract COMMAND test_plugin_runtime_contract)
 
+<<<<<<< HEAD
+=======
+# Framebuffer adapter + temporal reconstruction contract (Fase 3, host-side)
+add_executable(test_framebuffer_adapter tests/test_framebuffer_adapter.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_framebuffer_adapter PRIVATE platform/ps4/gcn8/host)
+add_test(NAME framebuffer_adapter COMMAND test_framebuffer_adapter)
+
+>>>>>>> 10e31badfb8616a261e49973add1b42085b710ac
 # block_final monolithic vs staged decomposition equivalence (host QA)
 add_executable(test_block_final_stage_equivalence tests/test_block_final_stage_equivalence.cpp platform/ps4/gcn8/host/block_final_reference.cpp)
 target_include_directories(test_block_final_stage_equivalence PRIVATE platform/ps4/gcn8/host)

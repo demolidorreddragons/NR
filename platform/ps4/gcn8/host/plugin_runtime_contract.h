@@ -99,6 +99,67 @@ PluginFramePlan build_plugin_frame_plan(
     PlanStep* steps,
     std::size_t step_capacity) noexcept;
 
+<<<<<<< HEAD
+=======
+
+// --- Scaffold bridge (evidenced hook metadata only) ---
+// Mirrors exactly what main.c's flip hook observes today:
+// sceKernelGetProcessTimeCounter()+frequency, displayBufferIndex,
+// submit count and the recording toggle. GPU addresses/sizes never
+// cross this seam. Conversion fails closed on zero frequency,
+// zero counter or an implausible submit count.
+struct ScaffoldFlipMetadata {
+    std::uint64_t process_counter = 0;
+    std::uint64_t counter_frequency_hz = 0;
+    std::uint32_t display_buffer_index = 0;
+    std::uint32_t submit_count = 0;
+    bool recording_enabled = false;
+};
+
+bool scaffold_flip_to_observation(const ScaffoldFlipMetadata& meta,
+                                  PluginFlipObservation* out) noexcept;
+
+// --- Read-only preflight checklist ---
+// Artifact identity evidence gathered without touching the console
+// state (file hashes from CI artifacts / FTP readback). A hash is
+// only evidence when it is a full lowercase SHA-256 hex string;
+// prx_identity_qualified stays false while the packaged-vs-installed
+// PRX hash conflict (docs/PKG_INSTALLER.md) is unresolved.
+struct ArtifactIdentityEvidence {
+    const char* prx_sha256 = nullptr;
+    const char* pkg_sha256 = nullptr;
+    const char* shader_manifest_sha256 = nullptr;
+    bool prx_identity_qualified = false;
+};
+
+enum class PreflightCheck : std::uint8_t {
+    plugin_loaded,
+    firmware_identified,
+    title_adapter,
+    readback_fence,
+    gnm_backend,
+    embedded_shaders,
+    embedded_hashes,
+    prx_artifact_hash,
+    pkg_artifact_hash,
+    shader_manifest_hash,
+    prx_identity,
+    user_activation,
+    count
+};
+
+struct PreflightChecklist {
+    bool passed[static_cast<std::size_t>(PreflightCheck::count)] = {};
+    bool all_passed = false;  // observe-only unless true
+};
+
+PreflightChecklist build_preflight_checklist(
+    const PluginPreflightInput& input,
+    const ArtifactIdentityEvidence& artifacts) noexcept;
+
+bool is_sha256_hex(const char* text) noexcept;
+
+>>>>>>> 10e31badfb8616a261e49973add1b42085b710ac
 }  // namespace pne::gcn8
 
 #endif
