@@ -1,0 +1,70 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// block_final (Block 70) stage 2 of 2 -- split for the ~1016 B GCN code ceiling.
+// Sequence: block_final_s1 -> block_final_s2 (ping-pong intermediates).
+//   s1: input_intermediate[11] + w0,w1,w2[3,4,5] -> output_intermediate[12]
+//       (proj[32])
+//   s2: output_intermediate[12] + input_image[0] -> input_intermediate[11]
+// Final block_final output is in binding 11 after s2 (the original
+// block_final.comp wrote binding 12; two-stage ping-pong lands in 11).
+// Blend: final[c] = c<4 ? proj[c]*blend_weight
+//                          + original[c]*(1-blend_weight)
+//                        : proj[c]; then clamp 0..1.
+// Quirk preserved from the original: lane 0 of subgroup 0 also writes
+// output[base+32] = blend_weight (base = spatial*32).
+// Thread per spatial position, 32 channels; no local arrays
+// (ACO GFX8 store_deref). Per-element work, no LDS staging needed.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (same as block_final.comp)
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;
+    float ln_eps;
+    float rms_eps;
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+    uint upscale_factor;
+    float blend_weight;
+    uint _pad[7];
+} push;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };
+layout(set = 0, binding = 11, std430) buffer InputIntermediate { float input_intermediate[]; };
+layout(set = 0, binding = 12, std430) readonly buffer OutputIntermediate { float output_intermediate[]; };
+
+void main() {
+    if (gl_GlobalInvocationID.x >= push.width ||
+        gl_GlobalInvocationID.y >= push.height) return;
+
+    uint spatial = gl_GlobalInvocationID.y * push.width + gl_GlobalInvocationID.x;
+    uint base = spatial * 32u;
+    float blend_weight = push.blend_weight;
+    float inv_blend = 1.0 - blend_weight;
+
+    [[dont_unroll]]
+    for (uint c = 0u; c < 32u; ++c) {
+        float v = output_intermediate[base + c];
+        if (c < 4u) {
+            v = v * blend_weight + input_image[spatial * 4u + c] * inv_blend;
+        }
+        input_intermediate[base + c] = clamp(v, 0.0, 1.0);
+    }
+
+    if (gl_SubgroupInvocationID == 0u && gl_SubgroupID == 0u) {
+        input_intermediate[base + 32u] = blend_weight;
+    }
+}
