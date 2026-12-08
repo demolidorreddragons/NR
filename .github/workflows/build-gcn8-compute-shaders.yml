@@ -646,11 +646,10 @@ jobs:
                           except (ValueError, IndexError) as e:
                               pass  # Don't fail, just mark as not found
 
-              # VGPR/SGPR/LDS extraction from ISA is best-effort; don't fail if not found
               if not vgpr_found or not sgpr_found:
-                  print(f"WARNING: {name}: Could not extract VGPR/SGPR from ISA", file=sys.stderr)
+                  validation_errors.append(f"{name}: Failed to extract VGPR/SGPR from ISA")
               if not lds_found:
-                  print(f"WARNING: {name}: Could not extract LDS from ISA", file=sys.stderr)
+                  validation_errors.append(f"{name}: Failed to extract LDS from ISA")
 
               # Verify ISA file is not empty
               if os.path.getsize(isa_path) == 0:
