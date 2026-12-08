@@ -28,10 +28,10 @@ namespace pne::gcn8 {
 // - Submission: sceGnmSubmitCommandBuffers(1, dcb_addrs,
 //   dcb_sizes_in_bytes, NULL, NULL) then sceGnmSubmitDone
 //   (gnmdriver.h, hardware_smoke.c).
-// Still blocked: scratch base programming (no evidenced
-// register path in the pinned sources), submitting from inside
-// the GoldHEN plugin hook (thread/queue ownership unproven),
-// and the title framebuffer identity/tiling (stage 8).
+// Scratch/hook-submission gating lives in gnm_submit_gate.h
+// (current 19 shaders need no scratch). Still blocked:
+// submitting from inside the GoldHEN plugin hook (thread/queue
+// ownership unproven) and title framebuffer identity (stage 8).
 
 enum class GnmDeviceError {
     none,

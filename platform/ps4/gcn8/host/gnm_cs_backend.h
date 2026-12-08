@@ -27,9 +27,8 @@ namespace pne::gcn8 {
 //   (R_00B908; user-data base R_00B900 in drawcommandbuffer.c)
 //   as one 32-bit dword (resource_table_contract.h).
 // Fence/arena/submission/blit planning lives in
-// gnm_device_layer.h. Still blocked: scratch programming
-// and submitting from inside the plugin hook. Nothing here
-// dispatches.
+// gnm_device_layer.h; scratch/hook gating in
+// gnm_submit_gate.h. Nothing here dispatches.
 
 struct SbCsRegisters {
     std::uint32_t rsrc1 = 0;

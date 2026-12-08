@@ -104,6 +104,16 @@ add_executable(test_gnm_device_layer tests/test_gnm_device_layer.cpp platform/ps
 target_include_directories(test_gnm_device_layer PRIVATE platform/ps4/gcn8/host)
 add_test(NAME gnm_device_layer COMMAND test_gnm_device_layer)
 
+# Scratch assessment (19 embedded .sb need none) + hook submit gate
+add_executable(test_gnm_submit_gate tests/test_gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
+target_include_directories(test_gnm_submit_gate PRIVATE platform/ps4/gcn8/host platform/ps4/gcn8/ps4)
+add_test(NAME gnm_submit_gate COMMAND test_gnm_submit_gate)
+
+# Flip pacing analysis + cost calibration (stages 8/9 host side)
+add_executable(test_flip_pacing_calibration tests/test_flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp)
+target_include_directories(test_flip_pacing_calibration PRIVATE platform/ps4/gcn8/host)
+add_test(NAME flip_pacing_calibration COMMAND test_flip_pacing_calibration)
+
 # PRX bridge seam (host contracts behind the plugin C ABI)
 add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/goldhen/plugin)

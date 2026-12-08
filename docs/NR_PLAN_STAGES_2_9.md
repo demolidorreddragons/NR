@@ -66,11 +66,19 @@ OpenGNM hardware smoke test), CS_DONE EOP fence label the
 CPU polls (6 dwords, data64), WaitMem/ACQUIRE budgets
 (7 dwords), whole-frame submission budget for
 sceGnmSubmitCommandBuffers + sceGnmSubmitDone, and the
-DMA blit plan above. Still blocked: scratch base
-programming (no evidenced register path; nonzero scratch
-fails closed), submitting from inside the plugin hook
-(thread/queue ownership unproven), and title framebuffer
-identity/tiling. No dispatch is issued yet.
+DMA blit plan above. Scratch is resolved for the current
+set: all 19 embedded `.sb` parse with `scratch_bytes == 0`
+and SCRATCH_EN (RSRC2 bit 0) clear, and Mesa's pinned sources
+state SCRATCH_EN=0 shaders allocate no scratch; there is no
+scratch-base register before GFX11 and COMPUTE_TMPRING_SIZE
+is size-only, so a future scratch-using shader stays blocked
+(`gnm_submit_gate` sizes it, never programs it). The same
+gate names the hook-submission blockers (reentrancy/thread
+ownership, flip ordering, queue-full fallback, submits
+allowed) with a single-flight guard and the invariant that
+the title's buffers/flip args stay untouched; default is
+observe-only. Still blocked: those device proofs and title
+framebuffer identity/tiling. No dispatch is issued yet.
 
 ## 8. God of War Ragnarök adapter — device checklist
 Per `docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md`: observe
@@ -79,9 +87,18 @@ geometry, dynamic-resolution range, checkerboard state/phase,
 frame pacing. Then render-target identification, GPU->CPU
 readback + fence + coherency, staging copy into the
 framebuffer contract. GPU addresses are never CPU pointers.
+Host side ready: `flip_pacing_calibration` derives pacing
+p50/p95/max + buffer rotation from the hook's evidenced
+timestamp/display-index metadata (fail-closed on short,
+non-monotonic or stalled sessions), feeding the title
+profile without assuming any framebuffer layout.
 
 ## 9. Calibration — device checklist
 Measure scheduler cost per budget unit and tile budget on
 the Pro with the observe-only build; zero calibration keeps
-plain flip. Only then stage 10 (Deniz confirmation) and
+plain flip. Host side ready: `calibrate_cost` qualifies
+fence-measured samples (>=8, per-unit spread <=4x,
+conservative ceil) and `budget_units_for_frame` converts
+p95-minus-reserve into scheduler units; unqualified stays
+zero. Only then stage 10 (Deniz confirmation) and
 stage 11 (in-game observe-only, then neural via toggle).
