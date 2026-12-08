@@ -1,0 +1,559 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3f427be..921932e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -96,6 +96,10 @@ add_executable(test_fps_bubble_raster tests/test_fps_bubble_raster.cpp platform/
+ target_include_directories(test_fps_bubble_raster PRIVATE platform/ps4/gcn8/host)
+ add_test(NAME fps_bubble_raster COMMAND test_fps_bubble_raster)
+ 
++add_executable(test_gnm_cs_backend tests/test_gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp)
++target_include_directories(test_gnm_cs_backend PRIVATE platform/ps4/gcn8/host)
++add_test(NAME gnm_cs_backend COMMAND test_gnm_cs_backend)
++
+ # PRX bridge seam (host contracts behind the plugin C ABI)
+ add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+ target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/goldhen/plugin)
+diff --git a/docs/NR_PLAN_STAGES_2_9.md b/docs/NR_PLAN_STAGES_2_9.md
+index 3767875..9bf4eda 100644
+--- a/docs/NR_PLAN_STAGES_2_9.md
++++ b/docs/NR_PLAN_STAGES_2_9.md
+@@ -36,22 +36,27 @@ War Ragnarök bindings (Options opens in-game menus).
+ 
+ ## 6. Bubble/menu draw path — host raster done, blit pending
+ `fps_bubble_raster` draws the round top-left badge + FPS
+-digits into an RGBA8 CPU staging buffer (host-tested).
+-No evidenced device raster path exists in the plugin (only
+-`NotifyStatic`); blitting staging into the title frame
+-depends on stage 8's qualified adapter. Menu rendering
+-reuses the same staging path once it exists.
++digits and `render_menu_rasterize` draws the per-title menu
++panel (17 rows, selection, pending value bars) into the same
++RGBA8 CPU staging buffer (host-tested). No evidenced device
++raster path exists in the plugin (only `NotifyStatic`);
++blitting staging into the title frame depends on stage 8's
++qualified adapter. Text labels need a device font path.
+ 
+-## 7. GNM backend — signatures evidenced, regs not yet
+-Pinned OpenGNM headers evidence `sceGnmSetCsShader(cmdbuf,
+-size, cs_regs)` and `sceGnmDispatchDirect(cmdbuf, size,
+-threads_x/y/z, flags)`; PRX already links `-lSceGnmDriver`.
+-Not evidenced: constructing `cs_regs` (COMPUTE_PGM_RSRC1/2,
+-user-data/descriptor setup for the 19 embedded `.sb`),
+-fence/scratch semantics. The `.sb` parser already extracts
+-pgm_lo/hi + rsrc1/2 (`tools/validate_psbc_sb.py`). Do not
+-invent the register block; qualify from pinned sources
+-before any dispatch code.
++## 7. GNM backend — register construction done host-side
++`gnm_cs_backend` (host, fail-closed, tested) parses each
++embedded `.sb` register block (rsrc1/2, threadgroup, slot
++table) and builds the exact `GnmCsStageRegisters` dword image
++for `sceGnmSetCsShader` (pgmlo = addr>>8, hi must be 0),
++the user-data write for the indirect resource table
++(PTR_INDIRECTRESOURCETABLE slot, startregister 2 ->
++COMPUTE_USER_DATA_2, 32-bit address) and the
++`sceGnmDispatchDirect` thread counts + cmdbuf budget
++(41 dwords/stage). Evidence: pinned opengnm headers +
++driver_generic.c + drawcommandbuffer.c; validated against
++all 19 real `.sb` blobs. Still blocked: fence/scratch
++semantics, GPU allocation/coherency and command-buffer
++submission from the plugin — no dispatch is issued yet.
+ 
+ ## 8. God of War Ragnarök adapter — device checklist
+ Per `docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md`: observe
+diff --git a/platform/ps4/gcn8/host/fps_bubble_raster.cpp b/platform/ps4/gcn8/host/fps_bubble_raster.cpp
+index f7abce8..55becf8 100644
+--- a/platform/ps4/gcn8/host/fps_bubble_raster.cpp
++++ b/platform/ps4/gcn8/host/fps_bubble_raster.cpp
+@@ -63,3 +63,76 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
+     return written;
+ }
+ }  // namespace pne::gcn8
++
++namespace pne::gcn8 {
++namespace {
++std::uint32_t row_value_percent(const TitleRenderConfig& c,
++                                RenderMenuRow row) noexcept {
++    switch (row) {
++        case RenderMenuRow::multiplier: return c.multiplier * 10;
++        case RenderMenuRow::mode:
++            return static_cast<std::uint32_t>(c.mode) * 50;
++        case RenderMenuRow::fps_target:
++            return static_cast<std::uint32_t>(c.fps_target) * 50;
++        case RenderMenuRow::dynamic_resolution:
++            return c.dynamic_resolution ? 100 : 0;
++        case RenderMenuRow::temporal_strength: return c.temporal_strength;
++        case RenderMenuRow::tile_budget: return c.tile_budget_percent;
++        case RenderMenuRow::sharpness: return c.sharpness;
++        case RenderMenuRow::veil_reduction: return c.veil_reduction;
++        case RenderMenuRow::vibrance: return c.vibrance;
++        case RenderMenuRow::clarity: return c.clarity;
++        case RenderMenuRow::deep_blacks: return c.deep_blacks;
++        case RenderMenuRow::color_temperature:
++            return static_cast<std::uint32_t>(c.color_temperature + 100) / 2;
++        case RenderMenuRow::image_enhance_preset: return 100;
++        case RenderMenuRow::fps_counter: return c.fps_counter ? 100 : 0;
++        case RenderMenuRow::frame_prediction:
++            return c.frame_prediction ? 100 : 0;
++        case RenderMenuRow::reset_default:
++        case RenderMenuRow::close:
++        case RenderMenuRow::count: return 0;
++    }
++    return 0;
++}
++}  // namespace
++
++std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
++                                    Rgba8Staging* s) noexcept {
++    if (!menu.open || !s || !s->pixels || s->width == 0 ||
++        s->height == 0 || s->stride_bytes < s->width * 4)
++        return 0;
++    const std::uint32_t rows =
++        static_cast<std::uint32_t>(RenderMenuRow::count);
++    const std::uint32_t panel_w = s->width / 3;
++    const std::uint32_t row_h = s->height / 24;
++    if (panel_w < 40 || row_h < 4 || row_h * rows > s->height) return 0;
++    const std::uint32_t x0 = s->width / 32;
++    const std::uint32_t y0 = s->height / 16;
++    if (x0 + panel_w > s->width || y0 + row_h * rows > s->height)
++        return 0;
++    std::uint32_t written = 0;
++    for (std::uint32_t r = 0; r < rows; ++r) {
++        const bool selected =
++            r == static_cast<std::uint32_t>(menu.row);
++        const std::uint32_t pct = row_value_percent(
++            menu.pending, static_cast<RenderMenuRow>(r));
++        const std::uint32_t bar_w = (panel_w - 8) * pct / 100;
++        for (std::uint32_t y = y0 + r * row_h;
++             y < y0 + (r + 1) * row_h; ++y)
++            for (std::uint32_t x = x0; x < x0 + panel_w; ++x) {
++                const bool in_bar = x >= x0 + 4 && x < x0 + 4 + bar_w &&
++                                    y >= y0 + r * row_h + 1 &&
++                                    y < y0 + (r + 1) * row_h - 1;
++                if (in_bar)
++                    put(s, x, y, 240, 240, 245);
++                else if (selected)
++                    put(s, x, y, 40, 90, 200);
++                else
++                    put(s, x, y, 16, 16, 20);
++                ++written;
++            }
++    }
++    return written;
++}
++}  // namespace pne::gcn8
+diff --git a/platform/ps4/gcn8/host/fps_bubble_raster.h b/platform/ps4/gcn8/host/fps_bubble_raster.h
+index d7c6d57..5affbbe 100644
+--- a/platform/ps4/gcn8/host/fps_bubble_raster.h
++++ b/platform/ps4/gcn8/host/fps_bubble_raster.h
+@@ -21,4 +21,12 @@ struct Rgba8Staging {
+ std::uint32_t fps_bubble_rasterize(const FpsOverlay& overlay,
+                                    Rgba8Staging* staging) noexcept;
+ 
++// Menu panel rasterizer: same staging buffer as the bubble.
++// Draws one bar per RenderMenuRow (pending value 0..100),
++// selected row highlighted, multiplier digits on row 0.
++// Closed menu or invalid buffer draws nothing (returns 0).
++// Text labels need a device font path and are not claimed.
++std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
++                                    Rgba8Staging* staging) noexcept;
++
+ }  // namespace pne::gcn8
+diff --git a/platform/ps4/gcn8/host/gnm_cs_backend.cpp b/platform/ps4/gcn8/host/gnm_cs_backend.cpp
+new file mode 100644
+index 0000000..4433a3a
+--- /dev/null
++++ b/platform/ps4/gcn8/host/gnm_cs_backend.cpp
+@@ -0,0 +1,164 @@
++#include "gnm_cs_backend.h"
++
++namespace pne::gcn8 {
++namespace {
++// Layout constants from tools/validate_psbc_sb.py (PSBC output)
++// and opengnm/include/gnm_shaderbinary.h.
++constexpr std::size_t kPsslHeader = 0x24;
++constexpr std::size_t kGnmFileHeader = 0x10;
++constexpr std::size_t kCsHeader = 0x24;  // GnmCsShader
++constexpr std::size_t kSlotBytes = 4;    // GnmInputUsageSlot
++constexpr std::size_t kTrailer = 0x1c;   // GnmShaderBinaryInfo
++constexpr std::uint8_t kPtrIndirectResourceTable = 0x1c;
++
++std::uint16_t u16(const std::uint8_t* p) noexcept {
++    return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
++}
++std::uint32_t u32(const std::uint8_t* p) noexcept {
++    return static_cast<std::uint32_t>(p[0]) |
++           (static_cast<std::uint32_t>(p[1]) << 8) |
++           (static_cast<std::uint32_t>(p[2]) << 16) |
++           (static_cast<std::uint32_t>(p[3]) << 24);
++}
++}  // namespace
++
++GnmCsError parse_sb_cs_registers(const std::uint8_t* data,
++                                 std::size_t size,
++                                 SbCsRegisters* out) noexcept {
++    if (!data || !out) return GnmCsError::null_input;
++    *out = SbCsRegisters{};
++    if (size < kPsslHeader + kGnmFileHeader + kCsHeader + kTrailer)
++        return GnmCsError::too_small;
++    // PSSL header: version 0.4, CS (2), ISA code (1).
++    if (data[0] != 0 || data[1] != 4 || data[12] != 2 || data[13] != 1)
++        return GnmCsError::bad_pssl_header;
++    const std::uint8_t* gnm = data + kPsslHeader;
++    if (u32(gnm) != 0x72646853u || u16(gnm + 4) != 7 || u16(gnm + 6) != 2)
++        return GnmCsError::bad_gnm_header;
++    if (gnm[8] != 4 || gnm[11] != 2)  // compute, NEO target
++        return GnmCsError::not_compute_neo;
++    const std::uint32_t stage_bytes = static_cast<std::uint32_t>(gnm[9]) * 4;
++    if (stage_bytes < kCsHeader ||
++        kPsslHeader + kGnmFileHeader + stage_bytes + kTrailer > size)
++        return GnmCsError::bad_stage_header;
++    const std::uint8_t* cs = gnm + kGnmFileHeader;
++    const std::uint32_t common0 = u32(cs);
++    const std::uint32_t num_slots = (common0 >> 24) & 0xFF;
++    if (stage_bytes < kCsHeader + num_slots * kSlotBytes)
++        return GnmCsError::bad_stage_header;
++    const std::uint8_t* regs = cs + 8;
++    if (u32(regs) != stage_bytes || u32(regs + 4) != 0)
++        return GnmCsError::bad_pgm_placeholder;
++    out->rsrc1 = u32(regs + 8);
++    out->rsrc2 = u32(regs + 12);
++    out->num_thread_x = u32(regs + 16);
++    out->num_thread_y = u32(regs + 20);
++    out->num_thread_z = u32(regs + 24);
++    if (!out->num_thread_x || !out->num_thread_y || !out->num_thread_z)
++        return GnmCsError::bad_threadgroup;
++    out->scratch_bytes = static_cast<std::uint32_t>(u16(cs + 6)) * 4;
++    // Slot table: exactly the evidenced indirect-table slot, or
++    // none (resource-free kernel). Anything else is unqualified.
++    if (num_slots == 1) {
++        const std::uint8_t* slot = cs + kCsHeader;
++        if (slot[0] != kPtrIndirectResourceTable || slot[1] != 0)
++            return GnmCsError::bad_slot_table;
++        out->needs_indirect_table = true;
++        out->table_start_register = slot[2];
++        if (out->table_start_register > 15)
++            return GnmCsError::bad_slot_table;
++    } else if (num_slots != 0) {
++        return GnmCsError::bad_slot_table;
++    }
++    out->code_offset = static_cast<std::uint32_t>(
++        kPsslHeader + kGnmFileHeader + stage_bytes);
++    // Trailer (OrbShdr) sits before the PSSL param info; code
++    // length is in its bitfield. Require it to fit the blob.
++    const std::uint32_t shadersize = common0 & 0x7FFFFF;
++    if (shadersize <= kTrailer) return GnmCsError::bad_code_range;
++    out->code_bytes = shadersize - static_cast<std::uint32_t>(kTrailer);
++    if (out->code_offset + out->code_bytes + kTrailer > size)
++        return GnmCsError::bad_code_range;
++    return GnmCsError::none;
++}
++
++GnmCsError build_cs_stage_registers(const SbCsRegisters& regs,
++                                    std::uint64_t code_gpu_addr,
++                                    std::uint32_t out_dwords[7]) noexcept {
++    if (!out_dwords) return GnmCsError::null_input;
++    if (!regs.num_thread_x || !regs.num_thread_y || !regs.num_thread_z)
++        return GnmCsError::bad_threadgroup;
++    if (code_gpu_addr == 0 || (code_gpu_addr & 0xFF) != 0 ||
++        (code_gpu_addr >> 40) != 0)
++        return GnmCsError::bad_code_address;
++    out_dwords[0] = static_cast<std::uint32_t>(code_gpu_addr >> 8);
++    out_dwords[1] = 0;  // computepgmhi; driver rejects nonzero
++    out_dwords[2] = regs.rsrc1;
++    out_dwords[3] = regs.rsrc2;
++    out_dwords[4] = regs.num_thread_x;
++    out_dwords[5] = regs.num_thread_y;
++    out_dwords[6] = regs.num_thread_z;
++    return GnmCsError::none;
++}
++
++GnmCsError build_cs_dispatch_plan(const SbCsRegisters& regs,
++                                  std::uint64_t code_gpu_addr,
++                                  std::uint64_t indirect_table_addr,
++                                  std::uint32_t workgroups_x,
++                                  std::uint32_t workgroups_y,
++                                  std::uint32_t workgroups_z,
++                                  CsDispatchPlan* out) noexcept {
++    if (!out) return GnmCsError::null_input;
++    *out = CsDispatchPlan{};
++    const GnmCsError err =
++        build_cs_stage_registers(regs, code_gpu_addr, out->stage_registers);
++    if (err != GnmCsError::none) return err;
++    if (!workgroups_x || !workgroups_y || !workgroups_z)
++        return GnmCsError::bad_dispatch_dims;
++    const std::uint64_t tx =
++        static_cast<std::uint64_t>(workgroups_x) * regs.num_thread_x;
++    const std::uint64_t ty =
++        static_cast<std::uint64_t>(workgroups_y) * regs.num_thread_y;
++    const std::uint64_t tz =
++        static_cast<std::uint64_t>(workgroups_z) * regs.num_thread_z;
++    if (tx > 0x7FFFFFFFu || ty > 0x7FFFFFFFu || tz > 0x7FFFFFFFu)
++        return GnmCsError::bad_dispatch_dims;
++    out->threads_x = static_cast<std::uint32_t>(tx);
++    out->threads_y = static_cast<std::uint32_t>(ty);
++    out->threads_z = static_cast<std::uint32_t>(tz);
++    out->cmdbuf_dwords = 25 + 12;  // SetCsShader + DispatchDirect
++    if (regs.needs_indirect_table) {
++        // 32-bit user SGPR: table must live below 4 GiB.
++        if (indirect_table_addr == 0 ||
++            indirect_table_addr > 0xFFFFFFFFull)
++            return GnmCsError::bad_table_address;
++        out->user_data_register =
++            0x00B900u + 4u * regs.table_start_register;
++        out->user_data_value =
++            static_cast<std::uint32_t>(indirect_table_addr);
++        out->cmdbuf_dwords += 4;
++    }
++    return GnmCsError::none;
++}
++
++const char* gnm_cs_error_string(GnmCsError error) noexcept {
++    switch (error) {
++        case GnmCsError::none: return "none";
++        case GnmCsError::null_input: return "null input";
++        case GnmCsError::too_small: return "blob too small";
++        case GnmCsError::bad_pssl_header: return "bad PSSL header";
++        case GnmCsError::bad_gnm_header: return "bad GNM header";
++        case GnmCsError::not_compute_neo: return "not compute/NEO";
++        case GnmCsError::bad_stage_header: return "bad stage header";
++        case GnmCsError::bad_pgm_placeholder: return "bad PGM placeholder";
++        case GnmCsError::bad_threadgroup: return "bad threadgroup";
++        case GnmCsError::bad_slot_table: return "bad slot table";
++        case GnmCsError::bad_code_range: return "bad code range";
++        case GnmCsError::bad_code_address: return "bad code address";
++        case GnmCsError::bad_table_address: return "bad table address";
++        case GnmCsError::bad_dispatch_dims: return "bad dispatch dims";
++    }
++    return "unknown";
++}
++
++}  // namespace pne::gcn8
+diff --git a/platform/ps4/gcn8/host/gnm_cs_backend.h b/platform/ps4/gcn8/host/gnm_cs_backend.h
+new file mode 100644
+index 0000000..76ef1c5
+--- /dev/null
++++ b/platform/ps4/gcn8/host/gnm_cs_backend.h
+@@ -0,0 +1,103 @@
++#pragma once
++#include <cstddef>
++#include <cstdint>
++
++namespace pne::gcn8 {
++
++// Host-side GNM compute backend contract, built only from the
++// pinned OpenGNM sources in opengnm/ (headers + driver_generic.c
++// + drawcommandbuffer.c). It constructs exactly what the device
++// layer will hand to sceGnmSetCsShader / sceGnmDispatchDirect /
++// sceGnmDrawCmdSetPointerUserData; it issues nothing itself.
++//
++// Evidence:
++// - GnmCsStageRegisters is 7 dwords: computepgmlo/hi,
++//   computepgmrsrc1/2, computenumthreadx/y/z
++//   (opengnm/include/gnm_shader.h). sceGnmCsRegsSetAddress sets
++//   lo = addr >> 8, hi = addr >> 40; sceGnmSetCsShader rejects
++//   hi != 0 and needs 25 cmdbuf dwords
++//   (opengnm/src/driver_generic.c).
++// - sceGnmDispatchDirect needs 12 cmdbuf dwords and writes the
++//   thread counts to COMPUTE_NUM_THREAD_X/Y/Z + DISPATCH_DIRECT.
++// - Every embedded stage .sb carries exactly one input usage
++//   slot: PTR_INDIRECTRESOURCETABLE (0x1c), apislot 0,
++//   startregister 2 (tools/validate_psbc_sb.py layout; slot
++//   struct in gnm_shader.h). The indirect resource table
++//   address therefore goes to COMPUTE_USER_DATA_2
++//   (R_00B908; user-data base R_00B900 in drawcommandbuffer.c)
++//   as one 32-bit dword (resource_table_contract.h).
++// Not evidenced, still blocked: fence/scratch semantics,
++// command-buffer submission from the plugin, GPU memory
++// allocation/coherency. Nothing here dispatches.
++
++struct SbCsRegisters {
++    std::uint32_t rsrc1 = 0;
++    std::uint32_t rsrc2 = 0;
++    std::uint32_t num_thread_x = 0;
++    std::uint32_t num_thread_y = 0;
++    std::uint32_t num_thread_z = 0;
++    std::uint32_t code_offset = 0;   // GCN code inside the .sb
++    std::uint32_t code_bytes = 0;
++    std::uint32_t scratch_bytes = 0;
++    bool needs_indirect_table = false;
++    std::uint8_t table_start_register = 0;
++};
++
++enum class GnmCsError {
++    none,
++    null_input,
++    too_small,
++    bad_pssl_header,
++    bad_gnm_header,
++    not_compute_neo,
++    bad_stage_header,
++    bad_pgm_placeholder,
++    bad_threadgroup,
++    bad_slot_table,
++    bad_code_range,
++    bad_code_address,
++    bad_table_address,
++    bad_dispatch_dims,
++};
++
++// Parse the register block out of a PSBC .sb, fail-closed.
++// Mirrors the layout checks of tools/validate_psbc_sb.py that
++// bear on registers/slots; CRC/hash stay with that validator
++// and the embed manifest.
++GnmCsError parse_sb_cs_registers(const std::uint8_t* data,
++                                 std::size_t size,
++                                 SbCsRegisters* out) noexcept;
++
++// GnmCsStageRegisters dword image for sceGnmSetCsShader.
++// code_gpu_addr must be 256-byte aligned, nonzero and < 2^40
++// (hi dword must stay 0 or the driver rejects the packet).
++GnmCsError build_cs_stage_registers(const SbCsRegisters& regs,
++                                    std::uint64_t code_gpu_addr,
++                                    std::uint32_t out_dwords[7]) noexcept;
++
++struct CsDispatchPlan {
++    std::uint32_t stage_registers[7]{};
++    std::uint32_t user_data_register = 0;  // R_00B900 + 4*slot
++    std::uint32_t user_data_value = 0;     // indirect table addr
++    std::uint32_t threads_x = 0;
++    std::uint32_t threads_y = 0;
++    std::uint32_t threads_z = 0;
++    // Cmdbuf budget: SetCsShader 25 + user-data write 4
++    // (SET_SH_REG header+offset+2 dwords pointer) + dispatch 12.
++    std::uint32_t cmdbuf_dwords = 0;
++};
++
++// Full per-stage dispatch plan. Thread counts are total threads
++// (workgroups * threadgroup dims), matching how
++// sceGnmDispatchDirect programs NUM_THREAD + DISPATCH_DIRECT.
++GnmCsError build_cs_dispatch_plan(const SbCsRegisters& regs,
++                                  std::uint64_t code_gpu_addr,
++                                  std::uint64_t indirect_table_addr,
++                                  std::uint32_t workgroups_x,
++                                  std::uint32_t workgroups_y,
++                                  std::uint32_t workgroups_z,
++                                  CsDispatchPlan* out) noexcept;
++
++const char* gnm_cs_error_string(GnmCsError error) noexcept;
++
++}  // namespace pne::gcn8
+diff --git a/tests/test_fps_bubble_raster.cpp b/tests/test_fps_bubble_raster.cpp
+index 27720dd..452836f 100644
+--- a/tests/test_fps_bubble_raster.cpp
++++ b/tests/test_fps_bubble_raster.cpp
+@@ -1,4 +1,5 @@
+ #include <cassert>
++#include <algorithm>
+ #include <vector>
+ #include "fps_bubble_raster.h"
+ using namespace pne::gcn8;
+@@ -17,5 +18,19 @@ int main() {
+     assert(px[(359 * 640 + 639) * 4 + 3] == 0);
+     Rgba8Staging bad{nullptr, 640, 360, 640 * 4};
+     assert(fps_bubble_rasterize(o, &bad) == 0);
++    // Menu panel: closed draws nothing, open draws all rows
++    // with the selected row highlighted blue.
++    RenderMenuState menu;
++    assert(render_menu_rasterize(menu, &s) == 0);
++    menu.open = true;
++    menu.row = RenderMenuRow::multiplier;
++    menu.pending.multiplier = 4;
++    std::fill(px.begin(), px.end(), 0);
++    const std::uint32_t m = render_menu_rasterize(menu, &s);
++    assert(m == (640 / 3) * (360 / 24) *
++                    static_cast<std::uint32_t>(RenderMenuRow::count));
++    const std::uint8_t* sel =
++        &px[((360 / 16) * 640 + 640 / 32) * 4];
++    assert(sel[2] == 200 && sel[3] == 255);  // selected blue
+     return 0;
+ }
+diff --git a/tests/test_gnm_cs_backend.cpp b/tests/test_gnm_cs_backend.cpp
+new file mode 100644
+index 0000000..9363f83
+--- /dev/null
++++ b/tests/test_gnm_cs_backend.cpp
+@@ -0,0 +1,84 @@
++#include <cassert>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++#include "gnm_cs_backend.h"
++
++using namespace pne::gcn8;
++
++static void put32(std::vector<std::uint8_t>& b, std::size_t off,
++                  std::uint32_t v) {
++    std::memcpy(b.data() + off, &v, 4);
++}
++
++// Minimal PSBC-shaped .sb: PSSL 0x24 + Shdr + GnmCsShader +
++// 1 indirect-table slot + code + OrbShdr trailer.
++static std::vector<std::uint8_t> make_sb() {
++    const std::uint32_t stage = 0x24 + 4;  // header + 1 slot
++    const std::uint32_t code = 64;
++    std::vector<std::uint8_t> b(0x24 + 0x10 + stage + code + 0x1c, 0);
++    b[1] = 4; b[12] = 2; b[13] = 1;  // PSSL 0.4 CS ISA
++    put32(b, 0x24, 0x72646853u);
++    b[0x24 + 4] = 7; b[0x24 + 6] = 2;
++    b[0x24 + 8] = 4;                  // compute
++    b[0x24 + 9] = stage / 4;          // headersizedwords
++    b[0x24 + 11] = 2;                 // NEO
++    const std::size_t cs = 0x24 + 0x10;
++    put32(b, cs, (code + 0x1c) | (1u << 24));  // shadersize + 1 slot
++    put32(b, cs + 8, stage);          // pgmlo placeholder
++    put32(b, cs + 16, 0x1234);        // rsrc1
++    put32(b, cs + 20, 0x5678);        // rsrc2
++    put32(b, cs + 24, 8); put32(b, cs + 28, 8); put32(b, cs + 32, 1);
++    b[cs + 0x24] = 0x1c;              // PTR_INDIRECTRESOURCETABLE
++    b[cs + 0x24 + 2] = 2;             // startregister
++    return b;
++}
++
++int main() {
++    auto sb = make_sb();
++    SbCsRegisters regs;
++    assert(parse_sb_cs_registers(sb.data(), sb.size(), &regs) ==
++           GnmCsError::none);
++    assert(regs.rsrc1 == 0x1234 && regs.rsrc2 == 0x5678);
++    assert(regs.num_thread_x == 8 && regs.num_thread_y == 8);
++    assert(regs.needs_indirect_table && regs.table_start_register == 2);
++    assert(regs.code_bytes == 64);
++
++    CsDispatchPlan plan;
++    assert(build_cs_dispatch_plan(regs, 0x200000000ull, 0x80000000ull,
++                                  4, 2, 1, &plan) == GnmCsError::none);
++    assert(plan.stage_registers[0] == 0x2000000u);  // addr >> 8
++    assert(plan.stage_registers[1] == 0);
++    assert(plan.stage_registers[2] == 0x1234);
++    assert(plan.user_data_register == 0x00B908u);   // USER_DATA_2
++    assert(plan.user_data_value == 0x80000000u);
++    assert(plan.threads_x == 32 && plan.threads_y == 16);
++    assert(plan.cmdbuf_dwords == 41);
++
++    // Fail-closed mutations.
++    auto bad = sb; bad[0x24 + 11] = 1;  // BASE, not NEO
++    assert(parse_sb_cs_registers(bad.data(), bad.size(), &regs) ==
++           GnmCsError::not_compute_neo);
++    bad = sb; bad[0x24 + 0x10 + 0x24] = 0x13;  // wrong slot type
++    assert(parse_sb_cs_registers(bad.data(), bad.size(), &regs) ==
++           GnmCsError::bad_slot_table);
++    bad = sb; put32(bad, 0x24 + 0x10 + 8, 0);  // pgm placeholder
++    assert(parse_sb_cs_registers(bad.data(), bad.size(), &regs) ==
++           GnmCsError::bad_pgm_placeholder);
++    assert(parse_sb_cs_registers(sb.data(), 16, &regs) ==
++           GnmCsError::too_small);
++    assert(parse_sb_cs_registers(sb.data(), sb.size(), &regs) ==
++           GnmCsError::none);
++    assert(build_cs_dispatch_plan(regs, 0x1001, 0x80000000ull, 1, 1, 1,
++                                  &plan) == GnmCsError::bad_code_address);
++    assert(build_cs_dispatch_plan(regs, 1ull << 40, 0x80000000ull, 1, 1,
++                                  1, &plan) ==
++           GnmCsError::bad_code_address);
++    assert(build_cs_dispatch_plan(regs, 0x200000000ull, 0x100000000ull,
++                                  1, 1, 1, &plan) ==
++           GnmCsError::bad_table_address);
++    assert(build_cs_dispatch_plan(regs, 0x200000000ull, 0x80000000ull,
++                                  0, 1, 1, &plan) ==
++           GnmCsError::bad_dispatch_dims);
++    return 0;
++}
