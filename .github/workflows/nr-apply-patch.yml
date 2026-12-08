@@ -10,7 +10,7 @@ jobs:
     runs-on: [self-hosted, Windows, X64, ps4-lan]
     steps:
       - name: Apply patch in Desktop NR and push
-        shell: powershell
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
         run: |
           $ErrorActionPreference = "Stop"
           $repo = "C:\Users\Deniz\Desktop\NR"
