@@ -91,6 +91,11 @@ add_executable(test_render_config_menu tests/test_render_config_menu.cpp platfor
 target_include_directories(test_render_config_menu PRIVATE platform/ps4/gcn8/host)
 add_test(NAME render_config_menu COMMAND test_render_config_menu)
 
+# FPS bubble rasterizer into CPU staging (host-side draw logic)
+add_executable(test_fps_bubble_raster tests/test_fps_bubble_raster.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_fps_bubble_raster PRIVATE platform/ps4/gcn8/host)
+add_test(NAME fps_bubble_raster COMMAND test_fps_bubble_raster)
+
 # PRX bridge seam (host contracts behind the plugin C ABI)
 add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/goldhen/plugin)

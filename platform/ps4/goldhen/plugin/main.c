@@ -65,6 +65,7 @@ static void *input_thread(void *arg) {
   return NULL;
  }
  bool was_down = false, auth_was_down = false, upload_was_down = false, disconnect_was_down = false;
+ bool nr_combo_was_down = false;
  int handle = 0;
  while (atomic_load(&g_running)) {
   if (handle <= 0) handle = open_pad();
@@ -113,11 +114,30 @@ static void *input_thread(void *arg) {
     else NotifyStatic(TEX_ICON_SYSTEM, "PNE: autorize, verifique o lote ou aguarde o envio atual");
    }
    upload_was_down = upload_down;
+   // Neural toggle combo chosen by Deniz: D-pad Right + Options,
+   // plain press. Constants from OpenOrbis orbis/Pad.h (same
+   // header as the chords above). Fail-closed: the bridge only
+   // enables neural planning when every preflight gate is green;
+   // today it stays observe-only. Validate against the title's
+   // own bindings on device (Options opens menus in-game).
+   const uint32_t nr_combo = ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_OPTIONS;
+   const bool nr_combo_down = (data.buttons & nr_combo) == nr_combo;
+   if (nr_combo_down != nr_combo_was_down) {
+    const uint64_t now_us = g_frequency
+        ? sceKernelGetProcessTimeCounter() * 1000000ULL / g_frequency : 0;
+    const uint32_t flags = pne_nr_runtime_combo_sample(
+        nr_combo_down ? 1 : 0, now_us);
+    if (flags & 2)
+     NotifyStatic(TEX_ICON_SYSTEM, (flags & 1)
+        ? "PNE: neural ON" : "PNE: neural OFF (observe-only)");
+   }
+   nr_combo_was_down = nr_combo_down;
    const uint32_t quit = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 |
     ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_SQUARE;
    if ((data.buttons & quit) == quit) atomic_store(&g_running, false);
   } else {
    was_down = auth_was_down = upload_was_down = disconnect_was_down = false;
+   nr_combo_was_down = false;
    if (handle > 0) handle = 0;
   }
   sceKernelUsleep(50000);
