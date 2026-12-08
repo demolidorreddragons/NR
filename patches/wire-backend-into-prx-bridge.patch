@@ -1,0 +1,1046 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ad567b9..30dbc32 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -115,8 +115,8 @@ target_include_directories(test_flip_pacing_calibration PRIVATE platform/ps4/gcn
+ add_test(NAME flip_pacing_calibration COMMAND test_flip_pacing_calibration)
+ 
+ # PRX bridge seam (host contracts behind the plugin C ABI)
+-add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+-target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/goldhen/plugin)
++add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
++target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/gcn8/ps4 platform/ps4/goldhen/plugin)
+ add_test(NAME nr_runtime_bridge COMMAND test_nr_runtime_bridge)
+ 
+ # block_final monolithic vs staged decomposition equivalence (host QA)
+diff --git a/docs/NR_PLAN_STAGES_2_9.md b/docs/NR_PLAN_STAGES_2_9.md
+index c3023bb..291fac1 100644
+--- a/docs/NR_PLAN_STAGES_2_9.md
++++ b/docs/NR_PLAN_STAGES_2_9.md
+@@ -38,10 +38,11 @@ War Ragnarök bindings (Options opens in-game menus).
+ `fps_bubble_raster` draws the round top-left badge + FPS
+ digits and `render_menu_rasterize` draws the per-title menu
+ panel (17 rows, selection, pending value bars) into the same
+-RGBA8 CPU staging buffer (host-tested). No evidenced device
+-raster path exists in the plugin (only `NotifyStatic`);
+-blitting staging into the title frame depends on stage 8's
+-qualified adapter. Text labels need a device font path.
++RGBA8 CPU staging buffer (host-tested), now with a 3x5
++bitmap font: menu rows carry text labels and the bubble an
++FPS label when large enough. No evidenced device raster path
++exists in the plugin (only `NotifyStatic`); blitting staging
++into the title frame depends on stage 8's qualified adapter.
+ `gnm_device_layer` now plans the blit itself: row-wise
+ DMA_DATA CopyMemory packets (7 dwords per <=0x1ffffc-byte
+ chunk, CP_SYNC) into a linear frame; tiled/checkerboard
+@@ -79,6 +80,16 @@ allowed) with a single-flight guard and the invariant that
+ the title's buffers/flip args stay untouched; default is
+ observe-only. Still blocked: those device proofs and title
+ framebuffer identity/tiling. No dispatch is issued yet.
++All of it is now linked into the PRX behind
++`nr_runtime_bridge` (Makefile objects + embedded `.sb`
++registry): `plugin_load` calls `pne_nr_runtime_prepare()`
++(parse 19 register blocks, assess scratch, plan arena +
++submission) and every flip records pacing observe-only;
++menu state, overlay raster, blit plan, calibration samples
++and the submit gate are reachable through the C ABI, all
++fail-closed until device evidence sets arena base / submit
++proofs / calibration. Behaviour on console is unchanged:
++observe-only plain flip.
+ 
+ ## 8. God of War Ragnarök adapter — device checklist
+ Per `docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md`: observe
+diff --git a/docs/PRX_RUNTIME_BRIDGE.md b/docs/PRX_RUNTIME_BRIDGE.md
+index b7e14aa..001fd09 100644
+--- a/docs/PRX_RUNTIME_BRIDGE.md
++++ b/docs/PRX_RUNTIME_BRIDGE.md
+@@ -1,19 +1,29 @@
+-# PRX runtime bridge (host contracts linked, device pieces missing)
++# PRX runtime bridge (contracts linked, observe-only prepared)
+ 
+ `platform/ps4/goldhen/plugin/nr_runtime_bridge.{h,cpp}` is the
+ C ABI seam that links the host contracts into the GoldHEN PRX
+ build (`platform/ps4/goldhen/plugin/Makefile`): plugin
+ preflight, neural toggle, per-title render config menu,
+-framebuffer adapter config and the FPS bubble overlay model.
++framebuffer adapter config, FPS bubble/menu raster (3x5
++bitmap-font labels), GNM CS backend, device layer (arena /
++fence / submission / blit plans), submit gate, flip pacing +
++cost calibration, and the embedded 19-`.sb` registry.
+ `main.c` resets it fail-closed in `plugin_load` (only "plugin
+-loaded" is evidenced there) and feeds the evidenced flip-hook
+-metadata (process counter/frequency, display buffer, submit
+-count, recording) on every flip. The verdict is discarded:
+-there is no dispatch to run yet, so behaviour on console is
+-unchanged observe-only/plain flip. Host test:
++loaded" is evidenced there), calls `pne_nr_runtime_prepare()`
++(parse the 19 register blocks, assess scratch, plan arena +
++whole-frame submission; no allocation, no dispatch) and feeds
++the evidenced flip-hook metadata (process counter/frequency,
++display buffer, submit count, recording) on every flip, which
++also records observe-only pacing samples. The verdict is
++discarded: behaviour on console is unchanged observe-only /
++plain flip until device evidence qualifies arena base, submit
++proofs and calibration through the bridge setters. Host test:
+ `tests/test_nr_runtime_bridge.cpp` (default observe-only;
+-neural planning only with all gates + toggle ON + multiplier
+->1x + measured calibration; losing a gate forces OFF).
++prepare parses 19 with scratch clear yet submit stays blocked
++without device proofs; pacing/calibration/menu/blit plans
++fail-closed; neural planning only with all gates + toggle ON
+++ multiplier >1x + measured calibration; losing a gate
++forces OFF).
+ 
+ ## What still blocks the first in-game test (God of War Ragnarök)
+ 
+@@ -21,30 +31,33 @@ neural planning only with all gates + toggle ON + multiplier
+    `docs/HARDWARE_QUALIFICATION_PLAN.md`): installed GET vs
+    LIST vs manifest hashes disagree; nothing may be replaced
+    or activated until resolved read-only via the bridge runner.
+-2. **GNM backend**: no evidenced compute submission path
+-   (descriptor setup for the 19 embedded `.sb`, fence
+-   semantics, scratch/LDS) from pinned headers. The PRX links
+-   `-lSceGnmDriver` already, but no repo source evidences the
+-   compute ABI; inventing it is out of bounds.
++2. **GNM backend**: register construction, arena/fence/
++   submission/blit planning and the hook submit gate are done
++   host-side from pinned OpenGNM evidence and linked into the
++   PRX observe-only (above). Still unproven on device:
++   allocating/mapping the garlic arena, submitting our own
++   DCB from inside the flip hook (reentrancy, ordering,
++   queue-full), and fence completion. Nothing dispatches
++   until those proofs exist.
+ 3. **Title adapter / readback**: render-target identification
+    plus GPU->CPU readback + fence + cache coherency qualified
+    on God of War Ragnarök, and its profile observed on device
+    (`docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md`). Without a
+    staging copy the framebuffer contract has no input.
+-4. **Input combo**: the pad read loop exists in `main.c`
+-   (`scePadReadState`, evidenced chords), but the D-pad Right
+-   + Options button constants are not evidenced anywhere in
+-   this repo; confirm them against the pinned OpenOrbis
+-   `orbis/Pad.h` in the CI toolchain before wiring
+-   `pne_nr_runtime_combo_sample`, then validate conflict with
+-   the title's own bindings on device.
+-5. **Overlay/menu draw**: the plugin has no evidenced draw
+-   path (only `NotifyStatic` notifications). The FPS bubble
+-   and config menu are models only until a rasterization path
+-   (framebuffer write via the adapter, or a qualified GoldHEN
+-   overlay API) is evidenced.
+-6. **Calibration**: scheduler cost per budget unit and tile
+-   budget must be measured on the Pro; zero keeps plain flip.
++4. **Input combo**: wired in `main.c` (D-pad Right + Options
++   from OpenOrbis `orbis/Pad.h`, plain press, fail-closed
++   notification); validate conflict with the title's own
++   bindings on device (Options opens menus in-game).
++5. **Overlay/menu draw**: bubble + menu rasterize host-side
++   into RGBA8 staging with bitmap-font labels, and the DMA
++   blit into a linear frame is planned; the plugin still has
++   no evidenced draw path into the title frame (only
++   `NotifyStatic`), so the blit waits on the stage-8 adapter
++   qualifying frame identity/tiling.
++6. **Calibration**: pacing recording and the calibration
++   qualifier are wired observe-only; scheduler cost per budget
++   unit and tile budget must still be measured on the Pro
++   (fence-timed samples); zero keeps plain flip.
+ 7. **Activation**: Deniz's explicit confirmation after gates
+    1-6, per the qualification plan. No install/activation is
+    implied by this bridge.
+diff --git a/platform/ps4/gcn8/host/fps_bubble_raster.cpp b/platform/ps4/gcn8/host/fps_bubble_raster.cpp
+index 55becf8..e841d74 100644
+--- a/platform/ps4/gcn8/host/fps_bubble_raster.cpp
++++ b/platform/ps4/gcn8/host/fps_bubble_raster.cpp
+@@ -16,6 +16,105 @@ void put(Rgba8Staging* s, std::uint32_t x, std::uint32_t y,
+ }
+ }  // namespace
+ 
++namespace {
++// 3x5 glyphs, rows top->bottom, bits left->right (bit2 = left).
++struct Glyph { char c; std::uint8_t rows[5]; };
++constexpr Glyph kFont[] = {
++    {'A',{0b010,0b101,0b111,0b101,0b101}},
++    {'B',{0b110,0b101,0b110,0b101,0b110}},
++    {'C',{0b011,0b100,0b100,0b100,0b011}},
++    {'D',{0b110,0b101,0b101,0b101,0b110}},
++    {'E',{0b111,0b100,0b110,0b100,0b111}},
++    {'F',{0b111,0b100,0b110,0b100,0b100}},
++    {'G',{0b011,0b100,0b101,0b101,0b011}},
++    {'H',{0b101,0b101,0b111,0b101,0b101}},
++    {'I',{0b111,0b010,0b010,0b010,0b111}},
++    {'J',{0b001,0b001,0b001,0b101,0b010}},
++    {'K',{0b101,0b110,0b100,0b110,0b101}},
++    {'L',{0b100,0b100,0b100,0b100,0b111}},
++    {'M',{0b101,0b111,0b111,0b101,0b101}},
++    {'N',{0b101,0b111,0b111,0b111,0b101}},
++    {'O',{0b010,0b101,0b101,0b101,0b010}},
++    {'P',{0b110,0b101,0b110,0b100,0b100}},
++    {'Q',{0b010,0b101,0b101,0b110,0b011}},
++    {'R',{0b110,0b101,0b110,0b101,0b101}},
++    {'S',{0b011,0b100,0b010,0b001,0b110}},
++    {'T',{0b111,0b010,0b010,0b010,0b010}},
++    {'U',{0b101,0b101,0b101,0b101,0b111}},
++    {'V',{0b101,0b101,0b101,0b101,0b010}},
++    {'W',{0b101,0b101,0b111,0b111,0b101}},
++    {'X',{0b101,0b101,0b010,0b101,0b101}},
++    {'Y',{0b101,0b101,0b010,0b010,0b010}},
++    {'Z',{0b111,0b001,0b010,0b100,0b111}},
++    {'0',{0b111,0b101,0b101,0b101,0b111}},
++    {'1',{0b010,0b110,0b010,0b010,0b111}},
++    {'2',{0b111,0b001,0b111,0b100,0b111}},
++    {'3',{0b111,0b001,0b111,0b001,0b111}},
++    {'4',{0b101,0b101,0b111,0b001,0b001}},
++    {'5',{0b111,0b100,0b111,0b001,0b111}},
++    {'6',{0b111,0b100,0b111,0b101,0b111}},
++    {'7',{0b111,0b001,0b010,0b010,0b010}},
++    {'8',{0b111,0b101,0b111,0b101,0b111}},
++    {'9',{0b111,0b101,0b111,0b001,0b111}},
++    {' ',{0,0,0,0,0}},
++    {'-',{0,0,0b111,0,0}},
++    {'/',{0b001,0b001,0b010,0b100,0b100}},
++    {'.',{0,0,0,0,0b010}},
++    {':',{0,0b010,0,0b010,0}},
++    {'%',{0b101,0b001,0b010,0b100,0b101}},
++    {'+',{0,0b010,0b111,0b010,0}},
++};
++const std::uint8_t* glyph_rows(char c) noexcept {
++    if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
++    for (const Glyph& g : kFont)
++        if (g.c == c) return g.rows;
++    return kFont[36].rows;  // space
++}
++bool staging_valid(const Rgba8Staging* s) noexcept {
++    return s && s->pixels && s->width != 0 && s->height != 0 &&
++           s->stride_bytes >= s->width * 4;
++}
++}  // namespace
++
++std::uint32_t overlay_text_width(const char* text,
++                                 std::uint32_t scale) noexcept {
++    if (!text || scale == 0) return 0;
++    std::uint32_t n = 0;
++    while (text[n]) ++n;
++    return n ? n * 4 * scale - scale : 0;
++}
++
++std::uint32_t overlay_text_rasterize(Rgba8Staging* s,
++                                     std::uint32_t x,
++                                     std::uint32_t y,
++                                     std::uint32_t scale,
++                                     const char* text,
++                                     std::uint8_t r, std::uint8_t g,
++                                     std::uint8_t b) noexcept {
++    if (!staging_valid(s) || !text || scale == 0) return 0;
++    std::uint32_t written = 0;
++    for (std::uint32_t i = 0; text[i]; ++i) {
++        const std::uint8_t* rows = glyph_rows(text[i]);
++        const std::uint32_t gx = x + i * 4 * scale;
++        for (int row = 0; row < 5; ++row)
++            for (int col = 0; col < 3; ++col) {
++                if (!(rows[row] & (1 << (2 - col)))) continue;
++                for (std::uint32_t sy = 0; sy < scale; ++sy)
++                    for (std::uint32_t sx = 0; sx < scale; ++sx) {
++                        const std::uint32_t px =
++                            gx + (std::uint32_t)col * scale + sx;
++                        const std::uint32_t py =
++                            y + (std::uint32_t)row * scale + sy;
++                        if (px < s->width && py < s->height) {
++                            put(s, px, py, r, g, b);
++                            ++written;
++                        }
++                    }
++            }
++    }
++    return written;
++}
++
+ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
+                                    Rgba8Staging* s) noexcept {
+     if (!o.visible || !s || !s->pixels || s->width == 0 ||
+@@ -49,7 +148,9 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
+     const std::uint32_t th = 5 * scale;
+     if (tw > d || th > d) return written;
+     const std::uint32_t x0 = margin + (d - tw) / 2;
+-    const std::uint32_t y0 = margin + (d - th) / 2;
++    const bool label = d >= 56;
++    const std::uint32_t y0 = margin + (d - th) / 2 -
++                             (label ? 3 * scale : 0);
+     for (int i = 0; i < n; ++i)
+         for (int row = 0; row < 5; ++row)
+             for (int col = 0; col < 3; ++col)
+@@ -60,6 +161,12 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
+                                     (std::uint32_t)col*scale + sx,
+                                 y0 + (std::uint32_t)row*scale + sy,
+                                 255, 255, 255);
++    if (label) {
++        const std::uint32_t lw = overlay_text_width("FPS", scale);
++        overlay_text_rasterize(s, margin + (d - lw) / 2,
++                               y0 + th + scale, scale, "FPS",
++                               180, 180, 190);
++    }
+     return written;
+ }
+ }  // namespace pne::gcn8
+@@ -111,17 +218,26 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
+     const std::uint32_t y0 = s->height / 16;
+     if (x0 + panel_w > s->width || y0 + row_h * rows > s->height)
+         return 0;
++    static const char* const kLabels[] = {
++        "MULTIPLIER", "MODE", "FPS TARGET", "DYN RES",
++        "TEMPORAL", "TILE BUDGET", "SHARPNESS", "VEIL",
++        "VIBRANCE", "CLARITY", "DEEP BLACKS", "COLOR TEMP",
++        "ENHANCE", "FPS COUNTER", "PREDICTION", "RESET",
++        "CLOSE"};
++    const std::uint32_t label_w = panel_w * 55 / 100;
++    const std::uint32_t bar_area = panel_w - label_w - 8;
+     std::uint32_t written = 0;
+     for (std::uint32_t r = 0; r < rows; ++r) {
+         const bool selected =
+             r == static_cast<std::uint32_t>(menu.row);
+         const std::uint32_t pct = row_value_percent(
+             menu.pending, static_cast<RenderMenuRow>(r));
+-        const std::uint32_t bar_w = (panel_w - 8) * pct / 100;
++        const std::uint32_t bar_w = bar_area * pct / 100;
+         for (std::uint32_t y = y0 + r * row_h;
+              y < y0 + (r + 1) * row_h; ++y)
+             for (std::uint32_t x = x0; x < x0 + panel_w; ++x) {
+-                const bool in_bar = x >= x0 + 4 && x < x0 + 4 + bar_w &&
++                const bool in_bar = x >= x0 + label_w + 4 &&
++                                    x < x0 + label_w + 4 + bar_w &&
+                                     y >= y0 + r * row_h + 1 &&
+                                     y < y0 + (r + 1) * row_h - 1;
+                 if (in_bar)
+@@ -132,6 +248,14 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
+                     put(s, x, y, 16, 16, 20);
+                 ++written;
+             }
++        // Row label, vertically centered, clipped to label area.
++        const std::uint32_t scale = row_h >= 14 ? 2 : 1;
++        if (overlay_text_width(kLabels[r], scale) <= label_w &&
++            5 * scale <= row_h)
++            overlay_text_rasterize(
++                s, x0 + 4,
++                y0 + r * row_h + (row_h - 5 * scale) / 2, scale,
++                kLabels[r], 255, 255, 255);
+     }
+     return written;
+ }
+diff --git a/platform/ps4/gcn8/host/fps_bubble_raster.h b/platform/ps4/gcn8/host/fps_bubble_raster.h
+index 5affbbe..cc52417 100644
+--- a/platform/ps4/gcn8/host/fps_bubble_raster.h
++++ b/platform/ps4/gcn8/host/fps_bubble_raster.h
+@@ -22,10 +22,23 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& overlay,
+                                    Rgba8Staging* staging) noexcept;
+ 
+ // Menu panel rasterizer: same staging buffer as the bubble.
+-// Draws one bar per RenderMenuRow (pending value 0..100),
+-// selected row highlighted, multiplier digits on row 0.
++// Draws one labelled row per RenderMenuRow (bitmap-font label
++// + pending-value bar 0..100), selected row highlighted.
+ // Closed menu or invalid buffer draws nothing (returns 0).
+-// Text labels need a device font path and are not claimed.
++
++// 3x5 bitmap font (A-Z, 0-9, space, - / . : % + x), drawn
++// into RGBA8 staging with clipping; lowercase folds to upper,
++// unknown glyphs draw as space. No device font path assumed:
++// this is the label source for menu rows and the bubble.
++std::uint32_t overlay_text_width(const char* text,
++                                 std::uint32_t scale) noexcept;
++std::uint32_t overlay_text_rasterize(Rgba8Staging* staging,
++                                     std::uint32_t x,
++                                     std::uint32_t y,
++                                     std::uint32_t scale,
++                                     const char* text,
++                                     std::uint8_t r, std::uint8_t g,
++                                     std::uint8_t b) noexcept;
+ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
+                                     Rgba8Staging* staging) noexcept;
+ 
+diff --git a/platform/ps4/gcn8/ps4/shader_binaries.cpp b/platform/ps4/gcn8/ps4/shader_binaries.cpp
+index 1ed3a20..a8f7cbd 100644
+--- a/platform/ps4/gcn8/ps4/shader_binaries.cpp
++++ b/platform/ps4/gcn8/ps4/shader_binaries.cpp
+@@ -1235,9 +1235,9 @@ static const ShaderBinary* kShaderBinaries[] = {
+ 
+ constexpr size_t kShaderBinaryCount = 19;
+ 
+-const ShaderBinary* get_shader_binaries(size_t* count) noexcept {
++const ShaderBinary* const* get_shader_binaries(size_t* count) noexcept {
+     if (count) *count = kShaderBinaryCount;
+-    return kShaderBinaries[0];
++    return kShaderBinaries;
+ }
+ 
+ const ShaderBinary* find_shader_binary(const char* name) noexcept {
+diff --git a/platform/ps4/gcn8/ps4/shader_binaries.h b/platform/ps4/gcn8/ps4/shader_binaries.h
+index a9c4cf8..20693ce 100644
+--- a/platform/ps4/gcn8/ps4/shader_binaries.h
++++ b/platform/ps4/gcn8/ps4/shader_binaries.h
+@@ -62,7 +62,7 @@ extern const ShaderBinary kShaderBlockFinalS2;
+ extern const ShaderBinary kShaderBlockUpsample;
+ 
+ // Get all available shader binaries
+-const ShaderBinary* get_shader_binaries(size_t* count) noexcept;
++const ShaderBinary* const* get_shader_binaries(size_t* count) noexcept;
+ 
+ // Find shader by name
+ const ShaderBinary* find_shader_binary(const char* name) noexcept;
+diff --git a/platform/ps4/goldhen/plugin/Makefile b/platform/ps4/goldhen/plugin/Makefile
+index 9244cd6..99a5674 100644
+--- a/platform/ps4/goldhen/plugin/Makefile
++++ b/platform/ps4/goldhen/plugin/Makefile
+@@ -25,10 +25,13 @@ CXXFLAGS := $(COMMON_FLAGS) -std=c++17 -isystem $(TOOLCHAIN)/include/c++/v1 -c
+ LIBS := -lSceLibcInternal -lSceGnmDriver -lScePad -lGoldHEN_Hook -lkernel -lSceSystemService -lSceUserService -lSceHttp -lSceSsl -lSceNet -lSceSysmodule -lc++
+ HOSTDIR := $(ROOT)/platform/ps4/gcn8/host
+ # Host contracts linked into the PRX behind nr_runtime_bridge
+-# (preflight/toggle/menu/framebuffer/scheduler/stage sequence).
+-# They decide observe-only vs neural planning; no GNM dispatch,
+-# framebuffer access, pad combo or overlay draw exists yet.
+-OBJS := $(OBJDIR)/main.o $(OBJDIR)/plugin_common.o $(OBJDIR)/telemetry.o $(OBJDIR)/telemetry_bridge.o $(OBJDIR)/github_client.o $(OBJDIR)/nr_runtime_bridge.o $(OBJDIR)/plugin_runtime_contract.o $(OBJDIR)/stage_sequence.o $(OBJDIR)/render_config_menu.o $(OBJDIR)/neural_toggle.o $(OBJDIR)/framebuffer_adapter.o $(OBJDIR)/adaptive_sr_scheduler.o
++# (preflight/toggle/menu/framebuffer/scheduler/stage sequence,
++# GNM backend/device/submit-gate, pacing/calibration, overlay
++# raster + embedded .sb registry). Prepared observe-only:
++# registers parsed and plans built, but no GNM dispatch,
++# submission, framebuffer access or overlay blit runs until
++# device evidence qualifies each gate.
++OBJS := $(OBJDIR)/main.o $(OBJDIR)/plugin_common.o $(OBJDIR)/telemetry.o $(OBJDIR)/telemetry_bridge.o $(OBJDIR)/github_client.o $(OBJDIR)/nr_runtime_bridge.o $(OBJDIR)/plugin_runtime_contract.o $(OBJDIR)/stage_sequence.o $(OBJDIR)/render_config_menu.o $(OBJDIR)/neural_toggle.o $(OBJDIR)/framebuffer_adapter.o $(OBJDIR)/adaptive_sr_scheduler.o $(OBJDIR)/gnm_cs_backend.o $(OBJDIR)/gnm_device_layer.o $(OBJDIR)/gnm_submit_gate.o $(OBJDIR)/flip_pacing_calibration.o $(OBJDIR)/fps_bubble_raster.o $(OBJDIR)/shader_binaries.o
+ 
+ .PHONY: all clean
+ all: $(TARGET_PRX)
+@@ -47,7 +50,9 @@ $(OBJDIR)/telemetry_bridge.o: $(ROOT)/src/telemetry_bridge.cpp $(ROOT)/include/p
+ $(OBJDIR)/github_client.o: github_client.cpp $(ROOT)/include/pne/github_oauth.hpp plugin_common.h | $(OBJDIR)
+ 	$(CXX) $(CXXFLAGS) -o $@ $<
+ $(OBJDIR)/nr_runtime_bridge.o: nr_runtime_bridge.cpp nr_runtime_bridge.h | $(OBJDIR)
+-	$(CXX) $(CXXFLAGS) -I$(HOSTDIR) -o $@ $<
++	$(CXX) $(CXXFLAGS) -I$(HOSTDIR) -I$(ROOT)/platform/ps4/gcn8/ps4 -o $@ $<
++$(OBJDIR)/shader_binaries.o: $(ROOT)/platform/ps4/gcn8/ps4/shader_binaries.cpp $(ROOT)/platform/ps4/gcn8/ps4/shader_binaries.h | $(OBJDIR)
++	$(CXX) $(CXXFLAGS) -o $@ $<
+ $(OBJDIR)/%.o: $(HOSTDIR)/%.cpp $(HOSTDIR)/%.h | $(OBJDIR)
+ 	$(CXX) $(CXXFLAGS) -I$(HOSTDIR) -o $@ $<
+ 
+diff --git a/platform/ps4/goldhen/plugin/main.c b/platform/ps4/goldhen/plugin/main.c
+index ab886af..3d7eda9 100644
+--- a/platform/ps4/goldhen/plugin/main.c
++++ b/platform/ps4/goldhen/plugin/main.c
+@@ -155,6 +155,10 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
+  // stay unproven until device evidence sets them.
+  pne_nr_runtime_reset();
+  pne_nr_runtime_set_preflight(1, 0, 0, 0, 0, 0, 0, 0);
++ // Observe-only preparation: parse embedded .sb registers,
++ // assess scratch, plan arena/submission. No allocation, no
++ // dispatch, no submission; gates stay unproven on device.
++ (void)pne_nr_runtime_prepare();
+  atomic_store(&g_running, true);
+  HOOK32(sceGnmSubmitAndFlipCommandBuffers);
+  if (scePthreadCreate(&g_input_thread, NULL, input_thread, NULL, "pne_input") != 0) {
+@@ -169,6 +173,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
+ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
+  (void)argc; (void)argv;
+  UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
++ pne_nr_runtime_reset();
+  atomic_store(&g_running, false);
+  scePthreadJoin(g_input_thread, NULL);
+  if (atomic_exchange(&g_recording, false)) pne_telemetry_stop();
+diff --git a/platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp b/platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp
+index 92150d8..394b95f 100644
+--- a/platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp
++++ b/platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp
+@@ -3,23 +3,55 @@
+ // no device calls. See nr_runtime_bridge.h for the contract.
+ #include "nr_runtime_bridge.h"
+ 
++#include "flip_pacing_calibration.h"
++#include "fps_bubble_raster.h"
+ #include "framebuffer_adapter.h"
++#include "gnm_cs_backend.h"
++#include "gnm_device_layer.h"
++#include "gnm_submit_gate.h"
+ #include "neural_toggle.h"
+ #include "plugin_runtime_contract.h"
+ #include "render_config_menu.h"
++#include "shader_binaries.h"
+ 
+ namespace {
+ 
+ using namespace pne::gcn8;
+ 
++constexpr std::uint32_t kMaxShaders = 32;
++constexpr std::uint32_t kFlipRing = 512;
++
+ struct BridgeState {
+   PluginPreflightInput preflight{};
+   NeuralToggleState toggle{};
+   NeuralToggleConfig toggle_config{};
+   RenderConfigStore configs{};
++  RenderMenuState menu{};
+   FpsCounterState fps{};
+   std::uint32_t cost_per_budget_unit_us = 0;  // uncalibrated
+   std::uint32_t tile_budget = 0;
++  // Observe-only device preparation (prepare()).
++  bool prepared = false;
++  std::uint32_t parsed_shaders = 0;
++  SbCsRegisters regs[kMaxShaders]{};
++  ScratchAssessment scratch{};
++  SubmissionPlan submission{};
++  DeviceArenaLayout arena{};
++  FencePlan fence{};
++  std::uint64_t arena_base = 0;
++  bool arena_qualified = false;
++  bool fence_qualified = false;
++  bool submits_allowed = false;
++  bool hook_reentrancy_proven = false;
++  bool flip_ordering_proven = false;
++  bool queue_full_fallback_proven = false;
++  SubmitFlightGuard flight_guard{};
++  // Flip pacing ring (observe-only stage-8 evidence).
++  FlipSample flips[kFlipRing]{};
++  std::uint32_t flip_head = 0;
++  std::uint32_t flip_count = 0;
++  CalibrationSample calibration[kMaxCalibrationSamples]{};
++  std::uint32_t calibration_count = 0;
+ };
+ 
+ BridgeState g_state{};
+@@ -28,6 +60,24 @@ bool gates_ok() {
+   return evaluate_plugin_preflight(g_state.preflight).neural_allowed;
+ }
+ 
++SubmitGateVerdict submit_verdict() {
++  SubmitGateEvidence ev{};
++  ev.preflight_green = gates_ok();
++  ev.activation_confirmed =
++      g_state.preflight.user_confirmed_activation;
++  ev.scratch_clear = (g_state.prepared &&
++                      !g_state.scratch.dispatch_blocked);
++  ev.arena_qualified = g_state.arena_qualified;
++  ev.fence_qualified = g_state.fence_qualified;
++  ev.submits_allowed = g_state.submits_allowed;
++  ev.hook_reentrancy_proven = g_state.hook_reentrancy_proven;
++  ev.flip_ordering_proven = g_state.flip_ordering_proven;
++  ev.queue_full_fallback_proven =
++      g_state.queue_full_fallback_proven;
++  return evaluate_submit_gate(ev, g_state.flight_guard);
++}
++
++
+ }  // namespace
+ 
+ extern "C" {
+@@ -117,6 +167,16 @@ int pne_nr_runtime_on_flip(uint64_t process_counter,
+   meta.recording_enabled = recording != 0;
+   PluginFlipObservation observation{};
+   if (!scaffold_flip_to_observation(meta, &observation)) return 0;
++  // Observe-only pacing evidence, recorded regardless of gates.
++  if (counter_frequency_hz != 0) {
++    FlipSample sample{};
++    sample.timestamp_us = process_counter * 1000000ull /
++                          counter_frequency_hz;
++    sample.display_buffer_index = display_buffer_index;
++    g_state.flips[g_state.flip_head] = sample;
++    g_state.flip_head = (g_state.flip_head + 1) % kFlipRing;
++    if (g_state.flip_count < kFlipRing) ++g_state.flip_count;
++  }
+   if (!gates_ok() || !g_state.toggle.enabled) return 0;
+ 
+   FbAdapterConfig base{};
+@@ -145,4 +205,201 @@ PneNrFpsOverlay pne_nr_runtime_fps_overlay(uint64_t title_key,
+   return out;
+ }
+ 
++
++// --- Observe-only device preparation ---
++
++uint32_t pne_nr_runtime_prepare(void) {
++  if (g_state.prepared) return g_state.parsed_shaders;
++  std::size_t count = 0;
++  const ShaderBinary* const* binaries = get_shader_binaries(&count);
++  if (!binaries || count == 0 || count > kMaxShaders) return 0;
++  std::uint64_t code_bytes = 0;
++  for (std::size_t i = 0; i < count; ++i) {
++    const ShaderBinary* b = binaries[i];
++    if (!b || !b->data || b->size == 0) return 0;
++    if (parse_sb_cs_registers(b->data, b->size,
++                              &g_state.regs[i]) !=
++        GnmCsError::none)
++      return 0;
++    code_bytes += g_state.regs[i].code_bytes;
++  }
++  if (assess_scratch(g_state.regs, count, &g_state.scratch) !=
++      ScratchError::none)
++    return 0;
++  // Whole-frame submission budget; scratch use blocks here
++  // (unqualified) exactly as it blocks the submit gate.
++  if (build_submission_plan(
++          static_cast<std::uint32_t>(count), 1u << 20,
++          g_state.scratch.max_scratch_bytes_per_thread,
++          /*scratch_qualified=*/false, &g_state.submission) !=
++      GnmDeviceError::none)
++    return 0;
++  DeviceArenaRequest req{};
++  req.cmdbuf_bytes = g_state.submission.dcb_size_bytes;
++  req.code_bytes = code_bytes;
++  // Capacity choices for our own arena, not ABI: one indirect
++  // table page per stage and a 256x256 RGBA8 overlay staging.
++  req.table_bytes = count * 4096;
++  req.staging_bytes = 256ull * 256 * 4;
++  if (build_device_arena(req, &g_state.arena) !=
++      GnmDeviceError::none)
++    return 0;
++  g_state.parsed_shaders = static_cast<std::uint32_t>(count);
++  g_state.prepared = true;
++  return g_state.parsed_shaders;
++}
++
++int pne_nr_runtime_scratch_clear(void) {
++  return (g_state.prepared && !g_state.scratch.dispatch_blocked)
++             ? 1
++             : 0;
++}
++
++uint64_t pne_nr_runtime_arena_bytes(void) {
++  return g_state.prepared ? g_state.arena.total_bytes : 0;
++}
++
++int pne_nr_runtime_set_arena_base(uint64_t base_addr) {
++  if (!g_state.prepared || base_addr == 0 ||
++      (base_addr & 0xffu) != 0)
++    return 0;
++  FencePlan fence{};
++  if (build_fence_plan(base_addr + g_state.arena.fence_offset,
++                       /*sequence=*/1, &fence) !=
++      GnmDeviceError::none)
++    return 0;
++  g_state.fence = fence;
++  g_state.arena_base = base_addr;
++  g_state.arena_qualified = true;
++  g_state.fence_qualified = true;
++  return 1;
++}
++
++void pne_nr_runtime_set_submit_evidence(
++    int submits_allowed, int hook_reentrancy_proven,
++    int flip_ordering_proven, int queue_full_fallback_proven) {
++  g_state.submits_allowed = submits_allowed != 0;
++  g_state.hook_reentrancy_proven = hook_reentrancy_proven != 0;
++  g_state.flip_ordering_proven = flip_ordering_proven != 0;
++  g_state.queue_full_fallback_proven =
++      queue_full_fallback_proven != 0;
++}
++
++
++uint32_t pne_nr_runtime_submit_blockers(void) {
++  return submit_verdict().blockers;
++}
++
++int pne_nr_runtime_may_submit(void) {
++  return submit_verdict().may_submit_own_dcb ? 1 : 0;
++}
++
++int pne_nr_runtime_submit_guard_acquire(void) {
++  return submit_guard_try_acquire(&g_state.flight_guard) ? 1 : 0;
++}
++
++void pne_nr_runtime_submit_guard_release(void) {
++  submit_guard_release(&g_state.flight_guard);
++}
++
++PneNrPacing pne_nr_runtime_pacing(void) {
++  PneNrPacing out{};
++  if (g_state.flip_count < kMinPacingFlips) return out;
++  // Chronological copy out of the ring.
++  FlipSample ordered[kFlipRing];
++  const std::uint32_t n = g_state.flip_count;
++  const std::uint32_t start =
++      (g_state.flip_head + kFlipRing - n) % kFlipRing;
++  for (std::uint32_t i = 0; i < n; ++i)
++    ordered[i] = g_state.flips[(start + i) % kFlipRing];
++  FlipPacing pacing{};
++  if (analyze_flip_pacing(ordered, n, &pacing) !=
++      PacingError::none)
++    return out;
++  out.valid = 1;
++  out.sample_count = pacing.sample_count;
++  out.frame_time_p50_us = pacing.frame_time_p50_us;
++  out.frame_time_p95_us = pacing.frame_time_p95_us;
++  out.frame_time_max_us = pacing.frame_time_max_us;
++  out.distinct_buffers = pacing.distinct_buffers;
++  out.repeated_buffer_seen = pacing.repeated_buffer_seen ? 1 : 0;
++  return out;
++}
++
++void pne_nr_runtime_add_calibration_sample(uint32_t budget_units,
++                                           uint32_t elapsed_us) {
++  if (g_state.calibration_count >= kMaxCalibrationSamples)
++    return;
++  g_state.calibration[g_state.calibration_count++] =
++      CalibrationSample{budget_units, elapsed_us};
++}
++
++int pne_nr_runtime_apply_calibration(uint32_t frame_time_p95_us,
++                                     uint32_t reserve_us) {
++  CostCalibration cal{};
++  if (calibrate_cost(g_state.calibration,
++                     g_state.calibration_count, &cal) !=
++          CalibrationError::none ||
++      !cal.qualified)
++    return 0;
++  const std::uint32_t budget =
++      budget_units_for_frame(cal, frame_time_p95_us, reserve_us);
++  if (budget == 0) return 0;
++  g_state.cost_per_budget_unit_us = cal.cost_per_budget_unit_us;
++  g_state.tile_budget = budget;
++  return 1;
++}
++
++int pne_nr_runtime_menu_open(uint64_t title_key) {
++  return render_menu_open(&g_state.menu, &g_state.configs,
++                          title_key)
++             ? 1
++             : 0;
++}
++
++uint32_t pne_nr_runtime_menu_action(uint32_t action) {
++  if (action > 6) return 8;
++  const RenderMenuVerdict v = render_menu_update(
++      &g_state.menu, &g_state.configs,
++      static_cast<RenderMenuAction>(action));
++  uint32_t flags = 0;
++  if (v.open) flags |= 1u;
++  if (v.saved) flags |= 2u;
++  if (v.flush_temporal_cache) flags |= 4u;
++  if (v.plain_flip) flags |= 8u;
++  return flags;
++}
++
++uint32_t pne_nr_runtime_rasterize_overlay(uint64_t title_key,
++                                          uint32_t frame_time_us,
++                                          uint8_t* pixels,
++                                          uint32_t width,
++                                          uint32_t height,
++                                          uint32_t stride_bytes) {
++  Rgba8Staging staging{pixels, width, height, stride_bytes};
++  if (g_state.menu.open)
++    return render_menu_rasterize(g_state.menu, &staging);
++  const TitleRenderConfig title =
++      render_config_for_title(&g_state.configs, title_key);
++  const FpsOverlay overlay =
++      fps_counter_update(&g_state.fps, title, frame_time_us);
++  return fps_bubble_rasterize(overlay, &staging);
++}
++
++int pne_nr_runtime_blit_plan(uint32_t width_px, uint32_t height_px,
++                             uint32_t staging_pitch_bytes,
++                             uint32_t frame_pitch_bytes,
++                             int frame_linear,
++                             uint32_t* packets_out,
++                             uint32_t* cmdbuf_dwords_out) {
++  BlitPlan plan{};
++  if (build_blit_plan(width_px, height_px, staging_pitch_bytes,
++                      frame_pitch_bytes, frame_linear != 0,
++                      &plan) != GnmDeviceError::none)
++    return 0;
++  if (packets_out) *packets_out = plan.packets;
++  if (cmdbuf_dwords_out) *cmdbuf_dwords_out = plan.cmdbuf_dwords;
++  return 1;
++}
++
+ }  // extern "C"
+diff --git a/platform/ps4/goldhen/plugin/nr_runtime_bridge.h b/platform/ps4/goldhen/plugin/nr_runtime_bridge.h
+index 512e18c..6620afc 100644
+--- a/platform/ps4/goldhen/plugin/nr_runtime_bridge.h
++++ b/platform/ps4/goldhen/plugin/nr_runtime_bridge.h
+@@ -14,9 +14,13 @@ extern "C" {
+ // (uncalibrated) and the saved multiplier defaults to 1x, so
+ // pne_nr_runtime_on_flip() returns observe-only (plain flip)
+ // until a device layer positively establishes every gate.
+-// Nothing here dispatches GNM work, reads a framebuffer, reads
+-// pad buttons or draws the overlay: those device pieces do not
+-// exist yet (docs/PRX_RUNTIME_BRIDGE.md).
++// The GNM backend/device/submit-gate/calibration contracts are
++// linked and prepared observe-only (embedded .sb registers
++// parsed, scratch assessed, arena/submission planned, flip
++// pacing recorded); nothing here dispatches GNM work, submits
++// a command buffer, reads a framebuffer or blits the overlay
++// until device evidence qualifies each gate
++// (docs/PRX_RUNTIME_BRIDGE.md).
+ 
+ // Reset all bridge state (toggle OFF, empty preflight, default
+ // per-title config, zero calibration). Call from plugin_load.
+@@ -80,6 +84,85 @@ typedef struct PneNrFpsOverlay {
+ PneNrFpsOverlay pne_nr_runtime_fps_overlay(uint64_t title_key,
+                                            uint32_t frame_time_us);
+ 
++// --- Observe-only device preparation (no dispatch) ---
++
++// Parse the 19 embedded .sb register blocks, assess scratch,
++// and plan the device arena + whole-frame submission budget.
++// Returns shaders parsed (19 expected); 0 on any failure, in
++// which case every submit blocker stays set. Idempotent;
++// call after reset from plugin_load. Plans only: no memory is
++// allocated and nothing is submitted.
++uint32_t pne_nr_runtime_prepare(void);
++// 1 when prepare() succeeded and no shader needs scratch.
++int pne_nr_runtime_scratch_clear(void);
++// Planned arena size in bytes (0 before prepare).
++uint64_t pne_nr_runtime_arena_bytes(void);
++// Device layer reports the garlic arena it actually allocated
++// and mapped; only then are arena/fence qualified and the EOP
++// fence plan built at base+fence_offset. Returns 1 accepted.
++int pne_nr_runtime_set_arena_base(uint64_t base_addr);
++// Device evidence for the hook-submit gate (AreSubmitsAllowed
++// query, reentrancy/ordering/queue-full proofs). All zero by
++// default = observe-only.
++void pne_nr_runtime_set_submit_evidence(int submits_allowed,
++                                        int hook_reentrancy_proven,
++                                        int flip_ordering_proven,
++                                        int queue_full_fallback_proven);
++// SubmitBlocker bitmask (gnm_submit_gate.h); may_submit is 1
++// only with zero blockers. The dispatch path must also hold
++// the single-flight guard across its submit.
++uint32_t pne_nr_runtime_submit_blockers(void);
++int pne_nr_runtime_may_submit(void);
++int pne_nr_runtime_submit_guard_acquire(void);
++void pne_nr_runtime_submit_guard_release(void);
++
++// Flip pacing recorded from on_flip metadata (observe-only
++// stage-8 evidence). valid=0 until >=120 flips with sane
++// intervals are recorded.
++typedef struct PneNrPacing {
++  int valid;
++  uint32_t sample_count;
++  uint32_t frame_time_p50_us;
++  uint32_t frame_time_p95_us;
++  uint32_t frame_time_max_us;
++  uint32_t distinct_buffers;
++  int repeated_buffer_seen;
++} PneNrPacing;
++PneNrPacing pne_nr_runtime_pacing(void);
++
++// Fence-measured calibration samples from the device. Apply
++// qualifies them (>=8, spread <=4x) and only then sets the
++// scheduler cost + tile budget for the given frame budget;
++// unqualified keeps cost zero (plain flip). Returns qualified.
++void pne_nr_runtime_add_calibration_sample(uint32_t budget_units,
++                                           uint32_t elapsed_us);
++int pne_nr_runtime_apply_calibration(uint32_t frame_time_p95_us,
++                                     uint32_t reserve_us);
++
++// Per-title config menu state behind the bridge. Action:
++// 0 none,1 up,2 down,3 left,4 right,5 confirm,6 back.
++// Returns flags: 1=open, 2=saved, 4=flush cache, 8=plain flip.
++int pne_nr_runtime_menu_open(uint64_t title_key);
++uint32_t pne_nr_runtime_menu_action(uint32_t action);
++// Rasterize menu (when open) or FPS bubble into RGBA8 staging.
++// Returns pixels written; blit into the title frame still
++// needs the qualified adapter (see blit plan below).
++uint32_t pne_nr_runtime_rasterize_overlay(uint64_t title_key,
++                                          uint32_t frame_time_us,
++                                          uint8_t* pixels,
++                                          uint32_t width,
++                                          uint32_t height,
++                                          uint32_t stride_bytes);
++// DMA blit plan for staging -> frame. Tiled/checkerboard
++// frames (frame_linear=0) are rejected until stage 8
++// qualifies their layout. Returns 1 and fills packets/dwords.
++int pne_nr_runtime_blit_plan(uint32_t width_px, uint32_t height_px,
++                             uint32_t staging_pitch_bytes,
++                             uint32_t frame_pitch_bytes,
++                             int frame_linear,
++                             uint32_t* packets_out,
++                             uint32_t* cmdbuf_dwords_out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tests/test_fps_bubble_raster.cpp b/tests/test_fps_bubble_raster.cpp
+index 452836f..0abf6b6 100644
+--- a/tests/test_fps_bubble_raster.cpp
++++ b/tests/test_fps_bubble_raster.cpp
+@@ -32,5 +32,26 @@ int main() {
+     const std::uint8_t* sel =
+         &px[((360 / 16) * 640 + 640 / 32) * 4];
+     assert(sel[2] == 200 && sel[3] == 255);  // selected blue
++    // Row labels are drawn (white glyph pixels in label area).
++    bool label_white = false;
++    for (std::uint32_t y = 360 / 16; y < 360 / 16 + 360 / 24; ++y)
++        for (std::uint32_t x = 640 / 32; x < 640 / 32 + 100; ++x) {
++            const std::uint8_t* q = &px[(y * 640 + x) * 4];
++            if (q[0] == 255 && q[1] == 255 && q[2] == 255)
++                label_white = true;
++        }
++    assert(label_white);
++    // Bitmap font: width, clipping, unknown glyph = space.
++    assert(overlay_text_width("FPS", 2) == 3 * 4 * 2 - 2);
++    assert(overlay_text_width("", 2) == 0);
++    std::fill(px.begin(), px.end(), 0);
++    assert(overlay_text_rasterize(&s, 0, 0, 2, "NR 4X", 255,
++                                  255, 255) > 0);
++    assert(overlay_text_rasterize(&s, 639, 359, 2, "FPS", 255,
++                                  255, 255) >= 0);
++    assert(overlay_text_rasterize(&bad, 0, 0, 2, "FPS", 255,
++                                  255, 255) == 0);
++    assert(overlay_text_rasterize(&s, 0, 0, 0, "FPS", 255, 255,
++                                  255) == 0);
+     return 0;
+ }
+diff --git a/tests/test_gcn8_neural_inference.cpp b/tests/test_gcn8_neural_inference.cpp
+index dede819..f573d57 100644
+--- a/tests/test_gcn8_neural_inference.cpp
++++ b/tests/test_gcn8_neural_inference.cpp
+@@ -79,7 +79,7 @@ static void test_shader_binary_lookup() {
+ // Test 4: Get all shader binaries
+ static void test_get_shader_binaries() {
+     size_t count = 0;
+-    const ShaderBinary* binaries = get_shader_binaries(&count);
++    const ShaderBinary* const* binaries = get_shader_binaries(&count);
+     assert(count == 19);  // 5 singles + 13 stage kernels + block_upsample
+     assert(binaries != nullptr);
+ }
+diff --git a/tests/test_gcn8_shader_binaries.cpp b/tests/test_gcn8_shader_binaries.cpp
+index 73a1872..20ff42d 100644
+--- a/tests/test_gcn8_shader_binaries.cpp
++++ b/tests/test_gcn8_shader_binaries.cpp
+@@ -12,7 +12,7 @@ using namespace pne::gcn8;
+ 
+ int main() {
+     size_t count = 0;
+-    const ShaderBinary* binaries = get_shader_binaries(&count);
++    const ShaderBinary* const* binaries = get_shader_binaries(&count);
+     assert(binaries != nullptr);
+     assert(count == 19);
+     assert(get_shader_binaries(nullptr) != nullptr);
+diff --git a/tests/test_gnm_submit_gate.cpp b/tests/test_gnm_submit_gate.cpp
+index a2e38d4..0fbe644 100644
+--- a/tests/test_gnm_submit_gate.cpp
++++ b/tests/test_gnm_submit_gate.cpp
+@@ -11,15 +11,15 @@ int main() {
+     // The embedded 19-shader set needs no scratch programming:
+     // every .sb parses with scratch_bytes == 0 and SCRATCH_EN == 0.
+     std::size_t count = 0;
+-    const ShaderBinary* binaries = get_shader_binaries(&count);
++    const ShaderBinary* const* binaries = get_shader_binaries(&count);
+     assert(binaries && count == 19);
+     std::vector<SbCsRegisters> regs(count);
+     for (std::size_t i = 0; i < count; ++i) {
+-        assert(parse_sb_cs_registers(binaries[i].data, binaries[i].size,
++        assert(parse_sb_cs_registers(binaries[i]->data, binaries[i]->size,
+                                      &regs[i]) == GnmCsError::none);
+         assert(regs[i].scratch_bytes == 0);
+         assert((regs[i].rsrc2 & 1u) == 0);
+-        assert(binaries[i].scratch_bytes_per_thread == 0);
++        assert(binaries[i]->scratch_bytes_per_thread == 0);
+     }
+     ScratchAssessment assessment{};
+     assert(assess_scratch(regs.data(), count, &assessment) ==
+diff --git a/tests/test_nr_runtime_bridge.cpp b/tests/test_nr_runtime_bridge.cpp
+index 9b2025e..6bdaea3 100644
+--- a/tests/test_nr_runtime_bridge.cpp
++++ b/tests/test_nr_runtime_bridge.cpp
+@@ -4,6 +4,7 @@
+ #include <cassert>
+ #include <cstdint>
+ #include <cstdio>
++#include <vector>
+ 
+ #include "nr_runtime_bridge.h"
+ 
+@@ -73,6 +74,68 @@ int main() {
+   assert(pne_nr_runtime_on_flip(0, kFreq, 0, 1, 1, kTitle) == 0);
+   assert(pne_nr_runtime_on_flip(kFreq, 0, 0, 1, 1, kTitle) == 0);
+ 
++  // Observe-only preparation: 19 embedded .sb parsed, scratch
++  // clear, arena planned, but submit gate stays blocked until
++  // device evidence (arena/fence/hook proofs) exists.
++  pne_nr_runtime_reset();
++  assert(pne_nr_runtime_may_submit() == 0);
++  assert(pne_nr_runtime_prepare() == 19);
++  assert(pne_nr_runtime_prepare() == 19);  // idempotent
++  assert(pne_nr_runtime_scratch_clear() == 1);
++  assert(pne_nr_runtime_arena_bytes() >= 2ull * 1024 * 1024);
++  assert(pne_nr_runtime_may_submit() == 0);
++  assert(pne_nr_runtime_submit_blockers() != 0);
++  assert(pne_nr_runtime_set_arena_base(0) == 0);
++  assert(pne_nr_runtime_set_arena_base(0x100000001ull) == 0);
++  assert(pne_nr_runtime_set_arena_base(0x200000000ull) == 1);
++  assert(pne_nr_runtime_may_submit() == 0);  // proofs missing
++  pne_nr_runtime_set_submit_evidence(1, 1, 1, 1);
++  assert(pne_nr_runtime_may_submit() == 0);  // preflight empty
++  all_gates();
++  assert(pne_nr_runtime_may_submit() == 1);
++  assert(pne_nr_runtime_submit_blockers() == 0);
++  assert(pne_nr_runtime_submit_guard_acquire() == 1);
++  assert(pne_nr_runtime_may_submit() == 0);  // single-flight
++  assert(pne_nr_runtime_submit_guard_acquire() == 0);
++  pne_nr_runtime_submit_guard_release();
++  assert(pne_nr_runtime_may_submit() == 1);
++
++  // Pacing: recorded observe-only from flip metadata.
++  pne_nr_runtime_reset();
++  assert(pne_nr_runtime_pacing().valid == 0);
++  for (int i = 0; i < 130; ++i)
++    pne_nr_runtime_on_flip(1000000ull + (std::uint64_t)i * 16667,
++                           kFreq, (std::uint32_t)(i % 2), 1, 0,
++                           kTitle);
++  const PneNrPacing pacing = pne_nr_runtime_pacing();
++  assert(pacing.valid == 1);
++  assert(pacing.frame_time_p50_us == 16667);
++  assert(pacing.distinct_buffers == 2);
++  assert(pacing.repeated_buffer_seen == 0);
++
++  // Calibration: unqualified samples keep plain flip; qualified
++  // samples set cost + budget.
++  assert(pne_nr_runtime_apply_calibration(16667, 2000) == 0);
++  for (int i = 0; i < 8; ++i)
++    pne_nr_runtime_add_calibration_sample(100, 1000);
++  assert(pne_nr_runtime_apply_calibration(16667, 2000) == 1);
++
++  // Menu + overlay raster through the bridge; blit plan
++  // accepts linear frames and rejects tiled ones.
++  std::vector<std::uint8_t> px(640 * 360 * 4, 0);
++  assert(pne_nr_runtime_menu_open(kTitle) == 1);
++  assert((pne_nr_runtime_menu_action(2) & 1u) != 0);  // down
++  assert(pne_nr_runtime_rasterize_overlay(kTitle, 16667,
++                                          px.data(), 640, 360,
++                                          640 * 4) > 0);
++  assert((pne_nr_runtime_menu_action(6) & 1u) == 0);  // back
++  std::uint32_t packets = 0, dwords = 0;
++  assert(pne_nr_runtime_blit_plan(64, 64, 256, 1920 * 4, 1,
++                                  &packets, &dwords) == 1);
++  assert(packets == 64 && dwords == 64 * 7);
++  assert(pne_nr_runtime_blit_plan(64, 64, 256, 1920 * 4, 0,
++                                  &packets, &dwords) == 0);
++
+   std::printf("nr_runtime_bridge ok\n");
+   return 0;
+ }
+diff --git a/tools/download_shader_artifacts.py b/tools/download_shader_artifacts.py
+index b2a9783..853eb1a 100644
+--- a/tools/download_shader_artifacts.py
++++ b/tools/download_shader_artifacts.py
+@@ -283,9 +283,9 @@ def generate_shader_binaries_cpp(shader_data, output_path):
+     lines.append("};")
+     lines.append("")
+ 
+-    lines.append("const ShaderBinary* get_shader_binaries(size_t* count) noexcept {")
++    lines.append("const ShaderBinary* const* get_shader_binaries(size_t* count) noexcept {")
+     lines.append("    if (count) *count = 5;")
+-    lines.append("    return kShaderBinaries[0];")
++    lines.append("    return kShaderBinaries;")
+     lines.append("}")
+     lines.append("")
+ 
+diff --git a/tools/embed_shader_binaries.py b/tools/embed_shader_binaries.py
+index 7de7767..eb41a41 100644
+--- a/tools/embed_shader_binaries.py
++++ b/tools/embed_shader_binaries.py
+@@ -124,9 +124,9 @@ def render_cpp(blobs):
+         "",
+         f"constexpr size_t kShaderBinaryCount = {len(REGISTRY)};",
+         "",
+-        "const ShaderBinary* get_shader_binaries(size_t* count) noexcept {",
++        "const ShaderBinary* const* get_shader_binaries(size_t* count) noexcept {",
+         "    if (count) *count = kShaderBinaryCount;",
+-        "    return kShaderBinaries[0];",
++        "    return kShaderBinaries;",
+         "}",
+         "",
+         "const ShaderBinary* find_shader_binary(const char* name) noexcept {",
