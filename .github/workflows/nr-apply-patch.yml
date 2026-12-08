@@ -4,7 +4,7 @@ on:
     paths:
       - "patches/*.patch"
 permissions:
-  contents: read
+  contents: write
 jobs:
   apply:
     runs-on: [self-hosted, Windows, X64, ps4-lan]
@@ -30,4 +30,4 @@ jobs:
             git add -A -- .github CMakeLists.txt docs platform tests tools include src patches
             git commit -m $msg
           }
-          git push
+          git push "https://x-access-token:${{ github.token }}@github.com/demolidorreddragons/NR.git" HEAD:$env:GITHUB_REF_NAME
