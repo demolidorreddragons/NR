@@ -36,22 +36,27 @@ War Ragnarök bindings (Options opens in-game menus).
 
 ## 6. Bubble/menu draw path — host raster done, blit pending
 `fps_bubble_raster` draws the round top-left badge + FPS
-digits into an RGBA8 CPU staging buffer (host-tested).
-No evidenced device raster path exists in the plugin (only
-`NotifyStatic`); blitting staging into the title frame
-depends on stage 8's qualified adapter. Menu rendering
-reuses the same staging path once it exists.
+digits and `render_menu_rasterize` draws the per-title menu
+panel (17 rows, selection, pending value bars) into the same
+RGBA8 CPU staging buffer (host-tested). No evidenced device
+raster path exists in the plugin (only `NotifyStatic`);
+blitting staging into the title frame depends on stage 8's
+qualified adapter. Text labels need a device font path.
 
-## 7. GNM backend — signatures evidenced, regs not yet
-Pinned OpenGNM headers evidence `sceGnmSetCsShader(cmdbuf,
-size, cs_regs)` and `sceGnmDispatchDirect(cmdbuf, size,
-threads_x/y/z, flags)`; PRX already links `-lSceGnmDriver`.
-Not evidenced: constructing `cs_regs` (COMPUTE_PGM_RSRC1/2,
-user-data/descriptor setup for the 19 embedded `.sb`),
-fence/scratch semantics. The `.sb` parser already extracts
-pgm_lo/hi + rsrc1/2 (`tools/validate_psbc_sb.py`). Do not
-invent the register block; qualify from pinned sources
-before any dispatch code.
+## 7. GNM backend — register construction done host-side
+`gnm_cs_backend` (host, fail-closed, tested) parses each
+embedded `.sb` register block (rsrc1/2, threadgroup, slot
+table) and builds the exact `GnmCsStageRegisters` dword image
+for `sceGnmSetCsShader` (pgmlo = addr>>8, hi must be 0),
+the user-data write for the indirect resource table
+(PTR_INDIRECTRESOURCETABLE slot, startregister 2 ->
+COMPUTE_USER_DATA_2, 32-bit address) and the
+`sceGnmDispatchDirect` thread counts + cmdbuf budget
+(41 dwords/stage). Evidence: pinned opengnm headers +
+driver_generic.c + drawcommandbuffer.c; validated against
+all 19 real `.sb` blobs. Still blocked: fence/scratch
+semantics, GPU allocation/coherency and command-buffer
+submission from the plugin — no dispatch is issued yet.
 
 ## 8. God of War Ragnarök adapter — device checklist
 Per `docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md`: observe

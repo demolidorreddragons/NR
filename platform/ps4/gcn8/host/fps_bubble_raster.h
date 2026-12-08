@@ -21,4 +21,12 @@ struct Rgba8Staging {
 std::uint32_t fps_bubble_rasterize(const FpsOverlay& overlay,
                                    Rgba8Staging* staging) noexcept;
 
+// Menu panel rasterizer: same staging buffer as the bubble.
+// Draws one bar per RenderMenuRow (pending value 0..100),
+// selected row highlighted, multiplier digits on row 0.
+// Closed menu or invalid buffer draws nothing (returns 0).
+// Text labels need a device font path and are not claimed.
+std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
+                                    Rgba8Staging* staging) noexcept;
+
 }  // namespace pne::gcn8

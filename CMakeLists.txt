@@ -96,6 +96,10 @@ add_executable(test_fps_bubble_raster tests/test_fps_bubble_raster.cpp platform/
 target_include_directories(test_fps_bubble_raster PRIVATE platform/ps4/gcn8/host)
 add_test(NAME fps_bubble_raster COMMAND test_fps_bubble_raster)
 
+add_executable(test_gnm_cs_backend tests/test_gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp)
+target_include_directories(test_gnm_cs_backend PRIVATE platform/ps4/gcn8/host)
+add_test(NAME gnm_cs_backend COMMAND test_gnm_cs_backend)
+
 # PRX bridge seam (host contracts behind the plugin C ABI)
 add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/goldhen/plugin)

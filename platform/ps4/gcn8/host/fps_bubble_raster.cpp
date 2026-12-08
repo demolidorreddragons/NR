@@ -63,3 +63,76 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
     return written;
 }
 }  // namespace pne::gcn8
+
+namespace pne::gcn8 {
+namespace {
+std::uint32_t row_value_percent(const TitleRenderConfig& c,
+                                RenderMenuRow row) noexcept {
+    switch (row) {
+        case RenderMenuRow::multiplier: return c.multiplier * 10;
+        case RenderMenuRow::mode:
+            return static_cast<std::uint32_t>(c.mode) * 50;
+        case RenderMenuRow::fps_target:
+            return static_cast<std::uint32_t>(c.fps_target) * 50;
+        case RenderMenuRow::dynamic_resolution:
+            return c.dynamic_resolution ? 100 : 0;
+        case RenderMenuRow::temporal_strength: return c.temporal_strength;
+        case RenderMenuRow::tile_budget: return c.tile_budget_percent;
+        case RenderMenuRow::sharpness: return c.sharpness;
+        case RenderMenuRow::veil_reduction: return c.veil_reduction;
+        case RenderMenuRow::vibrance: return c.vibrance;
+        case RenderMenuRow::clarity: return c.clarity;
+        case RenderMenuRow::deep_blacks: return c.deep_blacks;
+        case RenderMenuRow::color_temperature:
+            return static_cast<std::uint32_t>(c.color_temperature + 100) / 2;
+        case RenderMenuRow::image_enhance_preset: return 100;
+        case RenderMenuRow::fps_counter: return c.fps_counter ? 100 : 0;
+        case RenderMenuRow::frame_prediction:
+            return c.frame_prediction ? 100 : 0;
+        case RenderMenuRow::reset_default:
+        case RenderMenuRow::close:
+        case RenderMenuRow::count: return 0;
+    }
+    return 0;
+}
+}  // namespace
+
+std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
+                                    Rgba8Staging* s) noexcept {
+    if (!menu.open || !s || !s->pixels || s->width == 0 ||
+        s->height == 0 || s->stride_bytes < s->width * 4)
+        return 0;
+    const std::uint32_t rows =
+        static_cast<std::uint32_t>(RenderMenuRow::count);
+    const std::uint32_t panel_w = s->width / 3;
+    const std::uint32_t row_h = s->height / 24;
+    if (panel_w < 40 || row_h < 4 || row_h * rows > s->height) return 0;
+    const std::uint32_t x0 = s->width / 32;
+    const std::uint32_t y0 = s->height / 16;
+    if (x0 + panel_w > s->width || y0 + row_h * rows > s->height)
+        return 0;
+    std::uint32_t written = 0;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const bool selected =
+            r == static_cast<std::uint32_t>(menu.row);
+        const std::uint32_t pct = row_value_percent(
+            menu.pending, static_cast<RenderMenuRow>(r));
+        const std::uint32_t bar_w = (panel_w - 8) * pct / 100;
+        for (std::uint32_t y = y0 + r * row_h;
+             y < y0 + (r + 1) * row_h; ++y)
+            for (std::uint32_t x = x0; x < x0 + panel_w; ++x) {
+                const bool in_bar = x >= x0 + 4 && x < x0 + 4 + bar_w &&
+                                    y >= y0 + r * row_h + 1 &&
+                                    y < y0 + (r + 1) * row_h - 1;
+                if (in_bar)
+                    put(s, x, y, 240, 240, 245);
+                else if (selected)
+                    put(s, x, y, 40, 90, 200);
+                else
+                    put(s, x, y, 16, 16, 20);
+                ++written;
+            }
+    }
+    return written;
+}
+}  // namespace pne::gcn8

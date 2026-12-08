@@ -1,4 +1,5 @@
 #include <cassert>
+#include <algorithm>
 #include <vector>
 #include "fps_bubble_raster.h"
 using namespace pne::gcn8;
@@ -17,5 +18,19 @@ int main() {
     assert(px[(359 * 640 + 639) * 4 + 3] == 0);
     Rgba8Staging bad{nullptr, 640, 360, 640 * 4};
     assert(fps_bubble_rasterize(o, &bad) == 0);
+    // Menu panel: closed draws nothing, open draws all rows
+    // with the selected row highlighted blue.
+    RenderMenuState menu;
+    assert(render_menu_rasterize(menu, &s) == 0);
+    menu.open = true;
+    menu.row = RenderMenuRow::multiplier;
+    menu.pending.multiplier = 4;
+    std::fill(px.begin(), px.end(), 0);
+    const std::uint32_t m = render_menu_rasterize(menu, &s);
+    assert(m == (640 / 3) * (360 / 24) *
+                    static_cast<std::uint32_t>(RenderMenuRow::count));
+    const std::uint8_t* sel =
+        &px[((360 / 16) * 640 + 640 / 32) * 4];
+    assert(sel[2] == 200 && sel[3] == 255);  // selected blue
     return 0;
 }
