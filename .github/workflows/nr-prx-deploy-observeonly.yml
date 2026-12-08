@@ -1,0 +1,146 @@
+name: NR PRX deploy (observe-only)
+
+# Manual observe-only PRX swap.
+# Downloads the latest successful main-branch "PS4 PRX and PKG build"
+# artifact, verifies the PRX against its SHA256SUMS.txt, uploads it to a
+# non-registered staging name over passive FTP, readback-verifies the
+# staging bytes (SHA-256 must match), preserves the current active PRX as
+# a new backup, then renames staging onto the active path.
+# plugins.ini is only read (registration check), never modified.
+#
+# Rollback (manual, via FTP in /data/GoldHEN/plugins):
+#   RNFR ps4_neural_engine.prx        -> RNTO ps4_neural_engine.prx.failed-observeonly
+#   RNFR <backup name printed in log>  -> RNTO ps4_neural_engine.prx
+# plugins.ini needs no change for rollback (same registered path).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nr-prx-deploy-observeonly
+  cancel-in-progress: false
+
+jobs:
+  deploy-observeonly:
+    runs-on: [self-hosted, Windows, X64, ps4-lan]
+    timeout-minutes: 30
+    steps:
+      - name: Download latest green main PRX artifact and verify hashes
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
+          $api = "https://api.github.com/repos/demolidorreddragons/NR"
+          $runs = Invoke-RestMethod -Headers $headers -Uri "$api/actions/workflows/ps4-prx.yml/runs?branch=main&status=success&per_page=20"
+          $run = $runs.workflow_runs | Where-Object { $_.event -eq "push" -and $_.conclusion -eq "success" } | Select-Object -First 1
+          if ($null -eq $run) { throw "NO_SUCCESSFUL_MAIN_PRX_BUILD_FOUND" }
+          Write-Host "BUILD_RUN_ID=$($run.id) BUILD_HEAD_SHA=$($run.head_sha)"
+          $artifacts = Invoke-RestMethod -Headers $headers -Uri "$api/actions/runs/$($run.id)/artifacts"
+          $artifact = $artifacts.artifacts | Where-Object { $_.name -eq "ps4-neural-engine-build" -and -not $_.expired } | Select-Object -First 1
+          if ($null -eq $artifact) { throw "PRX_ARTIFACT_NOT_FOUND_OR_EXPIRED" }
+          $zip = Join-Path $env:RUNNER_TEMP "nr-prx-artifact.zip"
+          Invoke-WebRequest -Headers $headers -Uri $artifact.archive_download_url -OutFile $zip
+          $extract = Join-Path $env:RUNNER_TEMP "nr-prx-artifact"
+          if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+          $prx = Get-ChildItem -LiteralPath $extract -Recurse -File -Filter "ps4_neural_engine.prx" | Select-Object -First 1
+          $sums = Get-ChildItem -LiteralPath $extract -Recurse -File -Filter "SHA256SUMS.txt" | Select-Object -First 1
+          if ($null -eq $prx -or $null -eq $sums) { throw "ARTIFACT_MISSING_PRX_OR_SHA256SUMS" }
+          $expectedHash = $null
+          foreach ($line in Get-Content $sums.FullName) {
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?ps4/ps4_neural_engine\.prx\s*$') { $expectedHash = $Matches[1].ToLowerInvariant() }
+          }
+          if ($null -eq $expectedHash) { throw "SHA256SUMS_HAS_NO_PRX_ENTRY" }
+          $actualHash = (Get-FileHash $prx.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) { throw "ARTIFACT_PRX_HASH_MISMATCH" }
+          Write-Host "ARTIFACT_PRX_VERIFIED bytes=$($prx.Length) sha256=$actualHash"
+          "NR_PRX_PATH=$($prx.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NR_PRX_BYTES=$($prx.Length)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NR_PRX_SHA256=$actualHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Stage, verify, back up and swap PRX (observe-only)
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          PS4_IP: ${{ vars.PS4_IP }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          if ([string]::IsNullOrWhiteSpace($env:PS4_IP)) { throw "PS4_IP_VAR_MISSING" }
+          $source = $env:NR_PRX_PATH
+          $expectedSize = [int64]$env:NR_PRX_BYTES
+          $expectedHash = $env:NR_PRX_SHA256
+          $base = "ftp://$($env:PS4_IP):2121/"
+          $dirUrl = $base + "data/GoldHEN/plugins/"
+          $creds = "anonymous:anonymous@example.com"
+          $active = "ps4_neural_engine.prx"
+          $stage = "pne_observeonly_stage_$($env:GITHUB_RUN_ID).dat"
+          $backup = "ps4_neural_engine.prx.pre-observeonly-$($env:GITHUB_RUN_ID).bak"
+
+          function Get-Listing {
+            $out = & curl.exe --fail --silent --show-error --ftp-pasv --user $creds $dirUrl 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "LIST_FAILED=$LASTEXITCODE" }
+            return @($out | ForEach-Object { [string]$_ })
+          }
+          function Test-Listed($listing, $name) {
+            return $null -ne ($listing | Where-Object { $_ -match ('\s' + [regex]::Escape($name) + '\s*$') } | Select-Object -First 1)
+          }
+          function Invoke-Rename($from, $to) {
+            $out = & curl.exe --silent --show-error --ftp-pasv --user $creds --quote "CWD data" --quote "CWD GoldHEN" --quote "CWD plugins" --quote ("RNFR " + $from) --quote ("RNTO " + $to) $base 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host ([string]$_) }
+            return $code
+          }
+
+          # plugins.ini: read-only registration check, never modified.
+          $iniLocal = Join-Path $env:RUNNER_TEMP "nr-plugins.ini"
+          & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $iniLocal ($base + "data/GoldHEN/plugins.ini") 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+          if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_READ_FAILED=$LASTEXITCODE" }
+          $iniText = Get-Content $iniLocal -Raw
+          if ($iniText -notmatch [regex]::Escape("/data/GoldHEN/plugins/$active")) { throw "ACTIVE_PRX_NOT_REGISTERED_IN_PLUGINS_INI_REFUSING_SWAP" }
+          Write-Host "PLUGINS_INI_REGISTRATION_OK (read-only, unchanged)"
+
+          $listing = Get-Listing
+          if (-not (Test-Listed $listing $active)) { throw "ACTIVE_PRX_NOT_FOUND_REFUSING_SWAP" }
+          if (Test-Listed $listing $stage) { throw "STAGE_NAME_ALREADY_EXISTS_REFUSING_OVERWRITE" }
+          if (Test-Listed $listing $backup) { throw "BACKUP_NAME_ALREADY_EXISTS_REFUSING_OVERWRITE" }
+
+          & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $source ($dirUrl + $stage) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+          if ($LASTEXITCODE -ne 0) { throw "STAGE_UPLOAD_FAILED=$LASTEXITCODE" }
+
+          $readback = Join-Path $env:RUNNER_TEMP "nr-prx-stage-readback.bin"
+          & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $readback ($dirUrl + $stage) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+          if ($LASTEXITCODE -ne 0) { throw "STAGE_READBACK_FAILED=$LASTEXITCODE" }
+          $actualSize = (Get-Item $readback).Length
+          $actualHash = (Get-FileHash $readback -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "STAGE_VERIFIED bytes=$actualSize sha256=$actualHash"
+          if ($actualSize -ne $expectedSize -or $actualHash -ne $expectedHash) { throw "STAGE_INTEGRITY_MISMATCH_ACTIVE_PRX_UNTOUCHED" }
+
+          # Preserve current active PRX as backup, then swap staging in.
+          if ((Invoke-Rename $active $backup) -ne 0) { throw "BACKUP_RENAME_FAILED_ACTIVE_PRX_UNTOUCHED" }
+          Write-Host "BACKUP_PRESERVED name=$backup"
+          if ((Invoke-Rename $stage $active) -ne 0) {
+            Write-Host "SWAP_RENAME_FAILED_ATTEMPTING_ROLLBACK"
+            if ((Invoke-Rename $backup $active) -ne 0) { throw "SWAP_FAILED_AND_ROLLBACK_FAILED_MANUAL_RESTORE_FROM_$backup" }
+            throw "SWAP_RENAME_FAILED_ROLLED_BACK"
+          }
+
+          # Final check by LIST size only: FTP GET of a registered .prx may
+          # return decrypted ELF bytes, so its hash is not comparable.
+          $finalListing = Get-Listing
+          $line = $finalListing | Where-Object { $_ -match ('\s' + [regex]::Escape($active) + '\s*$') } | Select-Object -First 1
+          if ($null -eq $line) { throw "ACTIVE_PRX_MISSING_IN_FINAL_LIST_ROLLBACK_FROM_$backup" }
+          $fields = $line.Split([char[]]@(' '), [System.StringSplitOptions]::RemoveEmptyEntries)
+          if ($fields.Count -lt 5) { throw "FINAL_LIST_LINE_UNREADABLE" }
+          $remoteSize = [int64]$fields[4]
+          Write-Host "DEPLOYED_OBSERVEONLY_PRX path=/data/GoldHEN/plugins/$active listed_bytes=$remoteSize expected_bytes=$expectedSize backup=$backup"
+          if ($remoteSize -ne $expectedSize) { throw "FINAL_LIST_SIZE_MISMATCH_ROLLBACK_FROM_$backup" }
+          Write-Host "OBSERVEONLY_DEPLOY_VERIFIED plugins_ini=unchanged rollback_backup=$backup"
