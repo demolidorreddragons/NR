@@ -1,6 +1,5 @@
 #include "render_config_menu.h"
 
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -729,7 +728,7 @@ PredictionPlan resolve_prediction_plan(
     plan.schedule.max_scale = SrScale::fallback;
     if (!effective.neural_allowed || effective.plain_flip ||
         !effective.prediction_enabled || !title.frame_prediction ||
-        scene_cut || !std::isfinite(prediction_confidence) ||
+        scene_cut || !(prediction_confidence == prediction_confidence) || prediction_confidence - prediction_confidence != 0.0f ||
         prediction_confidence <= 0.0f || prediction_confidence > 1.0f) {
         return plan;
     }

@@ -1,6 +1,5 @@
 #include "plugin_runtime_contract.h"
 
-#include <cmath>
 
 namespace pne::gcn8 {
 
@@ -44,8 +43,7 @@ PluginFramePlan build_plugin_frame_plan(
     if (!verdict.neural_allowed) return plan;
     if (!observation.recording_enabled || observation.timestamp_us == 0)
         return plan;
-    if (!std::isfinite(prediction_confidence) ||
-        prediction_confidence <= 0.0f || prediction_confidence > 1.0f)
+    if (!(prediction_confidence > 0.0f) || prediction_confidence > 1.0f)
         return plan;
     std::size_t step_count = 0;
     if (build_stage_plan(blocks, block_count, steps, step_capacity,

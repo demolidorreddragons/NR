@@ -1,6 +1,5 @@
 #include "framebuffer_adapter.h"
 
-#include <cmath>
 #include <limits>
 
 namespace pne::gcn8 {
@@ -13,7 +12,7 @@ bool same_geometry(const FbFrameDesc& a, const FbFrameDesc& b) noexcept {
            a.stride_bytes == b.stride_bytes;
 }
 
-bool finite_score(float v) noexcept { return std::isfinite(v); }
+bool finite_score(float v) noexcept { return v == v && v - v == 0.0f; }
 
 }  // namespace
 
@@ -244,7 +243,7 @@ void fb_metrics_record(FbMetrics* metrics, const FbFrameVerdict& verdict,
     if (finish_us != 0 && deadline_us != 0 && finish_us > deadline_us) {
         ++metrics->deadline_misses;
     }
-    if (std::isfinite(prediction_error) && prediction_error >= 0.0f) {
+    if (finite_score(prediction_error) && prediction_error >= 0.0f) {
         metrics->prediction_error_sum += prediction_error;
         ++metrics->prediction_error_samples;
     }
