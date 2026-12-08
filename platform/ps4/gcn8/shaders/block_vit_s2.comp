@@ -1,0 +1,120 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// block_vit stage 2 of 3 (split of block_vit.comp; semantics unchanged).
+// See block_vit_s1.comp for the split rationale and dispatch sequence:
+//   s1: binding 11 -> binding 12   (LN + QKV + scores + exp)
+//   s2: binding 12 -> binding 11   (this file: attn proj + LN2 + residual)
+//   s3: binding 11 -> binding 12   (FFN + LN3 + residual; final output)
+//
+// Input layout in the binding-12 buffer (written by s1), three planes of
+// spatial_size * channels floats, base = spatial*channels + lane_id*16:
+//   plane 0 [base + c]                        = ln_out[c]
+//   plane 1 [spatial_size*channels + base + c]   = exp(score[c] - max)
+//   plane 2 [2*spatial_size*channels + base + c] = v[c]
+// Output: ln2_out[c] at binding 11 [base + c] for s3.
+//
+// sum_exp is recovered by re-summing plane 1 in ascending c (identical
+// value and order to s1's softmax denominator), and attn_out[j] =
+// (exp_j / sum_exp) * v[j] is recomputed inside the projection inner
+// loop with identical operands/order, so results are bit-identical to
+// block_vit. LN2 statistics are over this thread's 16 attn_proj values
+// (mean/var divided by 16), w4 = weight, w5 = bias, residual adds
+// ln_out. Summation order ascending. No barrier(): each thread touches
+// only its own LDS slice.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (identical to block_vit.comp)
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;
+    float ln_eps;
+    float rms_eps;
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+    uint upscale_factor;
+    float blend_weight;
+    uint _pad[7];
+} push;
+
+layout(set = 0, binding = 6, std430) readonly buffer Weight3 { float w3[]; };
+layout(set = 0, binding = 7, std430) readonly buffer Weight4 { float w4[]; };
+layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
+
+// Three-plane intermediate from s1 (readonly in this stage)
+layout(set = 0, binding = 12, std430) readonly buffer InputIntermediate { float input_intermediate[]; };
+
+// ln2_out for s3 (write-only in this stage)
+layout(set = 0, binding = 11, std430) buffer OutputIntermediate { float output_intermediate[]; };
+
+// Per-thread LDS slices of 64 floats:
+//   +0  ln_out
+//   +16 exp(scores - max)
+//   +32 v
+//   +48 attn_proj
+shared float s[64 * 64];
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+    if (gid_x >= push.width || gid_y >= push.height) return;
+
+    uint lane_id = gl_SubgroupInvocationID;
+    uint tid = gl_LocalInvocationID.y * 8 + gl_LocalInvocationID.x;
+    uint sb = tid * 64;
+    uint base = (gid_y * push.width + gid_x) * push.channels + lane_id * 16;
+    uint wb = lane_id * 16;
+    uint plane = push.spatial_size * push.channels;
+
+    // Stage the three planes; recover sum_exp in ascending c
+    float sum_exp = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        s[sb + c] = input_intermediate[base + c];
+        float e = input_intermediate[plane + base + c];
+        s[sb + 16 + c] = e;
+        sum_exp += e;
+        s[sb + 32 + c] = input_intermediate[plane * 2 + base + c];
+    }
+
+    // Attention output projection (w3), attn_out recomputed per (c, j);
+    // accumulate LN2 mean in ascending c
+    float mean = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        float acc = 0.0;
+        [[dont_unroll]] for (uint j = 0; j < 16; ++j) {
+            acc += ((s[sb + 16 + j] / sum_exp) * s[sb + 32 + j])
+                 * w3[(wb + c) * 16 + j];
+        }
+        s[sb + 48 + c] = acc;
+        mean += acc;
+    }
+    mean /= 16.0;
+
+    float var = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        float d = s[sb + 48 + c] - mean;
+        var += d * d;
+    }
+    var /= 16.0;
+
+    float inv_std = inversesqrt(var + push.ln_eps);
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        // (attn_proj - mean) * inv_std * w4 + w5, plus ln_out residual,
+        // in the original operation order.
+        output_intermediate[base + c] =
+            (s[sb + 48 + c] - mean) * inv_std * w4[wb + c] + w5[wb + c]
+            + s[sb + c];
+    }
+}
