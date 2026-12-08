@@ -41,9 +41,10 @@ extern const ShaderBinary kShaderE4m3Encode;
 // The five monolithic block shaders were replaced by these 13 stage
 // kernels; dispatch order, ping-pong bindings (11 <-> 12), plane
 // counts and final bindings live in host/stage_sequence.{h,cpp}.
-// Until the real .sb artifacts from the GFX8 CI run are embedded,
-// every entry below has data == nullptr and size == 0 and pipeline
-// creation must fail closed.
+// Entries are embedded from validated PSBC .sb blobs by
+// tools/embed_shader_binaries.py; regenerate from a green
+// build-gcn8-compute-shaders artifact and audit the manifest hashes.
+// Embedding proves format validity only, not hardware execution.
 extern const ShaderBinary kShaderBlockInputS1;
 extern const ShaderBinary kShaderBlockInputS2;
 extern const ShaderBinary kShaderBlockFusedS1;
@@ -61,7 +62,7 @@ extern const ShaderBinary kShaderBlockFinalS2;
 extern const ShaderBinary kShaderBlockUpsample;
 
 // Get all available shader binaries
-const ShaderBinary* get_shader_binaries(size_t* count) noexcept;
+const ShaderBinary* const* get_shader_binaries(size_t* count) noexcept;
 
 // Find shader by name
 const ShaderBinary* find_shader_binary(const char* name) noexcept;

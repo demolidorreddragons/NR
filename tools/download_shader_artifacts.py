@@ -283,9 +283,9 @@ def generate_shader_binaries_cpp(shader_data, output_path):
     lines.append("};")
     lines.append("")
 
-    lines.append("const ShaderBinary* get_shader_binaries(size_t* count) noexcept {")
+    lines.append("const ShaderBinary* const* get_shader_binaries(size_t* count) noexcept {")
     lines.append("    if (count) *count = 5;")
-    lines.append("    return kShaderBinaries[0];")
+    lines.append("    return kShaderBinaries;")
     lines.append("}")
     lines.append("")
 

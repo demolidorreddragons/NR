@@ -6,6 +6,16 @@ concurrency:
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "platform/ps4/**"
+      - "installer/**"
+      - "tools/**"
+      - "PKG_BUILD_NUMBER"
+      - "docs/PKG_INSTALLER.md"
+      - ".github/workflows/ps4-prx.yml"
   push:
     branches: [main]
     paths:
@@ -108,6 +118,11 @@ jobs:
         run: python3 tools/build_goldhen_plugin_archive.py
       - name: Build installable PKG
         run: bash tools/build_pkg.sh
+      - name: Hash PRX and PKG artifacts
+        run: |
+          mkdir -p dist/hashes
+          (cd dist && sha256sum ps4/ps4_neural_engine.prx ps4/ps4_neural_engine.elf pkg/*.pkg goldhen/*.zip) | tee dist/hashes/SHA256SUMS.txt
+          test -s dist/hashes/SHA256SUMS.txt
       - name: Upload PRX and PKG artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -118,4 +133,5 @@ jobs:
             dist/pkg/*.pkg
             dist/goldhen/*.zip
             dist/goldhen/*.sha256
+            dist/hashes/SHA256SUMS.txt
           if-no-files-found: error

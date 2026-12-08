@@ -1,0 +1,168 @@
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// C ABI seam between the GoldHEN plugin scaffold (main.c, C) and
+// the host contracts (platform/ps4/gcn8/host/*.hpp-style C++):
+// plugin preflight, neural toggle, per-title render config menu,
+// framebuffer adapter config and the FPS bubble overlay model.
+//
+// Fail-closed by construction: preflight evidence starts empty,
+// the toggle starts OFF, cost calibration starts at zero
+// (uncalibrated) and the saved multiplier defaults to 1x, so
+// pne_nr_runtime_on_flip() returns observe-only (plain flip)
+// until a device layer positively establishes every gate.
+// The GNM backend/device/submit-gate/calibration contracts are
+// linked and prepared observe-only (embedded .sb registers
+// parsed, scratch assessed, arena/submission planned, flip
+// pacing recorded); nothing here dispatches GNM work, submits
+// a command buffer, reads a framebuffer or blits the overlay
+// until device evidence qualifies each gate
+// (docs/PRX_RUNTIME_BRIDGE.md).
+
+// Reset all bridge state (toggle OFF, empty preflight, default
+// per-title config, zero calibration). Call from plugin_load.
+void pne_nr_runtime_reset(void);
+
+// Record read-only preflight evidence gathered by the device
+// layer. Any zero keeps its blocker; see PluginPreflightInput.
+void pne_nr_runtime_set_preflight(int plugin_loaded,
+                                  int firmware_identified,
+                                  int title_adapter_present,
+                                  int readback_fence_qualified,
+                                  int gnm_backend_present,
+                                  uint32_t embedded_shader_count,
+                                  int embedded_hashes_verified,
+                                  int user_confirmed_activation);
+
+// Current preflight blocker bitmask (PluginPreflightBlocker).
+uint32_t pne_nr_runtime_blockers(void);
+
+// Measured scheduler cost calibration from the device. Zero
+// (the default) means uncalibrated and forces plain flip.
+void pne_nr_runtime_set_calibration(uint32_t cost_per_budget_unit_us,
+                                    uint32_t tile_budget);
+
+// Feed one combo-level sample (D-pad Right + Options, plain
+// press; the device layer reports only held/not-held plus a
+// monotonic timestamp -- no pad ABI crosses this seam).
+// Returns flag bits: 1=enabled, 2=changed, 4=flush temporal
+// cache, 8=plain flip.
+uint32_t pne_nr_runtime_combo_sample(int combo_held,
+                                     uint64_t timestamp_us);
+
+// Per-title multiplier (1x..10x) from the config menu. Returns
+// 1 when saved, 0 when rejected (invalid title/multiplier).
+int pne_nr_runtime_set_multiplier(uint64_t title_key,
+                                  uint32_t multiplier);
+uint32_t pne_nr_runtime_multiplier(uint64_t title_key);
+int pne_nr_runtime_set_fps_counter(uint64_t title_key, int enabled);
+
+// One flip observation from the evidenced hook metadata only
+// (process counter/frequency, display buffer, submit count,
+// recording). Returns 1 only when preflight, toggle, saved
+// config and calibration all allow neural planning; otherwise
+// 0 = observe-only plain flip. GPU addresses never cross here.
+int pne_nr_runtime_on_flip(uint64_t process_counter,
+                           uint64_t counter_frequency_hz,
+                           uint32_t display_buffer_index,
+                           uint32_t submit_count, int recording,
+                           uint64_t title_key);
+
+typedef struct PneNrFpsOverlay {
+  int visible;              // round badge, top-left, when on
+  uint32_t margin_permille;
+  uint32_t diameter_permille;
+  uint32_t fps_x10;         // smoothed, tenths
+  uint32_t frame_time_us;   // smoothed (EMA)
+} PneNrFpsOverlay;
+
+// FPS bubble model for the title; the device layer only
+// rasterizes it (no draw path exists in the plugin yet).
+PneNrFpsOverlay pne_nr_runtime_fps_overlay(uint64_t title_key,
+                                           uint32_t frame_time_us);
+
+// --- Observe-only device preparation (no dispatch) ---
+
+// Parse the 19 embedded .sb register blocks, assess scratch,
+// and plan the device arena + whole-frame submission budget.
+// Returns shaders parsed (19 expected); 0 on any failure, in
+// which case every submit blocker stays set. Idempotent;
+// call after reset from plugin_load. Plans only: no memory is
+// allocated and nothing is submitted.
+uint32_t pne_nr_runtime_prepare(void);
+// 1 when prepare() succeeded and no shader needs scratch.
+int pne_nr_runtime_scratch_clear(void);
+// Planned arena size in bytes (0 before prepare).
+uint64_t pne_nr_runtime_arena_bytes(void);
+// Device layer reports the garlic arena it actually allocated
+// and mapped; only then are arena/fence qualified and the EOP
+// fence plan built at base+fence_offset. Returns 1 accepted.
+int pne_nr_runtime_set_arena_base(uint64_t base_addr);
+// Device evidence for the hook-submit gate (AreSubmitsAllowed
+// query, reentrancy/ordering/queue-full proofs). All zero by
+// default = observe-only.
+void pne_nr_runtime_set_submit_evidence(int submits_allowed,
+                                        int hook_reentrancy_proven,
+                                        int flip_ordering_proven,
+                                        int queue_full_fallback_proven);
+// SubmitBlocker bitmask (gnm_submit_gate.h); may_submit is 1
+// only with zero blockers. The dispatch path must also hold
+// the single-flight guard across its submit.
+uint32_t pne_nr_runtime_submit_blockers(void);
+int pne_nr_runtime_may_submit(void);
+int pne_nr_runtime_submit_guard_acquire(void);
+void pne_nr_runtime_submit_guard_release(void);
+
+// Flip pacing recorded from on_flip metadata (observe-only
+// stage-8 evidence). valid=0 until >=120 flips with sane
+// intervals are recorded.
+typedef struct PneNrPacing {
+  int valid;
+  uint32_t sample_count;
+  uint32_t frame_time_p50_us;
+  uint32_t frame_time_p95_us;
+  uint32_t frame_time_max_us;
+  uint32_t distinct_buffers;
+  int repeated_buffer_seen;
+} PneNrPacing;
+PneNrPacing pne_nr_runtime_pacing(void);
+
+// Fence-measured calibration samples from the device. Apply
+// qualifies them (>=8, spread <=4x) and only then sets the
+// scheduler cost + tile budget for the given frame budget;
+// unqualified keeps cost zero (plain flip). Returns qualified.
+void pne_nr_runtime_add_calibration_sample(uint32_t budget_units,
+                                           uint32_t elapsed_us);
+int pne_nr_runtime_apply_calibration(uint32_t frame_time_p95_us,
+                                     uint32_t reserve_us);
+
+// Per-title config menu state behind the bridge. Action:
+// 0 none,1 up,2 down,3 left,4 right,5 confirm,6 back.
+// Returns flags: 1=open, 2=saved, 4=flush cache, 8=plain flip.
+int pne_nr_runtime_menu_open(uint64_t title_key);
+uint32_t pne_nr_runtime_menu_action(uint32_t action);
+// Rasterize menu (when open) or FPS bubble into RGBA8 staging.
+// Returns pixels written; blit into the title frame still
+// needs the qualified adapter (see blit plan below).
+uint32_t pne_nr_runtime_rasterize_overlay(uint64_t title_key,
+                                          uint32_t frame_time_us,
+                                          uint8_t* pixels,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint32_t stride_bytes);
+// DMA blit plan for staging -> frame. Tiled/checkerboard
+// frames (frame_linear=0) are rejected until stage 8
+// qualifies their layout. Returns 1 and fills packets/dwords.
+int pne_nr_runtime_blit_plan(uint32_t width_px, uint32_t height_px,
+                             uint32_t staging_pitch_bytes,
+                             uint32_t frame_pitch_bytes,
+                             int frame_linear,
+                             uint32_t* packets_out,
+                             uint32_t* cmdbuf_dwords_out);
+
+#ifdef __cplusplus
+}
+#endif

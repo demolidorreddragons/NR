@@ -243,6 +243,29 @@ LEARN: record prediction error, cache hit rate, deadline margin
   upscale of the input tile (or previous output tile when motion is
   near zero). The frame always completes; SR quality is what varies.
 
+### Framebuffer adapter contract (host, Fase 3)
+
+`platform/ps4/gcn8/host/framebuffer_adapter.{h,cpp}` is the host
+contract between a future per-title adapter and the scheduler /
+prediction layers. It invents no framebuffer ABI: no GPU address,
+pixel layout or tiling mode crosses the seam; the adapter describes
+its staging copy (geometry, tile grid, checkerboard phase) and
+supplies per-tile scores + content hashes. The contract decides
+per-tile actions (plain / temporal-cache reuse / neural at scale),
+derives cache validity from hash + scale + phase + age (unknown
+phase earns no reuse), flushes the temporal cache on scene cut and
+on any geometry change, shrinks the scheduler budget to what fits
+before the flip deadline minus a reserve (uncalibrated cost or a
+past deadline fails closed), and falls back to a plain flip on any
+invalid input. A scene cut with predicted-only scores is a plain
+flip; with actual (reconciled) scores it may enhance, cache empty.
+`FbMetrics` accumulates plain-flip/cache-hit rates, deadline
+misses, prediction error and a bucketed frame-time p95 ceiling;
+p95 above target or any deadline miss recommends plain flip.
+Covered by `test_framebuffer_adapter`. Real framebuffer access,
+readback/fence qualification and timing calibration remain
+per-title hardware work; nothing here is console-proven.
+
 ## What GoldHEN changes (and what it does not)
 
 The console runs GoldHEN, so NR is a PRX plugin inside the game
