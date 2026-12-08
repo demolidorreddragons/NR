@@ -25,7 +25,14 @@ SHADER_NAMES = [
     "gemm_fp32",
     "gemm_fp16_accum",
     "e4m3_decode",
-    "e4m3_encode"
+    "e4m3_encode",
+    # Stage kernels (docs/GCN8_SHADER_STAGES.md)
+    "block_input_s1", "block_input_s2",
+    "block_fused_s1", "block_fused_s2", "block_fused_s3",
+    "block_split_512_s1", "block_split_512_s2", "block_split_512_s3",
+    "block_vit_s1", "block_vit_s2", "block_vit_s3",
+    "block_final_s1", "block_final_s2",
+    "block_upsample",
 ]
 
 EXPECTED_CRC32 = {
@@ -310,6 +317,17 @@ def main():
 
     base_dir = Path(__file__).parent.parent
     output_path = base_dir / args.output
+
+    # The pinned run 44739871394 predates the stage redesign and the
+    # real PSBC .sb format fixes: embedding it would resurrect the
+    # invented CPBS placeholders. Require an explicit newer run id
+    # whose artifact passes tools/validate_psbc_sb.py first.
+    effective_run = args.run_id or EXPECTED_RUN_ID
+    if effective_run == EXPECTED_RUN_ID:
+        print("ERROR: legacy run 44739871394 is obsolete (pre-redesign, "
+              "invented .sb format). Pass --run-id of a green "
+              "build-gcn8-compute-shaders run on the stage redesign.")
+        return 1
 
     if args.local_zip:
         zip_path = Path(args.local_zip)

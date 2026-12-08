@@ -36,17 +36,16 @@ using BlockContext = BlockExecutionContext;
 // Neural inference engine state
 struct NeuralInferenceEngine {
     // Compute pipelines for each shader type
-    ComputePipeline block_input_pipeline = {};
     ComputePipeline gemm_fp32_pipeline = {};
     ComputePipeline gemm_fp16_pipeline = {};
     ComputePipeline e4m3_decode_pipeline = {};
     ComputePipeline e4m3_encode_pipeline = {};
     ComputePipeline gemm_tiled_pipeline = {};
-    ComputePipeline block_fused_pipeline = {};
-    ComputePipeline block_split_512_pipeline = {};
-    ComputePipeline block_vit_pipeline = {};
+    // One pipeline per stage kernel (13), indexed by the order in
+    // all_stage_infos() (host/stage_sequence.h). block_upsample is a
+    // single-kernel block and keeps its own pipeline.
+    ComputePipeline stage_pipelines[kStageKernelCount] = {};
     ComputePipeline block_upsample_pipeline = {};
-    ComputePipeline block_final_pipeline = {};
 
     // Resource table
     sce::Gnm::Buffer resource_table_buffer = {};

@@ -80,7 +80,7 @@ static void test_shader_binary_lookup() {
 static void test_get_shader_binaries() {
     size_t count = 0;
     const ShaderBinary* binaries = get_shader_binaries(&count);
-    assert(count == 13);  // Updated to match actual count (5 base + 8 DLSS-NR blocks)
+    assert(count == 19);  // 5 singles + 13 stage kernels + block_upsample
     assert(binaries != nullptr);
 }
 

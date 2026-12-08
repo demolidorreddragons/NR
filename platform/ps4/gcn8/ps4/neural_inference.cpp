@@ -314,7 +314,7 @@ InferenceError neural_inference_populate_resources(
 
     // Populate resource table with actual GPU addresses
     pne::gcn8::ComputeError err = pne::gcn8::compute_resource_table_populate(
-        &engine->block_input_pipeline,  // Use any initialized pipeline
+        &engine->stage_pipelines[0],  // Use any initialized pipeline
         entries, entry_count
     );
 
@@ -352,46 +352,35 @@ InferenceError neural_inference_init(
     engine->weights_data = weights_data;
     engine->weights_size = weights_size;
 
-    // Initialize all pipelines
-    const ShaderBinary* shaders[] = {
-        find_shader_binary("block_input"),
-        find_shader_binary("gemm_fp32"),
-        find_shader_binary("gemm_fp16_accum"),
-        find_shader_binary("e4m3_decode"),
-        find_shader_binary("e4m3_encode"),
-        find_shader_binary("gemm_fp32_wave64_tiled"),
-        find_shader_binary("block_fused"),
-        find_shader_binary("block_split_512"),
-        find_shader_binary("block_vit"),
-        find_shader_binary("block_upsample"),
-        find_shader_binary("block_final"),
+    // Initialize single-kernel pipelines
+    const struct { const char* name; ComputePipeline* pipeline; } singles[] = {
+        {"gemm_fp32", &engine->gemm_fp32_pipeline},
+        {"gemm_fp16_accum", &engine->gemm_fp16_pipeline},
+        {"e4m3_decode", &engine->e4m3_decode_pipeline},
+        {"e4m3_encode", &engine->e4m3_encode_pipeline},
+        {"gemm_fp32_wave64_tiled", &engine->gemm_tiled_pipeline},
+        {"block_upsample", &engine->block_upsample_pipeline},
     };
+    for (const auto& single : singles) {
+        const ShaderBinary* shader = find_shader_binary(single.name);
+        if (!shader) return InferenceError::shader_not_found;
+        InferenceError err = create_shader_pipeline(single.pipeline, shader, toolkit);
+        if (err != InferenceError::none) return err;
+    }
 
-    ComputePipeline* pipelines[] = {
-        &engine->block_input_pipeline,
-        &engine->gemm_fp32_pipeline,
-        &engine->gemm_fp16_pipeline,
-        &engine->e4m3_decode_pipeline,
-        &engine->e4m3_encode_pipeline,
-        &engine->gemm_tiled_pipeline,
-        &engine->block_fused_pipeline,
-        &engine->block_split_512_pipeline,
-        &engine->block_vit_pipeline,
-        &engine->block_upsample_pipeline,
-        &engine->block_final_pipeline,
-    };
-
-    const char* shader_names[] = {
-        "block_input", "gemm_fp32", "gemm_fp16_accum", "e4m3_decode", "e4m3_encode",
-        "gemm_fp32_wave64_tiled", "block_fused", "block_split_512", "block_vit",
-        "block_upsample", "block_final"
-    };
-
-    for (size_t i = 0; i < 11; ++i) {
-        if (!shaders[i]) {
-            return InferenceError::shader_not_found;
-        }
-        InferenceError err = create_shader_pipeline(pipelines[i], shaders[i], toolkit);
+    // One pipeline per stage kernel, in all_stage_infos() order.
+    // Fails closed while the real .sb blobs are not embedded
+    // (shader_binaries.cpp: data == nullptr).
+    size_t stage_count = 0;
+    const StageInfo* stages = all_stage_infos(&stage_count);
+    if (!stages || stage_count != kStageKernelCount) {
+        return InferenceError::shader_not_found;
+    }
+    for (size_t i = 0; i < stage_count; ++i) {
+        const ShaderBinary* shader = find_shader_binary(stages[i].shader_name);
+        if (!shader) return InferenceError::shader_not_found;
+        InferenceError err = create_shader_pipeline(
+            &engine->stage_pipelines[i], shader, toolkit);
         if (err != InferenceError::none) return err;
     }
 
@@ -518,16 +507,57 @@ InferenceError execute_block(
         return InferenceError::null_argument;
     }
 
-    // Select pipeline based on block's shader
+    // Staged blocks: dispatch every stage in sequence order with a
+    // barrier (fence wait on the producing pipeline) between stages,
+    // because each stage reads the previous stage's intermediate
+    // writes in the ping-pong buffers (bindings 11 <-> 12).
+    if (block->stages) {
+        size_t stage_count = 0;
+        const StageInfo* all = all_stage_infos(&stage_count);
+        for (uint32_t s = 0; s < block->stages->stage_count; ++s) {
+            const StageInfo& stage = block->stages->stages[s];
+            size_t pipeline_index = kStageKernelCount;
+            for (size_t i = 0; i < stage_count; ++i) {
+                if (std::strcmp(all[i].shader_name, stage.shader_name) == 0) {
+                    pipeline_index = i;
+                    break;
+                }
+            }
+            if (pipeline_index >= kStageKernelCount) {
+                return InferenceError::shader_not_found;
+            }
+            const ComputePipeline* stage_pipeline =
+                &engine->stage_pipelines[pipeline_index];
+            if (!stage_pipeline->initialized) {
+                return InferenceError::pipeline_init_failed;
+            }
+            if (engine->resource_table_size > 0) {
+                sce::Gnmx::setComputeUserDataBuffer(
+                    cmd_buffer, 2,
+                    sce::Gnm::kComputeUserDataBufferBuffer);
+            }
+            ComputeError err = compute_dispatch(
+                stage_pipeline, cmd_buffer,
+                block->groups_x, block->groups_y, block->groups_z);
+            if (err != ComputeError::none) {
+                return InferenceError::dispatch_failed;
+            }
+            if (s + 1 < block->stages->stage_count) {
+                // Barrier: stage s+1 consumes stage s's writes.
+                err = compute_wait_fence(stage_pipeline, cmd_buffer);
+                if (err != ComputeError::none) {
+                    return InferenceError::synchronization_failed;
+                }
+            }
+        }
+        return InferenceError::none;
+    }
+
+    // Select pipeline based on block's shader (single-kernel blocks)
     const ComputePipeline* pipeline = nullptr;
     const ShaderBinary* shader = block->shader;
 
-    if (!shader) return InferenceError::shader_not_found;
-
-    // Match shader to pipeline
-    if (std::strcmp(shader->name, "block_input") == 0) {
-        pipeline = &engine->block_input_pipeline;
-    } else if (std::strcmp(shader->name, "gemm_fp32") == 0) {
+    if (std::strcmp(shader->name, "gemm_fp32") == 0) {
         pipeline = &engine->gemm_fp32_pipeline;
     } else if (std::strcmp(shader->name, "gemm_fp16_accum") == 0) {
         pipeline = &engine->gemm_fp16_pipeline;
@@ -537,28 +567,8 @@ InferenceError execute_block(
         pipeline = &engine->e4m3_decode_pipeline;
     } else if (std::strcmp(shader->name, "e4m3_encode") == 0) {
         pipeline = &engine->e4m3_encode_pipeline;
-    } else if (std::strcmp(shader->name, "gemm_fp32_wave64_tiled") == 0) {
-        pipeline = &engine->gemm_tiled_pipeline;
-    } else if (std::strcmp(shader->name, "block_fused") == 0) {
-        pipeline = &engine->block_fused_pipeline;
-    } else if (std::strcmp(shader->name, "block_split_512") == 0) {
-        pipeline = &engine->block_split_512_pipeline;
-    } else if (std::strcmp(shader->name, "block_vit") == 0) {
-        pipeline = &engine->block_vit_pipeline;
     } else if (std::strcmp(shader->name, "block_upsample") == 0) {
         pipeline = &engine->block_upsample_pipeline;
-    } else if (std::strcmp(shader->name, "block_final") == 0) {
-        pipeline = &engine->block_final_pipeline;
-    } else if (std::strcmp(shader->name, "gemm_fp32") == 0) {
-        pipeline = &engine->gemm_fp32_pipeline;
-    } else if (std::strcmp(shader->name, "gemm_fp16_accum") == 0) {
-        pipeline = &engine->gemm_fp16_pipeline;
-    } else if (std::strcmp(shader->name, "e4m3_decode") == 0) {
-        pipeline = &engine->e4m3_decode_pipeline;
-    } else if (std::strcmp(shader->name, "e4m3_encode") == 0) {
-        pipeline = &engine->e4m3_encode_pipeline;
-    } else if (std::strcmp(shader->name, "gemm_fp32_wave64_tiled") == 0) {
-        pipeline = &engine->gemm_tiled_pipeline;
     }
 
     if (!pipeline || !pipeline->initialized) {
@@ -702,8 +712,8 @@ InferenceError neural_inference_wait_frame(
     }
 
     // Use the first initialized pipeline for fence
-    const ComputePipeline* pipeline = engine->block_input_pipeline.initialized
-        ? &engine->block_input_pipeline
+    const ComputePipeline* pipeline = engine->stage_pipelines[0].initialized
+        ? &engine->stage_pipelines[0]
         : (engine->gemm_fp32_pipeline.initialized ? &engine->gemm_fp32_pipeline
             : (engine->gemm_fp16_pipeline.initialized ? &engine->gemm_fp16_pipeline : &engine->gemm_tiled_pipeline));
 
@@ -722,17 +732,15 @@ void neural_inference_cleanup(
     if (!engine || !toolkit) return;
 
     // Cleanup pipelines
-    compute_pipeline_cleanup(&engine->block_input_pipeline, toolkit);
+    for (auto& stage_pipeline : engine->stage_pipelines) {
+        compute_pipeline_cleanup(&stage_pipeline, toolkit);
+    }
     compute_pipeline_cleanup(&engine->gemm_fp32_pipeline, toolkit);
     compute_pipeline_cleanup(&engine->gemm_fp16_pipeline, toolkit);
     compute_pipeline_cleanup(&engine->e4m3_decode_pipeline, toolkit);
     compute_pipeline_cleanup(&engine->e4m3_encode_pipeline, toolkit);
     compute_pipeline_cleanup(&engine->gemm_tiled_pipeline, toolkit);
-    compute_pipeline_cleanup(&engine->block_fused_pipeline, toolkit);
-    compute_pipeline_cleanup(&engine->block_split_512_pipeline, toolkit);
-    compute_pipeline_cleanup(&engine->block_vit_pipeline, toolkit);
     compute_pipeline_cleanup(&engine->block_upsample_pipeline, toolkit);
-    compute_pipeline_cleanup(&engine->block_final_pipeline, toolkit);
 
     // Free resource table
     if (engine->resource_table_size > 0) {

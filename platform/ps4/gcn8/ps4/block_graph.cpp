@@ -99,20 +99,31 @@ uint32_t get_block_channels_from_manifest(const ParsedManifest* manifest, int32_
     return 32;
 }
 
-const ShaderBinary* get_shader_for_manifest_block(BlockType type, bool expert) {
+const StageSequence* get_stage_sequence_for_block_type(BlockType type) {
     switch (type) {
-        case BlockType::INPUT:
-            return find_shader_binary("block_input");
-        case BlockType::CONV:
-            return expert ? find_shader_binary("gemm_fp16_accum") : find_shader_binary("gemm_fp32");
-        case BlockType::SPLIT_512:
-            return find_shader_binary("block_split_512");
+        case BlockType::INPUT: return stage_sequence_for(StageBlock::input);
+        case BlockType::SPLIT_512: return stage_sequence_for(StageBlock::split_512);
         case BlockType::VIT_ATTENTION:
         case BlockType::VIT_LINEAR:
-        case BlockType::VIT_LAYERNORM:
-            return find_shader_binary("block_vit");
-        case BlockType::UPSAMPLE:
-            return find_shader_binary("block_upsample");
+        case BlockType::VIT_LAYERNORM: return stage_sequence_for(StageBlock::vit);
+        case BlockType::UPSAMPLE: return stage_sequence_for(StageBlock::upsample);
+        case BlockType::OUTPUT: return stage_sequence_for(StageBlock::final);
+        case BlockType::CONV:
+        case BlockType::UNKNOWN:
+        default: return nullptr;
+    }
+}
+
+const ShaderBinary* get_shader_for_manifest_block(BlockType type, bool expert) {
+    // Staged blocks dispatch their stage sequence (see
+    // get_stage_sequence_for_block_type); node->shader keeps the
+    // first stage for threadgroup defaults and validation.
+    if (const StageSequence* seq = get_stage_sequence_for_block_type(type)) {
+        return find_shader_binary(seq->stages[0].shader_name);
+    }
+    switch (type) {
+        case BlockType::CONV:
+            return expert ? find_shader_binary("gemm_fp16_accum") : find_shader_binary("gemm_fp32");
         case BlockType::UNKNOWN:
         default:
             return find_shader_binary("gemm_fp32");
@@ -197,6 +208,10 @@ void NeuralBlockGraph::initialize_graph(NeuralBlockGraph* graph, const ParsedMan
         node->channels = get_block_channels_from_manifest(manifest, block->block_id);
         node->is_expert = (node->channels >= 64);
         node->shader = get_shader_for_manifest_block(node->type, node->is_expert);
+        node->stages = get_stage_sequence_for_block_type(node->type);
+        node->final_output_binding = node->stages
+            ? node->stages->final_output_binding
+            : node->output_binding;
 
         // Set thread group dimensions
         if (node->shader) {

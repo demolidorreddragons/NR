@@ -196,15 +196,25 @@ def main():
     # GLSL shader files
     glsl_files = [
         "platform/ps4/gcn8/shaders/dlss_nr_common.glsl",
-        "platform/ps4/gcn8/shaders/block_input.comp",
-        "platform/ps4/gcn8/shaders/block_fused.comp",
-        "platform/ps4/gcn8/shaders/block_split_512.comp",
-        "platform/ps4/gcn8/shaders/block_vit.comp",
+        "platform/ps4/gcn8/shaders/block_final_s1.comp",
+        "platform/ps4/gcn8/shaders/block_final_s2.comp",
+        "platform/ps4/gcn8/shaders/block_fused_s1.comp",
+        "platform/ps4/gcn8/shaders/block_fused_s2.comp",
+        "platform/ps4/gcn8/shaders/block_fused_s3.comp",
+        "platform/ps4/gcn8/shaders/block_input_s1.comp",
+        "platform/ps4/gcn8/shaders/block_input_s2.comp",
+        "platform/ps4/gcn8/shaders/block_split_512_s1.comp",
+        "platform/ps4/gcn8/shaders/block_split_512_s2.comp",
+        "platform/ps4/gcn8/shaders/block_split_512_s3.comp",
         "platform/ps4/gcn8/shaders/block_upsample.comp",
-        "platform/ps4/gcn8/shaders/block_final.comp",
-        "platform/ps4/gcn8/shaders/block_input.comp",
+        "platform/ps4/gcn8/shaders/block_vit_s1.comp",
+        "platform/ps4/gcn8/shaders/block_vit_s2.comp",
+        "platform/ps4/gcn8/shaders/block_vit_s3.comp",
         "platform/ps4/gcn8/shaders/e4m3_decode.comp",
         "platform/ps4/gcn8/shaders/e4m3_encode.comp",
+        "platform/ps4/gcn8/shaders/gemm_fp16_accum.comp",
+        "platform/ps4/gcn8/shaders/gemm_fp32.comp",
+        "platform/ps4/gcn8/shaders/gemm_fp32_wave64_tiled.comp",
     ]
 
     # Host-side test files

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "shader_binaries.h"
 #include "weight_loader.h"
+#include "../host/stage_sequence.h"
 
 namespace pne::gcn8 {
 
@@ -27,8 +28,16 @@ struct BlockExecutionContext {
     BlockType type = BlockType::UNKNOWN;
     const char* name = nullptr;     // Block name from manifest
 
-    // Shader to use
+    // Shader to use (first stage of the block sequence, when staged)
     const ShaderBinary* shader = nullptr;
+
+    // Stage sequence for staged blocks (host/stage_sequence.h):
+    // pipelines are created per stage and dispatched in order with a
+    // barrier between stages. Null for single-kernel blocks.
+    const StageSequence* stages = nullptr;
+    // Binding holding this block's final output after its last stage
+    // (block_final lands in 11, not the monolithic 12).
+    uint32_t final_output_binding = 0;
 
     // Input tensor binding indices (into resource table)
     uint32_t input_bindings[16] = {0};
@@ -139,5 +148,8 @@ uint32_t get_block_channels_from_manifest(const ParsedManifest* manifest, int32_
 
 // Get shader for block type
 const ShaderBinary* get_shader_for_manifest_block(BlockType type, bool expert);
+
+// Stage sequence for a block type, or nullptr for single-kernel blocks
+const StageSequence* get_stage_sequence_for_block_type(BlockType type);
 
 } // namespace pne::gcn8

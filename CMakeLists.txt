@@ -38,6 +38,26 @@ add_executable(test_gcn8_resource_table tests/test_gcn8_resource_table.cpp platf
 target_include_directories(test_gcn8_resource_table PRIVATE include platform/ps4/gcn8/host)
 add_test(NAME gcn8_resource_table COMMAND test_gcn8_resource_table)
 
+# Adaptive SR tile scheduler (host-side contract, docs/ADAPTIVE_SUPER_RESOLUTION.md)
+add_executable(test_adaptive_sr_scheduler tests/test_adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_adaptive_sr_scheduler PRIVATE platform/ps4/gcn8/host)
+add_test(NAME adaptive_sr_scheduler COMMAND test_adaptive_sr_scheduler)
+
+# Adaptive SR draw-metadata importance heuristic (host-side contract)
+add_executable(test_adaptive_sr_draw_importance tests/test_adaptive_sr_draw_importance.cpp platform/ps4/gcn8/host/adaptive_sr_draw_importance.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_adaptive_sr_draw_importance PRIVATE platform/ps4/gcn8/host)
+add_test(NAME adaptive_sr_draw_importance COMMAND test_adaptive_sr_draw_importance)
+
+# Adaptive SR frame prediction / correction (host-side contract)
+add_executable(test_adaptive_sr_prediction tests/test_adaptive_sr_prediction.cpp platform/ps4/gcn8/host/adaptive_sr_prediction.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_adaptive_sr_prediction PRIVATE platform/ps4/gcn8/host)
+add_test(NAME adaptive_sr_prediction COMMAND test_adaptive_sr_prediction)
+
+# GCN8 stage sequencing contract (13 stage kernels, barriers, planes)
+add_executable(test_gcn8_stage_sequence tests/test_gcn8_stage_sequence.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_gcn8_stage_sequence PRIVATE platform/ps4/gcn8/host)
+add_test(NAME gcn8_stage_sequence COMMAND test_gcn8_stage_sequence)
+
 # GCN8 compute pipeline (host-side structural validation)
 # test_gcn8_compute_pipeline only tests resource_table_contract.h functions, not compute_pipeline.cpp
 add_executable(test_gcn8_compute_pipeline tests/test_gcn8_compute_pipeline.cpp platform/ps4/gcn8/host/resource_table_contract.cpp)

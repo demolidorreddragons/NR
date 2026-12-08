@@ -141,39 +141,42 @@ StorageImageDescriptor read_storage_image_descriptor(uint binding) {
 // FP16 to FP32 (for FP16 storage with FP32 accumulation)
 // h is expected to be a 16-bit value stored in a 32-bit uint
 float fp16_to_fp32(uint h) {
+    // Bit-exact compact form of the previous branchy implementation
+    // (verified exhaustively over all 65536 inputs on host): exp==31 is
+    // +/-inf regardless of mantissa, subnormals are mant * 2^-24, normals
+    // re-bias the exponent by +112. Keeps GCN code under the .sb chunk
+    // offset cap (see docs/GCN8_CHUNK_USAGE_OFFSET.md).
     uint sign = (h >> 15) & 0x1u;
     uint exp = (h >> 10) & 0x1Fu;
     uint mant = h & 0x3FFu;
-
     if (exp == 0x1Fu) {
-        // Use large number instead of INFINITY (not defined in GLSL)
         float inf = 1.0 / 0.0;
         return sign == 1u ? -inf : inf;
     }
     if (exp == 0u) {
-        if (mant == 0u) return sign == 1u ? -0.0 : 0.0;
-        return sign == 1u ? -ldexp(float(mant) / 1024.0, -14) : ldexp(float(mant) / 1024.0, -14);
+        float v = float(mant) * exp2(-24.0);
+        return sign == 1u ? -v : v;
     }
-    float val = (1.0 + float(mant) / 1024.0) * exp2(float(exp) - 15.0);
-    return sign == 1u ? -val : val;
+    return uintBitsToFloat((sign << 31) | ((exp + 112u) << 23) | (mant << 13));
 }
 
 // FP32 to FP16
 // Returns 16-bit value in lower 16 bits of uint
 uint fp32_to_fp16(float f) {
-    if (isnan(f) || isinf(f)) return (f < 0.0) ? 0xFC00u : 0x7C00u;
+    // Bit-exact compact form of the previous log2/exp2 implementation
+    // (host-verified: NaN -> 0x7C00, overflow -> inf, biased_exp <= 0
+    // flushes to signed zero, mantissa rounds half away from zero and
+    // clamps at 1023 instead of carrying into the exponent).
+    if (isnan(f)) return 0x7C00u;
     uint sign = (f < 0.0) ? 1u : 0u;
-    float abs_f = abs(f);
-    if (abs_f == 0.0) return sign << 15;
-    int exp = int(floor(log2(abs_f)));
-    float mantissa = abs_f / exp2(float(exp));
-    int biased_exp = exp + 15;
+    if (isinf(f)) return (sign << 15) | 0x7C00u;
+    uint bits = floatBitsToUint(abs(f));
+    int biased_exp = int((bits >> 23) & 0xFFu) - 112;
     if (biased_exp >= 31) return (sign << 15) | 0x7C00u;
     if (biased_exp <= 0) return sign << 15;
-    uint mant = uint(round((mantissa - 1.0) * 1024.0));
+    uint mant = ((bits & 0x7FFFFFu) + 4096u) >> 13;
     if (mant > 1023u) mant = 1023u;
-    uint biased = uint(biased_exp) & 0x1Fu;
-    return (sign << 15) | (biased << 10) | mant;
+    return (sign << 15) | (uint(biased_exp) << 10) | mant;
 }
 
 // E4M3 to FP32

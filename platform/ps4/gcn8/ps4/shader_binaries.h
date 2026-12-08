@@ -37,23 +37,28 @@ extern const ShaderBinary kShaderE4m3Decode;
 // e4m3_encode
 extern const ShaderBinary kShaderE4m3Encode;
 
-// DLSS-NR 310.8.3 Block Shaders
-// block_input (Block 0)
-extern const ShaderBinary kShaderBlockInput;
-// block_fused (Blocks 1-22, 39)
-extern const ShaderBinary kShaderBlockFused;
-// block_split_512 (Blocks 23-30, 40-47)
-extern const ShaderBinary kShaderBlockSplit512;
-// block_vit (Blocks 31-38)
-extern const ShaderBinary kShaderBlockVit;
-// block_upsample (Blocks 48-69)
+// DLSS-NR 310.8.3 block stage shaders (docs/GCN8_SHADER_STAGES.md).
+// The five monolithic block shaders were replaced by these 13 stage
+// kernels; dispatch order, ping-pong bindings (11 <-> 12), plane
+// counts and final bindings live in host/stage_sequence.{h,cpp}.
+// Until the real .sb artifacts from the GFX8 CI run are embedded,
+// every entry below has data == nullptr and size == 0 and pipeline
+// creation must fail closed.
+extern const ShaderBinary kShaderBlockInputS1;
+extern const ShaderBinary kShaderBlockInputS2;
+extern const ShaderBinary kShaderBlockFusedS1;
+extern const ShaderBinary kShaderBlockFusedS2;
+extern const ShaderBinary kShaderBlockFusedS3;
+extern const ShaderBinary kShaderBlockSplit512S1;
+extern const ShaderBinary kShaderBlockSplit512S2;
+extern const ShaderBinary kShaderBlockSplit512S3;
+extern const ShaderBinary kShaderBlockVitS1;
+extern const ShaderBinary kShaderBlockVitS2;
+extern const ShaderBinary kShaderBlockVitS3;
+extern const ShaderBinary kShaderBlockFinalS1;
+extern const ShaderBinary kShaderBlockFinalS2;
+// block_upsample (Blocks 48-69): single kernel, not split.
 extern const ShaderBinary kShaderBlockUpsample;
-// block_final (Block 70)
-extern const ShaderBinary kShaderBlockFinal;
-
-// E4M3 Decode/Encode
-extern const ShaderBinary kShaderE4m3DecodeBlock;
-extern const ShaderBinary kShaderE4m3EncodeBlock;
 
 // Get all available shader binaries
 const ShaderBinary* get_shader_binaries(size_t* count) noexcept;
