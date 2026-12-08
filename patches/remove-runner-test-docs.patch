@@ -1,0 +1,35 @@
+diff --git a/docs/RUNNER_CRED.md b/docs/RUNNER_CRED.md
+deleted file mode 100644
+index 7c3f5ea..0000000
+--- a/docs/RUNNER_CRED.md
++++ /dev/null
+@@ -1 +0,0 @@
+-Runner credential test.
+diff --git a/docs/RUNNER_FINAL.md b/docs/RUNNER_FINAL.md
+deleted file mode 100644
+index d601ded..0000000
+--- a/docs/RUNNER_FINAL.md
++++ /dev/null
+@@ -1 +0,0 @@
+-Runner final test.
+diff --git a/docs/RUNNER_GO.md b/docs/RUNNER_GO.md
+deleted file mode 100644
+index 3192454..0000000
+--- a/docs/RUNNER_GO.md
++++ /dev/null
+@@ -1 +0,0 @@
+-Runner go.
+diff --git a/docs/RUNNER_RETEST.md b/docs/RUNNER_RETEST.md
+deleted file mode 100644
+index a385e5f..0000000
+--- a/docs/RUNNER_RETEST.md
++++ /dev/null
+@@ -1 +0,0 @@
+-Runner retest.
+diff --git a/docs/RUNNER_TEST.md b/docs/RUNNER_TEST.md
+deleted file mode 100644
+index 84a2b88..0000000
+--- a/docs/RUNNER_TEST.md
++++ /dev/null
+@@ -1 +0,0 @@
+-Runner apply-patch test.
