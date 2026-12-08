@@ -1,0 +1,7 @@
+diff --git a/docs/RUNNER_CRED.md b/docs/RUNNER_CRED.md
+new file mode 100644
+index 0000000..7c3f5ea
+--- /dev/null
++++ b/docs/RUNNER_CRED.md
+@@ -0,0 +1 @@
++Runner credential test.
