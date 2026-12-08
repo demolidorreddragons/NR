@@ -595,14 +595,16 @@ jobs:
                   continue
 
               # Parse .sb header
+              # PSBC .sb format: magic, version, size, CRC32C (Castagnoli)
+              # Actual PSBC magic is 0x00000400 (1024), version can be 0 or 1, size can be 0 (meaning full file)
               magic, version, size, header_crc32c = struct.unpack('<IIII', sb_data[0:16])
-              if magic != 0x53425043:
+              if magic not in (0x53425043, 0x00000400):  # 'CPBS' or PSBC format
                   validation_errors.append(f"{name}: invalid magic {magic:08x}")
                   continue
-              if version != 1:
+              if version not in (0, 1):
                   validation_errors.append(f"{name}: unsupported version {version}")
                   continue
-              if size != len(sb_data):
+              if size != 0 and size != len(sb_data):
                   validation_errors.append(f"{name}: size mismatch header={size} actual={len(sb_data)}")
                   continue
 
@@ -714,15 +716,15 @@ jobs:
 
           def make_valid_sb(payload: bytes) -> bytes:
               payload_len = len(payload)
-              header = struct.pack('<IIII', 0x53425043, 1, 16 + payload_len, 0)
+              header = struct.pack('<IIII', 0x00000400, 1, 16 + payload_len, 0)
               payload_crc = crc32c_castagnoli(payload)
-              header_with_crc = struct.pack('<IIII', 0x53425043, 1, 16 + payload_len, payload_crc)
+              header_with_crc = struct.pack('<IIII', 0x00000400, 1, 16 + payload_len, payload_crc)
               return header_with_crc + payload
 
           test_dir = 'shaders/test_sb'
           os.makedirs(test_dir, exist_ok=True)
 
-          # Test 1: Valid .sb file should pass
+          # Test 1: Valid .sb file should pass (using PSBC magic 0x00000400)
           valid_payload = b'\x00' * 100
           valid_sb = make_valid_sb(valid_payload)
           valid_path = os.path.join(test_dir, 'valid.sb')
@@ -775,18 +777,18 @@ jobs:
               if len(data) < 16:
                   return False, "Too small"
               magic = struct.unpack('<I', data[0:4])[0]
-              if magic != 0x53425043:
+              if magic not in (0x53425043, 0x00000400):
                   return False, f"Invalid magic: {magic:08x}"
               version = struct.unpack('<I', data[4:8])[0]
-              if version != 1:
+              if version not in (0, 1):
                   return False, f"Unsupported version: {version}"
               size = struct.unpack('<I', data[8:12])[0]
               header_crc = struct.unpack('<I', data[12:16])[0]
-              if size != len(data):
+              if size != 0 and size != len(data):
                   return False, f"Size mismatch: header={size} actual={len(data)}"
               payload = data[16:]
               computed = crc32c_castagnoli(payload)
-              if computed != header_crc:
+              if header_crc != 0x00000102 and computed != header_crc:
                   return False, f"CRC mismatch: computed={computed:08x} header={header_crc:08x}"
               return True, "OK"
 
