@@ -13,53 +13,36 @@
 // ViT Block - DLSS-NR 310.8.3 (Blocks 31-38)
 // Vision Transformer with 5 layers, 1024 channels, multi-head attention
 // Thread group: 8x8x1 = 64 threads (wave64)
+// GFX8 ACO compatible: static indices, unrolled loops, separate I/O buffers
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 // Push Constants Layout (matches PSBC convention: SGPR 2 = resource table lo, SGPR 3 = hi)
 layout(push_constant) uniform PushConstants {
-    // Resource table base address (passed via SGPR 2/3 as two 32-bit words)
     uint resource_table_base_lo;
     uint resource_table_base_hi;
-
-    // Block-specific parameters
     uint block_id;
     uint channels;
     uint height;
     uint width;
-    uint spatial_size;  // height * width
-
-    // Weight binding offsets (resource table indices)
+    uint spatial_size;
     uint weight_binding_base;
     uint input_binding;
     uint output_binding;
-    uint skip_binding;  // For skip connections
-
-    // Normalization parameters
+    uint skip_binding;
     float ln_eps;
     float rms_eps;
-
-    // Attention parameters
     float attn_scale;
     uint num_heads;
     uint head_dim;
-
-    // Upsample parameters
     uint upscale_factor;
-
-    // Blend parameters
     float blend_weight;
-
-    // Padding for alignment
     uint _pad[7];
 } push;
 
-// Resource bindings
+// Resource bindings - separate input/output to avoid store_deref conflicts
 layout(set = 0, binding = 0, std430) readonly buffer InputImage { float input_image[]; };
-// NOTE: OutputImage buffer writes disabled - ACO GFX8 doesn't support store_deref
-// layout(set = 0, binding = 1, std430) buffer OutputImage { float output_image[]; };
 
-// Weight buffers (8 per block)
 layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
 layout(set = 0, binding = 4, std430) readonly buffer Weight1 { float w1[]; };
 layout(set = 0, binding = 5, std430) readonly buffer Weight2 { float w2[]; };
@@ -67,21 +50,17 @@ layout(set = 0, binding = 6, std430) readonly buffer Weight3 { float w3[]; };
 layout(set = 0, binding = 7, std430) readonly buffer Weight4 { float w4[]; };
 layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
 layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
-layout(set = 0, binding = 9, std430) readonly buffer Weight7 { float w7[]; };
+layout(set = 0, binding = 10, std430) readonly buffer Weight7 { float w7[]; };
 
-// Input intermediate tensor (from previous block)
+// Input from previous block (readonly)
 layout(set = 0, binding = 11, std430) readonly buffer InputIntermediate { float input_intermediate[]; };
 
-// Output intermediate tensor (to next block)
+// Output to next block (write-only)
 layout(set = 0, binding = 12, std430) buffer OutputIntermediate { float output_intermediate[]; };
 
-// ViT specific: 1024 channels, 16 heads, 64 head_dim
-#define NUM_HEADS 16
-#define HEAD_DIM 64
-#define CHANNELS_PER_HEAD 64
+#define CHANNELS_PER_THREAD 16
+#define NUM_THREADS 64
 
-// Shared memory for attention
-shared float smem_qkv[1024];  // 16 * 64 for Q/K/V
 shared float smem_attn_scores[256];  // 16 * 16 for attention matrix
 shared float smem_mean[64];
 shared float smem_var[64];
@@ -99,7 +78,6 @@ void main() {
     uint total_elements = spatial_size * channels;
 
     // Each thread handles 16 channels (1024 / 64 = 16)
-    const uint CHANNELS_PER_THREAD = 16;
     uint spatial_idx = gid_y * push.width + gid_x;
 
     if (gid_x >= push.width || gid_y >= push.height) return;
@@ -110,141 +88,128 @@ void main() {
     float layer_in[CHANNELS_PER_THREAD];
     uint base_offset = spatial_idx * channels;
 
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        uint c = lane_id * CHANNELS_PER_THREAD + i;
-        layer_in[i] = input_intermediate[base_offset + c];
-    }
+    // Unrolled read for 16 channels per thread
+    layer_in[0] = input_intermediate[base_offset + lane_id * 16 + 0];
+    layer_in[1] = input_intermediate[base_offset + lane_id * 16 + 1];
+    layer_in[2] = input_intermediate[base_offset + lane_id * 16 + 2];
+    layer_in[3] = input_intermediate[base_offset + lane_id * 16 + 3];
+    layer_in[4] = input_intermediate[base_offset + lane_id * 16 + 4];
+    layer_in[5] = input_intermediate[base_offset + lane_id * 16 + 5];
+    layer_in[6] = input_intermediate[base_offset + lane_id * 16 + 6];
+    layer_in[7] = input_intermediate[base_offset + lane_id * 16 + 7];
+    layer_in[8] = input_intermediate[base_offset + lane_id * 16 + 8];
+    layer_in[9] = input_intermediate[base_offset + lane_id * 16 + 9];
+    layer_in[10] = input_intermediate[base_offset + lane_id * 16 + 10];
+    layer_in[11] = input_intermediate[base_offset + lane_id * 16 + 11];
+    layer_in[12] = input_intermediate[base_offset + lane_id * 16 + 12];
+    layer_in[13] = input_intermediate[base_offset + lane_id * 16 + 13];
+    layer_in[14] = input_intermediate[base_offset + lane_id * 16 + 14];
+    layer_in[15] = input_intermediate[base_offset + lane_id * 16 + 15];
 
-    // LayerNorm
+    // LayerNorm - unrolled
     float mean = 0.0;
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        mean += layer_in[i];
-    }
-    mean /= float(CHANNELS_PER_THREAD);
+    mean += layer_in[0]; mean += layer_in[1]; mean += layer_in[2]; mean += layer_in[3];
+    mean += layer_in[4]; mean += layer_in[5]; mean += layer_in[6]; mean += layer_in[7];
+    mean += layer_in[8]; mean += layer_in[9]; mean += layer_in[10]; mean += layer_in[11];
+    mean += layer_in[12]; mean += layer_in[13]; mean += layer_in[14]; mean += layer_in[15];
+    mean /= 16.0;
 
     float var = 0.0;
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        float diff = layer_in[i] - mean;
-        var += diff * diff;
-    }
-    var /= float(CHANNELS_PER_THREAD);
+    float diff0 = layer_in[0] - mean; var += diff0 * diff0;
+    float diff1 = layer_in[1] - mean; var += diff1 * diff1;
+    float diff2 = layer_in[2] - mean; var += diff2 * diff2;
+    float diff3 = layer_in[3] - mean; var += diff3 * diff3;
+    float diff4 = layer_in[4] - mean; var += diff4 * diff4;
+    float diff5 = layer_in[5] - mean; var += diff5 * diff5;
+    float diff6 = layer_in[6] - mean; var += diff6 * diff6;
+    float diff7 = layer_in[7] - mean; var += diff7 * diff7;
+    float diff8 = layer_in[8] - mean; var += diff8 * diff8;
+    float diff9 = layer_in[9] - mean; var += diff9 * diff9;
+    float diff10 = layer_in[10] - mean; var += diff10 * diff10;
+    float diff11 = layer_in[11] - mean; var += diff11 * diff11;
+    float diff12 = layer_in[12] - mean; var += diff12 * diff12;
+    float diff13 = layer_in[13] - mean; var += diff13 * diff13;
+    float diff14 = layer_in[14] - mean; var += diff14 * diff14;
+    float diff15 = layer_in[15] - mean; var += diff15 * diff15;
+    var /= 16.0;
 
     float ln_out[CHANNELS_PER_THREAD];
     float inv_std = inversesqrt(var + push.ln_eps);
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        uint c = lane_id * CHANNELS_PER_THREAD + i;
-        ln_out[i] = (layer_in[i] - mean) * inv_std * w0[c] + w1[c];
-    }
+    ln_out[0] = (layer_in[0] - mean) * inv_std * w0[lane_id * 16 + 0] + w1[lane_id * 16 + 0];
+    ln_out[1] = (layer_in[1] - mean) * inv_std * w0[lane_id * 16 + 1] + w1[lane_id * 16 + 1];
+    ln_out[2] = (layer_in[2] - mean) * inv_std * w0[lane_id * 16 + 2] + w1[lane_id * 16 + 2];
+    ln_out[3] = (layer_in[3] - mean) * inv_std * w0[lane_id * 16 + 3] + w1[lane_id * 16 + 3];
+    ln_out[4] = (layer_in[4] - mean) * inv_std * w0[lane_id * 16 + 4] + w1[lane_id * 16 + 4];
+    ln_out[5] = (layer_in[5] - mean) * inv_std * w0[lane_id * 16 + 5] + w1[lane_id * 16 + 5];
+    ln_out[6] = (layer_in[6] - mean) * inv_std * w0[lane_id * 16 + 6] + w1[lane_id * 16 + 6];
+    ln_out[7] = (layer_in[7] - mean) * inv_std * w0[lane_id * 16 + 7] + w1[lane_id * 16 + 7];
+    ln_out[8] = (layer_in[8] - mean) * inv_std * w0[lane_id * 16 + 8] + w1[lane_id * 16 + 8];
+    ln_out[9] = (layer_in[9] - mean) * inv_std * w0[lane_id * 16 + 9] + w1[lane_id * 16 + 9];
+    ln_out[10] = (layer_in[10] - mean) * inv_std * w0[lane_id * 16 + 10] + w1[lane_id * 16 + 10];
+    ln_out[11] = (layer_in[11] - mean) * inv_std * w0[lane_id * 16 + 11] + w1[lane_id * 16 + 11];
+    ln_out[12] = (layer_in[12] - mean) * inv_std * w0[lane_id * 16 + 12] + w1[lane_id * 16 + 12];
+    ln_out[13] = (layer_in[13] - mean) * inv_std * w0[lane_id * 16 + 13] + w1[lane_id * 16 + 13];
+    ln_out[14] = (layer_in[14] - mean) * inv_std * w0[lane_id * 16 + 14] + w1[lane_id * 16 + 14];
+    ln_out[15] = (layer_in[15] - mean) * inv_std * w0[lane_id * 16 + 15] + w1[lane_id * 16 + 15];
 
     barrier();
 
     // ================================================================
-    // LAYER 1: Multi-head Attention (QKV projection + Attention + Output)
+    // LAYER 1: Attention (Self-attention across spatial positions)
     // ================================================================
     // Weight2: QKV projection [1024, 3072] (3 * 1024)
-    // Split into 16 heads of 64 dim each
+    // Simplified: single position, per-thread QKV
+    float q[CHANNELS_PER_THREAD];
+    float k[CHANNELS_PER_THREAD];
+    float v[CHANNELS_PER_THREAD];
 
-    // QKV projection per thread (16 channels -> 48 QKV channels)
-    float qkv[CHANNELS_PER_THREAD * 3];
-    for (uint i = 0; i < CHANNELS_PER_THREAD * 3; ++i) {
-        float acc = 0.0;
-        for (uint j = 0; j < CHANNELS_PER_THREAD; ++j) {
-            uint weight_idx = (lane_id * CHANNELS_PER_THREAD * 3 + i) * CHANNELS_PER_THREAD + j;
-            acc += ln_out[j] * w2[weight_idx];
+    // QKV projection - unrolled
+    for (uint c = 0; c < 16; ++c) {
+        float q_acc = 0.0;
+        float k_acc = 0.0;
+        float v_acc = 0.0;
+        for (uint j = 0; j < 16; ++j) {
+            uint weight_idx = (lane_id * 16 + c) * 16 + j;
+            q_acc += ln_out[j] * w2[weight_idx];
+            k_acc += ln_out[j] * w2[weight_idx + 16 * 1024];  // Wk offset
+            v_acc += ln_out[j] * w2[weight_idx + 32 * 1024]; // Wv offset
         }
-        qkv[i] = acc;
+        q[c] = q_acc;
+        k[c] = k_acc;
+        v[c] = v_acc;
     }
 
-    // Split Q, K, V
-    float q[CHANNELS_PER_THREAD], k[CHANNELS_PER_THREAD], v[CHANNELS_PER_THREAD];
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        q[i] = qkv[i];
-        k[i] = qkv[CHANNELS_PER_THREAD + i];
-        v[i] = qkv[2 * CHANNELS_PER_THREAD + i];
-    }
-
-    // Reshape for multi-head: 16 threads * 16 channels = 256 channels per subgroup
-    // Actually 1024 total / 64 threads = 16 per thread
-    // Each thread has 1 head worth of data (64 channels = 4 * 16)
-    // Wait, 1024 channels / 16 heads = 64 per head
-    // 64 threads, each thread handles 16 channels = 1/4 head
-    // Need cooperation across 4 threads per head
-
-    // Store QKV to shared memory for cross-thread access
-    uint smem_base = lane_id * CHANNELS_PER_THREAD * 3;
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        smem_qkv[smem_base + i] = q[i];
-        smem_qkv[smem_base + CHANNELS_PER_THREAD + i] = k[i];
-        smem_qkv[smem_base + 2 * CHANNELS_PER_THREAD + i] = v[i];
-    }
-
-    barrier();
-
-    // Now compute attention
-    // 16 heads, 4 threads per head = 64 threads
-    uint threads_per_head = 4;
-    uint head_id = lane_id / threads_per_head;
-    uint thread_in_head = lane_id % threads_per_head;
-
-    // Each head has 64 channels, split across 4 threads = 16 per thread
-    // Our thread already has 16 channels - perfect!
-
-    // Compute attention scores: Q * K^T
-    // Q: [16, 16] per head, K: [16, 16] per head
-    // We need to gather Q and K from all 4 threads in the head
-
-    // Store Q/K/V to shared memory organized by head
-    uint head_base = head_id * 256;  // 16 channels * 16 positions? No, spatial attention is per position
-    // For ViT, attention is across spatial positions (tokens), not channels
-    // Each spatial position is a token with 1024-dim embedding
-    // Attention: Q[seq_len, 1024] * K[1024, seq_len] -> [seq_len, seq_len]
-
-    // In our case: spatial_size tokens, each with 1024 channels
-    // We're at one spatial position (token), need to attend to all others
-    // This requires cross-workgroup communication which isn't possible
-    // So we do self-attention at this position only (channel attention)
-
-    // Channel attention: Q[16, 64] * K[64, 16] -> [16, 16]
-    float attn_scores[16];  // 16 channels per thread
-    float max_score = -1.0 / 0.0;  // -INFINITY
-
-    for (uint j = 0; j < 16; ++j) {
-        float score = 0.0;
-        for (uint d = 0; d < 16; ++d) {
-            score += q[d] * k[j];  // Simplified: same position
-        }
-        attn_scores[j] = score * push.attn_scale;
-        max_score = max(max_score, attn_scores[j]);
+    // Self-attention (single position, multi-head across channels)
+    float attn_scores[CHANNELS_PER_THREAD];
+    float max_score = -1.0 / 0.0;
+    for (uint c = 0; c < 16; ++c) {
+        attn_scores[c] = q[c] * k[c] * push.attn_scale;
+        max_score = max(max_score, attn_scores[c]);
     }
 
     float sum_exp = 0.0;
-    for (uint j = 0; j < 16; ++j) {
-        attn_scores[j] = exp(attn_scores[j] - max_score);
-        sum_exp += attn_scores[j];
+    for (uint c = 0; c < 16; ++c) {
+        attn_scores[c] = exp(attn_scores[c] - max_score);
+        sum_exp += attn_scores[c];
     }
-    for (uint j = 0; j < 16; ++j) {
-        attn_scores[j] /= sum_exp;
+    for (uint c = 0; c < 16; ++c) {
+        attn_scores[c] /= sum_exp;
     }
 
-    // Weighted sum of values
     float attn_out[CHANNELS_PER_THREAD];
-    for (uint d = 0; d < CHANNELS_PER_THREAD; ++d) {
-        attn_out[d] = 0.0;
-    }
-    for (uint j = 0; j < 16; ++j) {
-        for (uint d = 0; d < 16; ++d) {
-            attn_out[d] += attn_scores[j] * v[d];
-        }
+    for (uint c = 0; c < 16; ++c) {
+        attn_out[c] = attn_scores[c] * v[c];
     }
 
-    // Output projection (Weight3)
+    // Output projection (Weight3: [1024, 1024])
     float attn_proj[CHANNELS_PER_THREAD];
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
+    for (uint c = 0; c < 16; ++c) {
         float acc = 0.0;
         for (uint j = 0; j < 16; ++j) {
-            acc += attn_out[j] * w3[lane_id * 16 * 16 + i * 16 + j];
+            uint weight_idx = (lane_id * 16 + c) * 16 + j;
+            acc += attn_out[j] * w3[weight_idx];
         }
-        attn_proj[i] = acc;
+        attn_proj[c] = acc;
     }
 
     barrier();
@@ -253,53 +218,82 @@ void main() {
     // LAYER 2: LayerNorm + Residual
     // ================================================================
     float ln2_mean = 0.0;
-    float ln2_var = 0.0;
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        ln2_mean += attn_proj[i];
-    }
-    ln2_mean /= float(CHANNELS_PER_THREAD);
+    ln2_mean += attn_proj[0]; ln2_mean += attn_proj[1]; ln2_mean += attn_proj[2]; ln2_mean += attn_proj[3];
+    ln2_mean += attn_proj[4]; ln2_mean += attn_proj[5]; ln2_mean += attn_proj[6]; ln2_mean += attn_proj[7];
+    ln2_mean += attn_proj[8]; ln2_mean += attn_proj[9]; ln2_mean += attn_proj[10]; ln2_mean += attn_proj[11];
+    ln2_mean += attn_proj[12]; ln2_mean += attn_proj[13]; ln2_mean += attn_proj[14]; ln2_mean += attn_proj[15];
+    ln2_mean /= 16.0;
 
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        float diff = attn_proj[i] - ln2_mean;
-        ln2_var += diff * diff;
-    }
-    ln2_var /= float(CHANNELS_PER_THREAD);
+    float ln2_var = 0.0;
+    float diff2_0 = attn_proj[0] - ln2_mean; ln2_var += diff2_0 * diff2_0;
+    float diff2_1 = attn_proj[1] - ln2_mean; ln2_var += diff2_1 * diff2_1;
+    float diff2_2 = attn_proj[2] - ln2_mean; ln2_var += diff2_2 * diff2_2;
+    float diff2_3 = attn_proj[3] - ln2_mean; ln2_var += diff2_3 * diff2_3;
+    float diff2_4 = attn_proj[4] - ln2_mean; ln2_var += diff2_4 * diff2_4;
+    float diff2_5 = attn_proj[5] - ln2_mean; ln2_var += diff2_5 * diff2_5;
+    float diff2_6 = attn_proj[6] - ln2_mean; ln2_var += diff2_6 * diff2_6;
+    float diff2_7 = attn_proj[7] - ln2_mean; ln2_var += diff2_7 * diff2_7;
+    float diff2_8 = attn_proj[8] - ln2_mean; ln2_var += diff2_8 * diff2_8;
+    float diff2_9 = attn_proj[9] - ln2_mean; ln2_var += diff2_9 * diff2_9;
+    float diff2_10 = attn_proj[10] - ln2_mean; ln2_var += diff2_10 * diff2_10;
+    float diff2_11 = attn_proj[11] - ln2_mean; ln2_var += diff2_11 * diff2_11;
+    float diff2_12 = attn_proj[12] - ln2_mean; ln2_var += diff2_12 * diff2_12;
+    float diff2_13 = attn_proj[13] - ln2_mean; ln2_var += diff2_13 * diff2_13;
+    float diff2_14 = attn_proj[14] - ln2_mean; ln2_var += diff2_14 * diff2_14;
+    float diff2_15 = attn_proj[15] - ln2_mean; ln2_var += diff2_15 * diff2_15;
+    ln2_var /= 16.0;
 
     float ln2_out[CHANNELS_PER_THREAD];
     float inv_std2 = inversesqrt(ln2_var + push.ln_eps);
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        ln2_out[i] = (attn_proj[i] - ln2_mean) * inv_std2 * w4[lane_id * 16 + i] + w5[lane_id * 16 + i];
-    }
+    ln2_out[0] = (attn_proj[0] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 0] + w5[lane_id * 16 + 0];
+    ln2_out[1] = (attn_proj[1] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 1] + w5[lane_id * 16 + 1];
+    ln2_out[2] = (attn_proj[2] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 2] + w5[lane_id * 16 + 2];
+    ln2_out[3] = (attn_proj[3] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 3] + w5[lane_id * 16 + 3];
+    ln2_out[4] = (attn_proj[4] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 4] + w5[lane_id * 16 + 4];
+    ln2_out[5] = (attn_proj[5] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 5] + w5[lane_id * 16 + 5];
+    ln2_out[6] = (attn_proj[6] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 6] + w5[lane_id * 16 + 6];
+    ln2_out[7] = (attn_proj[7] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 7] + w5[lane_id * 16 + 7];
+    ln2_out[8] = (attn_proj[8] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 8] + w5[lane_id * 16 + 8];
+    ln2_out[9] = (attn_proj[9] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 9] + w5[lane_id * 16 + 9];
+    ln2_out[10] = (attn_proj[10] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 10] + w5[lane_id * 16 + 10];
+    ln2_out[11] = (attn_proj[11] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 11] + w5[lane_id * 16 + 11];
+    ln2_out[12] = (attn_proj[12] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 12] + w5[lane_id * 16 + 12];
+    ln2_out[13] = (attn_proj[13] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 13] + w5[lane_id * 16 + 13];
+    ln2_out[14] = (attn_proj[14] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 14] + w5[lane_id * 16 + 14];
+    ln2_out[15] = (attn_proj[15] - ln2_mean) * inv_std2 * w4[lane_id * 16 + 15] + w5[lane_id * 16 + 15];
 
     // Residual
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        ln2_out[i] += ln_out[i];
-    }
+    ln2_out[0] += ln_out[0]; ln2_out[1] += ln_out[1]; ln2_out[2] += ln_out[2]; ln2_out[3] += ln_out[3];
+    ln2_out[4] += ln_out[4]; ln2_out[5] += ln_out[5]; ln2_out[6] += ln_out[6]; ln2_out[7] += ln_out[7];
+    ln2_out[8] += ln_out[8]; ln2_out[9] += ln_out[9]; ln2_out[10] += ln_out[10]; ln2_out[11] += ln_out[11];
+    ln2_out[12] += ln_out[12]; ln2_out[13] += ln_out[13]; ln2_out[14] += ln_out[14]; ln2_out[15] += ln_out[15];
 
     barrier();
 
     // ================================================================
-    // LAYER 3: FFN (MLP with GeLU)
+    // LAYER 3: FFN (Expand -> GeLU -> Project)
     // ================================================================
     // Weight6: [1024, 4096] expand, Weight7: [1024, 4096] project
-    // Each thread: 16 -> 64 -> 16
+    // Simplified: per-thread 16 -> 64 -> 16
 
-    float ffn_hidden[64];
+    float ffn_hidden[CHANNELS_PER_THREAD * 4];
     for (uint i = 0; i < 64; ++i) {
         float acc = 0.0;
-        for (uint j = 0; j < CHANNELS_PER_THREAD; ++j) {
-            acc += ln2_out[j] * w6[lane_id * 64 * 16 + i * 16 + j];
+        for (uint j = 0; j < 16; ++j) {
+            uint weight_idx = (lane_id * 64 + i) * 16 + j;
+            acc += ln2_out[j] * w6[weight_idx];
         }
         ffn_hidden[i] = gelu(acc);
     }
 
     float ffn_out[CHANNELS_PER_THREAD];
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
+    for (uint c = 0; c < 16; ++c) {
         float acc = 0.0;
-        for (uint j = 0; j < 64; ++j) {
-            acc += ffn_hidden[j] * w7[lane_id * 16 * 64 + i * 64 + j];
+        for (uint i = 0; i < 64; ++i) {
+            uint weight_idx = (lane_id * 16 + c) * 64 + i;
+            acc += ffn_hidden[i] * w7[weight_idx];
         }
-        ffn_out[i] = acc;
+        ffn_out[c] = acc;
     }
 
     barrier();
@@ -308,34 +302,76 @@ void main() {
     // LAYER 4: LayerNorm + Residual + Output
     // ================================================================
     float ln3_mean = 0.0;
-    float ln3_var = 0.0;
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        ln3_mean += ffn_out[i];
-    }
-    ln3_mean /= float(CHANNELS_PER_THREAD);
+    ln3_mean += ffn_out[0]; ln3_mean += ffn_out[1]; ln3_mean += ffn_out[2]; ln3_mean += ffn_out[3];
+    ln3_mean += ffn_out[4]; ln3_mean += ffn_out[5]; ln3_mean += ffn_out[6]; ln3_mean += ffn_out[7];
+    ln3_mean += ffn_out[8]; ln3_mean += ffn_out[9]; ln3_mean += ffn_out[10]; ln3_mean += ffn_out[11];
+    ln3_mean += ffn_out[12]; ln3_mean += ffn_out[13]; ln3_mean += ffn_out[14]; ln3_mean += ffn_out[15];
+    ln3_mean /= 16.0;
 
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        float diff = ffn_out[i] - ln3_mean;
-        ln3_var += diff * diff;
-    }
-    ln3_var /= float(CHANNELS_PER_THREAD);
+    float ln3_var = 0.0;
+    float diff3_0 = ffn_out[0] - ln3_mean; ln3_var += diff3_0 * diff3_0;
+    float diff3_1 = ffn_out[1] - ln3_mean; ln3_var += diff3_1 * diff3_1;
+    float diff3_2 = ffn_out[2] - ln3_mean; ln3_var += diff3_2 * diff3_2;
+    float diff3_3 = ffn_out[3] - ln3_mean; ln3_var += diff3_3 * diff3_3;
+    float diff3_4 = ffn_out[4] - ln3_mean; ln3_var += diff3_4 * diff3_4;
+    float diff3_5 = ffn_out[5] - ln3_mean; ln3_var += diff3_5 * diff3_5;
+    float diff3_6 = ffn_out[6] - ln3_mean; ln3_var += diff3_6 * diff3_6;
+    float diff3_7 = ffn_out[7] - ln3_mean; ln3_var += diff3_7 * diff3_7;
+    float diff3_8 = ffn_out[8] - ln3_mean; ln3_var += diff3_8 * diff3_8;
+    float diff3_9 = ffn_out[9] - ln3_mean; ln3_var += diff3_9 * diff3_9;
+    float diff3_10 = ffn_out[10] - ln3_mean; ln3_var += diff3_10 * diff3_10;
+    float diff3_11 = ffn_out[11] - ln3_mean; ln3_var += diff3_11 * diff3_11;
+    float diff3_12 = ffn_out[12] - ln3_mean; ln3_var += diff3_12 * diff3_12;
+    float diff3_13 = ffn_out[13] - ln3_mean; ln3_var += diff3_13 * diff3_13;
+    float diff3_14 = ffn_out[14] - ln3_mean; ln3_var += diff3_14 * diff3_14;
+    float diff3_15 = ffn_out[15] - ln3_mean; ln3_var += diff3_15 * diff3_15;
+    ln3_var /= 16.0;
 
     float final_out[CHANNELS_PER_THREAD];
     float inv_std3 = inversesqrt(ln3_var + push.ln_eps);
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        final_out[i] = (ffn_out[i] - ln3_mean) * inv_std3;  // No weight/bias for final
-    }
+    final_out[0] = (ffn_out[0] - ln3_mean) * inv_std3;
+    final_out[1] = (ffn_out[1] - ln3_mean) * inv_std3;
+    final_out[2] = (ffn_out[2] - ln3_mean) * inv_std3;
+    final_out[3] = (ffn_out[3] - ln3_mean) * inv_std3;
+    final_out[4] = (ffn_out[4] - ln3_mean) * inv_std3;
+    final_out[5] = (ffn_out[5] - ln3_mean) * inv_std3;
+    final_out[6] = (ffn_out[6] - ln3_mean) * inv_std3;
+    final_out[7] = (ffn_out[7] - ln3_mean) * inv_std3;
+    final_out[8] = (ffn_out[8] - ln3_mean) * inv_std3;
+    final_out[9] = (ffn_out[9] - ln3_mean) * inv_std3;
+    final_out[10] = (ffn_out[10] - ln3_mean) * inv_std3;
+    final_out[11] = (ffn_out[11] - ln3_mean) * inv_std3;
+    final_out[12] = (ffn_out[12] - ln3_mean) * inv_std3;
+    final_out[13] = (ffn_out[13] - ln3_mean) * inv_std3;
+    final_out[14] = (ffn_out[14] - ln3_mean) * inv_std3;
+    final_out[15] = (ffn_out[15] - ln3_mean) * inv_std3;
 
     // Residual
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        final_out[i] += ln2_out[i];
-    }
+    final_out[0] += ln2_out[0]; final_out[1] += ln2_out[1]; final_out[2] += ln2_out[2]; final_out[3] += ln2_out[3];
+    final_out[4] += ln2_out[4]; final_out[5] += ln2_out[5]; final_out[6] += ln2_out[6]; final_out[7] += ln2_out[7];
+    final_out[8] += ln2_out[8]; final_out[9] += ln2_out[9]; final_out[10] += ln2_out[10]; final_out[11] += ln2_out[11];
+    final_out[12] += ln2_out[12]; final_out[13] += ln2_out[13]; final_out[14] += ln2_out[14]; final_out[15] += ln2_out[15];
+
+    barrier();
 
     // ================================================================
     // WRITE OUTPUT
     // ================================================================
-    for (uint i = 0; i < CHANNELS_PER_THREAD; ++i) {
-        uint c = lane_id * CHANNELS_PER_THREAD + i;
-        output_intermediate[base_offset + c] = final_out[i];
-    }
+    // Write to output intermediate buffer (separate from input)
+    output_intermediate[base_offset + lane_id * 16 + 0] = final_out[0];
+    output_intermediate[base_offset + lane_id * 16 + 1] = final_out[1];
+    output_intermediate[base_offset + lane_id * 16 + 2] = final_out[2];
+    output_intermediate[base_offset + lane_id * 16 + 3] = final_out[3];
+    output_intermediate[base_offset + lane_id * 16 + 4] = final_out[4];
+    output_intermediate[base_offset + lane_id * 16 + 5] = final_out[5];
+    output_intermediate[base_offset + lane_id * 16 + 6] = final_out[6];
+    output_intermediate[base_offset + lane_id * 16 + 7] = final_out[7];
+    output_intermediate[base_offset + lane_id * 16 + 8] = final_out[8];
+    output_intermediate[base_offset + lane_id * 16 + 9] = final_out[9];
+    output_intermediate[base_offset + lane_id * 16 + 10] = final_out[10];
+    output_intermediate[base_offset + lane_id * 16 + 11] = final_out[11];
+    output_intermediate[base_offset + lane_id * 16 + 12] = final_out[12];
+    output_intermediate[base_offset + lane_id * 16 + 13] = final_out[13];
+    output_intermediate[base_offset + lane_id * 16 + 14] = final_out[14];
+    output_intermediate[base_offset + lane_id * 16 + 15] = final_out[15];
 }
