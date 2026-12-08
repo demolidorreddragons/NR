@@ -1,0 +1,174 @@
+diff --git a/docs/HARDWARE_QUALIFICATION_PLAN.md b/docs/HARDWARE_QUALIFICATION_PLAN.md
+index cbd1f6d..90387fa 100644
+--- a/docs/HARDWARE_QUALIFICATION_PLAN.md
++++ b/docs/HARDWARE_QUALIFICATION_PLAN.md
+@@ -66,9 +66,9 @@ manifests are checked by `tools/validate_hardware_evidence.py`
+    qualified on that title, staging copy described to the
+    framebuffer adapter contract. No generic framebuffer claim;
+    GPU addresses never dereferenced as CPU pointers. Neural
+-   on/off is a controller-combo toggle (D-pad Right + Options,
+-   plain press, chosen by Deniz; validate against the title's
+-   bindings on device): OFF/observe-only at boot, press-to-enable only
++   on/off is a controller-combo toggle (D-pad Right + Touchpad,
++   plain press, chosen by Deniz after Right + Options conflicted
++   on device; validate against the title's bindings): OFF/observe-only at boot, press-to-enable only
+    with all gates green, immediate OFF = plain flip +
+    temporal-cache flush (`neural_toggle` host contract).
+ 6. **Activation.** Only with gates 1–5 green in the evidence
+diff --git a/docs/NR_PLAN_STAGES_2_9.md b/docs/NR_PLAN_STAGES_2_9.md
+index 291fac1..9087c6c 100644
+--- a/docs/NR_PLAN_STAGES_2_9.md
++++ b/docs/NR_PLAN_STAGES_2_9.md
+@@ -27,12 +27,13 @@ distribution hashes do not qualify. Confirm PluginLoader
+ enabled from allowlisted config booleans only.
+ 
+ ## 5. Controller constants — wired, device validation pending
+-`ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_OPTIONS` from
++`ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_TOUCH_PAD` from
+ OpenOrbis `orbis/Pad.h` (same header as existing chords) now
+ feeds `pne_nr_runtime_combo_sample` in `main.c` (plain press,
+-fail-closed, notification on change). Pending: CI compile
+-against pinned Pad.h and on-device conflict check vs God of
+-War Ragnarök bindings (Options opens in-game menus).
++fail-closed, notification on change). Replaced Right + Options
++after Deniz confirmed on device that Options opens the God of
++War Ragnarök menu. Pending: CI compile against pinned Pad.h
++and on-device conflict check of the new combo.
+ 
+ ## 6. Bubble/menu draw path — host raster done, blit pending
+ `fps_bubble_raster` draws the round top-left badge + FPS
+diff --git a/docs/PRX_RUNTIME_BRIDGE.md b/docs/PRX_RUNTIME_BRIDGE.md
+index 001fd09..3329243 100644
+--- a/docs/PRX_RUNTIME_BRIDGE.md
++++ b/docs/PRX_RUNTIME_BRIDGE.md
+@@ -44,10 +44,11 @@ forces OFF).
+    on God of War Ragnarök, and its profile observed on device
+    (`docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md`). Without a
+    staging copy the framebuffer contract has no input.
+-4. **Input combo**: wired in `main.c` (D-pad Right + Options
++4. **Input combo**: wired in `main.c` (D-pad Right + Touchpad
+    from OpenOrbis `orbis/Pad.h`, plain press, fail-closed
+-   notification); validate conflict with the title's own
+-   bindings on device (Options opens menus in-game).
++   notification); replaced Right + Options after Deniz confirmed
++   on device that Options opens the God of War Ragnarok menu.
++   Validate the new combo against the title's bindings.
+ 5. **Overlay/menu draw**: bubble + menu rasterize host-side
+    into RGBA8 staging with bitmap-font labels, and the DMA
+    blit into a linear frame is planned; the plugin still has
+diff --git a/docs/RENDER_CONFIG_MENU.md b/docs/RENDER_CONFIG_MENU.md
+index cf9de18..f72658d 100644
+--- a/docs/RENDER_CONFIG_MENU.md
++++ b/docs/RENDER_CONFIG_MENU.md
+@@ -5,7 +5,7 @@ No PS4 UI/input/filesystem ABI is claimed; a future device
+ layer maps input to abstract menu actions, renders menu and
+ overlay state, supplies an opaque title key observed on the
+ console, and persists the serialized store where qualified.
+-The on/off shortcut remains D-pad Right + Options (plain
++The on/off shortcut remains D-pad Right + Touchpad (plain
+ press, `neural_toggle.h`); the menu only sets intensity and
+ features. Menu open, toggle OFF, 1x or invalid config all
+ fail closed to a plain flip. Saving a change flushes the
+diff --git a/docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md b/docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md
+index b2d3b94..ab33a2b 100644
+--- a/docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md
++++ b/docs/TITLE_PROFILE_GOD_OF_WAR_RAGNAROK.md
+@@ -48,9 +48,12 @@ Host contract: `platform/ps4/gcn8/host/neural_toggle.{h,cpp}`
+ (test: `tests/test_neural_toggle.cpp`). No input ABI is claimed:
+ a future device layer reports only whether the chosen combo is
+ held, with a monotonic timestamp. Chosen combo (Deniz):
+-D-pad Right + Options, a plain press (no hold). It must still be validated
+-on the console against the title's own bindings before use; if
+-it conflicts, another combo feeds the same contract.
++D-pad Right + Touchpad, a plain press (no hold). The earlier
++D-pad Right + Options combo was replaced after Deniz confirmed
++on device that Options opens the game's menu. The new combo must
++still be validated on the console against the title's own
++bindings before use; if it conflicts, another combo feeds the
++same contract.
+ 
+ Behaviour, fail-closed:
+ 
+diff --git a/platform/ps4/gcn8/host/neural_toggle.h b/platform/ps4/gcn8/host/neural_toggle.h
+index 1718aac..d9fc208 100644
+--- a/platform/ps4/gcn8/host/neural_toggle.h
++++ b/platform/ps4/gcn8/host/neural_toggle.h
+@@ -12,9 +12,11 @@ namespace pne::gcn8 {
+ // This is deliberately NOT an input ABI: no pad button codes,
+ // touchpad semantics or GoldHEN/input API cross this seam. A
+ // future device layer reports only whether the chosen combo
+-// (D-pad Right + Options, a plain press, chosen by Deniz) is
+-// currently held, with a monotonic timestamp. Conflict with the
+-// title's own bindings is still a device-validation question;
++// (D-pad Right + Touchpad, a plain press, chosen by Deniz) is
++// currently held, with a monotonic timestamp. The earlier
++// D-pad Right + Options combo conflicted on device (Options
++// opens the God of War Ragnarok menu); conflict of the new
++// combo with the title's bindings is still to validate;
+ // this contract only guarantees the
+ // toggle behaviour once a combo level is supplied:
+ //
+diff --git a/platform/ps4/gcn8/host/render_config_menu.h b/platform/ps4/gcn8/host/render_config_menu.h
+index 7c44d31..c9c2d83 100644
+--- a/platform/ps4/gcn8/host/render_config_menu.h
++++ b/platform/ps4/gcn8/host/render_config_menu.h
+@@ -26,7 +26,7 @@ namespace pne::gcn8 {
+ // nonzero title key observed on the console, and persists the
+ // serialized store where the app is qualified to write. The
+ // neural on/off shortcut stays the separate toggle contract
+-// (D-pad Right + Options, a plain press; neural_toggle.h).
++// (D-pad Right + Touchpad, a plain press; neural_toggle.h).
+ //
+ // Fail-closed semantics:
+ // - 1x = no amplification (plain flip), also the default for
+diff --git a/platform/ps4/goldhen/plugin/main.c b/platform/ps4/goldhen/plugin/main.c
+index 3d7eda9..23641b5 100644
+--- a/platform/ps4/goldhen/plugin/main.c
++++ b/platform/ps4/goldhen/plugin/main.c
+@@ -114,13 +114,15 @@ static void *input_thread(void *arg) {
+     else NotifyStatic(TEX_ICON_SYSTEM, "PNE: autorize, verifique o lote ou aguarde o envio atual");
+    }
+    upload_was_down = upload_down;
+-   // Neural toggle combo chosen by Deniz: D-pad Right + Options,
+-   // plain press. Constants from OpenOrbis orbis/Pad.h (same
+-   // header as the chords above). Fail-closed: the bridge only
+-   // enables neural planning when every preflight gate is green;
+-   // today it stays observe-only. Validate against the title's
+-   // own bindings on device (Options opens menus in-game).
+-   const uint32_t nr_combo = ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_OPTIONS;
++   // Neural toggle combo chosen by Deniz: D-pad Right +
++   // Touchpad, plain press. (The earlier Right + Options combo
++   // conflicted on device: Options opens the God of War
++   // Ragnarok menu.) Constants from OpenOrbis orbis/Pad.h
++   // (same header as the chords above). Fail-closed: the bridge
++   // only enables neural planning when every preflight gate is
++   // green; today it stays observe-only. Validate the new combo
++   // against the title's own bindings on device.
++   const uint32_t nr_combo = ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_TOUCH_PAD;
+    const bool nr_combo_down = (data.buttons & nr_combo) == nr_combo;
+    if (nr_combo_down != nr_combo_was_down) {
+     const uint64_t now_us = g_frequency
+diff --git a/platform/ps4/goldhen/plugin/nr_runtime_bridge.h b/platform/ps4/goldhen/plugin/nr_runtime_bridge.h
+index 6620afc..ccbe6fa 100644
+--- a/platform/ps4/goldhen/plugin/nr_runtime_bridge.h
++++ b/platform/ps4/goldhen/plugin/nr_runtime_bridge.h
+@@ -45,7 +45,7 @@ uint32_t pne_nr_runtime_blockers(void);
+ void pne_nr_runtime_set_calibration(uint32_t cost_per_budget_unit_us,
+                                     uint32_t tile_budget);
+ 
+-// Feed one combo-level sample (D-pad Right + Options, plain
++// Feed one combo-level sample (D-pad Right + Touchpad, plain
+ // press; the device layer reports only held/not-held plus a
+ // monotonic timestamp -- no pad ABI crosses this seam).
+ // Returns flag bits: 1=enabled, 2=changed, 4=flush temporal
+diff --git a/tests/test_neural_toggle.cpp b/tests/test_neural_toggle.cpp
+index 903faab..1c8442e 100644
+--- a/tests/test_neural_toggle.cpp
++++ b/tests/test_neural_toggle.cpp
+@@ -1,5 +1,5 @@
+ // Neural toggle shortcut contract: OFF at boot, plain press
+-// (D-pad Right + Options) toggles on the edge with gates green,
++// (D-pad Right + Touchpad) toggles on the edge with gates green,
+ // immediate OFF with temporal-cache flush, debounce,
+ // once-per-press, fail-closed clock/gates.
+ #include "framebuffer_adapter.h"

@@ -114,13 +114,14 @@ static void *input_thread(void *arg) {
     else NotifyStatic(TEX_ICON_SYSTEM, "PNE: autorize, verifique o lote ou aguarde o envio atual");
    }
    upload_was_down = upload_down;
-   // Neural toggle combo chosen by Deniz: D-pad Right + Options,
-   // plain press. Constants from OpenOrbis orbis/Pad.h (same
-   // header as the chords above). Fail-closed: the bridge only
-   // enables neural planning when every preflight gate is green;
-   // today it stays observe-only. Validate against the title's
-   // own bindings on device (Options opens menus in-game).
-   const uint32_t nr_combo = ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_OPTIONS;
+   // Neural toggle combo chosen by Deniz: D-pad Up + Cross (X), plain press. (The earlier Right + Options combo
+   // conflicted on device: Options opens the God of War
+   // Ragnarok menu.) Constants from OpenOrbis orbis/Pad.h
+   // (same header as the chords above). Fail-closed: the bridge
+   // only enables neural planning when every preflight gate is
+   // green; today it stays observe-only. Validate the new combo
+   // against the title's own bindings on device.
+   const uint32_t nr_combo = ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_CROSS;
    const bool nr_combo_down = (data.buttons & nr_combo) == nr_combo;
    if (nr_combo_down != nr_combo_was_down) {
     const uint64_t now_us = g_frequency
@@ -148,8 +149,15 @@ static void *input_thread(void *arg) {
 
 s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  (void)argc; (void)argv;
+ // Load proof FIRST: if this never appears, GoldHEN did not
+ // load the PRX (registration/loader/imports), not a combo bug.
+ final_printf("plugin_load entered\n");
+ NotifyStatic(TEX_ICON_SYSTEM, "PNE: plugin loading");
  g_frequency = sceKernelGetProcessTimeCounterFrequency();
- if (!g_frequency) return -1;
+ if (!g_frequency) {
+  NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (timer)");
+  return -1;
+ }
  // Bridge starts fail-closed: only "plugin loaded" is evidenced
  // here; firmware/adapter/readback/backend/hashes/activation
  // stay unproven until device evidence sets them.
@@ -162,6 +170,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  atomic_store(&g_running, true);
  HOOK32(sceGnmSubmitAndFlipCommandBuffers);
  if (scePthreadCreate(&g_input_thread, NULL, input_thread, NULL, "pne_input") != 0) {
+  NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (input thread)");
   atomic_store(&g_running, false);
   UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
   return -1;
