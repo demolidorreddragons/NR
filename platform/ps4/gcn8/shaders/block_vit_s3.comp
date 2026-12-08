@@ -1,0 +1,121 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// block_vit stage 3 of 3 (split of block_vit.comp; semantics unchanged).
+// See block_vit_s1.comp for the split rationale and dispatch sequence:
+//   s1: binding 11 -> binding 12   (LN + QKV + scores + exp)
+//   s2: binding 12 -> binding 11   (attention proj + LN2 + residual)
+//   s3: binding 11 -> binding 12   (this file: FFN + LN3 + residual)
+//
+// Input: ln2_out[c] at binding 11 [base + c] (written by s2), where
+// base = spatial * channels + lane_id * 16.
+// Output: final result at binding 12 [base + c], exactly where the
+// monolithic block_vit wrote output_intermediate.
+//
+// FFN: hidden[i] = gelu(sum_j ln2_out[j] * w6[(lane_id*64 + i)*16 + j])
+// for i in 0..63, ffn_out[c] = sum_i hidden[i] * w7[(lane_id*16 + c)*64
+// + i]. LN3 has no weight/bias; residual adds ln2_out. Statistics over
+// this thread's 16 ffn_out values (mean/var divided by 16). Summation
+// order ascending everywhere. gelu() below is verbatim from
+// dlss_nr_common.glsl (inlined so this stage needs no include).
+// No barrier(): each thread touches only its own LDS slice.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (identical to block_vit.comp)
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;
+    float ln_eps;
+    float rms_eps;
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+    uint upscale_factor;
+    float blend_weight;
+    uint _pad[7];
+} push;
+
+layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
+layout(set = 0, binding = 10, std430) readonly buffer Weight7 { float w7[]; };
+
+// ln2_out from s2 (readonly in this stage)
+layout(set = 0, binding = 11, std430) readonly buffer InputIntermediate { float input_intermediate[]; };
+
+// Final output (write-only)
+layout(set = 0, binding = 12, std430) buffer OutputIntermediate { float output_intermediate[]; };
+
+// Per-thread LDS slices of 96 floats:
+//   +0  ln2_out
+//   +16 hidden[64]
+//   +80 ffn_out
+shared float s[64 * 96];
+
+// Verbatim from dlss_nr_common.glsl
+float gelu(float x) {
+    float x3 = x * x * x;
+    float inner = 0.7978845608028654 * (x + 0.044715 * x3);
+    float tanh_inner = tanh(inner);
+    return 0.5 * x * (1.0 + tanh_inner);
+}
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+    if (gid_x >= push.width || gid_y >= push.height) return;
+
+    uint lane_id = gl_SubgroupInvocationID;
+    uint tid = gl_LocalInvocationID.y * 8 + gl_LocalInvocationID.x;
+    uint sb = tid * 96;
+    uint base = (gid_y * push.width + gid_x) * push.channels + lane_id * 16;
+    uint wb = lane_id * 16;
+
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        s[sb + c] = input_intermediate[base + c];
+    }
+
+    // FFN expand 16 -> 64 with GeLU (w6)
+    [[dont_unroll]] for (uint i = 0; i < 64; ++i) {
+        float acc = 0.0;
+        [[dont_unroll]] for (uint j = 0; j < 16; ++j) {
+            acc += s[sb + j] * w6[(lane_id * 64 + i) * 16 + j];
+        }
+        s[sb + 16 + i] = gelu(acc);
+    }
+
+    // FFN project 64 -> 16 (w7); accumulate LN3 mean in ascending c
+    float ln3_mean = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        float acc = 0.0;
+        [[dont_unroll]] for (uint i = 0; i < 64; ++i) {
+            acc += s[sb + 16 + i] * w7[(wb + c) * 64 + i];
+        }
+        s[sb + 80 + c] = acc;
+        ln3_mean += acc;
+    }
+    ln3_mean /= 16.0;
+
+    float ln3_var = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        float d = s[sb + 80 + c] - ln3_mean;
+        ln3_var += d * d;
+    }
+    ln3_var /= 16.0;
+
+    // LN3 (no weight/bias) plus ln2_out residual, original operation order
+    float inv_std3 = inversesqrt(ln3_var + push.ln_eps);
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        output_intermediate[base + c] =
+            (s[sb + 80 + c] - ln3_mean) * inv_std3 + s[sb + c];
+    }
+}

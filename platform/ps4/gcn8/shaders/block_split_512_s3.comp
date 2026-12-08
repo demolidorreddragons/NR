@@ -1,0 +1,122 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// block_split_512, stage 3 of 3: FFN (w6 expand + gelu, w7 project, hidden
+// 256) + LayerNorm3 without weight/bias plus the ln2 residual. Split from
+// block_split_512.comp so the GCN code fits the ~1016-byte .sb chunk-offset
+// cap; semantics, indexing quirks and ascending summation order are
+// preserved exactly.
+//
+// Dispatch sequence (same grid/workgroup/push constants as the original,
+// host barrier between stages; buffer descriptors never move):
+//   s1: binding 11 = X (original input, 1 plane), binding 12 = Y (2 planes)
+//   s2: binding 12 = Y (read),  binding 11 = X (write ln2, plane 0)
+//   s3: binding 11 = X (read ln2), binding 12 = Y (write final, plane 0)
+// Final result is in Y plane 0, i.e. binding 12 as in the original shader.
+// X needs spatial_size*channels floats; Y needs 2*spatial_size*channels
+// floats (plane stride = spatial_size*channels; spatial_size must be
+// >= width*height, normally equal). This stage reads ln2 from X plane 0 and
+// writes the final output to Y plane 0, both at
+// spatial*channels + subgroup_id*64 + c.
+//
+// One thread per spatial position; the thread owns the 64-channel slice at
+// subgroup_id*64 inside push.channels (original quirk, preserved) and its
+// own LDS slice (tid*64) in each staging block:
+//   block 0: ln2, block 1: hidden chunk of 64, block 2: ffn_out accumulators.
+// Hidden units are processed in ascending chunks of 64 (i = 0..255 overall),
+// so each ffn_out[c] sum keeps the original ascending-i order. All loops are
+// rolled with [[dont_unroll]]; no dynamically indexed local arrays (ACO GFX8
+// store_deref limitation).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (identical to block_split_512.comp)
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;
+    float ln_eps;
+    float rms_eps;
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+    uint upscale_factor;
+    float blend_weight;
+    uint _pad[7];
+} push;
+
+// Only the bindings this stage uses, at their original numbers.
+layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
+layout(set = 0, binding = 10, std430) readonly buffer Weight7 { float w7[]; };
+layout(set = 0, binding = 11, std430) readonly buffer InputIntermediate { float input_intermediate[]; };
+layout(set = 0, binding = 12, std430) buffer OutputIntermediate { float output_intermediate[]; };
+
+shared float s_stage[3 * 64 * 64];
+
+// Same gelu formula as dlss_nr_common.glsl, inlined so this stage does not
+// pull in the whole common header.
+float gelu(float x) {
+    float x3 = x * x * x;
+    float inner = 0.7978845608028654 * (x + 0.044715 * x3);
+    return 0.5 * x * (1.0 + tanh(inner));
+}
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+    if (gid_x >= push.width || gid_y >= push.height) return;
+    uint sg64 = gl_SubgroupID * 64;
+    uint base = (gid_y * push.width + gid_x) * push.channels + sg64;
+    uint sbase = gl_LocalInvocationIndex * 64;
+
+    [[dont_unroll]] for (uint c = 0; c < 64; ++c) {
+        s_stage[sbase + c] = input_intermediate[base + c];
+        s_stage[8192 + sbase + c] = 0.0;
+    }
+
+    // FFN: hidden[i] = gelu(sum_j ln2[j] * w6[(subgroup_id*256 + i)*64 + j]),
+    // ffn_out[c] = sum_i hidden[i] * w7[(sg64 + c)*256 + i], i ascending.
+    [[dont_unroll]] for (uint hbase = 0; hbase < 256; hbase += 64) {
+        [[dont_unroll]] for (uint i = 0; i < 64; ++i) {
+            float acc = 0.0;
+            [[dont_unroll]] for (uint j = 0; j < 64; ++j) {
+                acc += s_stage[sbase + j] * w6[(gl_SubgroupID * 256 + hbase + i) * 64 + j];
+            }
+            s_stage[4096 + sbase + i] = gelu(acc);
+        }
+        [[dont_unroll]] for (uint c = 0; c < 64; ++c) {
+            float acc = s_stage[8192 + sbase + c];
+            [[dont_unroll]] for (uint i = 0; i < 64; ++i) {
+                acc += s_stage[4096 + sbase + i] * w7[(sg64 + c) * 256 + hbase + i];
+            }
+            s_stage[8192 + sbase + c] = acc;
+        }
+    }
+
+    // LayerNorm3 over ffn_out (no weight/bias; mean/var divided by 64),
+    // plus the ln2 residual, to Y plane 0.
+    float mean3 = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 64; ++c) mean3 += s_stage[8192 + sbase + c];
+    mean3 /= 64.0;
+    float var3 = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 64; ++c) {
+        float d = s_stage[8192 + sbase + c] - mean3;
+        var3 += d * d;
+    }
+    var3 /= 64.0;
+    float inv_std3 = inversesqrt(var3 + push.ln_eps);
+    [[dont_unroll]] for (uint c = 0; c < 64; ++c) {
+        float final_out = (s_stage[8192 + sbase + c] - mean3) * inv_std3;
+        final_out += s_stage[sbase + c];
+        output_intermediate[base + c] = final_out;
+    }
+}

@@ -1,0 +1,152 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// block_vit stage 1 of 3 (split of block_vit.comp; semantics unchanged).
+//
+// Why split: the monolithic block_vit compiles to ~42 KB of GCN code, far
+// above the ~1016-byte ceiling imposed by the uint8
+// chunkusagebaseoffsetdwords field in the .sb trailer. Each stage here is
+// a separate dispatch with rolled loops ([[dont_unroll]], constant bounds)
+// and per-thread LDS staging (no dynamically indexed local arrays), and
+// declares only the bindings it uses (original binding numbers kept).
+// A 2-stage cut (s1 through LN2) measured 1388 B and an s1 through the
+// attention projection 1108 B, both over the ceiling, hence 3 stages.
+//
+// Dispatch sequence (same grid and push constants for every stage, with a
+// host-side barrier between dispatches):
+//   s1: binding 11 -> binding 12   (this file: LN + QKV + scores + exp)
+//   s2: binding 12 -> binding 11   (attention proj + LN2 + residual)
+//   s3: binding 11 -> binding 12   (FFN + LN3 + residual; final output)
+// The final result lands in the binding-12 buffer at
+// spatial * channels + lane_id * 16 + c, exactly where block_vit wrote it.
+//
+// s1 output layout in the binding-12 buffer (must hold
+// 3 * spatial_size * channels floats), three planes of
+// spatial_size * channels, where base = spatial*channels + lane_id*16:
+//   plane 0 [base + c]                        = ln_out[c]
+//   plane 1 [spatial_size*channels + base + c]   = exp(score[c] - max)
+//   plane 2 [2*spatial_size*channels + base + c] = v[c]
+// s2 consumes this layout: it re-sums plane 1 in ascending c to recover
+// sum_exp exactly, and recomputes attn_out[j] = (exp_j / sum_exp) * v[j]
+// inside the projection inner loop. Operands and operation order per
+// element are identical to the original, so results are bit-identical.
+//
+// Thread mapping as in block_vit: one thread per spatial position in an
+// 8x8 group, each thread owns channels lane_id*16 .. lane_id*16+15 and
+// LayerNorm statistics are over those 16 values (mean/var divided by 16).
+// Summation order is ascending everywhere, as in the original.
+// No barrier(): each thread touches only its own LDS slice.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (identical to block_vit.comp)
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;
+    float ln_eps;
+    float rms_eps;
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+    uint upscale_factor;
+    float blend_weight;
+    uint _pad[7];
+} push;
+
+layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Weight1 { float w1[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Weight2 { float w2[]; };
+
+// Input from previous block (readonly)
+layout(set = 0, binding = 11, std430) readonly buffer InputIntermediate { float input_intermediate[]; };
+
+// Three-plane intermediate for s2 (see layout above)
+layout(set = 0, binding = 12, std430) buffer OutputIntermediate { float output_intermediate[]; };
+
+// Per-thread LDS slices of 64 floats:
+//   +0  layer_in -> ln_out
+//   +16 q -> attn_scores -> exp(scores - max)
+//   +32 k
+//   +48 v
+shared float s[64 * 64];
+
+void main() {
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint gid_y = gl_GlobalInvocationID.y;
+    if (gid_x >= push.width || gid_y >= push.height) return;
+
+    uint lane_id = gl_SubgroupInvocationID;
+    uint tid = gl_LocalInvocationID.y * 8 + gl_LocalInvocationID.x;
+    uint sb = tid * 64;
+    uint base = (gid_y * push.width + gid_x) * push.channels + lane_id * 16;
+    uint wb = lane_id * 16;
+
+    // LayerNorm over this thread's 16 channels (w0 = weight, w1 = bias)
+    float mean = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        float x = input_intermediate[base + c];
+        s[sb + c] = x;
+        mean += x;
+    }
+    mean /= 16.0;
+
+    float var = 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        float d = s[sb + c] - mean;
+        var += d * d;
+    }
+    var /= 16.0;
+
+    float inv_std = inversesqrt(var + push.ln_eps);
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        s[sb + c] = (s[sb + c] - mean) * inv_std * w0[wb + c] + w1[wb + c];
+    }
+
+    // QKV projection from ln_out (w2; k at +16*1024, v at +32*1024)
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        float q_acc = 0.0;
+        float k_acc = 0.0;
+        float v_acc = 0.0;
+        [[dont_unroll]] for (uint j = 0; j < 16; ++j) {
+            uint wi = (wb + c) * 16 + j;
+            float lnj = s[sb + j];
+            q_acc += lnj * w2[wi];
+            k_acc += lnj * w2[wi + 16 * 1024];
+            v_acc += lnj * w2[wi + 32 * 1024];
+        }
+        s[sb + 16 + c] = q_acc;
+        s[sb + 32 + c] = k_acc;
+        s[sb + 48 + c] = v_acc;
+    }
+
+    // Attention scores and softmax numerator over the 16 channels.
+    // sum_exp is not stored; s2 re-sums the exp plane in ascending order.
+    float max_score = -1.0 / 0.0;
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        float sc = s[sb + 16 + c] * s[sb + 32 + c] * push.attn_scale;
+        s[sb + 16 + c] = sc;
+        max_score = max(max_score, sc);
+    }
+
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        s[sb + 16 + c] = exp(s[sb + 16 + c] - max_score);
+    }
+
+    // Write ln_out (plane 0), exp scores (plane 1) and v (plane 2) for s2
+    uint plane = push.spatial_size * push.channels;
+    [[dont_unroll]] for (uint c = 0; c < 16; ++c) {
+        output_intermediate[base + c] = s[sb + c];
+        output_intermediate[plane + base + c] = s[sb + 16 + c];
+        output_intermediate[plane * 2 + base + c] = s[sb + 48 + c];
+    }
+}
