@@ -1,0 +1,94 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+// block_final (Block 70) stage 1 of 2 -- split for the ~1016 B GCN code ceiling.
+// Sequence: block_final_s1 -> block_final_s2 (ping-pong intermediates).
+//   s1: input_intermediate[11] + w0,w1,w2[3,4,5] -> output_intermediate[12]
+//       writes proj[32] = LayerNorm(upsampled) projected by w2.
+//   s2: output_intermediate[12] + input_image[0] -> input_intermediate[11]
+// Final block_final output (32 channels, blended + clamped, plus the
+// blend_weight quirk write at base+32) is in binding 11 after s2.
+// NOTE: the original block_final.comp wrote its final output to binding 12;
+// with this two-stage ping-pong the final result lands in binding 11.
+// Thread per spatial position, 32 channels, ascending summation order
+// preserved. Per-thread LDS slice; no local arrays (ACO GFX8 store_deref).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (same as block_final.comp)
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;
+    float ln_eps;
+    float rms_eps;
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+    uint upscale_factor;
+    float blend_weight;
+    uint _pad[7];
+} push;
+
+layout(set = 0, binding = 3, std430) readonly buffer Weight0 { float w0[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Weight1 { float w1[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Weight2 { float w2[]; };
+layout(set = 0, binding = 11, std430) readonly buffer InputIntermediate { float input_intermediate[]; };
+layout(set = 0, binding = 12, std430) buffer OutputIntermediate { float output_intermediate[]; };
+
+shared float s_feat[64 * 32];
+
+void main() {
+    if (gl_GlobalInvocationID.x >= push.width ||
+        gl_GlobalInvocationID.y >= push.height) return;
+
+    uint spatial = gl_GlobalInvocationID.y * push.width + gl_GlobalInvocationID.x;
+    uint base = spatial * 32u;
+    uint sbase = gl_LocalInvocationIndex * 32u;
+
+    // Load upsampled features; mean accumulated in ascending channel order.
+    float mean = 0.0;
+    [[dont_unroll]]
+    for (uint c = 0u; c < 32u; ++c) {
+        float v = input_intermediate[base + c];
+        s_feat[sbase + c] = v;
+        mean += v;
+    }
+    mean /= 32.0;
+
+    float var = 0.0;
+    [[dont_unroll]]
+    for (uint c = 0u; c < 32u; ++c) {
+        float diff = s_feat[sbase + c] - mean;
+        var += diff * diff;
+    }
+    var /= 32.0;
+
+    // LayerNorm in place in the thread's own LDS slice (w0/w1).
+    float inv_std = inversesqrt(var + push.ln_eps);
+    [[dont_unroll]]
+    for (uint c = 0u; c < 32u; ++c) {
+        s_feat[sbase + c] =
+            (s_feat[sbase + c] - mean) * inv_std * w0[c] + w1[c];
+    }
+
+    // Output projection: proj[c] = sum_k ln[k] * w2[c*32+k], ascending k.
+    [[dont_unroll]]
+    for (uint c = 0u; c < 32u; ++c) {
+        uint wbase = c * 32u;
+        float acc = 0.0;
+        [[dont_unroll]]
+        for (uint k = 0u; k < 32u; ++k) {
+            acc += s_feat[sbase + k] * w2[wbase + k];
+        }
+        output_intermediate[base + c] = acc;
+    }
+}
