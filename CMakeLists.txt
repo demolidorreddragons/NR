@@ -91,6 +91,11 @@ add_executable(test_render_config_menu tests/test_render_config_menu.cpp platfor
 target_include_directories(test_render_config_menu PRIVATE platform/ps4/gcn8/host)
 add_test(NAME render_config_menu COMMAND test_render_config_menu)
 
+# PRX bridge seam (host contracts behind the plugin C ABI)
+add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/goldhen/plugin)
+add_test(NAME nr_runtime_bridge COMMAND test_nr_runtime_bridge)
+
 # block_final monolithic vs staged decomposition equivalence (host QA)
 add_executable(test_block_final_stage_equivalence tests/test_block_final_stage_equivalence.cpp platform/ps4/gcn8/host/block_final_reference.cpp)
 target_include_directories(test_block_final_stage_equivalence PRIVATE platform/ps4/gcn8/host)

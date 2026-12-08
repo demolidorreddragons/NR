@@ -6,6 +6,7 @@
 #include <orbis/Pad.h>
 #include <orbis/UserService.h>
 #include <unistd.h>
+#include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
 
@@ -33,6 +34,12 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg) {
  if (atomic_load_explicit(&g_recording, memory_order_relaxed))
   pne_telemetry_on_present(sceKernelGetProcessTimeCounter(), g_frequency, 0, displayBufferIndex);
+ // Host-contract verdict only; no dispatch exists yet, so the
+ // result is observe-only until every preflight gate is proven
+ // on device. Title key 0 = unknown title (default 1x config).
+ (void)pne_nr_runtime_on_flip(sceKernelGetProcessTimeCounter(),
+  g_frequency, displayBufferIndex, count,
+  atomic_load_explicit(&g_recording, memory_order_relaxed) ? 1 : 0, 0);
  return HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
@@ -123,6 +130,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  (void)argc; (void)argv;
  g_frequency = sceKernelGetProcessTimeCounterFrequency();
  if (!g_frequency) return -1;
+ // Bridge starts fail-closed: only "plugin loaded" is evidenced
+ // here; firmware/adapter/readback/backend/hashes/activation
+ // stay unproven until device evidence sets them.
+ pne_nr_runtime_reset();
+ pne_nr_runtime_set_preflight(1, 0, 0, 0, 0, 0, 0, 0);
  atomic_store(&g_running, true);
  HOOK32(sceGnmSubmitAndFlipCommandBuffers);
  if (scePthreadCreate(&g_input_thread, NULL, input_thread, NULL, "pne_input") != 0) {

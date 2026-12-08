@@ -23,7 +23,12 @@ COMMON_FLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -fno-exce
 CFLAGS := $(COMMON_FLAGS) -std=c11 -c
 CXXFLAGS := $(COMMON_FLAGS) -std=c++17 -isystem $(TOOLCHAIN)/include/c++/v1 -c
 LIBS := -lSceLibcInternal -lSceGnmDriver -lScePad -lGoldHEN_Hook -lkernel -lSceSystemService -lSceUserService -lSceHttp -lSceSsl -lSceNet -lSceSysmodule -lc++
-OBJS := $(OBJDIR)/main.o $(OBJDIR)/plugin_common.o $(OBJDIR)/telemetry.o $(OBJDIR)/telemetry_bridge.o $(OBJDIR)/github_client.o
+HOSTDIR := $(ROOT)/platform/ps4/gcn8/host
+# Host contracts linked into the PRX behind nr_runtime_bridge
+# (preflight/toggle/menu/framebuffer/scheduler/stage sequence).
+# They decide observe-only vs neural planning; no GNM dispatch,
+# framebuffer access, pad combo or overlay draw exists yet.
+OBJS := $(OBJDIR)/main.o $(OBJDIR)/plugin_common.o $(OBJDIR)/telemetry.o $(OBJDIR)/telemetry_bridge.o $(OBJDIR)/github_client.o $(OBJDIR)/nr_runtime_bridge.o $(OBJDIR)/plugin_runtime_contract.o $(OBJDIR)/stage_sequence.o $(OBJDIR)/render_config_menu.o $(OBJDIR)/neural_toggle.o $(OBJDIR)/framebuffer_adapter.o $(OBJDIR)/adaptive_sr_scheduler.o
 
 .PHONY: all clean
 all: $(TARGET_PRX)
@@ -41,6 +46,10 @@ $(OBJDIR)/telemetry_bridge.o: $(ROOT)/src/telemetry_bridge.cpp $(ROOT)/include/p
 	$(CXX) $(CXXFLAGS) -I$(ROOT)/include -o $@ $<
 $(OBJDIR)/github_client.o: github_client.cpp $(ROOT)/include/pne/github_oauth.hpp plugin_common.h | $(OBJDIR)
 	$(CXX) $(CXXFLAGS) -o $@ $<
+$(OBJDIR)/nr_runtime_bridge.o: nr_runtime_bridge.cpp nr_runtime_bridge.h | $(OBJDIR)
+	$(CXX) $(CXXFLAGS) -I$(HOSTDIR) -o $@ $<
+$(OBJDIR)/%.o: $(HOSTDIR)/%.cpp $(HOSTDIR)/%.h | $(OBJDIR)
+	$(CXX) $(CXXFLAGS) -I$(HOSTDIR) -o $@ $<
 
 $(TARGET_PRX): $(OBJS) | $(OUTDIR)
 	$(LD) -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x -e _init --eh-frame-hdr -L$(TOOLCHAIN)/lib -L$(GH_SDK) $(GH_SDK)/build/crtprx.o $(OBJS) -o $(TARGET_ELF) $(LIBS)
