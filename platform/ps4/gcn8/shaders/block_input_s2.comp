@@ -1,0 +1,69 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+// block_input (Block 0) stage 2 of 2 -- split for the ~1016 B GCN code ceiling.
+// Sequence: block_input_s1 -> block_input_s2 (ping-pong intermediates).
+//   s1: input_image[0] + w0..w4[3..7] -> output_intermediate[12] (gelu(conv))
+//   s2: output_intermediate[12] + w5,w6[8,9] -> input_intermediate[11]
+// Final block_input output (32 channels) is in binding 11 after s2,
+// matching the original block_input.comp output binding.
+// Output projection: final[c] = sum_k conv[k] * w5[c*32+k] + w6[c],
+// ascending k. Thread per spatial position; per-thread LDS slice,
+// no local arrays (ACO GFX8 store_deref).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (same as block_input.comp)
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint block_id;
+    uint channels;
+    uint height;
+    uint width;
+    uint spatial_size;
+    uint weight_binding_base;
+    uint input_binding;
+    uint output_binding;
+    uint skip_binding;
+    float ln_eps;
+    float rms_eps;
+    float attn_scale;
+    uint num_heads;
+    uint head_dim;
+    uint upscale_factor;
+    float blend_weight;
+    uint _pad[7];
+} push;
+
+layout(set = 0, binding = 8, std430) readonly buffer Weight5 { float w5[]; };
+layout(set = 0, binding = 9, std430) readonly buffer Weight6 { float w6[]; };
+layout(set = 0, binding = 11, std430) buffer InputIntermediate { float input_intermediate[]; };
+layout(set = 0, binding = 12, std430) readonly buffer OutputIntermediate { float output_intermediate[]; };
+
+shared float s_conv[64 * 32];
+
+void main() {
+    if (gl_GlobalInvocationID.x >= push.width ||
+        gl_GlobalInvocationID.y >= push.height) return;
+
+    uint spatial = gl_GlobalInvocationID.y * push.width + gl_GlobalInvocationID.x;
+    uint base = spatial * 32u;
+    uint sbase = gl_LocalInvocationIndex * 32u;
+
+    [[dont_unroll]]
+    for (uint c = 0u; c < 32u; ++c) {
+        s_conv[sbase + c] = output_intermediate[base + c];
+    }
+
+    [[dont_unroll]]
+    for (uint c = 0u; c < 32u; ++c) {
+        uint wbase = c * 32u;
+        float acc = 0.0;
+        [[dont_unroll]]
+        for (uint k = 0u; k < 32u; ++k) {
+            acc += s_conv[sbase + k] * w5[wbase + k];
+        }
+        input_intermediate[base + c] = acc + w6[c];
+    }
+}
