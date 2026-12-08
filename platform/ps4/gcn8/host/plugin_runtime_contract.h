@@ -1,0 +1,104 @@
+#ifndef PNE_GCN8_PLUGIN_RUNTIME_CONTRACT_H
+#define PNE_GCN8_PLUGIN_RUNTIME_CONTRACT_H
+
+#include <cstddef>
+#include <cstdint>
+
+#include "stage_sequence.h"
+
+namespace pne::gcn8 {
+
+// Host-side contract for the GoldHEN plugin runtime path (Phase 2).
+// The plugin today only hooks sceGnmSubmitAndFlipCommandBuffers for
+// timing/display-buffer metadata (platform/ps4/goldhen/plugin/main.c)
+// and must never dereference a GNM GPU address as a CPU pointer.
+// This contract is the fail-closed gate between that observation
+// hook and any neural dispatch: it decides, from read-only preflight
+// evidence, whether a frame may only be observed (plain flip) or may
+// run the stage-sequence plan. It invents no GNM backend, no
+// framebuffer layout and no title adapter; those remain hardware
+// work, and every missing piece keeps the verdict at observe-only.
+
+// Read-only preflight evidence. All fields default to the safe
+// value; a caller must positively establish each fact (console
+// inventory, adapter qualification, embedded-blob audit) before
+// setting it. Evaluating preflight mutates nothing.
+struct PluginPreflightInput {
+    bool goldhen_plugin_loaded = false;
+    bool firmware_identified = false;
+    bool title_adapter_present = false;
+    // Adapter completed GPU->CPU readback + fence + cache coherency
+    // for this title (plugin README safety boundary).
+    bool readback_fence_qualified = false;
+    // A real GNM compute backend exists to consume PlanSteps.
+    bool gnm_backend_present = false;
+    // Embedded .sb registry audit: count of entries with real data
+    // (shader_binaries registry; 19 expected) and whether every
+    // blob hash matched its manifest.
+    std::uint32_t embedded_shader_count = 0;
+    bool embedded_hashes_verified = false;
+    // Deniz confirmed install/activation on the console. Without
+    // it the runtime must not activate anything.
+    bool user_confirmed_activation = false;
+};
+
+enum class PluginPreflightBlocker : std::uint32_t {
+    none = 0,
+    plugin_not_loaded = 1u << 0,
+    firmware_unknown = 1u << 1,
+    no_title_adapter = 1u << 2,
+    readback_unqualified = 1u << 3,
+    no_gnm_backend = 1u << 4,
+    shaders_not_embedded = 1u << 5,
+    hashes_unverified = 1u << 6,
+    activation_unconfirmed = 1u << 7,
+};
+
+struct PluginPreflightVerdict {
+    bool neural_allowed = false;  // true only with zero blockers
+    std::uint32_t blockers = 0;   // PluginPreflightBlocker bitmask
+};
+
+inline constexpr std::uint32_t kExpectedEmbeddedShaders = 19;
+
+PluginPreflightVerdict evaluate_plugin_preflight(
+    const PluginPreflightInput& input) noexcept;
+
+// One flip observation from the present hook. GPU addresses are
+// deliberately absent: only counts/sizes/metadata cross this seam.
+struct PluginFlipObservation {
+    std::uint64_t timestamp_us = 0;
+    std::uint32_t display_buffer_index = 0;
+    std::uint32_t dcb_count = 0;
+    std::uint32_t ccb_count = 0;
+    bool recording_enabled = false;  // user started a session
+};
+
+// A frame plan is either observe-only (plain flip, zero dispatch
+// steps) or a stage-sequence dispatch plan. Prediction confidence
+// zero / scene cut also forces observe-only: never guess.
+enum class PluginFramePlanKind : std::uint8_t { observe_only, neural };
+
+struct PluginFramePlan {
+    PluginFramePlanKind kind = PluginFramePlanKind::observe_only;
+    std::size_t step_count = 0;
+    std::uint32_t blockers = 0;  // preflight blockers, when gated
+};
+
+// Build the frame plan. Fail-closed: any preflight blocker, a
+// non-recording session, invalid observation (zero timestamp),
+// prediction confidence <= 0, or a stage-plan error yields
+// observe_only with step_count 0. On neural, steps[] holds the
+// dispatch/barrier plan from build_stage_plan.
+PluginFramePlan build_plugin_frame_plan(
+    const PluginPreflightInput& preflight,
+    const PluginFlipObservation& observation,
+    float prediction_confidence,
+    const StageBlock* blocks,
+    std::size_t block_count,
+    PlanStep* steps,
+    std::size_t step_capacity) noexcept;
+
+}  // namespace pne::gcn8
+
+#endif

@@ -63,6 +63,11 @@ add_executable(test_gcn8_stage_sequence tests/test_gcn8_stage_sequence.cpp platf
 target_include_directories(test_gcn8_stage_sequence PRIVATE platform/ps4/gcn8/host)
 add_test(NAME gcn8_stage_sequence COMMAND test_gcn8_stage_sequence)
 
+# GoldHEN plugin runtime contract (read-only preflight, fail-closed gate)
+add_executable(test_plugin_runtime_contract tests/test_plugin_runtime_contract.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_plugin_runtime_contract PRIVATE platform/ps4/gcn8/host)
+add_test(NAME plugin_runtime_contract COMMAND test_plugin_runtime_contract)
+
 # block_final monolithic vs staged decomposition equivalence (host QA)
 add_executable(test_block_final_stage_equivalence tests/test_block_final_stage_equivalence.cpp platform/ps4/gcn8/host/block_final_reference.cpp)
 target_include_directories(test_block_final_stage_equivalence PRIVATE platform/ps4/gcn8/host)
@@ -91,13 +96,11 @@ if(NOT PNE_HOST_TEST)
     add_test(NAME gcn8_neural_inference COMMAND test_gcn8_neural_inference)
 endif()
 
-# GCN8 shader binaries validation
-# Only built when NOT in host-test mode (depends on PS4 headers via shader_binaries.h -> compute_pipeline.h)
-if(NOT PNE_HOST_TEST)
-    add_executable(test_gcn8_shader_binaries tests/test_gcn8_shader_binaries.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
-    target_include_directories(test_gcn8_shader_binaries PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4)
-    add_test(NAME gcn8_shader_binaries COMMAND test_gcn8_shader_binaries)
-endif()
+# GCN8 shader binaries validation (embedded .sb registry; header is
+# standalone, so this also runs in host-test mode)
+add_executable(test_gcn8_shader_binaries tests/test_gcn8_shader_binaries.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
+target_include_directories(test_gcn8_shader_binaries PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} platform/ps4/gcn8/ps4)
+add_test(NAME gcn8_shader_binaries COMMAND test_gcn8_shader_binaries)
 
 # GCN8 block graph validation
 # Only built when NOT in host-test mode (depends on PS4 headers via block_graph.h -> weight_loader.h -> compute_pipeline.h)

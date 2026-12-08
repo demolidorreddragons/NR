@@ -1,0 +1,325 @@
+{
+  "block_final_s1": {
+    "crc32": "f861654c",
+    "gcn_code_bytes": 584,
+    "gcn_sha256": "623d58a384dfb4d147d0ac78b0c411d800cda84be4c61d39b0f85ab40b69d32c",
+    "lds_bytes": 8192,
+    "num_input_slots": 1,
+    "sb_bytes": 732,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "3fb155aaaa682972e817f6193b0387aaf8bfe6f0d533f316556737a3945353c1",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 8
+  },
+  "block_final_s2": {
+    "crc32": "6fca0d5c",
+    "gcn_code_bytes": 264,
+    "gcn_sha256": "be1ed2a1ad593681916bb9e09600136be44d68144919c9268be4cd6abdd9e512",
+    "lds_bytes": 0,
+    "num_input_slots": 1,
+    "sb_bytes": 412,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "022ea2b41d2fcde24cd075aeacde431fd66fbca61fa4af5c3435f9de8ff110c8",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 8
+  },
+  "block_fused_s1": {
+    "crc32": "f87284c6",
+    "gcn_code_bytes": 600,
+    "gcn_sha256": "3123c48f70271d8a0d459f77f4ccd835af1465c73236e866016623d6b2206de9",
+    "lds_bytes": 2048,
+    "num_input_slots": 1,
+    "sb_bytes": 748,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "913674b36ef25f1b57529f1e86e211dd1a8bfa6154772959af17f3fef759f372",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 8
+  },
+  "block_fused_s2": {
+    "crc32": "f8111cc9",
+    "gcn_code_bytes": 1004,
+    "gcn_sha256": "99db04cc1339bd52b9ff4213d21d2ac49d7a792b31b554532f41b488d249f927",
+    "lds_bytes": 4096,
+    "num_input_slots": 1,
+    "sb_bytes": 1152,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "dc382d03c77ad0f8282ee16026dd26c6cad4b726aae133ee5d0def4d150bc485",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 8
+  },
+  "block_fused_s3": {
+    "crc32": "6fba7df8",
+    "gcn_code_bytes": 748,
+    "gcn_sha256": "8ab4cc49e1853e892b891ed443b460160baec9c6138599c5c73d436d0a880187",
+    "lds_bytes": 6144,
+    "num_input_slots": 1,
+    "sb_bytes": 896,
+    "scratch_bytes": 0,
+    "sgpr": 16,
+    "sha256": "2c46091a77800d0ec80c6c414a6514269f3be637e28d14f47a4169ce2e1902df",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 8
+  },
+  "block_input_s1": {
+    "crc32": "ffff6111",
+    "gcn_code_bytes": 628,
+    "gcn_sha256": "e42595499c15e86984f064e215c783cd0f55519028b7928bca45c8fb17f551d2",
+    "lds_bytes": 8192,
+    "num_input_slots": 1,
+    "sb_bytes": 776,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "5b2f8132513f09d0b030842e16c6cc34c6dfb3988bea5183d303507bf23b3c83",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 12
+  },
+  "block_input_s2": {
+    "crc32": "8888998d",
+    "gcn_code_bytes": 368,
+    "gcn_sha256": "50a59099c48f11cd716a53645dd0ac071ea2d8e015c531c63203a725bd08377e",
+    "lds_bytes": 8192,
+    "num_input_slots": 1,
+    "sb_bytes": 516,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "17ae355cabe185c012633d3af03d3d147591fcdd17462c5d7837d2b4d881ddbc",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 4
+  },
+  "block_split_512_s1": {
+    "crc32": "7c36b367",
+    "gcn_code_bytes": 980,
+    "gcn_sha256": "fe4228f377a61c1918c4de9b89bba0fc31d7c295783b35459f1af0224e98a808",
+    "lds_bytes": 49152,
+    "num_input_slots": 1,
+    "sb_bytes": 1128,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "897874ae3a30ed0bb417990c6dcf26cedb111f817f808efe256b1269be8d2131",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 12
+  },
+  "block_split_512_s2": {
+    "crc32": "ffe2cbdb",
+    "gcn_code_bytes": 488,
+    "gcn_sha256": "2f2c147d03d3db5dbf7bbb352433f15dbca9c82a99398bfac923002ee0ade677",
+    "lds_bytes": 16384,
+    "num_input_slots": 1,
+    "sb_bytes": 636,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "47986bdffed01082294e45413bc92f5d95116baa3fba481d43e9f564b5a19fcf",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 8
+  },
+  "block_split_512_s3": {
+    "crc32": "0ca8f96e",
+    "gcn_code_bytes": 876,
+    "gcn_sha256": "ecf6c5059bd7b13667930af7ee79988d35b7189de2e5623f50d93ebef53cb3c7",
+    "lds_bytes": 49152,
+    "num_input_slots": 1,
+    "sb_bytes": 1024,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "f3de5ed3024846f25578484dc6b2ce7deb32eb46982c9ae356c1faee0b1cec36",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 8
+  },
+  "block_upsample": {
+    "crc32": "1fcacde8",
+    "gcn_code_bytes": 24,
+    "gcn_sha256": "0cd8fe436bbd31875f2b6dd3f2c5040f5d5b7a1bb840120e132ebc39faef14c0",
+    "lds_bytes": 0,
+    "num_input_slots": 0,
+    "sb_bytes": 168,
+    "scratch_bytes": 0,
+    "sgpr": 16,
+    "sha256": "0b33374cf8cca93c36e4f716a70eb69fb8d5137448035c4c7e5756bb0c74d63e",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 4
+  },
+  "block_vit_s1": {
+    "crc32": "6fca7474",
+    "gcn_code_bytes": 984,
+    "gcn_sha256": "81f65c6b7a5c046a56091e89c1f9d73f130862fc65c513ce0b5721c70c17b0f2",
+    "lds_bytes": 16384,
+    "num_input_slots": 1,
+    "sb_bytes": 1132,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "7f759273948845b23bd023f795da98155dcc7bf883e65d5038f8a6ea9ea0118e",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 12
+  },
+  "block_vit_s2": {
+    "crc32": "7bccb631",
+    "gcn_code_bytes": 684,
+    "gcn_sha256": "130d207e5eab1288a56831d8e08b4bef97a04dfd30e9464e3a5c66dfd58ab5de",
+    "lds_bytes": 16384,
+    "num_input_slots": 1,
+    "sb_bytes": 832,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "dbceca0025aee4ebc2d5b38ce01451de4bc1d33c4194a3c91a71b7ac5e14bbb4",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 12
+  },
+  "block_vit_s3": {
+    "crc32": "7bccdbe5",
+    "gcn_code_bytes": 856,
+    "gcn_sha256": "a08864ae4854da70e11e6dcb96d3c2e9b3dcdbf3756bd98bcfd92193522090bc",
+    "lds_bytes": 24576,
+    "num_input_slots": 1,
+    "sb_bytes": 1004,
+    "scratch_bytes": 0,
+    "sgpr": 16,
+    "sha256": "a63173b8338179cb0d8f2f0e799fc89426ed62ed7273922d7184fd10681df90f",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 12
+  },
+  "e4m3_decode": {
+    "crc32": "ff0c529c",
+    "gcn_code_bytes": 292,
+    "gcn_sha256": "4f2eedef87faa6fca804856f5480aaa5234e3c6cce8660a15a9c576145a6e8ed",
+    "lds_bytes": 0,
+    "num_input_slots": 1,
+    "sb_bytes": 440,
+    "scratch_bytes": 0,
+    "sgpr": 16,
+    "sha256": "914511d40ab8c5b2ece9a765a7bdc19755b379e569e5fa57d76097bfa3d4b829",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 8
+  },
+  "e4m3_encode": {
+    "crc32": "92c24d62",
+    "gcn_code_bytes": 496,
+    "gcn_sha256": "cbd705d9c04ec09e0c992b879a6c397ee6a9fd6ce81c2c04967e9bd56c6f878c",
+    "lds_bytes": 0,
+    "num_input_slots": 1,
+    "sb_bytes": 644,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "76a64c02d150184af77577a35d2bab9d0e664bf53ad75e46eabd45120c5e2923",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 8
+  },
+  "gemm_fp16_accum": {
+    "crc32": "814e99fc",
+    "gcn_code_bytes": 856,
+    "gcn_sha256": "c758df088dc2cb71d34aead1f86849fb06789df351e9aaf5e8116c892ca0d7cb",
+    "lds_bytes": 0,
+    "num_input_slots": 1,
+    "sb_bytes": 1004,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "7da0801f101304ab1d7ebe37359b51be4de431561fc41b336b7c87297a74561f",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 8
+  },
+  "gemm_fp32": {
+    "crc32": "eb605948",
+    "gcn_code_bytes": 960,
+    "gcn_sha256": "5435f33a638fd99afae5d374d632b42e725f31d945390b7e5737b2aefff01b4b",
+    "lds_bytes": 0,
+    "num_input_slots": 1,
+    "sb_bytes": 1108,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "d1308787b556b9e7559b96bb51c5ddb84718ae13cc0e961e9891dd695bb48062",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 36
+  },
+  "gemm_fp32_wave64_tiled": {
+    "crc32": "f886d33e",
+    "gcn_code_bytes": 960,
+    "gcn_sha256": "5435f33a638fd99afae5d374d632b42e725f31d945390b7e5737b2aefff01b4b",
+    "lds_bytes": 0,
+    "num_input_slots": 1,
+    "sb_bytes": 1108,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "0256e867afa7db41e8537e3de83303c63d2f2a57e3119e2f734895c0cecba7e1",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 36
+  }
+}
