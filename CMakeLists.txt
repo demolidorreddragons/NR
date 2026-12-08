@@ -53,10 +53,27 @@ add_executable(test_adaptive_sr_prediction tests/test_adaptive_sr_prediction.cpp
 target_include_directories(test_adaptive_sr_prediction PRIVATE platform/ps4/gcn8/host)
 add_test(NAME adaptive_sr_prediction COMMAND test_adaptive_sr_prediction)
 
+# Adaptive SR command-buffer parser contract (host-side, decoder plug-in)
+add_executable(test_adaptive_sr_cmdbuf tests/test_adaptive_sr_cmdbuf.cpp platform/ps4/gcn8/host/adaptive_sr_cmdbuf.cpp platform/ps4/gcn8/host/adaptive_sr_draw_importance.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+target_include_directories(test_adaptive_sr_cmdbuf PRIVATE platform/ps4/gcn8/host)
+add_test(NAME adaptive_sr_cmdbuf COMMAND test_adaptive_sr_cmdbuf)
+
 # GCN8 stage sequencing contract (13 stage kernels, barriers, planes)
 add_executable(test_gcn8_stage_sequence tests/test_gcn8_stage_sequence.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_gcn8_stage_sequence PRIVATE platform/ps4/gcn8/host)
 add_test(NAME gcn8_stage_sequence COMMAND test_gcn8_stage_sequence)
+
+# block_final monolithic vs staged decomposition equivalence (host QA)
+add_executable(test_block_final_stage_equivalence tests/test_block_final_stage_equivalence.cpp platform/ps4/gcn8/host/block_final_reference.cpp)
+target_include_directories(test_block_final_stage_equivalence PRIVATE platform/ps4/gcn8/host)
+add_test(NAME block_final_stage_equivalence COMMAND test_block_final_stage_equivalence)
+
+# Remaining decomposed blocks: monolithic vs staged equivalence (host QA)
+foreach(block input fused vit split_512)
+  add_executable(test_block_${block}_stage_equivalence tests/test_block_${block}_stage_equivalence.cpp platform/ps4/gcn8/host/block_${block}_reference.cpp)
+  target_include_directories(test_block_${block}_stage_equivalence PRIVATE platform/ps4/gcn8/host)
+  add_test(NAME block_${block}_stage_equivalence COMMAND test_block_${block}_stage_equivalence)
+endforeach()
 
 # GCN8 compute pipeline (host-side structural validation)
 # test_gcn8_compute_pipeline only tests resource_table_contract.h functions, not compute_pipeline.cpp

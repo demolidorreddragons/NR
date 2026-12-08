@@ -38,15 +38,63 @@ bit-identical to the monolithic shader. `block_final_s2` preserves
 the original quirk write `output[base+32] = blend_weight` from lane 0
 of subgroup 0.
 
-## Remaining runtime wiring (not done here)
+## Runtime wiring status
 
-- `platform/ps4/gcn8/ps4/shader_binaries.{h,cpp}` still embeds
-  placeholder binaries under the old monolithic names;
-  `neural_inference.cpp` / `block_graph.cpp` still dispatch one
-  pipeline per block. Sequencing the stages (pipelines per stage,
-  host barriers, plane-sized intermediate buffers, final-binding
-  handling for block_final) is the next runtime step, together with
-  embedding the real `.sb` artifacts from CI.
-- `tools/download_shader_artifacts.py` still pins the old artifact
-  run and the five pre-redesign shaders; refresh it when embedding
-  the new stage binaries.
+- `host/stage_sequence.{h,cpp}` is the single source of truth for
+  the 13 stage kernels: order, ping-pong read/write bindings
+  (11 <-> 12), measured code sizes, final bindings (block_final
+  lands in 11), plane counts (block_vit binding 12 = 3 planes,
+  block_split_512 binding 12 = 2 planes) and intermediate buffer
+  sizing. `build_stage_plan` emits dispatch steps with a barrier
+  between every consecutive dispatch; `sr_stage_work` maps adaptive
+  SR decisions (predicted/reconciled, chained x8/x16 = two passes)
+  onto precompute/correction pass counts. Covered by
+  `tests/test_gcn8_stage_sequence.cpp`.
+- `ps4/shader_binaries.{h,cpp}` now registers the 13 stage kernels
+  plus block_upsample and the single kernels (19 entries). The old
+  zero-filled fake-CPBS placeholders were removed: until real .sb
+  blobs are embedded every entry is `data == nullptr`, `size == 0`,
+  and pipeline creation fails closed.
+- `ps4/block_graph.{h,cpp}` nodes carry their `StageSequence` and
+  final output binding; `ps4/neural_inference.{h,cpp}` creates one
+  pipeline per stage and dispatches stages in order, waiting on the
+  producing pipeline's fence between stages.
+- `tools/download_shader_artifacts.py` lists the stage kernels and
+  refuses the legacy pre-redesign run 44739871394; embedding still
+  requires a green build-gcn8-compute-shaders run on this branch
+  plus `tools/validate_psbc_sb.py` on its artifact.
+
+## CI failure diagnosis (run 48111358214, HEAD 4a500692)
+
+build-shaders failed while host-tests/telemetry passed. Root cause:
+the Contents-API push landed the new files (stage shaders,
+validate_psbc_sb.py) but the modified files kept their old remote
+versions at that HEAD: `.github/workflows/build-gcn8-compute-shaders.yml`
+(no `-n`, invented CPBS/CRC32C verification, no LDS-limit fix),
+`dlss_nr_common.glsl` (pre-compact FP16 conversions),
+`tools/validate_gcn8_sources.py`, `validate_workflow.py`,
+`host-tests.yml` and `CMakeLists.txt`. The workflow therefore
+compiled for the PS5/GFX10.3 default and then rejected every real
+.sb against the invented format. Fix: push the local versions of
+those files (same approval-gated write path) and rerun; no shader
+or validator change is needed.
+
+## Host QA and .sb embedding tooling (2026-12-08)
+
+- `host/block_final_reference.{h,cpp}` + 
+  `tests/test_block_final_stage_equivalence.cpp`: CPU reference of
+  block_final proving the s1->s2 decomposition is bit-identical to
+  the monolithic math on deterministic synthetic data (blend 0/1,
+  constant features/var=0, clamp extremes, quirk write preserved).
+  Decomposition equivalence only; not GPU/hardware proof. The other
+  four decomposed blocks still lack an executed numeric harness.
+- `tools/embed_shader_binaries.py`: fail-closed generator that
+  embeds all 19 registered .sb blobs into shader_binaries.cpp only
+  after every blob passes `validate_psbc_sb.parse_sb` (missing,
+  extra, or invalid aborts with no write; output replaced
+  atomically), recording per-blob SHA-256/GCN SHA-256/CRC32 and
+  VGPR/SGPR/LDS/scratch/threadgroup in a manifest JSON. Covered by
+  `tests/test_embed_shader_binaries.py` (synthetic blobs) and
+  verified against the local `shaders/sb/` set (19 blobs, generated
+  C++ compiles). Real embedding still waits for the green CI
+  artifact on this branch.

@@ -276,10 +276,19 @@ exists yet, and forbids dereferencing GPU addresses as CPU pointers.
    *observation*, not asset access: descriptors point at GPU
    memory whose contents/layout are title-specific, and parsing
    must be fail-closed (unknown packet = skip frame, never guess).
-   Host contract for this layer:
+   Host contracts for this layer:
    `adaptive_sr_draw_importance.{h,cpp}` converts draw metadata
    (bounds, texture size, HUD/transparent, motion) into tile
-   scores; it does not parse real command buffers yet.
+   scores, and `adaptive_sr_cmdbuf.{h,cpp}` is the parser
+   skeleton in front of it: framing validation,
+   viewport/scissor/texture state, and fail-closed semantics
+   (unknown/malformed packet or unclean end = whole frame
+   discarded, zero draws) around a caller-supplied packet
+   decoder. The decoder itself does not exist: PM4 packet
+   layout/opcodes and descriptor formats are not documented in
+   this repo and must be validated on hardware before any real
+   decoding is claimed; the host tests drive the skeleton with a
+   fake, test-only encoding.
 3. **Prediction horizon + frame budget from real timing.** Present-hook
    timestamps give true frame pacing per title, so each frame's
    budget spends the measured headroom on maximum quality (e.g. a
