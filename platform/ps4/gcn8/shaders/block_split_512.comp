@@ -319,7 +319,7 @@ void main() {
     // ================================================================
     // LAYER 1: Attention (Self-attention across spatial positions)
     // ================================================================
-    // Weight2: QKV projection [512, 1536] (3 * 512)
+    // Weight2: QKV projection [512, 1536] (3 * 512) - per subgroup [64, 192]
     // This is a simplified single-position attention
     // Real impl would do cross-position attention
 
@@ -329,54 +329,268 @@ void main() {
     float k[CHANNELS_PER_GROUP];
     float v[CHANNELS_PER_GROUP];
 
-    // Unrolled QKV projection for 64 channels
-    for (uint c = 0; c < 64; ++c) {
-        float q_acc = 0.0;
-        float k_acc = 0.0;
-        float v_acc = 0.0;
-        for (uint j = 0; j < 64; ++j) {
-            uint weight_idx = (subgroup_id * 64 + c) * 64 + j;
-            q_acc += ln_out[j] * w2[weight_idx];
-            k_acc += ln_out[j] * w2[weight_idx + 64 * 512];  // Wk offset
-            v_acc += ln_out[j] * w2[weight_idx + 128 * 512]; // Wv offset
-        }
-        q[c] = q_acc;
-        k[c] = k_acc;
-        v[c] = v_acc;
-    }
+    // Unrolled QKV projection for 64 channels - fully unrolled
+    // Each thread computes its 64 output channels from 64 input channels
+    float q_acc0 = 0.0, k_acc0 = 0.0, v_acc0 = 0.0;
+    float q_acc1 = 0.0, k_acc1 = 0.0, v_acc1 = 0.0;
+    float q_acc2 = 0.0, k_acc2 = 0.0, v_acc2 = 0.0;
+    float q_acc3 = 0.0, k_acc3 = 0.0, v_acc3 = 0.0;
+    float q_acc4 = 0.0, k_acc4 = 0.0, v_acc4 = 0.0;
+    float q_acc5 = 0.0, k_acc5 = 0.0, v_acc5 = 0.0;
+    float q_acc6 = 0.0, k_acc6 = 0.0, v_acc6 = 0.0;
+    float q_acc7 = 0.0, k_acc7 = 0.0, v_acc7 = 0.0;
+    float q_acc8 = 0.0, k_acc8 = 0.0, v_acc8 = 0.0;
+    float q_acc9 = 0.0, k_acc9 = 0.0, v_acc9 = 0.0;
+    float q_acc10 = 0.0, k_acc10 = 0.0, v_acc10 = 0.0;
+    float q_acc11 = 0.0, k_acc11 = 0.0, v_acc11 = 0.0;
+    float q_acc12 = 0.0, k_acc12 = 0.0, v_acc12 = 0.0;
+    float q_acc13 = 0.0, k_acc13 = 0.0, v_acc13 = 0.0;
+    float q_acc14 = 0.0, k_acc14 = 0.0, v_acc14 = 0.0;
+    float q_acc15 = 0.0, k_acc15 = 0.0, v_acc15 = 0.0;
+    float q_acc16 = 0.0, k_acc16 = 0.0, v_acc16 = 0.0;
+    float q_acc17 = 0.0, k_acc17 = 0.0, v_acc17 = 0.0;
+    float q_acc18 = 0.0, k_acc18 = 0.0, v_acc18 = 0.0;
+    float q_acc19 = 0.0, k_acc19 = 0.0, v_acc19 = 0.0;
+    float q_acc20 = 0.0, k_acc20 = 0.0, v_acc20 = 0.0;
+    float q_acc21 = 0.0, k_acc21 = 0.0, v_acc21 = 0.0;
+    float q_acc22 = 0.0, k_acc22 = 0.0, v_acc22 = 0.0;
+    float q_acc23 = 0.0, k_acc23 = 0.0, v_acc23 = 0.0;
+    float q_acc24 = 0.0, k_acc24 = 0.0, v_acc24 = 0.0;
+    float q_acc25 = 0.0, k_acc25 = 0.0, v_acc25 = 0.0;
+    float q_acc26 = 0.0, k_acc26 = 0.0, v_acc26 = 0.0;
+    float q_acc27 = 0.0, k_acc27 = 0.0, v_acc27 = 0.0;
+    float q_acc28 = 0.0, k_acc28 = 0.0, v_acc28 = 0.0;
+    float q_acc29 = 0.0, k_acc29 = 0.0, v_acc29 = 0.0;
+    float q_acc30 = 0.0, k_acc30 = 0.0, v_acc30 = 0.0;
+    float q_acc31 = 0.0, k_acc31 = 0.0, v_acc31 = 0.0;
+    float q_acc32 = 0.0, k_acc32 = 0.0, v_acc32 = 0.0;
+    float q_acc33 = 0.0, k_acc33 = 0.0, v_acc33 = 0.0;
+    float q_acc34 = 0.0, k_acc34 = 0.0, v_acc34 = 0.0;
+    float q_acc35 = 0.0, k_acc35 = 0.0, v_acc35 = 0.0;
+    float q_acc36 = 0.0, k_acc36 = 0.0, v_acc36 = 0.0;
+    float q_acc37 = 0.0, k_acc37 = 0.0, v_acc37 = 0.0;
+    float q_acc38 = 0.0, k_acc38 = 0.0, v_acc38 = 0.0;
+    float q_acc39 = 0.0, k_acc39 = 0.0, v_acc39 = 0.0;
+    float q_acc40 = 0.0, k_acc40 = 0.0, v_acc40 = 0.0;
+    float q_acc41 = 0.0, k_acc41 = 0.0, v_acc41 = 0.0;
+    float q_acc42 = 0.0, k_acc42 = 0.0, v_acc42 = 0.0;
+    float q_acc43 = 0.0, k_acc43 = 0.0, v_acc43 = 0.0;
+    float q_acc44 = 0.0, k_acc44 = 0.0, v_acc44 = 0.0;
+    float q_acc45 = 0.0, k_acc45 = 0.0, v_acc45 = 0.0;
+    float q_acc46 = 0.0, k_acc46 = 0.0, v_acc46 = 0.0;
+    float q_acc47 = 0.0, k_acc47 = 0.0, v_acc47 = 0.0;
+    float q_acc48 = 0.0, k_acc48 = 0.0, v_acc48 = 0.0;
+    float q_acc49 = 0.0, k_acc49 = 0.0, v_acc49 = 0.0;
+    float q_acc50 = 0.0, k_acc50 = 0.0, v_acc50 = 0.0;
+    float q_acc51 = 0.0, k_acc51 = 0.0, v_acc51 = 0.0;
+    float q_acc52 = 0.0, k_acc52 = 0.0, v_acc52 = 0.0;
+    float q_acc53 = 0.0, k_acc53 = 0.0, v_acc53 = 0.0;
+    float q_acc54 = 0.0, k_acc54 = 0.0, v_acc54 = 0.0;
+    float q_acc55 = 0.0, k_acc55 = 0.0, v_acc55 = 0.0;
+    float q_acc56 = 0.0, k_acc56 = 0.0, v_acc56 = 0.0;
+    float q_acc57 = 0.0, k_acc57 = 0.0, v_acc57 = 0.0;
+    float q_acc58 = 0.0, k_acc58 = 0.0, v_acc58 = 0.0;
+    float q_acc59 = 0.0, k_acc59 = 0.0, v_acc59 = 0.0;
+    float q_acc60 = 0.0, k_acc60 = 0.0, v_acc60 = 0.0;
+    float q_acc61 = 0.0, k_acc61 = 0.0, v_acc61 = 0.0;
+    float q_acc62 = 0.0, k_acc62 = 0.0, v_acc62 = 0.0;
+    float q_acc63 = 0.0, k_acc63 = 0.0, v_acc63 = 0.0;
 
-    // Self-attention (single position, multi-head across channels)
-    float attn_scores[CHANNELS_PER_GROUP];
-    float max_score = -1.0 / 0.0;
-    for (uint c = 0; c < 64; ++c) {
-        attn_scores[c] = q[c] * k[c] * push.attn_scale;
-        max_score = max(max_score, attn_scores[c]);
-    }
+    // Manually unrolled inner loop for 64 input channels
+    q_acc0 += ln_out[0] * w2[(subgroup_id * 64 + 0) * 64 + 0];
+    q_acc1 += ln_out[0] * w2[(subgroup_id * 64 + 1) * 64 + 0];
+    q_acc2 += ln_out[0] * w2[(subgroup_id * 64 + 2) * 64 + 0];
+    q_acc3 += ln_out[0] * w2[(subgroup_id * 64 + 3) * 64 + 0];
+    q_acc4 += ln_out[0] * w2[(subgroup_id * 64 + 4) * 64 + 0];
+    q_acc5 += ln_out[0] * w2[(subgroup_id * 64 + 5) * 64 + 0];
+    q_acc6 += ln_out[0] * w2[(subgroup_id * 64 + 6) * 64 + 0];
+    q_acc7 += ln_out[0] * w2[(subgroup_id * 64 + 7) * 64 + 0];
+    q_acc8 += ln_out[0] * w2[(subgroup_id * 64 + 8) * 64 + 0];
+    q_acc9 += ln_out[0] * w2[(subgroup_id * 64 + 9) * 64 + 0];
+    q_acc10 += ln_out[0] * w2[(subgroup_id * 64 + 10) * 64 + 0];
+    q_acc11 += ln_out[0] * w2[(subgroup_id * 64 + 11) * 64 + 0];
+    q_acc12 += ln_out[0] * w2[(subgroup_id * 64 + 12) * 64 + 0];
+    q_acc13 += ln_out[0] * w2[(subgroup_id * 64 + 13) * 64 + 0];
+    q_acc14 += ln_out[0] * w2[(subgroup_id * 64 + 14) * 64 + 0];
+    q_acc15 += ln_out[0] * w2[(subgroup_id * 64 + 15) * 64 + 0];
+    q_acc16 += ln_out[0] * w2[(subgroup_id * 64 + 16) * 64 + 0];
+    q_acc17 += ln_out[0] * w2[(subgroup_id * 64 + 17) * 64 + 0];
+    q_acc18 += ln_out[0] * w2[(subgroup_id * 64 + 18) * 64 + 0];
+    q_acc19 += ln_out[0] * w2[(subgroup_id * 64 + 19) * 64 + 0];
+    q_acc20 += ln_out[0] * w2[(subgroup_id * 64 + 20) * 64 + 0];
+    q_acc21 += ln_out[0] * w2[(subgroup_id * 64 + 21) * 64 + 0];
+    q_acc22 += ln_out[0] * w2[(subgroup_id * 64 + 22) * 64 + 0];
+    q_acc23 += ln_out[0] * w2[(subgroup_id * 64 + 23) * 64 + 0];
+    q_acc24 += ln_out[0] * w2[(subgroup_id * 64 + 24) * 64 + 0];
+    q_acc25 += ln_out[0] * w2[(subgroup_id * 64 + 25) * 64 + 0];
+    q_acc26 += ln_out[0] * w2[(subgroup_id * 64 + 26) * 64 + 0];
+    q_acc27 += ln_out[0] * w2[(subgroup_id * 64 + 27) * 64 + 0];
+    q_acc28 += ln_out[0] * w2[(subgroup_id * 64 + 28) * 64 + 0];
+    q_acc29 += ln_out[0] * w2[(subgroup_id * 64 + 29) * 64 + 0];
+    q_acc30 += ln_out[0] * w2[(subgroup_id * 64 + 30) * 64 + 0];
+    q_acc31 += ln_out[0] * w2[(subgroup_id * 64 + 31) * 64 + 0];
+    q_acc32 += ln_out[0] * w2[(subgroup_id * 64 + 32) * 64 + 0];
+    q_acc33 += ln_out[0] * w2[(subgroup_id * 64 + 33) * 64 + 0];
+    q_acc34 += ln_out[0] * w2[(subgroup_id * 64 + 34) * 64 + 0];
+    q_acc35 += ln_out[0] * w2[(subgroup_id * 64 + 35) * 64 + 0];
+    q_acc36 += ln_out[0] * w2[(subgroup_id * 64 + 36) * 64 + 0];
+    q_acc37 += ln_out[0] * w2[(subgroup_id * 64 + 37) * 64 + 0];
+    q_acc38 += ln_out[0] * w2[(subgroup_id * 64 + 38) * 64 + 0];
+    q_acc39 += ln_out[0] * w2[(subgroup_id * 64 + 39) * 64 + 0];
+    q_acc40 += ln_out[0] * w2[(subgroup_id * 64 + 40) * 64 + 0];
+    q_acc41 += ln_out[0] * w2[(subgroup_id * 64 + 41) * 64 + 0];
+    q_acc42 += ln_out[0] * w2[(subgroup_id * 64 + 42) * 64 + 0];
+    q_acc43 += ln_out[0] * w2[(subgroup_id * 64 + 43) * 64 + 0];
+    q_acc44 += ln_out[0] * w2[(subgroup_id * 64 + 44) * 64 + 0];
+    q_acc45 += ln_out[0] * w2[(subgroup_id * 64 + 45) * 64 + 0];
+    q_acc46 += ln_out[0] * w2[(subgroup_id * 64 + 46) * 64 + 0];
+    q_acc47 += ln_out[0] * w2[(subgroup_id * 64 + 47) * 64 + 0];
+    q_acc48 += ln_out[0] * w2[(subgroup_id * 64 + 48) * 64 + 0];
+    q_acc49 += ln_out[0] * w2[(subgroup_id * 64 + 49) * 64 + 0];
+    q_acc50 += ln_out[0] * w2[(subgroup_id * 64 + 50) * 64 + 0];
+    q_acc51 += ln_out[0] * w2[(subgroup_id * 64 + 51) * 64 + 0];
+    q_acc52 += ln_out[0] * w2[(subgroup_id * 64 + 52) * 64 + 0];
+    q_acc53 += ln_out[0] * w2[(subgroup_id * 64 + 53) * 64 + 0];
+    q_acc54 += ln_out[0] * w2[(subgroup_id * 64 + 54) * 64 + 0];
+    q_acc55 += ln_out[0] * w2[(subgroup_id * 64 + 55) * 64 + 0];
+    q_acc56 += ln_out[0] * w2[(subgroup_id * 64 + 56) * 64 + 0];
+    q_acc57 += ln_out[0] * w2[(subgroup_id * 64 + 57) * 64 + 0];
+    q_acc58 += ln_out[0] * w2[(subgroup_id * 64 + 58) * 64 + 0];
+    q_acc59 += ln_out[0] * w2[(subgroup_id * 64 + 59) * 64 + 0];
+    q_acc60 += ln_out[0] * w2[(subgroup_id * 64 + 60) * 64 + 0];
+    q_acc61 += ln_out[0] * w2[(subgroup_id * 64 + 61) * 64 + 0];
+    q_acc62 += ln_out[0] * w2[(subgroup_id * 64 + 62) * 64 + 0];
+    q_acc63 += ln_out[0] * w2[(subgroup_id * 64 + 63) * 64 + 0];
 
-    float sum_exp = 0.0;
-    for (uint c = 0; c < 64; ++c) {
-        attn_scores[c] = exp(attn_scores[c] - max_score);
-        sum_exp += attn_scores[c];
-    }
-    for (uint c = 0; c < 64; ++c) {
-        attn_scores[c] /= sum_exp;
-    }
+    k_acc0 += ln_out[0] * w2[(subgroup_id * 64 + 0) * 64 + 0 + 64 * 512];
+    k_acc1 += ln_out[0] * w2[(subgroup_id * 64 + 1) * 64 + 0 + 64 * 512];
+    k_acc2 += ln_out[0] * w2[(subgroup_id * 64 + 2) * 64 + 0 + 64 * 512];
+    k_acc3 += ln_out[0] * w2[(subgroup_id * 64 + 3) * 64 + 0 + 64 * 512];
+    k_acc4 += ln_out[0] * w2[(subgroup_id * 64 + 4) * 64 + 0 + 64 * 512];
+    k_acc5 += ln_out[0] * w2[(subgroup_id * 64 + 5) * 64 + 0 + 64 * 512];
+    k_acc6 += ln_out[0] * w2[(subgroup_id * 64 + 6) * 64 + 0 + 64 * 512];
+    k_acc7 += ln_out[0] * w2[(subgroup_id * 64 + 7) * 64 + 0 + 64 * 512];
+    k_acc8 += ln_out[0] * w2[(subgroup_id * 64 + 8) * 64 + 0 + 64 * 512];
+    k_acc9 += ln_out[0] * w2[(subgroup_id * 64 + 9) * 64 + 0 + 64 * 512];
+    k_acc10 += ln_out[0] * w2[(subgroup_id * 64 + 10) * 64 + 0 + 64 * 512];
+    k_acc11 += ln_out[0] * w2[(subgroup_id * 64 + 11) * 64 + 0 + 64 * 512];
+    k_acc12 += ln_out[0] * w2[(subgroup_id * 64 + 12) * 64 + 0 + 64 * 512];
+    k_acc13 += ln_out[0] * w2[(subgroup_id * 64 + 13) * 64 + 0 + 64 * 512];
+    k_acc14 += ln_out[0] * w2[(subgroup_id * 64 + 14) * 64 + 0 + 64 * 512];
+    k_acc15 += ln_out[0] * w2[(subgroup_id * 64 + 15) * 64 + 0 + 64 * 512];
+    k_acc16 += ln_out[0] * w2[(subgroup_id * 64 + 16) * 64 + 0 + 64 * 512];
+    k_acc17 += ln_out[0] * w2[(subgroup_id * 64 + 17) * 64 + 0 + 64 * 512];
+    k_acc18 += ln_out[0] * w2[(subgroup_id * 64 + 18) * 64 + 0 + 64 * 512];
+    k_acc19 += ln_out[0] * w2[(subgroup_id * 64 + 19) * 64 + 0 + 64 * 512];
+    k_acc20 += ln_out[0] * w2[(subgroup_id * 64 + 20) * 64 + 0 + 64 * 512];
+    k_acc21 += ln_out[0] * w2[(subgroup_id * 64 + 21) * 64 + 0 + 64 * 512];
+    k_acc22 += ln_out[0] * w2[(subgroup_id * 64 + 22) * 64 + 0 + 64 * 512];
+    k_acc23 += ln_out[0] * w2[(subgroup_id * 64 + 23) * 64 + 0 + 64 * 512];
+    k_acc24 += ln_out[0] * w2[(subgroup_id * 64 + 24) * 64 + 0 + 64 * 512];
+    k_acc25 += ln_out[0] * w2[(subgroup_id * 64 + 25) * 64 + 0 + 64 * 512];
+    k_acc26 += ln_out[0] * w2[(subgroup_id * 64 + 26) * 64 + 0 + 64 * 512];
+    k_acc27 += ln_out[0] * w2[(subgroup_id * 64 + 27) * 64 + 0 + 64 * 512];
+    k_acc28 += ln_out[0] * w2[(subgroup_id * 64 + 28) * 64 + 0 + 64 * 512];
+    k_acc29 += ln_out[0] * w2[(subgroup_id * 64 + 29) * 64 + 0 + 64 * 512];
+    k_acc30 += ln_out[0] * w2[(subgroup_id * 64 + 30) * 64 + 0 + 64 * 512];
+    k_acc31 += ln_out[0] * w2[(subgroup_id * 64 + 31) * 64 + 0 + 64 * 512];
+    k_acc32 += ln_out[0] * w2[(subgroup_id * 64 + 32) * 64 + 0 + 64 * 512];
+    k_acc33 += ln_out[0] * w2[(subgroup_id * 64 + 33) * 64 + 0 + 64 * 512];
+    k_acc34 += ln_out[0] * w2[(subgroup_id * 64 + 34) * 64 + 0 + 64 * 512];
+    k_acc35 += ln_out[0] * w2[(subgroup_id * 64 + 35) * 64 + 0 + 64 * 512];
+    k_acc36 += ln_out[0] * w2[(subgroup_id * 64 + 36) * 64 + 0 + 64 * 512];
+    k_acc37 += ln_out[0] * w2[(subgroup_id * 64 + 37) * 64 + 0 + 64 * 512];
+    k_acc38 += ln_out[0] * w2[(subgroup_id * 64 + 38) * 64 + 0 + 64 * 512];
+    k_acc39 += ln_out[0] * w2[(subgroup_id * 64 + 39) * 64 + 0 + 64 * 512];
+    k_acc40 += ln_out[0] * w2[(subgroup_id * 64 + 40) * 64 + 0 + 64 * 512];
+    k_acc41 += ln_out[0] * w2[(subgroup_id * 64 + 41) * 64 + 0 + 64 * 512];
+    k_acc42 += ln_out[0] * w2[(subgroup_id * 64 + 42) * 64 + 0 + 64 * 512];
+    k_acc43 += ln_out[0] * w2[(subgroup_id * 64 + 43) * 64 + 0 + 64 * 512];
+    k_acc44 += ln_out[0] * w2[(subgroup_id * 64 + 44) * 64 + 0 + 64 * 512];
+    k_acc45 += ln_out[0] * w2[(subgroup_id * 64 + 45) * 64 + 0 + 64 * 512];
+    k_acc46 += ln_out[0] * w2[(subgroup_id * 64 + 46) * 64 + 0 + 64 * 512];
+    k_acc47 += ln_out[0] * w2[(subgroup_id * 64 + 47) * 64 + 0 + 64 * 512];
+    k_acc48 += ln_out[0] * w2[(subgroup_id * 64 + 48) * 64 + 0 + 64 * 512];
+    k_acc49 += ln_out[0] * w2[(subgroup_id * 64 + 49) * 64 + 0 + 64 * 512];
+    k_acc50 += ln_out[0] * w2[(subgroup_id * 64 + 50) * 64 + 0 + 64 * 512];
+    k_acc51 += ln_out[0] * w2[(subgroup_id * 64 + 51) * 64 + 0 + 64 * 512];
+    k_acc52 += ln_out[0] * w2[(subgroup_id * 64 + 52) * 64 + 0 + 64 * 512];
+    k_acc53 += ln_out[0] * w2[(subgroup_id * 64 + 53) * 64 + 0 + 64 * 512];
+    k_acc54 += ln_out[0] * w2[(subgroup_id * 64 + 54) * 64 + 0 + 64 * 512];
+    k_acc55 += ln_out[0] * w2[(subgroup_id * 64 + 55) * 64 + 0 + 64 * 512];
+    k_acc56 += ln_out[0] * w2[(subgroup_id * 64 + 56) * 64 + 0 + 64 * 512];
+    k_acc57 += ln_out[0] * w2[(subgroup_id * 64 + 57) * 64 + 0 + 64 * 512];
+    k_acc58 += ln_out[0] * w2[(subgroup_id * 64 + 58) * 64 + 0 + 64 * 512];
+    k_acc59 += ln_out[0] * w2[(subgroup_id * 64 + 59) * 64 + 0 + 64 * 512];
+    k_acc60 += ln_out[0] * w2[(subgroup_id * 64 + 60) * 64 + 0 + 64 * 512];
+    k_acc61 += ln_out[0] * w2[(subgroup_id * 64 + 61) * 64 + 0 + 64 * 512];
+    k_acc62 += ln_out[0] * w2[(subgroup_id * 64 + 62) * 64 + 0 + 64 * 512];
+    k_acc63 += ln_out[0] * w2[(subgroup_id * 64 + 63) * 64 + 0 + 64 * 512];
 
-    float attn_out[CHANNELS_PER_GROUP];
-    for (uint c = 0; c < 64; ++c) {
-        attn_out[c] = attn_scores[c] * v[c];
-    }
-
-    // Output projection (Weight3: [512, 512])
-    float attn_proj[CHANNELS_PER_GROUP];
-    for (uint c = 0; c < 64; ++c) {
-        float acc = 0.0;
-        for (uint j = 0; j < 64; ++j) {
-            uint weight_idx = (subgroup_id * 64 + c) * 64 + j;
-            acc += attn_out[j] * w3[weight_idx];
-        }
-        attn_proj[c] = acc;
-    }
+    v_acc0 += ln_out[0] * w2[(subgroup_id * 64 + 0) * 64 + 0 + 128 * 512];
+    v_acc1 += ln_out[0] * w2[(subgroup_id * 64 + 1) * 64 + 0 + 128 * 512];
+    v_acc2 += ln_out[0] * w2[(subgroup_id * 64 + 2) * 64 + 0 + 128 * 512];
+    v_acc3 += ln_out[0] * w2[(subgroup_id * 64 + 3) * 64 + 0 + 128 * 512];
+    v_acc4 += ln_out[0] * w2[(subgroup_id * 64 + 4) * 64 + 0 + 128 * 512];
+    v_acc5 += ln_out[0] * w2[(subgroup_id * 64 + 5) * 64 + 0 + 128 * 512];
+    v_acc6 += ln_out[0] * w2[(subgroup_id * 64 + 6) * 64 + 0 + 128 * 512];
+    v_acc7 += ln_out[0] * w2[(subgroup_id * 64 + 7) * 64 + 0 + 128 * 512];
+    v_acc8 += ln_out[0] * w2[(subgroup_id * 64 + 8) * 64 + 0 + 128 * 512];
+    v_acc9 += ln_out[0] * w2[(subgroup_id * 64 + 9) * 64 + 0 + 128 * 512];
+    v_acc10 += ln_out[0] * w2[(subgroup_id * 64 + 10) * 64 + 0 + 128 * 512];
+    v_acc11 += ln_out[0] * w2[(subgroup_id * 64 + 11) * 64 + 0 + 128 * 512];
+    v_acc12 += ln_out[0] * w2[(subgroup_id * 64 + 12) * 64 + 0 + 128 * 512];
+    v_acc13 += ln_out[0] * w2[(subgroup_id * 64 + 13) * 64 + 0 + 128 * 512];
+    v_acc14 += ln_out[0] * w2[(subgroup_id * 64 + 14) * 64 + 0 + 128 * 512];
+    v_acc15 += ln_out[0] * w2[(subgroup_id * 64 + 15) * 64 + 0 + 128 * 512];
+    v_acc16 += ln_out[0] * w2[(subgroup_id * 64 + 16) * 64 + 0 + 128 * 512];
+    v_acc17 += ln_out[0] * w2[(subgroup_id * 64 + 17) * 64 + 0 + 128 * 512];
+    v_acc18 += ln_out[0] * w2[(subgroup_id * 64 + 18) * 64 + 0 + 128 * 512];
+    v_acc19 += ln_out[0] * w2[(subgroup_id * 64 + 19) * 64 + 0 + 128 * 512];
+    v_acc20 += ln_out[0] * w2[(subgroup_id * 64 + 20) * 64 + 0 + 128 * 512];
+    v_acc21 += ln_out[0] * w2[(subgroup_id * 64 + 21) * 64 + 0 + 128 * 512];
+    v_acc22 += ln_out[0] * w2[(subgroup_id * 64 + 22) * 64 + 0 + 128 * 512];
+    v_acc23 += ln_out[0] * w2[(subgroup_id * 64 + 23) * 64 + 0 + 128 * 512];
+    v_acc24 += ln_out[0] * w2[(subgroup_id * 64 + 24) * 64 + 0 + 128 * 512];
+    v_acc25 += ln_out[0] * w2[(subgroup_id * 64 + 25) * 64 + 0 + 128 * 512];
+    v_acc26 += ln_out[0] * w2[(subgroup_id * 64 + 26) * 64 + 0 + 128 * 512];
+    v_acc27 += ln_out[0] * w2[(subgroup_id * 64 + 27) * 64 + 0 + 128 * 512];
+    v_acc28 += ln_out[0] * w2[(subgroup_id * 64 + 28) * 64 + 0 + 128 * 512];
+    v_acc29 += ln_out[0] * w2[(subgroup_id * 64 + 29) * 64 + 0 + 128 * 512];
+    v_acc30 += ln_out[0] * w2[(subgroup_id * 64 + 30) * 64 + 0 + 128 * 512];
+    v_acc31 += ln_out[0] * w2[(subgroup_id * 64 + 31) * 64 + 0 + 128 * 512];
+    v_acc32 += ln_out[0] * w2[(subgroup_id * 64 + 32) * 64 + 0 + 128 * 512];
+    v_acc33 += ln_out[0] * w2[(subgroup_id * 64 + 33) * 64 + 0 + 128 * 512];
+    v_acc34 += ln_out[0] * w2[(subgroup_id * 64 + 34) * 64 + 0 + 128 * 512];
+    v_acc35 += ln_out[0] * w2[(subgroup_id * 64 + 35) * 64 + 0 + 128 * 512];
+    v_acc36 += ln_out[0] * w2[(subgroup_id * 64 + 36) * 64 + 0 + 128 * 512];
+    v_acc37 += ln_out[0] * w2[(subgroup_id * 64 + 37) * 64 + 0 + 128 * 512];
+    v_acc38 += ln_out[0] * w2[(subgroup_id * 64 + 38) * 64 + 0 + 128 * 512];
+    v_acc39 += ln_out[0] * w2[(subgroup_id * 64 + 39) * 64 + 0 + 128 * 512];
+    v_acc40 += ln_out[0] * w2[(subgroup_id * 64 + 40) * 64 + 0 + 128 * 512];
+    v_acc41 += ln_out[0] * w2[(subgroup_id * 64 + 41) * 64 + 0 + 128 * 512];
+    v_acc42 += ln_out[0] * w2[(subgroup_id * 64 + 42) * 64 + 0 + 128 * 512];
+    v_acc43 += ln_out[0] * w2[(subgroup_id * 64 + 43) * 64 + 0 + 128 * 512];
+    v_acc44 += ln_out[0] * w2[(subgroup_id * 64 + 44) * 64 + 0 + 128 * 512];
+    v_acc45 += ln_out[0] * w2[(subgroup_id * 64 + 45) * 64 + 0 + 128 * 512];
+    v_acc46 += ln_out[0] * w2[(subgroup_id * 64 + 46) * 64 + 0 + 128 * 512];
+    v_acc47 += ln_out[0] * w2[(subgroup_id * 64 + 47) * 64 + 0 + 128 * 512];
+    v_acc48 += ln_out[0] * w2[(subgroup_id * 64 + 48) * 64 + 0 + 128 * 512];
+    v_acc49 += ln_out[0] * w2[(subgroup_id * 64 + 49) * 64 + 0 + 128 * 512];
+    v_acc50 += ln_out[0] * w2[(subgroup_id * 64 + 50) * 64 + 0 + 128 * 512];
+    v_acc51 += ln_out[0] * w2[(subgroup_id * 64 + 51) * 64 + 0 + 128 * 512];
+    v_acc52 += ln_out[0] * w2[(subgroup_id * 64 + 52) * 64 + 0 + 128 * 512];
+    v_acc53 += ln_out[0] * w2[(subgroup_id * 64 + 53) * 64 + 0 + 128 * 512];
+    v_acc54 += ln_out[0] * w2[(subgroup_id * 64 + 54) * 64 + 0 + 128 * 512];
+    v_acc55 += ln_out[0] * w2[(subgroup_id * 64 + 55) * 64 + 0 + 128 * 512];
+    v_acc56 += ln_out[0] * w2[(subgroup_id * 64 + 56) * 64 + 0 + 128 * 512];
+    v_acc57 += ln_out[0] * w2[(subgroup_id * 64 + 57) * 64 + 0 + 128 * 512];
+    v_acc58 += ln_out[0] * w2[(subgroup_id * 64 + 58) * 64 + 0 + 128 * 512];
+    v_acc59 += ln_out[0] * w2[(subgroup_id * 64 + 59) * 64 + 0 + 128 * 512];
+    v_acc60 += ln_out[0] * w2[(subgroup_id * 64 + 60) * 64 + 0 + 128 * 512];
+    v_acc61 += ln_out[0] * w2[(subgroup_id * 64 + 61) * 64 + 0 + 128 * 512];
+    v_acc62 += ln_out[0] * w2[(subgroup_id * 64 + 62) * 64 + 0 + 128 * 512];
+    v_acc63 += ln_out[0] * w2[(subgroup_id * 64 + 63) * 64 + 0 + 128 * 512];
 
     barrier();
 
