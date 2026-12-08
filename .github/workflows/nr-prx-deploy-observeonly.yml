@@ -6,7 +6,8 @@ name: NR PRX deploy (observe-only)
 # non-registered staging name over passive FTP, readback-verifies the
 # staging bytes (SHA-256 must match), preserves the current active PRX as
 # a new backup, then renames staging onto the active path.
-# plugins.ini is only read (registration check), never modified.
+# plugins.ini registration is parsed by section; a missing [default] entry
+# is fixed with a byte-exact backup preserved first.
 #
 # Rollback (manual, via FTP in /data/GoldHEN/plugins):
 #   RNFR ps4_neural_engine.prx        -> RNTO ps4_neural_engine.prx.failed-observeonly
@@ -100,13 +101,57 @@ jobs:
             return $code
           }
 
-          # plugins.ini: read-only registration check, never modified.
+          # plugins.ini: parse sections/comments properly. A bare substring
+          # match passes even when the entry is commented out (';path') or
+          # under a title section instead of [default] -- GoldHEN then never
+          # loads it. If the active [default] entry is missing, preserve a
+          # byte-exact backup, append the entry under [default] (creating
+          # the section if needed, keeping every other line), upload via
+          # staging + rename, and read back to verify.
           $iniLocal = Join-Path $env:RUNNER_TEMP "nr-plugins.ini"
           & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $iniLocal ($base + "data/GoldHEN/plugins.ini") 2>&1 | ForEach-Object { Write-Host ([string]$_) }
           if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_READ_FAILED=$LASTEXITCODE" }
-          $iniText = Get-Content $iniLocal -Raw
-          if ($iniText -notmatch [regex]::Escape("/data/GoldHEN/plugins/$active")) { throw "ACTIVE_PRX_NOT_REGISTERED_IN_PLUGINS_INI_REFUSING_SWAP" }
-          Write-Host "PLUGINS_INI_REGISTRATION_OK (read-only, unchanged)"
+          $activePath = "/data/GoldHEN/plugins/$active"
+          function Test-DefaultRegistration($path) {
+            $section = ""
+            foreach ($raw in (Get-Content -LiteralPath $path)) {
+              $line = $raw.Trim()
+              if ($line -eq "" -or $line.StartsWith(";") -or $line.StartsWith("#")) { continue }
+              if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim(); continue }
+              if ($section -eq "default" -and $line -eq $activePath) { return $true }
+            }
+            return $false
+          }
+          if (Test-DefaultRegistration $iniLocal) {
+            Write-Host "PLUGINS_INI_REGISTRATION_OK section=[default] entry=$activePath"
+          } else {
+            Write-Host "PLUGINS_INI_DEFAULT_ENTRY_MISSING fixing with backup"
+            Get-Content -LiteralPath $iniLocal | ForEach-Object { Write-Host "PLUGINS_INI_LINE: $_" }
+            $iniBackup = "plugins.ini.pre-observeonly-$($env:GITHUB_RUN_ID).bak"
+            & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $iniLocal ($base + "data/GoldHEN/" + $iniBackup) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+            if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_BACKUP_UPLOAD_FAILED=$LASTEXITCODE" }
+            $iniFixed = Join-Path $env:RUNNER_TEMP "nr-plugins-fixed.ini"
+            $lines = @(Get-Content -LiteralPath $iniLocal)
+            $out = New-Object System.Collections.Generic.List[string]
+            $inserted = $false
+            foreach ($raw in $lines) {
+              $out.Add($raw)
+              if (-not $inserted -and $raw.Trim() -eq "[default]") { $out.Add($activePath); $inserted = $true }
+            }
+            if (-not $inserted) { $out.Add("[default]"); $out.Add($activePath) }
+            [IO.File]::WriteAllText($iniFixed, (($out -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+            if (-not (Test-DefaultRegistration $iniFixed)) { throw "PLUGINS_INI_FIX_SELF_CHECK_FAILED" }
+            $iniStage = "plugins.ini.observeonly-stage-$($env:GITHUB_RUN_ID).dat"
+            & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $iniFixed ($base + "data/GoldHEN/" + $iniStage) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+            if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_STAGE_UPLOAD_FAILED=$LASTEXITCODE" }
+            $iniRename = & curl.exe --silent --show-error --ftp-pasv --user $creds --quote "CWD data" --quote "CWD GoldHEN" --quote ("RNFR " + $iniStage) --quote "RNTO plugins.ini" $base 2>&1
+            $iniRename | ForEach-Object { Write-Host ([string]$_) }
+            if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_RENAME_FAILED backup=$iniBackup" }
+            $iniVerify = Join-Path $env:RUNNER_TEMP "nr-plugins-verify.ini"
+            & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $iniVerify ($base + "data/GoldHEN/plugins.ini") 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+            if ($LASTEXITCODE -ne 0 -or -not (Test-DefaultRegistration $iniVerify)) { throw "PLUGINS_INI_FIX_READBACK_FAILED backup=$iniBackup" }
+            Write-Host "PLUGINS_INI_FIXED section=[default] entry=$activePath backup=$iniBackup"
+          }
 
           $listing = Get-Listing
           if (-not (Test-Listed $listing $active)) { throw "ACTIVE_PRX_NOT_FOUND_REFUSING_SWAP" }
