@@ -33,7 +33,7 @@ struct PluginPreflightInput {
     // A real GNM compute backend exists to consume PlanSteps.
     bool gnm_backend_present = false;
     // Embedded .sb registry audit: count of entries with real data
-    // (shader_binaries registry; 19 expected) and whether every
+    // (shader_binaries registry; 20 expected) and whether every
     // blob hash matched its manifest.
     std::uint32_t embedded_shader_count = 0;
     bool embedded_hashes_verified = false;
@@ -59,7 +59,7 @@ struct PluginPreflightVerdict {
     std::uint32_t blockers = 0;   // PluginPreflightBlocker bitmask
 };
 
-inline constexpr std::uint32_t kExpectedEmbeddedShaders = 19;
+inline constexpr std::uint32_t kExpectedEmbeddedShaders = 20;
 
 PluginPreflightVerdict evaluate_plugin_preflight(
     const PluginPreflightInput& input) noexcept;

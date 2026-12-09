@@ -19,7 +19,7 @@ int flip(std::uint64_t counter) {
 }
 
 void all_gates() {
-  pne_nr_runtime_set_preflight(1, 1, 1, 1, 1, 19, 1, 1);
+  pne_nr_runtime_set_preflight(1, 1, 1, 1, 1, 20, 1, 1);
 }
 }  // namespace
 // Fake monotonic clocks (extern "C" to match the bridge seam):
@@ -80,7 +80,7 @@ int main() {
   assert(flip(4 * kFreq) == 1);
 
   // Losing a gate forces OFF + plain flip at once.
-  pne_nr_runtime_set_preflight(1, 1, 1, 1, 0, 19, 1, 1);
+  pne_nr_runtime_set_preflight(1, 1, 1, 1, 0, 20, 1, 1);
   assert(pne_nr_runtime_blockers() != 0);
   assert(flip(5 * kFreq) == 0);
   all_gates();
@@ -90,13 +90,13 @@ int main() {
   assert(pne_nr_runtime_on_flip(0, kFreq, 0, 1, 1, kTitle) == 0);
   assert(pne_nr_runtime_on_flip(kFreq, 0, 0, 1, 1, kTitle) == 0);
 
-  // Observe-only preparation: 19 embedded .sb parsed, scratch
+  // Observe-only preparation: 20 embedded .sb parsed, scratch
   // clear, arena planned, but submit gate stays blocked until
   // device evidence (arena/fence/hook proofs) exists.
   pne_nr_runtime_reset();
   assert(pne_nr_runtime_may_submit() == 0);
-  assert(pne_nr_runtime_prepare() == 19);
-  assert(pne_nr_runtime_prepare() == 19);  // idempotent
+  assert(pne_nr_runtime_prepare() == 20);
+  assert(pne_nr_runtime_prepare() == 20);  // idempotent
   assert(pne_nr_runtime_scratch_clear() == 1);
   assert(pne_nr_runtime_arena_bytes() >= 2ull * 1024 * 1024);
   assert(pne_nr_runtime_may_submit() == 0);
@@ -312,14 +312,15 @@ int main() {
   assert(pne_nr_runtime_multiplier(1) == 7);
   assert(pne_nr_runtime_load_config_text(nullptr, 0) == 0);
 
-  // GPU enhance plan: probe proven above, but shader absent
-  // + descriptor + hook blockers keep dispatch gated.
+  // GPU enhance plan: probe proven above and the image_enhance
+  // .sb is embedded, so SHADER_ABSENT clears; descriptor + hook
+  // blockers still keep dispatch gated.
   PneNrGpuEnhancePlan plan{};
   assert(pne_nr_runtime_gpu_enhance_plan(
       (std::int32_t)0x88000000u, 0, 3840, 2160, 3840,
       &plan) == 0);
   assert(plan.ready == 0);
-  assert((plan.blockers & PNE_NR_GPU_BLOCK_SHADER_ABSENT) != 0);
+  assert((plan.blockers & PNE_NR_GPU_BLOCK_SHADER_ABSENT) == 0);
   assert((plan.blockers & PNE_NR_GPU_BLOCK_DESCRIPTOR) != 0);
   assert((plan.blockers & PNE_NR_GPU_BLOCK_HOOK_SUBMIT) != 0);
   assert(plan.groups_x == 480 && plan.groups_y == 270);

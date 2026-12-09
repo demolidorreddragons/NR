@@ -22,7 +22,7 @@ namespace pne::gcn8 {
 //   COMPUTE_DISPATCH_SCRATCH_BASE register before GFX11
 //   (ac_cmdbuf.h marks it GFX11+). The pinned OpenGNM exposes no
 //   scratch-ring allocation/programming API at all.
-// - All 19 embedded .sb blobs parse with scratch_bytes == 0 and
+// - All 20 embedded .sb blobs parse with scratch_bytes == 0 and
 //   SCRATCH_EN == 0 (proven by test_gnm_submit_gate against the
 //   embedded registry), so the current shader set needs no
 //   scratch programming. Any future shader with scratch stays

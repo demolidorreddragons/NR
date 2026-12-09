@@ -1,6 +1,7 @@
 // Shader binary registry contract after the stage redesign
 // (docs/GCN8_SHADER_STAGES.md): 5 single kernels + 13 stage kernels
-// + block_upsample = 19 entries, embedded from validated PSBC .sb
+// + block_upsample + image_enhance = 20 entries, embedded from
+// validated PSBC .sb
 // blobs by tools/embed_shader_binaries.py (hashes in the manifest
 // next to shader_binaries.cpp). Every entry must carry real data.
 #include "platform/ps4/gcn8/ps4/shader_binaries.h"
@@ -14,7 +15,7 @@ int main() {
     size_t count = 0;
     const ShaderBinary* const* binaries = get_shader_binaries(&count);
     assert(binaries != nullptr);
-    assert(count == 19);
+    assert(count == 20);
     assert(get_shader_binaries(nullptr) != nullptr);
 
     const char* names[] = {
@@ -25,7 +26,7 @@ int main() {
         "block_split_512_s1", "block_split_512_s2", "block_split_512_s3",
         "block_vit_s1", "block_vit_s2", "block_vit_s3",
         "block_final_s1", "block_final_s2",
-        "block_upsample",
+        "block_upsample", "image_enhance",
     };
     for (const char* name : names) {
         const ShaderBinary* s = find_shader_binary(name);

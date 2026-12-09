@@ -34,7 +34,7 @@ Read-only evidence only; any missing item = observe-only/flip puro.
 3. Title adapter present for the specific game.
 4. Readback + fence + cache coherency qualified for that title.
 5. Real GNM compute backend present (does not exist yet).
-6. Embedded shaders: 19/19 `.sb` with manifest hashes verified
+6. Embedded shaders: 20/20 `.sb` with manifest hashes verified
    (`shader_binaries.cpp.manifest.json`, SHA-256 per blob + GCN).
 7. Artifact hashes recorded: PRX, PKG and shader manifest, each a
    full SHA-256 hex from the exact artifact to be used.

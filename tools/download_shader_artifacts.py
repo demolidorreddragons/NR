@@ -30,6 +30,7 @@ SHADER_NAMES = [
     "block_vit_s1", "block_vit_s2", "block_vit_s3",
     "block_final_s1", "block_final_s2",
     "block_upsample",
+    "image_enhance",
 ]
 
 EXPECTED_CRC32 = {

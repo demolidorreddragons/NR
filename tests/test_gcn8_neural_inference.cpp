@@ -80,7 +80,7 @@ static void test_shader_binary_lookup() {
 static void test_get_shader_binaries() {
     size_t count = 0;
     const ShaderBinary* const* binaries = get_shader_binaries(&count);
-    assert(count == 19);  // 5 singles + 13 stage kernels + block_upsample
+    assert(count == 20);  // 5 singles + 13 stage kernels + block_upsample + image_enhance
     assert(binaries != nullptr);
 }
 

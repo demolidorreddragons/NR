@@ -20,7 +20,7 @@ GOOD = {
                       "readback_fence_qualified": True,
                       "profile_qualified": True},
     "gnm_backend_present": True,
-    "shaders": {"embedded_count": 19, "hashes_verified": True},
+    "shaders": {"embedded_count": 20, "hashes_verified": True},
     "user_confirmed_activation": True,
 }
 

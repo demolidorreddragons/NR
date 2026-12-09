@@ -29,7 +29,7 @@ namespace pne::gcn8 {
 //   dcb_sizes_in_bytes, NULL, NULL) then sceGnmSubmitDone
 //   (gnmdriver.h, hardware_smoke.c).
 // Scratch/hook-submission gating lives in gnm_submit_gate.h
-// (current 19 shaders need no scratch). Still blocked:
+// (current 20 shaders need no scratch). Still blocked:
 // submitting from inside the GoldHEN plugin hook (thread/queue
 // ownership unproven) and title framebuffer identity (stage 8).
 

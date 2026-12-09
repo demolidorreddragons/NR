@@ -26,13 +26,20 @@ namespace pne::gcn8 {
 //   draw-bounds drift / frame-diff registration by a future
 //   device layer). No PS4/GoldHEN ABI is assumed or produced.
 // - Pixel synthesis (frame_generator_synthesize below) is a
-//   host-side temporal blend of two caller-supplied RGBA8
-//   frames: one global half-step translation (the decided
-//   offset) plus a weighted blend. It is NOT motion-vector
-//   interpolation: independently moving objects, occlusions
-//   and disocclusions will ghost, and borders replicate edge
-//   pixels. Presenting the result still needs the qualified
-//   per-title framebuffer adapter; no device path is assumed.
+//   host-side temporal interpolation of two caller-supplied
+//   RGBA8 frames. By default it estimates one integer motion
+//   vector per block by symmetric SAD block matching (the
+//   decided global half-step translation is the search
+//   predictor and the per-block fallback), warps both frames
+//   by half the block vector and blends them; blocks whose
+//   best match is poor (occlusion / disocclusion / unrelated
+//   content) fall back to the plain global-translation blend
+//   instead of inventing pixels. It is still NOT game
+//   motion-vector interpolation: motion is block-constant,
+//   integer-pixel, search-range limited, and borders replicate
+//   edge pixels. Presenting the result still needs the
+//   qualified per-title framebuffer adapter; no device path
+//   is assumed.
 // - Temperature is an optional caller-supplied sample. No
 //   sensor is invented: absent means unknown (reported as
 //   such), present-but-invalid or above the configured limit
@@ -206,6 +213,32 @@ const char* frame_generator_blocker_string(
 // by the permille weights. All four channels (alpha included)
 // are blended the same way: straight (non-premultiplied) RGBA8.
 //
+// Block matching (default): the frame is split into blocks
+// (16x16 unless overridden). For each output block an integer
+// content-displacement vector v (previous -> current, pixels)
+// is searched exhaustively (with early SAD termination)
+// around the global predictor
+// v = -2 * offset_pixels, within +-search_radius_pixels
+// (16 unless overridden) of it, minimizing the symmetric SAD
+// between the previous frame sampled at (x - v/2) and the
+// current frame sampled at (x + v/2) over a subsampled grid,
+// plus a small penalty per pixel of deviation from the
+// predictor so flat/ambiguous blocks keep the global motion.
+// A block whose best match is imperfect (typically one
+// straddling a motion boundary) subdivides quadtree-style
+// down to 8x8 leaves, each re-estimated and gated on its
+// own; exact blocks stay at the configured size. Each leaf
+// is then rendered by warping both frames by v/2
+// and blending with the permille weights. If the best mean
+// absolute per-channel difference exceeds
+// kFrameGenBlockMatchMaxMeanSad (occlusion, disocclusion or
+// unrelated content: no credible correspondence), that block
+// falls back to the plain global-translation blend; no pixel
+// is invented beyond the two source frames. Frames too small
+// for at least 2x2 blocks also use the global path wholesale.
+// FrameMotionEstimation::global_translation selects the old
+// global-only behaviour exactly (baseline / opt-out).
+//
 // The decided offset is in tile units and this contract does
 // not know the caller's tile size, so the caller supplies it in
 // pixels; a nonzero offset with a zero tile size fails closed
@@ -236,6 +269,35 @@ struct FrameImageMutableView {
     FramePixelFormat format = FramePixelFormat::unknown;
 };
 
+enum class FrameMotionEstimation : std::uint8_t {
+    // Per-block SAD motion estimation with global fallback.
+    block_matching = 0,
+    // Legacy path: one global half-step translation only.
+    global_translation,
+};
+
+// Block-matching defaults / bounds. A zero request field
+// selects the default; nonzero values outside the bounds are
+// rejected (invalid_argument) rather than clamped.
+inline constexpr std::uint32_t kFrameGenDefaultBlockSizePixels = 16;
+inline constexpr std::uint32_t kFrameGenMinBlockSizePixels = 8;
+inline constexpr std::uint32_t kFrameGenMaxBlockSizePixels = 32;
+inline constexpr std::uint32_t kFrameGenDefaultSearchRadiusPixels = 16;
+inline constexpr std::uint32_t kFrameGenMaxSearchRadiusPixels = 32;
+// Best-match quality gate: mean absolute per-channel (RGB)
+// difference above this is not a credible correspondence.
+inline constexpr float kFrameGenBlockMatchMaxMeanSad = 20.0f;
+
+// Optional caller-owned diagnostics, written only on ok.
+// blocks_total is 0 when the global path ran wholesale
+// (global_translation mode or frame too small for 2x2 blocks).
+struct FrameSynthesisStats {
+    // Leaf blocks after quadtree subdivision.
+    std::uint32_t blocks_total = 0;
+    std::uint32_t blocks_matched = 0;   // warped by block vector
+    std::uint32_t blocks_fallback = 0;  // global blend (bad match)
+};
+
 struct FrameSynthesisRequest {
     FrameImageView previous;
     FrameImageView current;
@@ -250,6 +312,15 @@ struct FrameSynthesisRequest {
     // Blend weights; must each be <= 1000 and sum to 1000.
     std::uint32_t previous_weight_permille = 0;
     std::uint32_t current_weight_permille = 0;
+    // Motion estimation for synthesis (see above). Defaults
+    // keep existing callers working and get block matching.
+    FrameMotionEstimation motion_estimation =
+        FrameMotionEstimation::block_matching;
+    std::uint32_t block_size_pixels = 0;     // 0 = default 16
+    std::uint32_t search_radius_pixels = 0;  // 0 = default 16
+    // Optional diagnostics out-param; must not alias any of
+    // the three frame buffers.
+    FrameSynthesisStats* stats = nullptr;
 };
 
 enum class FrameSynthesisResult : std::uint8_t {

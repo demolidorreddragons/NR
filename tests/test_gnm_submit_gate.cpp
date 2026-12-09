@@ -8,11 +8,11 @@
 using namespace pne::gcn8;
 
 int main() {
-    // The embedded 19-shader set needs no scratch programming:
+    // The embedded 20-shader set needs no scratch programming:
     // every .sb parses with scratch_bytes == 0 and SCRATCH_EN == 0.
     std::size_t count = 0;
     const ShaderBinary* const* binaries = get_shader_binaries(&count);
-    assert(binaries && count == 19);
+    assert(binaries && count == 20);
     std::vector<SbCsRegisters> regs(count);
     for (std::size_t i = 0; i < count; ++i) {
         assert(parse_sb_cs_registers(binaries[i]->data, binaries[i]->size,
