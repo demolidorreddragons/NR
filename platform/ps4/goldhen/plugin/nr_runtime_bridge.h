@@ -372,6 +372,16 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
     PneNrClockUsFn now_us);
 int pne_nr_runtime_overlay_on(void);
+// Compile-time display-write gate shared with main.c so the
+// submit hook and flip thread can be true passthrough /
+// absent while it is 0 (device 2026-12-09: flicker + fan
+// with per-flip hook work and a flip-event thread waking
+// every flip for a bubble that cannot draw). Re-enable only
+// with evidenced displayed-buffer identity in the same change.
+#define PNE_NR_CPU_DISPLAY_WRITE_ENABLED 0
+static inline int pne_nr_runtime_display_write_enabled(void) {
+  return PNE_NR_CPU_DISPLAY_WRITE_ENABLED;
+}
 // Build identity logged at plugin_load and on every toggle
 // edge so a klog capture proves WHICH plugin binary is
 // running (2026-12-09: captures kept showing pre-fix values

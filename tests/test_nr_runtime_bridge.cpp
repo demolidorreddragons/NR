@@ -163,6 +163,9 @@ int main() {
   // image flickering/dark on 1ed5e57 and c8e477d). Draw is
   // a no-op: zero written, reason 8, every pixel untouched,
   // enhance stats stay zero.
+  // Gate shared with main.c: hook passthrough / no flip
+  // thread while this is 0.
+  assert(pne_nr_runtime_display_write_enabled() == 0);
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);  // overlay on
   pne_nr_runtime_combo_sample(0, 1200000);

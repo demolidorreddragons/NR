@@ -798,6 +798,21 @@ static void run_gpu_enhance_selftest(void) {
 int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg) {
+ // True observe-only passthrough while display writes are
+ // gated and telemetry recording is off: NO per-flip work
+ // before the game's own submit (no bridge locks, submit-array
+ // walk, AreSubmitsAllowed sampling, queueing or klog).
+ // Device 2026-12-09: that work ran on every flip ahead of
+ // HOOK_CONTINUE and the image flickered with the fan up,
+ // for a bubble that cannot draw. The one-shot GPU probe /
+ // self-test runs on the input thread at the toggle edge and
+ // needs none of this. Recording (explicit user opt-in
+ // diagnostics) re-enables the full path below.
+ if (!PNE_NR_CPU_DISPLAY_WRITE_ENABLED &&
+     !atomic_load_explicit(&g_recording, memory_order_relaxed))
+  return HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
+   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
+   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
  if (atomic_load_explicit(&g_recording, memory_order_relaxed))
   pne_telemetry_on_present(sceKernelGetProcessTimeCounter(), g_frequency, 0, displayBufferIndex);
  // Host-contract verdict only; no neural dispatch exists
@@ -835,6 +850,11 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
   disp_store(handle, startIndex, addresses, bufferNum,
    attribute);
  }
+ // Gated + not recording: registration bookkeeping above is
+ // rare and cheap; skip the probe/log entirely.
+ if (!PNE_NR_CPU_DISPLAY_WRITE_ENABLED &&
+     !atomic_load_explicit(&g_recording, memory_order_relaxed))
+  return result;
  // Read-only probe: count nulls only, never log addresses.
  uint32_t nulls = 0;
  if (addresses && bufferNum > 0 &&
@@ -894,8 +914,15 @@ static void *input_thread(void *arg) {
  bool nr_combo_was_down = false;
  bool pad_was_connected = false;
  int handle = 0;
+ int pad_open_backoff_polls = 0;
+ int combo_settle_polls = 0;
  while (atomic_load(&g_running)) {
-  if (handle <= 0) handle = open_pad();
+  // Pad-open retry backoff (~1 s): reopening every 50 ms
+  // poll when no pad is available is pure load.
+  if (handle <= 0 && pad_open_backoff_polls-- <= 0) {
+   handle = open_pad();
+   if (handle <= 0) pad_open_backoff_polls = 20;
+  }
   OrbisPadData data = {0};
   if (handle > 0 && scePadReadState(handle, &data) == 0 && data.connected) {
    pad_was_connected = true;
@@ -955,7 +982,14 @@ static void *input_thread(void *arg) {
    // the bridge debounce (150 ms) can ignore a fast release,
    // and only repeated samples let it accept the release
    // instead of latching combo_down forever.
-   {
+   // Idle skip: only sample the bridge while the combo is
+   // held or for a few polls after a level change (debounce
+   // settle). Sampling every 50 ms forever takes the bridge
+   // state lock for no state change.
+   if (nr_combo_down != nr_combo_was_down)
+    combo_settle_polls = 6;
+   if (nr_combo_down || combo_settle_polls > 0) {
+    if (combo_settle_polls > 0) --combo_settle_polls;
     const uint32_t flags = pne_nr_runtime_combo_sample(
         nr_combo_down ? 1 : 0, pne_now_us());
     if (nr_combo_down != nr_combo_was_down ||
@@ -1042,7 +1076,15 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   return -1;
  }
  g_input_thread_started = true;
- if (scePthreadCreate(&g_flip_thread, NULL,
+ // No flip-event thread at all while display writes are
+ // gated: it would wake on every flip event (and, if
+ // WaitEqueue returns early, spin) to draw a bubble that is
+ // fail-closed. Zero threads beyond input = zero wakeups.
+ if (!PNE_NR_CPU_DISPLAY_WRITE_ENABLED) {
+  g_flip_thread_started = false;
+  final_printf("flip_event thread gated off (display "
+   "identity unproven)\n");
+ } else if (scePthreadCreate(&g_flip_thread, NULL,
       flip_event_thread, NULL, "pne_flip") == 0)
   g_flip_thread_started = true;
  else
