@@ -1,0 +1,93 @@
+diff --git a/platform/ps4/goldhen/plugin/main.c b/platform/ps4/goldhen/plugin/main.c
+index 1fd5633..1fe7a24 100644
+--- a/platform/ps4/goldhen/plugin/main.c
++++ b/platform/ps4/goldhen/plugin/main.c
+@@ -31,10 +31,54 @@ typedef struct PneVideoOutBufferAttribute {
+  uint32_t width, height, pitchInPixel, option, reserved0;
+  uint64_t reserved1;
+ } PneVideoOutBufferAttribute;
+-int32_t sceVideoOutRegisterBuffers(int32_t handle, int32_t startIndex,
+- void *const *addresses, int32_t bufferNum,
++typedef int32_t (*PneVideoOutRegisterBuffersFn)(int32_t handle,
++ int32_t startIndex, void *const *addresses, int32_t bufferNum,
+  const PneVideoOutBufferAttribute *attribute);
++// The OpenOrbis libSceVideoOut stub does not export
++// sceVideoOutRegisterBuffers, so HOOK32(name) -- which expands
++// to (uint64_t)name in the GoldHEN SDK Utilities.h -- fails to
++// link with an undefined symbol. Never reference the symbol:
++// resolve it at runtime with sceKernelDlsym (declared in
++// orbis/libkernel.h, pulled in by Common.h) on the already
++// loaded libSceVideoOut module and detour that address
++// directly. Fail-closed: if resolution fails, no hook is
++// installed and the probe simply never fires.
+ HOOK_INIT(sceVideoOutRegisterBuffers);
++extern int32_t sceKernelLoadStartModule(const char *path, size_t argc,
++ const void *argv, uint32_t flags, void *opt, int *res);
++extern int32_t sceKernelDlsym(int32_t handle, const char *symbol,
++ void **address);
++static bool g_display_hook_installed = false;
++int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
++ void *const *addresses, int32_t bufferNum,
++ const PneVideoOutBufferAttribute *attribute);
++static void install_display_probe_hook(void) {
++ int32_t module = sceKernelLoadStartModule("libSceVideoOut.sprx",
++  0, NULL, 0, NULL, NULL);
++ if (module < 0)
++  module = sceKernelLoadStartModule(
++   "/system/common/lib/libSceVideoOut.sprx", 0, NULL, 0, NULL, NULL);
++ void *address = NULL;
++ if (module < 0 ||
++     sceKernelDlsym(module, "sceVideoOutRegisterBuffers",
++      &address) != 0 || !address) {
++  final_printf("display_probe hook unresolved (module=%d)\n", module);
++  return;
++ }
++ Detour_Construct(&Detour_sceVideoOutRegisterBuffers, DetourMode_x32);
++ if (!Detour_DetourFunction(&Detour_sceVideoOutRegisterBuffers,
++      (uint64_t)address,
++      (void *)&sceVideoOutRegisterBuffers_hook)) {
++  final_printf("display_probe hook install failed\n");
++  return;
++ }
++ g_display_hook_installed = true;
++}
++static void remove_display_probe_hook(void) {
++ if (!g_display_hook_installed) return;
++ UNHOOK(sceVideoOutRegisterBuffers);
++ g_display_hook_installed = false;
++}
+ 
+ static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
+ static atomic_bool g_running = ATOMIC_VAR_INIT(false);
+@@ -114,7 +158,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
+  void *const *addresses, int32_t bufferNum,
+  const PneVideoOutBufferAttribute *attribute) {
+  int32_t result = HOOK_CONTINUE(sceVideoOutRegisterBuffers,
+-  int32_t(*)(int32_t,int32_t,void*const*,int32_t,const PneVideoOutBufferAttribute*),
++  PneVideoOutRegisterBuffersFn,
+   handle,startIndex,addresses,bufferNum,attribute);
+  // Read-only: count nulls only, never log/dereference addresses.
+  uint32_t nulls = 0;
+@@ -271,11 +315,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
+  (void)pne_nr_runtime_prepare();
+  atomic_store(&g_running, true);
+  HOOK32(sceGnmSubmitAndFlipCommandBuffers);
+- HOOK32(sceVideoOutRegisterBuffers);
++ install_display_probe_hook();
+  if (scePthreadCreate(&g_input_thread, NULL, input_thread, NULL, "pne_input") != 0) {
+   NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (input thread)");
+   atomic_store(&g_running, false);
+-  UNHOOK(sceVideoOutRegisterBuffers);
++  remove_display_probe_hook();
+   UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
+   return -1;
+  }
+@@ -285,7 +329,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
+ 
+ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
+  (void)argc; (void)argv;
+- UNHOOK(sceVideoOutRegisterBuffers);
++ remove_display_probe_hook();
+  UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
+  pne_nr_runtime_reset();
+  atomic_store(&g_running, false);
