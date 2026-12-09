@@ -23,6 +23,18 @@ int32_t sceGnmSubmitAndFlipCommandBuffers(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg);
 HOOK_INIT(sceGnmSubmitAndFlipCommandBuffers);
+// Public shadPS4/OpenOrbis-evidenced PS4 signature and attribute
+// layout (pixelFormat, tilingMode 0=tile/1=linear, aspectRatio,
+// width, height, pitchInPixel, option, reserved0, reserved1).
+typedef struct PneVideoOutBufferAttribute {
+ int32_t pixelFormat, tilingMode, aspectRatio;
+ uint32_t width, height, pitchInPixel, option, reserved0;
+ uint64_t reserved1;
+} PneVideoOutBufferAttribute;
+int32_t sceVideoOutRegisterBuffers(int32_t handle, int32_t startIndex,
+ void *const *addresses, int32_t bufferNum,
+ const PneVideoOutBufferAttribute *attribute);
+HOOK_INIT(sceVideoOutRegisterBuffers);
 
 static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
@@ -98,6 +110,43 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
 }
 
+int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
+ void *const *addresses, int32_t bufferNum,
+ const PneVideoOutBufferAttribute *attribute) {
+ int32_t result = HOOK_CONTINUE(sceVideoOutRegisterBuffers,
+  int32_t(*)(int32_t,int32_t,void*const*,int32_t,const PneVideoOutBufferAttribute*),
+  handle,startIndex,addresses,bufferNum,attribute);
+ // Read-only: count nulls only, never log/dereference addresses.
+ uint32_t nulls = 0;
+ if (addresses && bufferNum > 0 && bufferNum <= 16)
+  for (int32_t i = 0; i < bufferNum; ++i) if (!addresses[i]) ++nulls;
+ PneNrDisplayBufferProbe probe;
+ if (pne_nr_runtime_probe_display_buffers(handle,startIndex,bufferNum,
+      nulls, attribute != NULL,
+      attribute ? attribute->pixelFormat : 0,
+      attribute ? attribute->tilingMode : 0,
+      attribute ? attribute->aspectRatio : 0,
+      attribute ? attribute->width : 0,
+      attribute ? attribute->height : 0,
+      attribute ? attribute->pitchInPixel : 0,
+      attribute ? attribute->option : 0, result, &probe))
+  final_printf("display_probe regs=%llu invalid=%llu failed=%llu "
+   "changes=%llu handle=%d start=%d num=%d nulls=%u fmt=%d "
+   "tiling=%d aspect=%d %ux%u pitch=%u option=%u result=%d\n",
+   (unsigned long long)probe.registrations,
+   (unsigned long long)probe.invalid,
+   (unsigned long long)probe.failed,
+   (unsigned long long)probe.attribute_changes,
+   handle,startIndex,bufferNum,nulls,
+   attribute ? attribute->pixelFormat : 0,
+   attribute ? attribute->tilingMode : 0,
+   attribute ? attribute->aspectRatio : 0,
+   attribute ? attribute->width : 0,
+   attribute ? attribute->height : 0,
+   attribute ? attribute->pitchInPixel : 0,
+   attribute ? attribute->option : 0, result);
+ return result;
+}
 static int open_pad(void) {
  int32_t user = 0;
  if (sceUserServiceGetInitialUser(&user) < 0) return 0;
@@ -222,9 +271,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  (void)pne_nr_runtime_prepare();
  atomic_store(&g_running, true);
  HOOK32(sceGnmSubmitAndFlipCommandBuffers);
+ HOOK32(sceVideoOutRegisterBuffers);
  if (scePthreadCreate(&g_input_thread, NULL, input_thread, NULL, "pne_input") != 0) {
   NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (input thread)");
   atomic_store(&g_running, false);
+  UNHOOK(sceVideoOutRegisterBuffers);
   UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
   return -1;
  }
@@ -234,6 +285,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
 
 s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  (void)argc; (void)argv;
+ UNHOOK(sceVideoOutRegisterBuffers);
  UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
  pne_nr_runtime_reset();
  atomic_store(&g_running, false);

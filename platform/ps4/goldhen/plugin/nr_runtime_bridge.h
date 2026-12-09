@@ -191,6 +191,16 @@ int pne_nr_runtime_probe_flip(uint64_t timestamp_us,
     int64_t flip_arg, int arrays_truncated,
     PneNrFlipProbe* summary_out);
 
+typedef struct PneNrDisplayBufferProbe {
+  uint64_t registrations, invalid, failed, attribute_changes;
+} PneNrDisplayBufferProbe;
+int pne_nr_runtime_probe_display_buffers(int32_t handle,
+    int32_t start_index, int32_t buffer_num,
+    uint32_t null_address_count, int attribute_present,
+    int32_t pixel_format, int32_t tiling_mode, int32_t aspect_ratio,
+    uint32_t width, uint32_t height, uint32_t pitch_in_pixel,
+    uint32_t option, int32_t result,
+    PneNrDisplayBufferProbe* summary_out);
 #ifdef __cplusplus
 }
 #endif
