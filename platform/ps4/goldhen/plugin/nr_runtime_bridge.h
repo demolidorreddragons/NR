@@ -228,6 +228,36 @@ int pne_nr_runtime_gpu_enhance_plan(int32_t pixel_format,
 int pne_nr_runtime_gpu_probe_build_dcb(uint64_t label_gpu_addr,
                                        uint32_t out_dwords[6]);
 
+// Own-surface image_enhance dispatch self-test
+// (gnm_enhance_dispatch.h): first real compute dispatch, on
+// a 64x64 surface in our own arena, never the display
+// buffer. Prepare is one-shot and fail-closed unless the
+// fence probe already proved arena+submit+fence in this
+// load and the embedded .sb parses with the evidenced
+// shape (8x8x1, indirect table at SGPR2, no scratch).
+typedef struct PneNrGpuEnhanceSelfTest {
+  const uint8_t* code_data;  // GCN code inside the .sb
+  uint32_t code_bytes;
+  uint64_t code_offset;     // in arena, 256-aligned
+  uint64_t table_offset;    // descriptor table in arena
+  uint64_t surface_offset;  // 64x64 A2R10G10B10 in arena
+  uint32_t stage_registers[7];   // for sceGnmSetCsShader
+  uint32_t descriptor[4];        // V# at table offset 0
+  uint32_t user_data_dcb[10];    // SET_SH_REG USER_DATA_2..9
+  uint32_t groups_x, groups_y;   // dispatch dims (8x8)
+  uint32_t pixel_count;
+} PneNrGpuEnhanceSelfTest;
+int pne_nr_runtime_gpu_enhance_selftest_prepare(
+    uint64_t arena_base, PneNrGpuEnhanceSelfTest* out);
+// Fill the self-test surface with the pattern and verify it
+// after the fence: returns mismatch count vs the CPU
+// reference; first mismatch index/expected/got via out
+// params (any may be NULL). Pure helpers, no state.
+void pne_nr_runtime_gpu_enhance_selftest_fill(uint32_t* surface);
+uint32_t pne_nr_runtime_gpu_enhance_selftest_verify(
+    const uint32_t* surface, uint32_t* first_index,
+    uint32_t* first_expected, uint32_t* first_got);
+
 // Flip pacing recorded from on_flip metadata (observe-only
 // stage-8 evidence). valid=0 until >=120 flips with sane
 // intervals are recorded.

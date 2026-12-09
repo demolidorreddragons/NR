@@ -297,6 +297,31 @@ int main() {
   assert(plan.pixel_count == 3840ull * 2160);
   assert(plan.ten_bit == 1 && plan.veil_reduction == 25);
 
+  // Own-surface enhance self-test: prepare succeeds once
+  // behind the proven fence above; fill/verify round-trips
+  // through the CPU reference and detects untouched pixels.
+  {
+    PneNrGpuEnhanceSelfTest selftest{};
+    assert(pne_nr_runtime_gpu_enhance_selftest_prepare(
+               0x80000000ull, &selftest) == 1);
+    assert(selftest.code_data != nullptr &&
+           selftest.code_bytes > 0);
+    assert(selftest.groups_x == 8 && selftest.groups_y == 8);
+    assert(selftest.pixel_count == 4096);
+    assert(selftest.descriptor[2] == 4096u * 4u);
+    assert(selftest.user_data_dcb[2] ==
+           0x80000000u + (std::uint32_t)selftest.table_offset);
+    // One-shot: second prepare fails closed.
+    assert(pne_nr_runtime_gpu_enhance_selftest_prepare(
+               0x80000000ull, &selftest) == 0);
+    static std::uint32_t surface[4096];
+    pne_nr_runtime_gpu_enhance_selftest_fill(surface);
+    std::uint32_t first = 0, expected = 0, got = 0;
+    assert(pne_nr_runtime_gpu_enhance_selftest_verify(
+               surface, &first, &expected, &got) > 0);
+    assert(got == surface[first] && expected != got);
+  }
+
   // Single toggle state machine: debounce applies to the
   // overlay too (previously the bridge toggled overlay on
   // every raw press edge, ignoring neural_toggle debounce).
