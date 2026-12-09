@@ -156,19 +156,48 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
- if (flip_result == 0 && pne_nr_runtime_overlay_on() &&
-     (int32_t)videoOutHandle == g_disp_handle &&
-     displayBufferIndex >= (uint32_t)g_disp_start &&
-     displayBufferIndex < (uint32_t)(g_disp_start + g_disp_num)) {
+ {
   const uint64_t now = sceKernelGetProcessTimeCounter();
   const uint32_t frame_us = (g_frequency && g_last_flip_counter)
       ? (uint32_t)((now - g_last_flip_counter) * 1000000ULL / g_frequency) : 0;
   g_last_flip_counter = now;
-  (void)pne_nr_runtime_draw_bubble(
-   g_disp_buffers[displayBufferIndex - g_disp_start],
-   (uint64_t)g_disp_attr.pitchInPixel * (g_disp_attr.height + 128) * 4,
-   g_disp_attr.pixelFormat, g_disp_attr.tilingMode, g_disp_attr.width,
-   g_disp_attr.height, g_disp_attr.pitchInPixel, frame_us);
+  const int handle_ok = (int32_t)videoOutHandle == g_disp_handle;
+  const int index_ok = g_disp_num >= 2 &&
+      displayBufferIndex >= (uint32_t)g_disp_start &&
+      displayBufferIndex < (uint32_t)(g_disp_start + g_disp_num);
+  if (flip_result == 0 && pne_nr_runtime_overlay_on() &&
+      handle_ok && index_ok) {
+   // Draw into the previously flipped (currently displayed)
+   // buffer, like the evidenced GoldHEN overlay plugin draws
+   // after the flip event. Writing the just-submitted buffer
+   // races the GPU still rendering that frame into it, which
+   // overwrites the bubble/enhance before scanout.
+   const uint32_t prev = (displayBufferIndex - g_disp_start +
+       (uint32_t)g_disp_num - 1) % (uint32_t)g_disp_num;
+   (void)pne_nr_runtime_draw_bubble(
+    g_disp_buffers[prev],
+    (uint64_t)g_disp_attr.pitchInPixel * (g_disp_attr.height + 128) * 4,
+    g_disp_attr.pixelFormat, g_disp_attr.tilingMode, g_disp_attr.width,
+    g_disp_attr.height, g_disp_attr.pitchInPixel, frame_us);
+  }
+  // No silent gate: while overlay is on, log the draw
+  // diagnosis every 600 flips so klog names the blocker.
+  static uint64_t overlay_log_counter = 0;
+  if (pne_nr_runtime_overlay_on() &&
+      (++overlay_log_counter % 600) == 1) {
+   const PneNrOverlayDiag d = pne_nr_runtime_overlay_diag();
+   final_printf("overlay_diag reason=%u overlay=%d flip_result=%d "
+    "handle_ok=%d index_ok=%d disp=%u/%d+%d score_base=%llu "
+    "score_neo=%llu winner=%d streak=%u enhance_px=%u "
+    "written=%u attempts=%llu drawn=%llu\n",
+    d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
+    displayBufferIndex, g_disp_start, g_disp_num,
+    (unsigned long long)d.score_base,
+    (unsigned long long)d.score_neo, d.layout_winner,
+    d.layout_streak, d.enhance_last_pixels, d.written_last,
+    (unsigned long long)d.attempts,
+    (unsigned long long)d.drawn_frames);
+  }
  }
  return flip_result;
 }
@@ -300,6 +329,8 @@ static void *input_thread(void *arg) {
         ? sceKernelGetProcessTimeCounter() * 1000000ULL / g_frequency : 0;
     const uint32_t flags = pne_nr_runtime_combo_sample(
         nr_combo_down ? 1 : 0, now_us);
+    final_printf("overlay_toggle held=%d flags=%u\n",
+        nr_combo_down ? 1 : 0, flags);
     if (flags & 2)
      NotifyStatic(TEX_ICON_SYSTEM, (flags & 16)
         ? "PNE: FPS bubble ON" : "PNE: FPS bubble OFF");

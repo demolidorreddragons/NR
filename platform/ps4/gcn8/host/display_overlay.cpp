@@ -88,8 +88,12 @@ std::uint64_t display_layout_score(const DisplaySurface& s,
   if (!buffer || !display_surface_qualified(s)) return ~0ull;
   std::uint64_t score = 0;
   std::uint32_t samples = 0;
-  for (std::uint32_t y = 64; y + 64 < s.height; y += 97)
-    for (std::uint32_t x = 64; x + 64 < s.width; x += 131) {
+  // Dense sampling: with only ~650 samples the estimate noise
+  // swamps the few-percent true-layout advantage on detailed
+  // frames and the wrong layout can win; ~37k samples at 4K
+  // is still trivial next to the enhance pass.
+  for (std::uint32_t y = 64; y + 64 < s.height; y += 13)
+    for (std::uint32_t x = 64; x + 64 < s.width; x += 17) {
       const std::uint64_t o = display_pixel_offset(s, gpu, x, y);
       const std::uint64_t ox = display_pixel_offset(s, gpu, x + 1, y);
       const std::uint64_t oy = display_pixel_offset(s, gpu, x, y + 1);
