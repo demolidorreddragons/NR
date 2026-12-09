@@ -4,6 +4,7 @@
 #include "nr_runtime_bridge.h"
 
 #include "flip_pacing_calibration.h"
+#include "flip_probe.h"
 #include "fps_bubble_raster.h"
 #include "framebuffer_adapter.h"
 #include "gnm_cs_backend.h"
@@ -51,6 +52,7 @@ struct BridgeState {
   std::uint32_t flip_head = 0;
   std::uint32_t flip_count = 0;
   CalibrationSample calibration[kMaxCalibrationSamples]{};
+  FlipProbeState flip_probe{};
   std::uint32_t calibration_count = 0;
 };
 
@@ -402,4 +404,57 @@ int pne_nr_runtime_blit_plan(uint32_t width_px, uint32_t height_px,
   return 1;
 }
 
+
+int pne_nr_runtime_probe_flip(uint64_t timestamp_us,
+    uint32_t submit_count, uint64_t dcb_total_bytes,
+    uint32_t dcb_max_bytes, uint64_t ccb_total_bytes,
+    uint32_t ccb_max_bytes, uint32_t null_gpu_addr_count,
+    uint32_t zero_size_count, uint32_t video_out_handle,
+    uint32_t display_buffer_index, uint32_t flip_mode,
+    int64_t flip_arg, int arrays_truncated,
+    PneNrFlipProbe* summary_out) {
+  FlipProbeSample in{};
+  in.timestamp_us = timestamp_us;
+  in.submit_count = submit_count;
+  in.dcb_total_bytes = dcb_total_bytes;
+  in.dcb_max_bytes = dcb_max_bytes;
+  in.ccb_total_bytes = ccb_total_bytes;
+  in.ccb_max_bytes = ccb_max_bytes;
+  in.null_gpu_addr_count = null_gpu_addr_count;
+  in.zero_size_count = zero_size_count;
+  in.video_out_handle = video_out_handle;
+  in.display_buffer_index = display_buffer_index;
+  in.flip_mode = flip_mode;
+  in.flip_arg = flip_arg;
+  in.arrays_truncated = arrays_truncated != 0;
+  const bool log = flip_probe_observe(&g_state.flip_probe, in, 600);
+  if (log && summary_out) {
+    const FlipProbeState& s = g_state.flip_probe;
+    *summary_out = PneNrFlipProbe{};
+    summary_out->flips = s.flips;
+    summary_out->invalid_samples = s.invalid_samples;
+    summary_out->submit_count_min = s.submit_count_min;
+    summary_out->submit_count_max = s.submit_count_max;
+    summary_out->dcb_total_min = s.dcb_total_min;
+    summary_out->dcb_total_max = s.dcb_total_max;
+    summary_out->ccb_total_min = s.ccb_total_min;
+    summary_out->ccb_total_max = s.ccb_total_max;
+    summary_out->dcb_max_bytes = s.dcb_max_bytes;
+    summary_out->ccb_max_bytes = s.ccb_max_bytes;
+    summary_out->null_gpu_addr_flips = s.null_gpu_addr_flips;
+    summary_out->zero_size_flips = s.zero_size_flips;
+    summary_out->truncated_flips = s.truncated_flips;
+    summary_out->video_out_handle_first = s.video_out_handle_first;
+    summary_out->video_out_handle_changes = s.video_out_handle_changes;
+    summary_out->display_index_max = s.display_index_max;
+    summary_out->display_index_mask = s.display_index_mask;
+    summary_out->repeated_display_index = s.repeated_display_index;
+    summary_out->flip_mode_first = s.flip_mode_first;
+    summary_out->flip_mode_changes = s.flip_mode_changes;
+    summary_out->flip_arg_changes = s.flip_arg_changes;
+    summary_out->flip_arg_first = s.flip_arg_first;
+    summary_out->flip_arg_last = s.flip_arg_last;
+  }
+  return log ? 1 : 0;
+}
 }  // extern "C"

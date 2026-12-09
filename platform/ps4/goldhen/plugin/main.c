@@ -40,6 +40,59 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  (void)pne_nr_runtime_on_flip(sceKernelGetProcessTimeCounter(),
   g_frequency, displayBufferIndex, count,
   atomic_load_explicit(&g_recording, memory_order_relaxed) ? 1 : 0, 0);
+ // Read-only flip probe (first visible effect is blocked: the
+ // hook evidences no display-buffer base/pitch/format/tiling).
+ // Only size-array values and null checks are read; GPU
+ // addresses are never dereferenced and never logged. Cap the
+ // array walk; an over-cap count is reported, not trusted.
+ {
+  const uint32_t cap = 1024;
+  const int truncated = count > cap;
+  const uint32_t n = truncated ? 0 : count;
+  uint64_t dcb_total = 0, ccb_total = 0;
+  uint32_t dcb_max = 0, ccb_max = 0, nulls = 0, zeros = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+   if (!dcbGpuAddrs || !dcbGpuAddrs[i]) ++nulls;
+   if (!ccbGpuAddrs || !ccbGpuAddrs[i]) ++nulls;
+   const uint32_t ds = dcbSizesInBytes ? dcbSizesInBytes[i] : 0;
+   const uint32_t cs = ccbSizesInBytes ? ccbSizesInBytes[i] : 0;
+   if (!ds) ++zeros;
+   if (!cs) ++zeros;
+   dcb_total += ds; ccb_total += cs;
+   if (ds > dcb_max) dcb_max = ds;
+   if (cs > ccb_max) ccb_max = cs;
+  }
+  PneNrFlipProbe probe;
+  const uint64_t now_us = g_frequency
+      ? sceKernelGetProcessTimeCounter() * 1000000ULL / g_frequency : 0;
+  if (pne_nr_runtime_probe_flip(now_us, count, dcb_total, dcb_max,
+       ccb_total, ccb_max, nulls, zeros, videoOutHandle,
+       displayBufferIndex, flipMode, flipArg, truncated, &probe))
+   final_printf("flip_probe flips=%llu invalid=%llu count=%u-%u "
+    "dcb=%llu-%llu/%u ccb=%llu-%llu/%u null_flips=%llu "
+    "zero_flips=%llu trunc=%llu voh=%u/%llu disp_max=%u "
+    "disp_mask=%llu disp_repeat=%llu mode=%u/%llu "
+    "arg=%lld..%lld/%llu\n",
+    (unsigned long long)probe.flips,
+    (unsigned long long)probe.invalid_samples,
+    probe.submit_count_min, probe.submit_count_max,
+    (unsigned long long)probe.dcb_total_min,
+    (unsigned long long)probe.dcb_total_max, probe.dcb_max_bytes,
+    (unsigned long long)probe.ccb_total_min,
+    (unsigned long long)probe.ccb_total_max, probe.ccb_max_bytes,
+    (unsigned long long)probe.null_gpu_addr_flips,
+    (unsigned long long)probe.zero_size_flips,
+    (unsigned long long)probe.truncated_flips,
+    probe.video_out_handle_first,
+    (unsigned long long)probe.video_out_handle_changes,
+    probe.display_index_max,
+    (unsigned long long)probe.display_index_mask,
+    (unsigned long long)probe.repeated_display_index,
+    probe.flip_mode_first,
+    (unsigned long long)probe.flip_mode_changes,
+    (long long)probe.flip_arg_first, (long long)probe.flip_arg_last,
+    (unsigned long long)probe.flip_arg_changes);
+ }
  return HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);

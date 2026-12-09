@@ -45,7 +45,7 @@ uint32_t pne_nr_runtime_blockers(void);
 void pne_nr_runtime_set_calibration(uint32_t cost_per_budget_unit_us,
                                     uint32_t tile_budget);
 
-// Feed one combo-level sample (D-pad Right + Options, plain
+// Feed one combo-level sample (D-pad Up + Cross (X), plain
 // press; the device layer reports only held/not-held plus a
 // monotonic timestamp -- no pad ABI crosses this seam).
 // Returns flag bits: 1=enabled, 2=changed, 4=flush temporal
@@ -162,6 +162,34 @@ int pne_nr_runtime_blit_plan(uint32_t width_px, uint32_t height_px,
                              int frame_linear,
                              uint32_t* packets_out,
                              uint32_t* cmdbuf_dwords_out);
+
+// Read-only flip-hook probe: metadata the hook already
+// receives; GPU addresses never cross (only null counts).
+// Returns 1 when the caller should log the summary (first
+// valid flip, then every 600). No image write derives from it.
+typedef struct PneNrFlipProbe {
+  uint64_t flips, invalid_samples;
+  uint32_t submit_count_min, submit_count_max;
+  uint64_t dcb_total_min, dcb_total_max;
+  uint64_t ccb_total_min, ccb_total_max;
+  uint32_t dcb_max_bytes, ccb_max_bytes;
+  uint64_t null_gpu_addr_flips, zero_size_flips, truncated_flips;
+  uint32_t video_out_handle_first;
+  uint64_t video_out_handle_changes;
+  uint32_t display_index_max;
+  uint64_t display_index_mask, repeated_display_index;
+  uint32_t flip_mode_first;
+  uint64_t flip_mode_changes, flip_arg_changes;
+  int64_t flip_arg_first, flip_arg_last;
+} PneNrFlipProbe;
+int pne_nr_runtime_probe_flip(uint64_t timestamp_us,
+    uint32_t submit_count, uint64_t dcb_total_bytes,
+    uint32_t dcb_max_bytes, uint64_t ccb_total_bytes,
+    uint32_t ccb_max_bytes, uint32_t null_gpu_addr_count,
+    uint32_t zero_size_count, uint32_t video_out_handle,
+    uint32_t display_buffer_index, uint32_t flip_mode,
+    int64_t flip_arg, int arrays_truncated,
+    PneNrFlipProbe* summary_out);
 
 #ifdef __cplusplus
 }
