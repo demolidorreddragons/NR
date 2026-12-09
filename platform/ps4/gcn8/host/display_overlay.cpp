@@ -325,20 +325,45 @@ std::uint32_t display_enhance_buffer_timed(
   // overlay already writes.
   const bool ten_bit = s.pixel_format == kFmtA2R10G10B10;
   const std::int32_t mx = ten_bit ? 1023 : 255;
-  std::uint16_t lut[3][1024];
-  for (int ch = 0; ch < 3; ++ch)
-    for (std::int32_t v = 0; v <= mx; ++v)
-      lut[ch][v] =
-          static_cast<std::uint16_t>(enhance_channel(v, ch, mx, p));
+  // LUT/gains cached across flips (params are stable in a
+  // session): rebuilding 3x1024 enhance_channel entries with
+  // divisions every flip burned part of the measured cap
+  // before any pixel was processed. Single hook thread;
+  // keyed on every param + depth, rebuilt on any change.
+  struct EnhanceLutCache {
+    DisplayEnhanceParams params{};
+    bool ten_bit = false;
+    bool valid = false;
+    std::uint16_t lut[3][1024];
+    std::int32_t gains[4];
+  };
+  static EnhanceLutCache cache;
+  const bool same_params =
+      cache.valid && cache.ten_bit == ten_bit &&
+      cache.params.veil_reduction == p.veil_reduction &&
+      cache.params.vibrance == p.vibrance &&
+      cache.params.clarity == p.clarity &&
+      cache.params.deep_blacks == p.deep_blacks &&
+      cache.params.color_temperature == p.color_temperature;
+  if (!same_params) {
+    for (int ch = 0; ch < 3; ++ch)
+      for (std::int32_t v = 0; v <= mx; ++v)
+        cache.lut[ch][v] =
+            static_cast<std::uint16_t>(enhance_channel(v, ch, mx, p));
+    // Vibrance x1024 fixed-point gains per damping variant,
+    // derived from the same vibrance_excess as the reference.
+    for (int variant = 0; variant < 4; ++variant)
+      cache.gains[variant] =
+          1024 + vibrance_excess(p.vibrance, variant) * 1024 / 1000;
+    cache.params = p;
+    cache.ten_bit = ten_bit;
+    cache.valid = true;
+  }
+  const auto& lut = cache.lut;
+  const std::int32_t* gains = cache.gains;
   std::uint32_t* px =
       reinterpret_cast<std::uint32_t*>(buffer) + start_pixel;
   const std::int32_t vib = 6 * p.vibrance;
-  // Vibrance x1024 fixed-point gains per damping variant,
-  // derived from the same vibrance_excess as the reference.
-  std::int32_t gains[4];
-  for (int variant = 0; variant < 4; ++variant)
-    gains[variant] =
-        1024 + vibrance_excess(p.vibrance, variant) * 1024 / 1000;
   std::uint64_t done = 0;
   for (std::uint64_t i = 0; i < count; ++i) {
     // Hard cap: clock checked every kEnhanceClockCheckPx

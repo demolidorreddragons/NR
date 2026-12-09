@@ -245,6 +245,9 @@ int pne_nr_runtime_overlay_on(void);
 // starts at 16384 px, every pass is hard-capped in measured
 // microseconds, and the next budget is sized from the measured
 // pass time (never frame time), growing at most 2x per flip.
+// Coverage rotates (cursor advances/wraps) instead of the
+// fixed start=0 band that artifacted on device; CPU still
+// cannot enhance a whole 4K frame per flip (see bridge).
 typedef struct PneNrEnhanceStats {
   uint32_t last_pixels;
   uint32_t budget_pixels;
@@ -252,6 +255,7 @@ typedef struct PneNrEnhanceStats {
   uint32_t frames;
   uint32_t last_pass_us;
   uint32_t cap_us;
+  uint64_t cursor;  // rotating raw-scan start of next pass
 } PneNrEnhanceStats;
 PneNrEnhanceStats pne_nr_runtime_enhance_stats(void);
 // Why the last draw attempt did/did not draw, for klog
@@ -283,6 +287,7 @@ typedef struct PneNrOverlayDiag {
   uint32_t enhance_last_pixels;
   uint32_t enhance_last_us;
   uint32_t enhance_budget_pixels;
+  uint64_t enhance_cursor;
   uint32_t written_last;
   uint64_t attempts;
   uint64_t drawn_frames;

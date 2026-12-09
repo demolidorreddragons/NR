@@ -96,6 +96,22 @@ struct BridgeState {
   std::uint32_t enhance_last_us = 0;
   std::uint64_t enhance_total_pixels = 0;
   std::uint32_t enhance_frames = 0;
+  // Rotating raw-scan cursor: device evidence 2026-12-09
+  // (locked=1, drawn~2995, enhance only ~3-4k px/flip at the
+  // 1500us cap) showed the fixed start=0 slice enhanced the
+  // same raw band every flip -- a visible artifact with no
+  // whole-image improvement. The cursor advances by the
+  // pixels actually processed and wraps, so coverage rotates
+  // over the whole surface across flips instead of a fixed
+  // band. Honest limit: at ~3-4k px/flip a 4K surface needs
+  // ~2000+ flips for one full pass and each displayed frame
+  // still gets only that slice; CPU in the flip hook cannot
+  // enhance 4K per frame. Whole-frame improvement needs the
+  // GPU compute path, which stays gated (gnm_submit_gate:
+  // arena/fence/hook-reentrancy/flip-ordering unproven, and
+  // no enhance shader exists in the embedded set).
+  std::uint64_t enhance_cursor = 0;
+  DisplaySurface enhance_surface{};
   // Overlay draw diagnosis (klog): last gate outcome.
   std::uint32_t diag_reason = PNE_NR_REASON_OVERLAY_OFF;
   std::uint64_t diag_score_base = 0;
@@ -241,15 +257,37 @@ void run_enhance_pass(const DisplaySurface& surf,
     g_state.enhance_budget = kEnhanceInitialPx;
   std::uint64_t budget = g_state.enhance_budget;
   if (budget > full_pixels) budget = full_pixels;
+  // Rotating coverage (see enhance_cursor): restart on a
+  // surface change, wrap at the end within the same flip so
+  // the budget adaptation never sees a truncated tail pass.
+  if (!same_surface(g_state.enhance_surface, surf)) {
+    g_state.enhance_surface = surf;
+    g_state.enhance_cursor = 0;
+  }
+  if (full_pixels && g_state.enhance_cursor >= full_pixels)
+    g_state.enhance_cursor = 0;
   // Hard-capped by measured pass time; no clock = no pass
   // (fail-closed), bubble layout/draw unaffected.
   std::uint32_t elapsed_us = 0;
-  g_state.enhance_last_pixels =
-      now_us ? display_enhance_buffer_timed(
-                   surf, buffer, buffer_bytes, params, 0, budget,
-                   kEnhanceCapUs, clock_trampoline,
-                   reinterpret_cast<void*>(now_us), &elapsed_us)
-             : 0;
+  std::uint32_t processed = 0;
+  while (now_us && full_pixels && processed < budget &&
+         elapsed_us < kEnhanceCapUs) {
+    const std::uint64_t remaining = full_pixels - g_state.enhance_cursor;
+    std::uint64_t segment = budget - processed;
+    if (segment > remaining) segment = remaining;
+    std::uint32_t segment_us = 0;
+    const std::uint32_t done = display_enhance_buffer_timed(
+        surf, buffer, buffer_bytes, params, g_state.enhance_cursor,
+        segment, kEnhanceCapUs - elapsed_us, clock_trampoline,
+        reinterpret_cast<void*>(now_us), &segment_us);
+    elapsed_us += segment_us;
+    processed += done;
+    g_state.enhance_cursor += done;
+    if (g_state.enhance_cursor >= full_pixels)
+      g_state.enhance_cursor = 0;
+    if (!done) break;  // cap hit or unqualified: fail-closed
+  }
+  g_state.enhance_last_pixels = processed;
   g_state.enhance_last_us = elapsed_us;
   g_state.enhance_total_pixels += g_state.enhance_last_pixels;
   if (g_state.enhance_last_pixels) ++g_state.enhance_frames;
@@ -367,6 +405,7 @@ uint32_t pne_nr_runtime_combo_sample(int combo_held,
       g_state.layout_winner = PNE_NR_LAYOUT_NONE;
       g_state.layout_streak = 0;
       g_state.enhance_budget = kEnhanceInitialPx;
+      g_state.enhance_cursor = 0;
     }
   }
   g_state.combo_was_held = combo_held != 0;
@@ -783,6 +822,7 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.enhance_last_us = g_state.enhance_last_us;
   out.enhance_budget_pixels =
       static_cast<uint32_t>(g_state.enhance_budget);
+  out.enhance_cursor = g_state.enhance_cursor;
   out.written_last = g_state.diag_written_last;
   out.attempts = g_state.diag_attempts;
   out.drawn_frames = g_state.diag_drawn_frames;
@@ -796,6 +836,7 @@ PneNrEnhanceStats pne_nr_runtime_enhance_stats(void) {
   out.frames = g_state.enhance_frames;
   out.last_pass_us = g_state.enhance_last_us;
   out.cap_us = kEnhanceCapUs;
+  out.cursor = g_state.enhance_cursor;
   return out;
 }
 }  // extern "C"

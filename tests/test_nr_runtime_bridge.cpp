@@ -194,6 +194,43 @@ int main() {
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
       fake_now_fast) == 0);
 
+  // Rotating coverage: the enhance slice must advance
+  // instead of re-enhancing the fixed start=0 band every
+  // flip (device artifact, ~3-4k px/flip at the cap).
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  pne_nr_runtime_combo_sample(0, 1200000);
+  for (std::uint32_t i = 0; i < 1920u * 1080u; ++i) {
+    const std::uint32_t v = 0xff6a5a4au;
+    std::memcpy(frame + i * 4, &v, 4);
+  }
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      fake_now_fast) > 0);
+  stats = pne_nr_runtime_enhance_stats();
+  assert(stats.cursor == stats.last_pixels && stats.cursor > 0);
+  const std::uint64_t cursor_after_first = stats.cursor;
+  for (std::uint32_t i = 0; i < 1920u * 1080u; ++i) {
+    const std::uint32_t v = 0xff6a5a4au;
+    std::memcpy(frame + i * 4, &v, 4);
+  }
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      fake_now_fast) > 0);
+  stats = pne_nr_runtime_enhance_stats();
+  assert(stats.cursor == cursor_after_first + stats.last_pixels);
+  std::uint32_t px_first, px_rotated;
+  std::memcpy(&px_first, frame, 4);
+  std::memcpy(&px_rotated, frame + (cursor_after_first + 100) * 4, 4);
+  // Bubble may overwrite the top-left, so probe just past it:
+  // the rotated slice changed, the pre-cursor slice did not
+  // (except bubble rows, avoided by the offset below).
+  std::uint32_t px_before;
+  std::memcpy(&px_before, frame + 8000 * 4, 4);
+  assert(px_rotated != 0xff6a5a4au);
+  assert(px_before == 0xff6a5a4au);
+  (void)px_first;
+
   // Tiled 4K (device geometry): layout-ambiguous uniform
   // frame must still get the pointwise enhance (invariant to
   // tiling), with diag naming the bubble blocker; a detailed
