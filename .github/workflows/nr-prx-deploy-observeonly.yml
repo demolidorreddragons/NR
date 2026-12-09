@@ -7,12 +7,14 @@ name: NR PRX deploy (observe-only)
 # staging bytes (SHA-256 must match), preserves the current active PRX as
 # a new backup, then renames staging onto the active path.
 # plugins.ini registration is parsed by section; a missing [default] entry
-# is fixed with a byte-exact backup preserved first.
+# or [settings] show_load_notification=true is fixed with a byte-exact
+# backup preserved first, keeping every other line.
 #
 # Rollback (manual, via FTP in /data/GoldHEN/plugins):
 #   RNFR ps4_neural_engine.prx        -> RNTO ps4_neural_engine.prx.failed-observeonly
 #   RNFR <backup name printed in log>  -> RNTO ps4_neural_engine.prx
-# plugins.ini needs no change for rollback (same registered path).
+# plugins.ini rollback: restore the plugins.ini.pre-observeonly-*.bak
+# printed in the log over the active plugins.ini (same registered path).
 
 on:
   workflow_dispatch:
@@ -104,43 +106,88 @@ jobs:
           # plugins.ini: parse sections/comments properly. A bare substring
           # match passes even when the entry is commented out (';path') or
           # under a title section instead of [default] -- GoldHEN then never
-          # loads it. If the active [default] entry is missing, preserve a
-          # byte-exact backup, append the entry under [default] (creating
-          # the section if needed, keeping every other line), upload via
-          # staging + rename, and read back to verify.
+          # loads it. The loader also only shows its "Loaded N plugin(s)"
+          # toast when [settings] has show_load_notification=true (the code
+          # default is false), so require that exact line too. If either is
+          # missing/wrong, preserve a byte-exact backup first, then fix only
+          # those lines -- inserting under the existing section header when
+          # present, creating the section at the end when absent, replacing
+          # a non-true value in place -- keeping every other line, upload
+          # via staging + rename, and read back to verify both.
           $iniLocal = Join-Path $env:RUNNER_TEMP "nr-plugins.ini"
           & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $iniLocal ($base + "data/GoldHEN/plugins.ini") 2>&1 | ForEach-Object { Write-Host ([string]$_) }
           if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_READ_FAILED=$LASTEXITCODE" }
           $activePath = "/data/GoldHEN/plugins/$active"
+          $notifyLine = "show_load_notification=true"
           function Test-DefaultRegistration($path) {
             $section = ""
             foreach ($raw in (Get-Content -LiteralPath $path)) {
               $line = $raw.Trim()
               if ($line -eq "" -or $line.StartsWith(";") -or $line.StartsWith("#")) { continue }
               if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim(); continue }
-              if ($section -eq "default" -and $line -eq $activePath) { return $true }
+              if ($section -ceq "default" -and $line -eq $activePath) { return $true }
             }
             return $false
           }
-          if (Test-DefaultRegistration $iniLocal) {
-            Write-Host "PLUGINS_INI_REGISTRATION_OK section=[default] entry=$activePath"
+          function Test-ShowLoadNotification($path) {
+            $section = ""
+            $found = $false
+            foreach ($raw in (Get-Content -LiteralPath $path)) {
+              $line = $raw.Trim()
+              if ($line -eq "" -or $line.StartsWith(";") -or $line.StartsWith("#")) { continue }
+              if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim(); continue }
+              if ($section -ceq "settings" -and $line -match '^show_load_notification\s*=') {
+                if ($line -cne $notifyLine) { return $false }
+                $found = $true
+              }
+            }
+            return $found
+          }
+          $iniState = "unchanged"
+          if ((Test-DefaultRegistration $iniLocal) -and (Test-ShowLoadNotification $iniLocal)) {
+            Write-Host "PLUGINS_INI_OK section=[default] entry=$activePath section=[settings] $notifyLine"
           } else {
-            Write-Host "PLUGINS_INI_DEFAULT_ENTRY_MISSING fixing with backup"
+            Write-Host "PLUGINS_INI_FIX_NEEDED default_registered=$(Test-DefaultRegistration $iniLocal) show_load_notification=$(Test-ShowLoadNotification $iniLocal)"
             Get-Content -LiteralPath $iniLocal | ForEach-Object { Write-Host "PLUGINS_INI_LINE: $_" }
             $iniBackup = "plugins.ini.pre-observeonly-$($env:GITHUB_RUN_ID).bak"
             & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $iniLocal ($base + "data/GoldHEN/" + $iniBackup) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
             if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_BACKUP_UPLOAD_FAILED=$LASTEXITCODE" }
             $iniFixed = Join-Path $env:RUNNER_TEMP "nr-plugins-fixed.ini"
             $lines = @(Get-Content -LiteralPath $iniLocal)
-            $out = New-Object System.Collections.Generic.List[string]
-            $inserted = $false
+            $hasSettingsKey = $false
+            $section = ""
             foreach ($raw in $lines) {
-              $out.Add($raw)
-              if (-not $inserted -and $raw.Trim() -eq "[default]") { $out.Add($activePath); $inserted = $true }
+              $line = $raw.Trim()
+              if ($line -eq "" -or $line.StartsWith(";") -or $line.StartsWith("#")) { continue }
+              if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim(); continue }
+              if ($section -ceq "settings" -and $line -match '^show_load_notification\s*=') { $hasSettingsKey = $true }
             }
-            if (-not $inserted) { $out.Add("[default]"); $out.Add($activePath) }
+            $needDefaultEntry = -not (Test-DefaultRegistration $iniLocal)
+            $out = New-Object System.Collections.Generic.List[string]
+            $insertedDefault = $false
+            $insertedNotify = $false
+            $section = ""
+            foreach ($raw in $lines) {
+              $line = $raw.Trim()
+              $isSection = $false
+              if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim(); $isSection = $true }
+              if ($section -ceq "settings" -and -not $isSection -and $line -match '^show_load_notification\s*=') {
+                # Normalize every settings occurrence (false/spaced/cased)
+                # to the exact line the loader expects; a later duplicate
+                # must not override the true value.
+                $out.Add($notifyLine)
+                $insertedNotify = $true
+                continue
+              }
+              $out.Add($raw)
+              if ($needDefaultEntry -and -not $insertedDefault -and $line -ceq "[default]") { $out.Add($activePath); $insertedDefault = $true }
+              if (-not $hasSettingsKey -and -not $insertedNotify -and $line -ceq "[settings]") { $out.Add($notifyLine); $insertedNotify = $true }
+            }
+            if ($needDefaultEntry -and -not $insertedDefault) { $out.Add("[default]"); $out.Add($activePath) }
+            if (-not $insertedNotify) { $out.Add("[settings]"); $out.Add($notifyLine) }
             [IO.File]::WriteAllText($iniFixed, (($out -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
-            if (-not (Test-DefaultRegistration $iniFixed)) { throw "PLUGINS_INI_FIX_SELF_CHECK_FAILED" }
+            if (-not (Test-DefaultRegistration $iniFixed)) { throw "PLUGINS_INI_FIX_SELF_CHECK_FAILED_DEFAULT" }
+            if (-not (Test-ShowLoadNotification $iniFixed)) { throw "PLUGINS_INI_FIX_SELF_CHECK_FAILED_SETTINGS" }
             $iniStage = "plugins.ini.observeonly-stage-$($env:GITHUB_RUN_ID).dat"
             & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $iniFixed ($base + "data/GoldHEN/" + $iniStage) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
             if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_STAGE_UPLOAD_FAILED=$LASTEXITCODE" }
@@ -149,8 +196,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_RENAME_FAILED backup=$iniBackup" }
             $iniVerify = Join-Path $env:RUNNER_TEMP "nr-plugins-verify.ini"
             & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $iniVerify ($base + "data/GoldHEN/plugins.ini") 2>&1 | ForEach-Object { Write-Host ([string]$_) }
-            if ($LASTEXITCODE -ne 0 -or -not (Test-DefaultRegistration $iniVerify)) { throw "PLUGINS_INI_FIX_READBACK_FAILED backup=$iniBackup" }
-            Write-Host "PLUGINS_INI_FIXED section=[default] entry=$activePath backup=$iniBackup"
+            if ($LASTEXITCODE -ne 0 -or -not (Test-DefaultRegistration $iniVerify) -or -not (Test-ShowLoadNotification $iniVerify)) { throw "PLUGINS_INI_FIX_READBACK_FAILED backup=$iniBackup" }
+            $iniState = "fixed backup=$iniBackup"
+            Write-Host "PLUGINS_INI_FIXED section=[default] entry=$activePath section=[settings] $notifyLine backup=$iniBackup"
           }
 
           $listing = Get-Listing
@@ -188,4 +236,4 @@ jobs:
           $remoteSize = [int64]$fields[4]
           Write-Host "DEPLOYED_OBSERVEONLY_PRX path=/data/GoldHEN/plugins/$active listed_bytes=$remoteSize expected_bytes=$expectedSize backup=$backup"
           if ($remoteSize -ne $expectedSize) { throw "FINAL_LIST_SIZE_MISMATCH_ROLLBACK_FROM_$backup" }
-          Write-Host "OBSERVEONLY_DEPLOY_VERIFIED plugins_ini=unchanged rollback_backup=$backup"
+          Write-Host "OBSERVEONLY_DEPLOY_VERIFIED plugins_ini=$iniState rollback_backup=$backup"
