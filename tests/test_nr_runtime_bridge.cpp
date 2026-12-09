@@ -331,6 +331,32 @@ int main() {
   assert(pne_nr_runtime_gpu_probe_blockers() == 0x70u);
   assert(pne_nr_runtime_gpu_probe_report(nullptr) == 0x70u);
 
+  // Saved menu config: valid store applies, corrupt keeps it.
+  const char saved_cfg[] = "PNE_RENDER_CONFIG_V1\n1 7\n";
+  assert(pne_nr_runtime_load_config_text(saved_cfg,
+      sizeof(saved_cfg) - 1) == 1);
+  assert(pne_nr_runtime_config_entries() == 1);
+  assert(pne_nr_runtime_multiplier(1) == 7);
+  const char corrupt[] = "not a config\n";
+  assert(pne_nr_runtime_load_config_text(corrupt,
+      sizeof(corrupt) - 1) == 0);
+  assert(pne_nr_runtime_multiplier(1) == 7);
+  assert(pne_nr_runtime_load_config_text(nullptr, 0) == 0);
+
+  // GPU enhance plan: probe proven above, but shader absent
+  // + descriptor + hook blockers keep dispatch gated.
+  PneNrGpuEnhancePlan plan{};
+  assert(pne_nr_runtime_gpu_enhance_plan(
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840,
+      &plan) == 0);
+  assert(plan.ready == 0);
+  assert((plan.blockers & PNE_NR_GPU_BLOCK_SHADER_ABSENT) != 0);
+  assert((plan.blockers & PNE_NR_GPU_BLOCK_DESCRIPTOR) != 0);
+  assert((plan.blockers & PNE_NR_GPU_BLOCK_HOOK_SUBMIT) != 0);
+  assert(plan.groups_x == 480 && plan.groups_y == 270);
+  assert(plan.pixel_count == 3840ull * 2160);
+  assert(plan.ten_bit == 1 && plan.veil_reduction == 25);
+
   std::printf("nr_runtime_bridge ok\n");
   return 0;
 }

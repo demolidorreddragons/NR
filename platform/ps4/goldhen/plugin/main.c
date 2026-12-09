@@ -5,6 +5,7 @@
 // every preflight gate is proven on device.
 #include <Common.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <orbis/Pad.h>
 #include <orbis/UserService.h>
@@ -218,6 +219,42 @@ static void draw_overlay_after_flip(int32_t flip_result,
    pne_now_us);
  }
  log_overlay_diag(flip_result, handle_ok, index_ok, displayBufferIndex);
+}
+
+// Menu app saved profile: read the config store the app
+// writes and hand the text to the bridge. Absent/corrupt
+// keeps the universal default (fail-closed in the bridge).
+#define PNE_CONFIG_PATH "/data/GoldHEN/ps4_neural_engine_config.txt"
+static void load_saved_config(void) {
+ static char text[8192];
+ FILE *f = fopen(PNE_CONFIG_PATH, "rb");
+ if (!f) {
+  final_printf("config absent, universal default\n");
+  return;
+ }
+ size_t n = fread(text, 1, sizeof(text) - 1, f);
+ fclose(f);
+ text[n] = 0;
+ if (pne_nr_runtime_load_config_text(text, (uint32_t)n))
+  final_printf("config loaded entries=%u\n",
+   pne_nr_runtime_config_entries());
+ else
+  final_printf("config corrupt, keeping current profile\n");
+}
+
+// GPU enhance dispatch readiness, logged after the probe:
+// ready only with zero blockers (probe-proven arena/fence,
+// embedded image_enhance .sb, qualified display descriptor,
+// proven hook submit). Today it stays gated; CPU enhance
+// remains the only write. No dispatch is submitted here.
+static void log_gpu_enhance_plan(void) {
+ PneNrGpuEnhancePlan plan;
+ (void)pne_nr_runtime_gpu_enhance_plan(g_disp_attr.pixelFormat,
+  g_disp_attr.tilingMode, g_disp_attr.width, g_disp_attr.height,
+  g_disp_attr.pitchInPixel, &plan);
+ final_printf("gpu_enhance ready=%d blockers=%u groups=%ux%u "
+  "pixels=%llu\n", plan.ready, plan.blockers, plan.groups_x,
+  plan.groups_y, (unsigned long long)plan.pixel_count);
 }
 
 // Minimal GPU proof probe (gnm_gpu_probe.h): one-shot from
@@ -485,7 +522,9 @@ static void *input_thread(void *arg) {
     // thread (never in the flip hook); later toggles no-op.
     if ((flags & PNE_NR_FLAG_CHANGED) &&
         (flags & PNE_NR_FLAG_OVERLAY_ON))
+     load_saved_config();
      run_gpu_probe();
+     log_gpu_enhance_plan();
    }
    nr_combo_was_down = nr_combo_down;
    const uint32_t quit = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 |
@@ -517,6 +556,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // here; firmware/adapter/readback/backend/hashes/activation
  // stay unproven until device evidence sets them.
  pne_nr_runtime_reset();
+ load_saved_config();
  pne_nr_runtime_set_preflight(1, 0, 0, 0, 0, 0, 0, 0);
  // Observe-only preparation: parse embedded .sb registers,
  // assess scratch, plan arena/submission. No allocation, no

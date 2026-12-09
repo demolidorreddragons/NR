@@ -68,6 +68,14 @@ uint32_t pne_nr_runtime_combo_sample(int combo_held,
 int pne_nr_runtime_set_multiplier(uint64_t title_key,
                                   uint32_t multiplier);
 uint32_t pne_nr_runtime_multiplier(uint64_t title_key);
+// Load the menu app's saved config store text
+// (/data/GoldHEN/ps4_neural_engine_config.txt, read by the
+// device layer). Fail-closed: null/empty/corrupt text keeps
+// the current store (universal default after reset) and
+// returns 0; a valid store replaces it and returns 1.
+int pne_nr_runtime_load_config_text(const char* text,
+                                    uint32_t length);
+uint32_t pne_nr_runtime_config_entries(void);
 int pne_nr_runtime_set_fps_counter(uint64_t title_key, int enabled);
 
 // One flip observation from the evidenced hook metadata only
@@ -160,6 +168,40 @@ int pne_nr_runtime_gpu_probe_begin(void);
 uint32_t pne_nr_runtime_gpu_probe_report(
     const PneNrGpuProbeResult* result);
 uint32_t pne_nr_runtime_gpu_probe_blockers(void);
+// GPU image-enhance dispatch plan, ready behind its gate:
+// computed only from the saved profile + captured surface,
+// never submitted here. ready=1 requires zero blockers:
+// probe-proven arena/fence/submit in this load, the
+// image_enhance .sb embedded, a qualified GPU descriptor
+// for the display buffer and proven hook submit. The last
+// three have no device evidence yet (shader not in the
+// embedded 19, descriptor/coherence unproven), so today
+// ready stays 0 and blockers name why; the CPU pass remains
+// the only enhance write. Bits 0..6 mirror GpuProbeBlocker.
+enum PneNrGpuEnhanceBlocker {
+  PNE_NR_GPU_BLOCK_SYMBOLS = 1u << 0,
+  PNE_NR_GPU_BLOCK_SUBMITS = 1u << 1,
+  PNE_NR_GPU_BLOCK_ARENA = 1u << 2,
+  PNE_NR_GPU_BLOCK_FENCE = 1u << 3,
+  PNE_NR_GPU_BLOCK_SHADER_ABSENT = 1u << 4,
+  PNE_NR_GPU_BLOCK_DESCRIPTOR = 1u << 5,
+  PNE_NR_GPU_BLOCK_HOOK_SUBMIT = 1u << 6,
+  PNE_NR_GPU_BLOCK_OVERLAY_OFF = 1u << 7,
+  PNE_NR_GPU_BLOCK_SURFACE = 1u << 8
+};
+typedef struct PneNrGpuEnhancePlan {
+  int ready;
+  uint32_t blockers;
+  uint32_t groups_x;  // ceil(width/8), shader local 8x8
+  uint32_t groups_y;  // ceil(height/8)
+  uint64_t pixel_count;
+  int ten_bit;  // A2R10G10B10 vs A8R8G8B8
+  uint32_t veil_reduction, vibrance, clarity, deep_blacks;
+  int32_t color_temperature;
+} PneNrGpuEnhancePlan;
+int pne_nr_runtime_gpu_enhance_plan(int32_t pixel_format,
+    int32_t tiling_mode, uint32_t width, uint32_t height,
+    uint32_t pitch, PneNrGpuEnhancePlan* out);
 // Build the 6-dword fence DCB for the probe arena label.
 // Returns 1 on success, 0 fail-closed (bad address/value).
 int pne_nr_runtime_gpu_probe_build_dcb(uint64_t label_gpu_addr,
