@@ -60,6 +60,9 @@ extern const ShaderBinary kShaderBlockFinalS1;
 extern const ShaderBinary kShaderBlockFinalS2;
 // block_upsample (Blocks 48-69): single kernel, not split.
 extern const ShaderBinary kShaderBlockUpsample;
+// image_enhance: GPU pointwise display enhance (8x8x1, no LDS,
+// no scratch); appended after the original 19 registry entries.
+extern const ShaderBinary kShaderImageEnhance;
 
 // Get all available shader binaries
 const ShaderBinary* const* get_shader_binaries(size_t* count) noexcept;

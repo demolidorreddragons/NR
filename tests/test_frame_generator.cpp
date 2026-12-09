@@ -2,6 +2,10 @@
 // fail-closed on every missing/unsafe signal, motion estimated
 // from frame metadata only (no game motion vectors).
 #include <cassert>
+#include <cstdlib>
+#include <cmath>
+#include <cstdio>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -9,6 +13,17 @@
 #include "frame_generator.h"
 
 using namespace pne::gcn8;
+
+// Check that stays live under NDEBUG, for the measurable
+// block-matching quality assertions.
+#define FG_CHECK(cond)                                             \
+    do {                                                           \
+        if (!(cond)) {                                             \
+            std::fprintf(stderr, "FG_CHECK failed %s:%d: %s\n",    \
+                         __FILE__, __LINE__, #cond);               \
+            std::abort();                                          \
+        }                                                          \
+    } while (0)
 
 namespace {
 
@@ -113,6 +128,144 @@ float float_from_bits(std::uint32_t bits) {
     float value;
     std::memcpy(&value, &bits, sizeof(value));
     return value;
+}
+
+
+// ---- Synthetic scenes for block-matching quality -------------
+// Deterministic textured background + textured rectangles whose
+// texture is fixed in object-local coordinates, so the true
+// midway frame is known exactly and MAE/PSNR are measurable.
+std::uint32_t hash32(std::uint32_t x, std::uint32_t y,
+                     std::uint32_t seed) {
+    std::uint32_t h = seed ^ (x * 2654435761u) ^ (y * 2246822519u);
+    h ^= h >> 13;
+    h *= 3266489917u;
+    h ^= h >> 16;
+    return h;
+}
+
+void put_pixel(std::vector<std::uint8_t>& image, std::uint32_t w,
+               std::uint32_t x, std::uint32_t y, std::uint8_t r,
+               std::uint8_t g, std::uint8_t b) {
+    std::uint8_t* px = &image[(y * w + x) * 4];
+    px[0] = r;
+    px[1] = g;
+    px[2] = b;
+    px[3] = 255;
+}
+
+// Background texture in world coordinates (shift = camera pan).
+std::vector<std::uint8_t> make_background(std::uint32_t w,
+                                          std::uint32_t h,
+                                          std::int32_t shift_x,
+                                          std::int32_t shift_y) {
+    std::vector<std::uint8_t> image(w * h * 4);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w; ++x) {
+            const std::uint32_t wx =
+                static_cast<std::uint32_t>(
+                    static_cast<std::int32_t>(x) + shift_x + 512);
+            const std::uint32_t wy =
+                static_cast<std::uint32_t>(
+                    static_cast<std::int32_t>(y) + shift_y + 512);
+            const std::uint32_t cell = hash32(wx / 3, wy / 3, 7u);
+            put_pixel(image, w, x, y,
+                      static_cast<std::uint8_t>(25 + (cell & 63)),
+                      static_cast<std::uint8_t>(35 + ((cell >> 6) & 63)),
+                      static_cast<std::uint8_t>(45 + ((cell >> 12) & 63)));
+        }
+    }
+    return image;
+}
+
+struct Rect {
+    std::int32_t x, y;
+    std::uint32_t w, h;
+    std::uint32_t seed;
+};
+
+std::vector<std::uint8_t> make_scene(std::uint32_t w, std::uint32_t h,
+                                     const std::vector<Rect>& rects) {
+    std::vector<std::uint8_t> image = make_background(w, h, 0, 0);
+    for (const Rect& rect : rects) {
+        for (std::uint32_t y = 0; y < rect.h; ++y) {
+            for (std::uint32_t x = 0; x < rect.w; ++x) {
+                const std::uint32_t cell =
+                    hash32(x / 2, y / 2, rect.seed);
+                put_pixel(
+                    image, w,
+                    static_cast<std::uint32_t>(rect.x) + x,
+                    static_cast<std::uint32_t>(rect.y) + y,
+                    static_cast<std::uint8_t>(150 + (cell & 95)),
+                    static_cast<std::uint8_t>(60 + ((cell >> 7) & 95)),
+                    static_cast<std::uint8_t>(60 + ((cell >> 14) & 95)));
+            }
+        }
+    }
+    return image;
+}
+
+struct Quality {
+    double mae;
+    double psnr_db;
+};
+
+Quality measure(const std::vector<std::uint8_t>& image,
+                const std::vector<std::uint8_t>& truth) {
+    double abs_sum = 0.0;
+    double sq_sum = 0.0;
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < truth.size(); i += 4) {
+        for (int c = 0; c < 3; ++c) {
+            const double diff = static_cast<double>(image[i + c]) -
+                                static_cast<double>(truth[i + c]);
+            abs_sum += std::fabs(diff);
+            sq_sum += diff * diff;
+            ++count;
+        }
+    }
+    const double mse = sq_sum / static_cast<double>(count);
+    Quality q;
+    q.mae = abs_sum / static_cast<double>(count);
+    q.psnr_db = mse > 0.0 ? 10.0 * std::log10(255.0 * 255.0 / mse)
+                          : 99.0;
+    return q;
+}
+
+// Synthesize one scene pair in one mode; offset in pixels is
+// expressed through the tile fields (tile = 4px).
+std::vector<std::uint8_t> synthesize_scene(
+    const std::vector<std::uint8_t>& previous,
+    const std::vector<std::uint8_t>& current, std::uint32_t w,
+    std::uint32_t h, FrameMotionEstimation mode, float offset_x_px,
+    float offset_y_px, FrameSynthesisStats* stats) {
+    std::vector<std::uint8_t> out(w * h * 4, 0xAB);
+    FrameSynthesisRequest request = synth_request(
+        image_view(previous.data(), w, h, w * 4),
+        image_view(current.data(), w, h, w * 4),
+        mutable_image_view(out.data(), w, h, w * 4));
+    request.motion_estimation = mode;
+    request.offset_x_tiles = offset_x_px / 4.0f;
+    request.offset_y_tiles = offset_y_px / 4.0f;
+    request.stats = stats;
+    // Call outside assert: the quality checks below must also
+    // run in NDEBUG (Release) builds, where assert vanishes.
+    const FrameSynthesisResult result =
+        frame_generator_synthesize(request);
+    assert(result == FrameSynthesisResult::ok);
+    if (result != FrameSynthesisResult::ok) std::abort();
+    return out;
+}
+
+void report_scene(const char* name, const Quality& global,
+                  const Quality& block,
+                  const FrameSynthesisStats& stats) {
+    std::printf(
+        "%s: global MAE %.3f PSNR %.2f dB | block MAE %.3f "
+        "PSNR %.2f dB | blocks matched %u fallback %u/%u\n",
+        name, global.mae, global.psnr_db, block.mae, block.psnr_db,
+        stats.blocks_matched, stats.blocks_fallback,
+        stats.blocks_total);
 }
 
 }  // namespace
@@ -500,6 +653,177 @@ int main() {
                    mutable_image_view(out, 8, 1, 32), 0, 4) ==
                FrameSynthesisResult::invalid_offset);
         assert(all_bytes(out, sizeof(out), 0xAB));
+    }
+
+    // Block matching quality, scene A: one textured object
+    // moving (+8,-4) over a static textured background. The
+    // global path (zero camera offset) can only ghost-blend;
+    // per-block vectors should track the object.
+    {
+        const std::uint32_t w = 160, h = 120;
+        const auto previous = make_scene(w, h, {{32, 44, 48, 32, 11u}});
+        const auto current = make_scene(w, h, {{40, 40, 48, 32, 11u}});
+        const auto truth = make_scene(w, h, {{36, 42, 48, 32, 11u}});
+        FrameSynthesisStats stats;
+        const auto global_out = synthesize_scene(
+            previous, current, w, h,
+            FrameMotionEstimation::global_translation, 0.0f, 0.0f,
+            nullptr);
+        const auto block_out = synthesize_scene(
+            previous, current, w, h,
+            FrameMotionEstimation::block_matching, 0.0f, 0.0f,
+            &stats);
+        const Quality global_q = measure(global_out, truth);
+        const Quality block_q = measure(block_out, truth);
+        report_scene("scene A object/static-bg", global_q, block_q,
+                     stats);
+        FG_CHECK(stats.blocks_total > 0 && stats.blocks_matched > 0);
+        FG_CHECK(block_q.mae < global_q.mae * 0.35);
+        FG_CHECK(block_q.psnr_db > global_q.psnr_db + 6.0);
+    }
+    // Scene B: two objects moving in opposite directions
+    // (+8,+4) and (-8,-4). No single global translation can
+    // represent both; per-block vectors must.
+    {
+        const std::uint32_t w = 176, h = 128;
+        const auto previous = make_scene(
+            w, h, {{24, 24, 44, 30, 21u}, {104, 72, 44, 30, 33u}});
+        const auto current = make_scene(
+            w, h, {{32, 28, 44, 30, 21u}, {96, 68, 44, 30, 33u}});
+        const auto truth = make_scene(
+            w, h, {{28, 26, 44, 30, 21u}, {100, 70, 44, 30, 33u}});
+        FrameSynthesisStats stats;
+        const auto global_out = synthesize_scene(
+            previous, current, w, h,
+            FrameMotionEstimation::global_translation, 0.0f, 0.0f,
+            nullptr);
+        const auto block_out = synthesize_scene(
+            previous, current, w, h,
+            FrameMotionEstimation::block_matching, 0.0f, 0.0f,
+            &stats);
+        const Quality global_q = measure(global_out, truth);
+        const Quality block_q = measure(block_out, truth);
+        report_scene("scene B two objects opposite", global_q,
+                     block_q, stats);
+        FG_CHECK(block_q.mae < global_q.mae * 0.35);
+        FG_CHECK(block_q.psnr_db > global_q.psnr_db + 6.0);
+    }
+    // Scene C: pure camera pan (content shifts -6px). The
+    // decided global offset is already correct, so block
+    // matching (predictor = that motion) must not degrade it.
+    {
+        const std::uint32_t w = 160, h = 120;
+        const auto previous = make_background(w, h, 0, 0);
+        const auto current = make_background(w, h, 6, 0);
+        const auto truth = make_background(w, h, 3, 0);
+        FrameSynthesisStats stats;
+        const auto global_out = synthesize_scene(
+            previous, current, w, h,
+            FrameMotionEstimation::global_translation, 3.0f, 0.0f,
+            nullptr);
+        const auto block_out = synthesize_scene(
+            previous, current, w, h,
+            FrameMotionEstimation::block_matching, 3.0f, 0.0f,
+            &stats);
+        const Quality global_q = measure(global_out, truth);
+        const Quality block_q = measure(block_out, truth);
+        report_scene("scene C camera pan", global_q, block_q, stats);
+        FG_CHECK(block_q.mae <= global_q.mae + 0.5);
+        FG_CHECK(stats.blocks_fallback == 0);
+    }
+    // No correspondence: unrelated noise frames. Every block's
+    // best match is poor, so all fall back to the plain global
+    // blend byte-for-byte instead of inventing a warp.
+    {
+        const std::uint32_t w = 96, h = 80;
+        std::vector<std::uint8_t> previous(w * h * 4);
+        std::vector<std::uint8_t> current(w * h * 4);
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const std::uint32_t a = hash32(x, y, 101u);
+                const std::uint32_t b = hash32(x, y, 202u);
+                put_pixel(previous, w, x, y,
+                          static_cast<std::uint8_t>(a),
+                          static_cast<std::uint8_t>(a >> 8),
+                          static_cast<std::uint8_t>(a >> 16));
+                put_pixel(current, w, x, y,
+                          static_cast<std::uint8_t>(b),
+                          static_cast<std::uint8_t>(b >> 8),
+                          static_cast<std::uint8_t>(b >> 16));
+            }
+        }
+        FrameSynthesisStats stats;
+        const auto global_out = synthesize_scene(
+            previous, current, w, h,
+            FrameMotionEstimation::global_translation, 0.0f, 0.0f,
+            nullptr);
+        const auto block_out = synthesize_scene(
+            previous, current, w, h,
+            FrameMotionEstimation::block_matching, 0.0f, 0.0f,
+            &stats);
+        std::printf("scene D unrelated noise: blocks matched %u "
+                    "fallback %u/%u\n",
+                    stats.blocks_matched, stats.blocks_fallback,
+                    stats.blocks_total);
+        FG_CHECK(stats.blocks_total > 0);
+        FG_CHECK(stats.blocks_fallback == stats.blocks_total);
+        FG_CHECK(block_out == global_out);
+    }
+    // Identical frames: zero vectors, exact reproduction, no
+    // fallback. Global mode reports zero blocks in stats.
+    {
+        const std::uint32_t w = 96, h = 80;
+        const auto frame = make_scene(w, h, {{20, 20, 40, 30, 5u}});
+        FrameSynthesisStats stats;
+        const auto block_out = synthesize_scene(
+            frame, frame, w, h,
+            FrameMotionEstimation::block_matching, 0.0f, 0.0f,
+            &stats);
+        FG_CHECK(block_out == frame);
+        FG_CHECK(stats.blocks_fallback == 0);
+        FG_CHECK(stats.blocks_matched == stats.blocks_total);
+        synthesize_scene(frame, frame, w, h,
+                         FrameMotionEstimation::global_translation,
+                         0.0f, 0.0f, &stats);
+        FG_CHECK(stats.blocks_total == 0);
+    }
+    // Block-matching config validation fails closed, output
+    // untouched: bad block size / radius / mode / stats alias.
+    {
+        const std::uint32_t w = 64, h = 64;
+        std::vector<std::uint8_t> frame(w * h * 4, 90);
+        std::vector<std::uint8_t> out(w * h * 4);
+        const auto base = [&]() {
+            std::memset(out.data(), 0xAB, out.size());
+            return synth_request(
+                image_view(frame.data(), w, h, w * 4),
+                image_view(frame.data(), w, h, w * 4),
+                mutable_image_view(out.data(), w, h, w * 4));
+        };
+        const auto expect_invalid =
+            [&](const FrameSynthesisRequest& request) {
+                FG_CHECK(frame_generator_synthesize(request) ==
+                       FrameSynthesisResult::invalid_argument);
+                FG_CHECK(all_bytes(out.data(), out.size(), 0xAB));
+            };
+        auto request = base();
+        request.block_size_pixels = kFrameGenMinBlockSizePixels - 1;
+        expect_invalid(request);
+        request = base();
+        request.block_size_pixels = kFrameGenMaxBlockSizePixels + 1;
+        expect_invalid(request);
+        request = base();
+        request.search_radius_pixels =
+            kFrameGenMaxSearchRadiusPixels + 1;
+        expect_invalid(request);
+        request = base();
+        request.motion_estimation =
+            static_cast<FrameMotionEstimation>(9);
+        expect_invalid(request);
+        request = base();
+        request.stats =
+            reinterpret_cast<FrameSynthesisStats*>(out.data());
+        expect_invalid(request);
     }
     return 0;
 }

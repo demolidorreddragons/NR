@@ -105,9 +105,9 @@ PneNrFpsOverlay pne_nr_runtime_fps_overlay(uint64_t title_key,
 
 // --- Observe-only device preparation (no dispatch) ---
 
-// Parse the 19 embedded .sb register blocks, assess scratch,
+// Parse the 20 embedded .sb register blocks, assess scratch,
 // and plan the device arena + whole-frame submission budget.
-// Returns shaders parsed (19 expected); 0 on any failure, in
+// Returns shaders parsed (20 expected); 0 on any failure, in
 // which case every submit blocker stays set. Idempotent;
 // call after reset from plugin_load. Plans only: no memory is
 // allocated and nothing is submitted.
@@ -176,7 +176,7 @@ uint32_t pne_nr_runtime_gpu_probe_blockers(void);
 // image_enhance .sb embedded, a qualified GPU descriptor
 // for the display buffer and proven hook submit. The last
 // three have no device evidence yet (shader not in the
-// embedded 19, descriptor/coherence unproven), so today
+// embedded 20, descriptor/coherence unproven), so today
 // ready stays 0 and blockers name why; the CPU enhance
 // write is disabled until then (running-slice artifact on
 // device). Bits 0..6 mirror GpuProbeBlocker.

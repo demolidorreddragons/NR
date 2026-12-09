@@ -3,7 +3,7 @@
 
 Uses synthetic structurally-valid .sb blobs from
 validate_psbc_sb.make_synthetic_sb; proves the generator embeds all
-19 registered shaders with hashes/metadata and writes nothing when
+20 registered shaders with hashes/metadata and writes nothing when
 any blob is missing, extra, or invalid. Does not prove hardware
 execution.
 """
@@ -63,7 +63,7 @@ def expect_fail(sb_dir, output, what):
 
 
 def main():
-    check(len(embed.REGISTRY) == 19, "registry has 19 shaders")
+    check(len(embed.REGISTRY) == 20, "registry has 20 shaders")
     with tempfile.TemporaryDirectory() as tmp:
         sb_dir = os.path.join(tmp, "sb")
         os.mkdir(sb_dir)
@@ -79,9 +79,9 @@ def main():
         expect_fail(sb_dir, output, "extra blob")
         os.unlink(os.path.join(sb_dir, "bogus.sb"))
 
-        # All 19 valid: embeds, manifest hashes match the files.
+        # All 20 valid: embeds, manifest hashes match the files.
         blobs = embed.embed(sb_dir, output)
-        check(len(blobs) == 19, "embedded 19")
+        check(len(blobs) == 20, "embedded 20")
         with open(output) as f:
             cpp = f.read()
         with open(output + ".manifest.json") as f:

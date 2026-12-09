@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Embed validated PSBC .sb blobs into shader_binaries.cpp.
 
-Fail-closed: every one of the 19 registered shaders must be present
+Fail-closed: every one of the 20 registered shaders must be present
 as <name>.sb in the input directory and pass the real PSBC format
 validator (tools/validate_psbc_sb.py: PSSL/GNM/OrbShdr structure,
 NEO target, chunk-offset cap, trailer CRC). Any missing, extra, or
 invalid file aborts before anything is written; the output file and
-manifest are replaced atomically only after all 19 validate.
+manifest are replaced atomically only after all 20 validate.
 
 The generated shader_binaries.cpp keeps the exact registry order and
 symbols of platform/ps4/gcn8/ps4/shader_binaries.h, with real byte
@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import validate_psbc_sb  # noqa: E402
 
 # (shader name, C++ symbol) in registry order; must match
-# platform/ps4/gcn8/ps4/shader_binaries.{h,cpp} (19 entries).
+# platform/ps4/gcn8/ps4/shader_binaries.{h,cpp} (20 entries).
 REGISTRY = [
     ("gemm_fp32_wave64_tiled", "kShaderGemmFp32Wave64Tiled"),
     ("gemm_fp32", "kShaderGemmFp32"),
@@ -49,6 +49,9 @@ REGISTRY = [
     ("block_final_s1", "kShaderBlockFinalS1"),
     ("block_final_s2", "kShaderBlockFinalS2"),
     ("block_upsample", "kShaderBlockUpsample"),
+    # GPU image enhance (display pointwise kernel); appended last
+    # so the original 19 keep their registry order.
+    ("image_enhance", "kShaderImageEnhance"),
 ]
 
 
@@ -192,7 +195,7 @@ def embed(sb_dir, output):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sb-dir", required=True,
-                        help="directory containing the 19 <name>.sb files")
+                        help="directory containing the 20 <name>.sb files")
     parser.add_argument(
         "--output",
         default=os.path.join("platform", "ps4", "gcn8", "ps4",

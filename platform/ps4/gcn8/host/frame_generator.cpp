@@ -373,7 +373,246 @@ std::uint8_t blend_channel(float previous, float current,
                          : static_cast<std::uint8_t>(rounded);
 }
 
+
 float abs_float(float v) noexcept { return v < 0.0f ? -v : v; }
+
+std::int32_t int_abs(std::int32_t v) noexcept {
+    return v < 0 ? -v : v;
+}
+
+std::int32_t round_to_int(float v) noexcept {
+    return static_cast<std::int32_t>(v >= 0.0f ? v + 0.5f
+                                               : v - 0.5f);
+}
+
+// RGB sample at half-pixel coordinates (x2 = 2*x, y2 = 2*y):
+// the average of the 1/2/4 neighbouring pixels. Returns false
+// when the coordinate lies outside the frame, so block
+// matching never treats replicated border pixels as evidence
+// of a correspondence. Integer-only: no <cmath>/<algorithm>.
+bool sample_rgb_half(const FrameImageView& image, std::int32_t x2,
+                     std::int32_t y2,
+                     std::int32_t out_rgb[3]) noexcept {
+    if (x2 < 0 || y2 < 0 ||
+        x2 > static_cast<std::int32_t>(image.width - 1) * 2 ||
+        y2 > static_cast<std::int32_t>(image.height - 1) * 2) {
+        return false;
+    }
+    // In-bounds half coordinates guarantee x0+1/y0+1 exist
+    // whenever the corresponding fraction bit is set.
+    const std::uint32_t x0 = static_cast<std::uint32_t>(x2) >> 1;
+    const std::uint32_t y0 = static_cast<std::uint32_t>(y2) >> 1;
+    const bool fx = (x2 & 1) != 0;
+    const bool fy = (y2 & 1) != 0;
+    const std::uint8_t* px = image.pixels +
+                             static_cast<std::size_t>(y0) *
+                                 image.stride_bytes +
+                             x0 * 4u;
+    if (!fx && !fy) {
+        out_rgb[0] = px[0];
+        out_rgb[1] = px[1];
+        out_rgb[2] = px[2];
+    } else if (fx && !fy) {
+        for (int c = 0; c < 3; ++c) {
+            out_rgb[c] = (px[c] + px[c + 4] + 1) >> 1;
+        }
+    } else if (!fx && fy) {
+        const std::uint8_t* below = px + image.stride_bytes;
+        for (int c = 0; c < 3; ++c) {
+            out_rgb[c] = (px[c] + below[c] + 1) >> 1;
+        }
+    } else {
+        const std::uint8_t* below = px + image.stride_bytes;
+        for (int c = 0; c < 3; ++c) {
+            out_rgb[c] =
+                (px[c] + px[c + 4] + below[c] + below[c + 4] + 2) >>
+                2;
+        }
+    }
+    return true;
+}
+
+// RGBA variant for rendering a matched block (integer
+// half-pixel warp instead of the float bilinear path), with
+// edge replication like sample_bilinear: coordinates are
+// clamped into the frame before sampling.
+void sample_rgba_half_clamped(const FrameImageView& image,
+                              std::int32_t x2, std::int32_t y2,
+                              std::int32_t out_rgba[4]) noexcept {
+    const std::int32_t max_x2 =
+        static_cast<std::int32_t>(image.width - 1) * 2;
+    const std::int32_t max_y2 =
+        static_cast<std::int32_t>(image.height - 1) * 2;
+    if (x2 < 0) x2 = 0;
+    if (x2 > max_x2) x2 = max_x2;
+    if (y2 < 0) y2 = 0;
+    if (y2 > max_y2) y2 = max_y2;
+    const std::uint32_t x0 = static_cast<std::uint32_t>(x2) >> 1;
+    const std::uint32_t y0 = static_cast<std::uint32_t>(y2) >> 1;
+    const bool fx = (x2 & 1) != 0;
+    const bool fy = (y2 & 1) != 0;
+    const std::uint8_t* px = image.pixels +
+                             static_cast<std::size_t>(y0) *
+                                 image.stride_bytes +
+                             x0 * 4u;
+    if (!fx && !fy) {
+        for (int c = 0; c < 4; ++c) out_rgba[c] = px[c];
+    } else if (fx && !fy) {
+        for (int c = 0; c < 4; ++c) {
+            out_rgba[c] = (px[c] + px[c + 4] + 1) >> 1;
+        }
+    } else if (!fx && fy) {
+        const std::uint8_t* below = px + image.stride_bytes;
+        for (int c = 0; c < 4; ++c) {
+            out_rgba[c] = (px[c] + below[c] + 1) >> 1;
+        }
+    } else {
+        const std::uint8_t* below = px + image.stride_bytes;
+        for (int c = 0; c < 4; ++c) {
+            out_rgba[c] =
+                (px[c] + px[c + 4] + below[c] + below[c + 4] + 2) >>
+                2;
+        }
+    }
+}
+
+struct BlockMatch {
+    std::int32_t vx = 0;  // content displacement, prev -> curr
+    std::int32_t vy = 0;
+    float mean_sad = 0.0f;  // mean abs diff per RGB channel
+    bool valid = false;
+};
+
+// Symmetric SAD cost of one candidate vector for one output
+// block: previous sampled at (x - v/2) vs current at
+// (x + v/2) on a subsampled grid (at most ~4x4 points).
+// Samples falling outside either frame are skipped; a
+// candidate with under half its samples in frame is not
+// credible and gets the sentinel cost. The returned cost adds
+// a small penalty per pixel of deviation from the global
+// predictor, so flat/ambiguous blocks keep the global motion
+// instead of latching onto an arbitrary equal-SAD vector.
+// Accumulation aborts early once the partial SAD can no
+// longer beat abort_cost (the incumbent best).
+float block_candidate_cost(const FrameImageView& previous,
+                           const FrameImageView& current,
+                           std::uint32_t block_x,
+                           std::uint32_t block_y,
+                           std::uint32_t block_w,
+                           std::uint32_t block_h, std::int32_t vx,
+                           std::int32_t vy, std::int32_t predictor_vx,
+                           std::int32_t predictor_vy, float abort_cost,
+                           float* mean_sad_out) noexcept {
+    const std::uint32_t step_x = (block_w + 3) / 4;
+    const std::uint32_t step_y = (block_h + 3) / 4;
+    const std::uint32_t count_x =
+        (block_w - 1 - step_x / 2) / step_x + 1;
+    const std::uint32_t count_y =
+        (block_h - 1 - step_y / 2) / step_y + 1;
+    const std::uint32_t total = count_x * count_y;
+    const std::int32_t deviation = int_abs(vx - predictor_vx) +
+                                   int_abs(vy - predictor_vy);
+    const float penalty = 0.2f * static_cast<float>(deviation);
+    // Partial SAD above this cannot beat the incumbent:
+    // mean_sad >= sad / (total * 3) even before all samples.
+    const float sad_abort =
+        (abort_cost - penalty) * static_cast<float>(total) * 3.0f;
+    std::uint64_t sad = 0;
+    std::uint32_t valid = 0;
+    for (std::uint32_t y = block_y + step_y / 2; y < block_y + block_h;
+         y += step_y) {
+        for (std::uint32_t x = block_x + step_x / 2;
+             x < block_x + block_w; x += step_x) {
+            std::int32_t prev_rgb[3];
+            std::int32_t curr_rgb[3];
+            const std::int32_t x2 = static_cast<std::int32_t>(x) * 2;
+            const std::int32_t y2 = static_cast<std::int32_t>(y) * 2;
+            if (!sample_rgb_half(previous, x2 - vx, y2 - vy,
+                                 prev_rgb) ||
+                !sample_rgb_half(current, x2 + vx, y2 + vy,
+                                 curr_rgb)) {
+                continue;
+            }
+            ++valid;
+            for (int channel = 0; channel < 3; ++channel) {
+                sad += static_cast<std::uint32_t>(
+                    int_abs(prev_rgb[channel] - curr_rgb[channel]));
+            }
+            if (static_cast<float>(sad) > sad_abort) {
+                return 1.0e30f;
+            }
+        }
+    }
+    if (valid * 2 < total) return 1.0e30f;
+    const float mean_sad =
+        static_cast<float>(sad) /
+        (static_cast<float>(valid) * 3.0f);
+    *mean_sad_out = mean_sad;
+    return mean_sad + penalty;
+}
+
+// Exhaustive search of the square window predictor +- radius,
+// visited in rings of increasing deviation from the predictor
+// so a good match is found early and both the ring loop
+// (penalty alone exceeds the incumbent) and each candidate's
+// SAD accumulation can stop early. A coarse-to-fine search
+// was rejected: on fine texture the SAD surface has no usable
+// gradient at coarse steps and it settles on the predictor.
+// Worst-case cost is still quadratic in the radius
+// ((2*radius+1)^2 candidates x <=16 samples per block); the
+// decision gate's calibrated-cost/deadline checks are what
+// keep that off the presentation path when it cannot fit.
+BlockMatch estimate_block_motion(const FrameImageView& previous,
+                                 const FrameImageView& current,
+                                 std::uint32_t block_x,
+                                 std::uint32_t block_y,
+                                 std::uint32_t block_w,
+                                 std::uint32_t block_h,
+                                 std::int32_t predictor_vx,
+                                 std::int32_t predictor_vy,
+                                 std::uint32_t search_radius) noexcept {
+    BlockMatch best;
+    best.vx = predictor_vx;
+    best.vy = predictor_vy;
+    float best_cost = block_candidate_cost(
+        previous, current, block_x, block_y, block_w, block_h,
+        best.vx, best.vy, predictor_vx, predictor_vy, 1.0e30f,
+        &best.mean_sad);
+    best.valid = best_cost < 1.0e29f;
+
+    const std::int32_t radius =
+        static_cast<std::int32_t>(search_radius);
+    for (std::int32_t ring = 1; ring <= 2 * radius; ++ring) {
+        // Every candidate in this and later rings pays at
+        // least this deviation penalty on top of a
+        // non-negative SAD, so none can beat the incumbent.
+        if (0.2f * static_cast<float>(ring) >= best_cost) break;
+        for (std::int32_t dx = -ring; dx <= ring; ++dx) {
+            if (int_abs(dx) > radius) continue;
+            const std::int32_t rem = ring - int_abs(dx);
+            for (int sign = 0; sign < 2; ++sign) {
+                const std::int32_t dy = sign == 0 ? rem : -rem;
+                if (sign == 1 && rem == 0) continue;
+                if (int_abs(dy) > radius) continue;
+                const std::int32_t vx = predictor_vx + dx;
+                const std::int32_t vy = predictor_vy + dy;
+                float mean_sad = 0.0f;
+                const float cost = block_candidate_cost(
+                    previous, current, block_x, block_y, block_w,
+                    block_h, vx, vy, predictor_vx, predictor_vy,
+                    best_cost, &mean_sad);
+                if (cost < best_cost - 1.0e-6f) {
+                    best_cost = cost;
+                    best.vx = vx;
+                    best.vy = vy;
+                    best.mean_sad = mean_sad;
+                    best.valid = true;
+                }
+            }
+        }
+    }
+    return best;
+}
 
 }  // namespace
 
@@ -404,6 +643,16 @@ FrameSynthesisResult frame_generator_synthesize(
         output.width != previous.width ||
         output.height != previous.height) {
         return FrameSynthesisResult::geometry_mismatch;
+    }
+    if (static_cast<std::uint8_t>(request.motion_estimation) >
+            static_cast<std::uint8_t>(
+                FrameMotionEstimation::global_translation) ||
+        (request.block_size_pixels != 0 &&
+         (request.block_size_pixels < kFrameGenMinBlockSizePixels ||
+          request.block_size_pixels > kFrameGenMaxBlockSizePixels)) ||
+        request.search_radius_pixels >
+            kFrameGenMaxSearchRadiusPixels) {
+        return FrameSynthesisResult::invalid_argument;
     }
     if (request.previous_weight_permille > 1000 ||
         request.current_weight_permille > 1000 ||
@@ -451,33 +700,207 @@ FrameSynthesisResult frame_generator_synthesize(
                                   current.stride_bytes))) {
         return FrameSynthesisResult::output_aliases_input;
     }
+    if (request.stats != nullptr) {
+        const std::uint8_t* stats_bytes =
+            reinterpret_cast<const std::uint8_t*>(request.stats);
+        if (ranges_overlap(stats_bytes, sizeof(FrameSynthesisStats),
+                           output.pixels, output_bytes) ||
+            ranges_overlap(stats_bytes, sizeof(FrameSynthesisStats),
+                           previous.pixels,
+                           view_bytes(previous.width, previous.height,
+                                      previous.stride_bytes)) ||
+            ranges_overlap(stats_bytes, sizeof(FrameSynthesisStats),
+                           current.pixels,
+                           view_bytes(current.width, current.height,
+                                      current.stride_bytes))) {
+            return FrameSynthesisResult::invalid_argument;
+        }
+    }
 
-    for (std::uint32_t y = 0; y < output.height; ++y) {
-        std::uint8_t* out_row =
+    // One pixel from explicit sample offsets in each frame.
+    // Global path: previous at +offset, current at -offset
+    // (camera convention above). Block path: previous at
+    // -v/2, current at +v/2 for content displacement v.
+    const auto render_pixel = [&](std::uint32_t x, std::uint32_t y,
+                                  float previous_ox,
+                                  float previous_oy, float current_ox,
+                                  float current_oy) {
+        float previous_rgba[4];
+        float current_rgba[4];
+        sample_bilinear(previous, static_cast<float>(x) + previous_ox,
+                        static_cast<float>(y) + previous_oy,
+                        previous_rgba);
+        sample_bilinear(current, static_cast<float>(x) + current_ox,
+                        static_cast<float>(y) + current_oy,
+                        current_rgba);
+        std::uint8_t* out_pixel =
             output.pixels +
-            static_cast<std::size_t>(y) * output.stride_bytes;
-        for (std::uint32_t x = 0; x < output.width; ++x) {
-            float previous_rgba[4];
-            float current_rgba[4];
-            // Camera moved by +offset at the midway instant, so
-            // content sits at -offset relative to the previous
-            // frame and +offset relative to the current one.
-            sample_bilinear(previous,
-                            static_cast<float>(x) + offset_x_pixels,
-                            static_cast<float>(y) + offset_y_pixels,
-                            previous_rgba);
-            sample_bilinear(current,
-                            static_cast<float>(x) - offset_x_pixels,
-                            static_cast<float>(y) - offset_y_pixels,
-                            current_rgba);
-            for (int channel = 0; channel < 4; ++channel) {
-                out_row[x * 4u + channel] = blend_channel(
-                    previous_rgba[channel], current_rgba[channel],
-                    request.previous_weight_permille,
-                    request.current_weight_permille);
+            static_cast<std::size_t>(y) * output.stride_bytes +
+            x * 4u;
+        for (int channel = 0; channel < 4; ++channel) {
+            out_pixel[channel] = blend_channel(
+                previous_rgba[channel], current_rgba[channel],
+                request.previous_weight_permille,
+                request.current_weight_permille);
+        }
+    };
+
+    FrameSynthesisStats stats;
+    const std::uint32_t block_size =
+        request.block_size_pixels != 0
+            ? request.block_size_pixels
+            : kFrameGenDefaultBlockSizePixels;
+    const std::uint32_t search_radius =
+        request.search_radius_pixels != 0
+            ? request.search_radius_pixels
+            : kFrameGenDefaultSearchRadiusPixels;
+    // Block matching needs at least a 2x2 block grid to say
+    // anything the global predictor does not; smaller frames
+    // keep the exact legacy global behaviour.
+    const bool use_blocks =
+        request.motion_estimation ==
+            FrameMotionEstimation::block_matching &&
+        output.width >= block_size * 2 &&
+        output.height >= block_size * 2;
+    if (!use_blocks) {
+        for (std::uint32_t y = 0; y < output.height; ++y) {
+            for (std::uint32_t x = 0; x < output.width; ++x) {
+                render_pixel(x, y, offset_x_pixels, offset_y_pixels,
+                             -offset_x_pixels, -offset_y_pixels);
+            }
+        }
+    } else {
+        // Global predictor as a content displacement: content
+        // shifts opposite the camera, twice the half-step.
+        const std::int32_t predictor_vx =
+            round_to_int(-2.0f * offset_x_pixels);
+        const std::int32_t predictor_vy =
+            round_to_int(-2.0f * offset_y_pixels);
+        for (std::uint32_t block_y = 0; block_y < output.height;
+             block_y += block_size) {
+            const std::uint32_t block_h =
+                block_y + block_size <= output.height
+                    ? block_size
+                    : output.height - block_y;
+            for (std::uint32_t block_x = 0; block_x < output.width;
+                 block_x += block_size) {
+                const std::uint32_t block_w =
+                    block_x + block_size <= output.width
+                        ? block_size
+                        : output.width - block_x;
+                // Explicit stack of blocks to process (root
+                // block plus quadtree subdivisions); bounded
+                // because leaves stop at 8x8 and roots at 32x32.
+                struct PendingBlock {
+                    std::uint32_t x, y, w, h;
+                };
+                PendingBlock pending[64];
+                std::uint32_t stack_size = 0;
+                pending[stack_size++] = {block_x, block_y, block_w,
+                                         block_h};
+                while (stack_size > 0) {
+                    const PendingBlock leaf = pending[--stack_size];
+                    const std::uint32_t leaf_x = leaf.x;
+                    const std::uint32_t leaf_y = leaf.y;
+                    const std::uint32_t leaf_w = leaf.w;
+                    const std::uint32_t leaf_h = leaf.h;
+                    const BlockMatch match = estimate_block_motion(
+                        previous, current, leaf_x, leaf_y, leaf_w,
+                        leaf_h, predictor_vx, predictor_vy,
+                        search_radius);
+                    // Quadtree refinement: a block whose best
+                    // match is imperfect (typically straddling
+                    // a motion boundary) subdivides down to
+                    // 8x8 leaves, each re-estimated and gated
+                    // on its own; exact interior/background
+                    // blocks stay large and cheap. A leaf that
+                    // still matches poorly falls back below.
+                    if (match.valid && match.mean_sad > 3.0f &&
+                        leaf_w >= 16 && leaf_h >= 16 &&
+                        stack_size + 4 <= 64) {
+                        const std::uint32_t half_w = leaf_w / 2;
+                        const std::uint32_t half_h = leaf_h / 2;
+                        pending[stack_size++] = {leaf_x, leaf_y,
+                                                 half_w, half_h};
+                        pending[stack_size++] = {
+                            leaf_x + half_w, leaf_y,
+                            leaf_w - half_w, half_h};
+                        pending[stack_size++] = {
+                            leaf_x, leaf_y + half_h, half_w,
+                            leaf_h - half_h};
+                        pending[stack_size++] = {
+                            leaf_x + half_w, leaf_y + half_h,
+                            leaf_w - half_w, leaf_h - half_h};
+                        continue;
+                    }
+                    ++stats.blocks_total;
+                    // Fail closed per block: no credible
+                    // correspondence (occlusion / disocclusion /
+                    // unrelated content) means the plain global
+                    // blend for this block, never a guessed warp.
+                    const bool matched =
+                        match.valid &&
+                        match.mean_sad <= kFrameGenBlockMatchMaxMeanSad;
+                    if (matched) {
+                        ++stats.blocks_matched;
+                        // Integer half-pixel warp of both frames.
+                        for (std::uint32_t y = leaf_y;
+                             y < leaf_y + leaf_h; ++y) {
+                            std::uint8_t* out_row =
+                                output.pixels +
+                                static_cast<std::size_t>(y) *
+                                    output.stride_bytes;
+                            for (std::uint32_t x = leaf_x;
+                                 x < leaf_x + leaf_w; ++x) {
+                                std::int32_t prev_rgba[4];
+                                std::int32_t curr_rgba[4];
+                                const std::int32_t x2 =
+                                    static_cast<std::int32_t>(x) * 2;
+                                const std::int32_t y2 =
+                                    static_cast<std::int32_t>(y) * 2;
+                                sample_rgba_half_clamped(
+                                    previous, x2 - match.vx,
+                                    y2 - match.vy, prev_rgba);
+                                sample_rgba_half_clamped(
+                                    current, x2 + match.vx,
+                                    y2 + match.vy, curr_rgba);
+                                for (int channel = 0; channel < 4;
+                                     ++channel) {
+                                    const std::uint32_t value =
+                                        (static_cast<std::uint32_t>(
+                                             prev_rgba[channel]) *
+                                             request
+                                                 .previous_weight_permille +
+                                         static_cast<std::uint32_t>(
+                                             curr_rgba[channel]) *
+                                             request
+                                                 .current_weight_permille +
+                                         500u) /
+                                        1000u;
+                                    out_row[x * 4u + channel] =
+                                        static_cast<std::uint8_t>(value);
+                                }
+                            }
+                        }
+                    } else {
+                        ++stats.blocks_fallback;
+                        for (std::uint32_t y = leaf_y;
+                             y < leaf_y + leaf_h; ++y) {
+                            for (std::uint32_t x = leaf_x;
+                                 x < leaf_x + leaf_w; ++x) {
+                                render_pixel(x, y, offset_x_pixels,
+                                             offset_y_pixels,
+                                             -offset_x_pixels,
+                                             -offset_y_pixels);
+                            }
+                        }
+                    }
+
+                }
             }
         }
     }
+    if (request.stats != nullptr) *request.stats = stats;
     return FrameSynthesisResult::ok;
 }
 

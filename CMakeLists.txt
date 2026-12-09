@@ -114,6 +114,12 @@ add_executable(test_gnm_submit_gate tests/test_gnm_submit_gate.cpp platform/ps4/
 target_include_directories(test_gnm_submit_gate PRIVATE platform/ps4/gcn8/host platform/ps4/gcn8/ps4)
 add_test(NAME gnm_submit_gate COMMAND test_gnm_submit_gate)
 
+# Neural tile dispatch plan (scheduler + stage order + arena/fence
+# budget behind the existing gates; plans only, submits nothing)
+add_executable(test_neural_dispatch_plan tests/test_neural_dispatch_plan.cpp platform/ps4/gcn8/host/neural_dispatch_plan.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp)
+target_include_directories(test_neural_dispatch_plan PRIVATE platform/ps4/gcn8/host)
+add_test(NAME neural_dispatch_plan COMMAND test_neural_dispatch_plan)
+
 # Flip pacing analysis + cost calibration (stages 8/9 host side)
 add_executable(test_flip_pacing_calibration tests/test_flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp)
 target_include_directories(test_flip_pacing_calibration PRIVATE platform/ps4/gcn8/host)

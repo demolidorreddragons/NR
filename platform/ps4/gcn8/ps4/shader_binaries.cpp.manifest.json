@@ -321,5 +321,22 @@
       1
     ],
     "vgpr": 36
+  },
+  "image_enhance": {
+    "crc32": "9b730106",
+    "gcn_code_bytes": 904,
+    "gcn_sha256": "9ee21988ee4286228e441944bbce75692d37dcd536aa8acef990ee253c32f8a6",
+    "lds_bytes": 0,
+    "num_input_slots": 1,
+    "sb_bytes": 1052,
+    "scratch_bytes": 0,
+    "sgpr": 32,
+    "sha256": "eee9d6cc6f7c4a5bd985f0061c28d24e9d67279662920897750f09a9504d98c8",
+    "threadgroup": [
+      8,
+      8,
+      1
+    ],
+    "vgpr": 16
   }
 }

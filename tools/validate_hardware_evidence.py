@@ -12,7 +12,7 @@ import sys
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 EXPECTED_FIRMWARE = "14.02"
 EXPECTED_GOLDHEN = "2.4b18.14"
-EXPECTED_SHADER_COUNT = 19
+EXPECTED_SHADER_COUNT = 20
 
 
 def _is_sha256(value):
