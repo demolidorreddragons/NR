@@ -107,3 +107,23 @@ title/display buffer access. Still unproven/blocked after a
 clean probe: enhance compute shader (none embedded), GPU
 descriptor writing the tiled display buffer, and submitting
 from inside the flip hook. Host: 31/31.
+
+## Update 2026-12-09: GPU probe symbols + CPU enhance off
+
+Device probe log: `gpu_probe resolved=0 allowed=0 alloc=0
+map=0 cpu_rw=1 blockers=123 submit_blockers=507` -- arena
+alloc/map and CPU R/W proved, but runtime
+LoadStartModule+dlsym on `libSceGnmDriver.sprx` resolved
+0/3 symbols (same pattern works for libSceVideoOut). Fix:
+direct imports of sceGnmAreSubmitsAllowed /
+sceGnmSubmitCommandBuffers / sceGnmSubmitDone, the same
+-lSceGnmDriver binding as the device-proven flip hook; a
+missing stub export fails the PRX link in CI before deploy.
+Also fixed missing braces that ran the probe on any combo
+edge, not only the ON edge.
+
+Same session: rotating CPU enhance (~4500 px/flip) showed a
+running artifact across the screen and over the bubble.
+CPU enhance write is now disabled until GPU dispatch
+proves (bubble still draws, enhance_px=0 in klog); partial
+CPU slices cannot cover 4K per flip.

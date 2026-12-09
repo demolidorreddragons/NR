@@ -29,6 +29,15 @@ constexpr std::uint32_t kFlipRing = 512;
 // measured microseconds; budget starts tiny and is resized
 // from measured pass time, at most doubling per flip.
 constexpr std::uint32_t kEnhanceCapUs = 1500;
+// CPU enhance write DISABLED until the GPU path proves:
+// device 2026-12-09, rotating cursor at ~4500 px/flip on an
+// 8.3M px surface is a visibly running enhanced slice
+// (artifact across the screen and over the bubble), and no
+// CPU budget fixes that -- covering the frame per flip is
+// the slow-motion failure. Bubble still draws; stats stay
+// zero so klog shows enhance_px=0. Re-enable only behind a
+// proven GPU dispatch, never as a partial CPU slice.
+constexpr bool kCpuEnhanceWriteEnabled = false;
 constexpr std::uint64_t kEnhanceInitialPx = 16384;
 constexpr std::uint64_t kEnhanceMinPx = 1024;
 constexpr std::uint32_t kLayoutStreakToLock = 3;
@@ -343,6 +352,12 @@ void run_enhance_pass(const DisplaySurface& surf,
                       std::uint8_t* buffer,
                       std::uint64_t buffer_bytes,
                       PneNrClockUsFn now_us) {
+  if (!kCpuEnhanceWriteEnabled) {
+    (void)surf; (void)buffer; (void)buffer_bytes; (void)now_us;
+    g_state.enhance_last_pixels = 0;
+    g_state.enhance_last_us = 0;
+    return;
+  }
   TitleRenderConfig config =
       render_config_for_title(&g_state.configs, kUniversalTitleKey);
   if (!config.veil_reduction && !config.vibrance &&
@@ -522,6 +537,22 @@ uint32_t pne_nr_runtime_multiplier(uint64_t title_key) {
   return title_config(title_key).multiplier;
 }
 
+int pne_nr_runtime_load_config_text(const char* text,
+                                    uint32_t length) {
+  if (!text || length == 0) return 0;
+  // Parse into a scratch store: corrupt text must not clear
+  // a working profile (deserialize clears its target).
+  RenderConfigStore parsed{};
+  if (!render_config_store_deserialize(&parsed, text, length))
+    return 0;
+  g_state.configs = parsed;
+  return 1;
+}
+
+uint32_t pne_nr_runtime_config_entries(void) {
+  return static_cast<uint32_t>(g_state.configs.count);
+}
+
 int pne_nr_runtime_set_fps_counter(uint64_t title_key, int enabled) {
   TitleRenderConfig config = title_config(title_key);
   config.title_key = title_key;
@@ -689,6 +720,48 @@ uint32_t pne_nr_runtime_gpu_probe_report(
 
 uint32_t pne_nr_runtime_gpu_probe_blockers(void) {
   return g_state.gpu_probe_verdict.blockers;
+}
+
+int pne_nr_runtime_gpu_enhance_plan(int32_t pixel_format,
+    int32_t tiling_mode, uint32_t width, uint32_t height,
+    uint32_t pitch, PneNrGpuEnhancePlan* out) {
+  if (!out) return 0;
+  *out = PneNrGpuEnhancePlan{};
+  std::uint32_t blockers = g_state.gpu_probe_verdict.blockers;
+  // The enhance .sb joins the embedded set only through
+  // tools/embed_shader_binaries.py from a green shader
+  // artifact; until then this bit stays set by evidence,
+  // not by assumption.
+  if (find_shader_binary("image_enhance") != nullptr)
+    blockers &= ~static_cast<std::uint32_t>(
+        kGpuProbeBlockerEnhanceShaderAbsent);
+  if (!g_state.overlay_on)
+    blockers |= PNE_NR_GPU_BLOCK_OVERLAY_OFF;
+  const DisplaySurface surf{pixel_format, tiling_mode, width,
+                            height, pitch};
+  if (!display_surface_qualified(surf))
+    blockers |= PNE_NR_GPU_BLOCK_SURFACE;
+  TitleRenderConfig config =
+      render_config_for_title(&g_state.configs,
+                              kUniversalTitleKey);
+  if (!config.veil_reduction && !config.vibrance &&
+      !config.clarity && !config.deep_blacks &&
+      !config.color_temperature)
+    apply_image_enhance_preset(&config);
+  out->blockers = blockers;
+  out->groups_x = (width + 7) / 8;
+  out->groups_y = (height + 7) / 8;
+  out->pixel_count =
+      static_cast<std::uint64_t>(width) * height;
+  out->ten_bit = to_c_bool(
+      pixel_format == static_cast<std::int32_t>(0x88000000u));
+  out->veil_reduction = config.veil_reduction;
+  out->vibrance = config.vibrance;
+  out->clarity = config.clarity;
+  out->deep_blacks = config.deep_blacks;
+  out->color_temperature = config.color_temperature;
+  out->ready = to_c_bool(blockers == 0);
+  return out->ready;
 }
 
 int pne_nr_runtime_gpu_probe_build_dcb(uint64_t label_gpu_addr,
@@ -871,8 +944,8 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     return 0;
   }
   std::uint8_t* pixels = static_cast<std::uint8_t*>(buffer);
-  // Layout first (scoring must precede the enhance scan),
-  // then enhance (never gated on layout), then the bubble.
+  // Layout first, then the (currently disabled) CPU enhance
+  // pass, then the bubble.
   const LayoutDecision layout =
       decide_layout(surf, pixels, buffer_bytes);
   run_enhance_pass(surf, pixels, buffer_bytes, now_us);
