@@ -23,6 +23,14 @@ using namespace pne::gcn8;
 
 constexpr std::uint32_t kMaxShaders = 32;
 constexpr std::uint32_t kFlipRing = 512;
+// Enhance pass limits (device slow-motion evidence 2026-12-09:
+// 1044480 px/flip in the flip hook). Hard cap per flip in
+// measured microseconds; budget starts tiny and is resized
+// from measured pass time, at most doubling per flip.
+constexpr std::uint32_t kEnhanceCapUs = 1500;
+constexpr std::uint64_t kEnhanceInitialPx = 16384;
+constexpr std::uint64_t kEnhanceMinPx = 1024;
+constexpr std::uint32_t kLayoutStreakToLock = 3;
 
 struct BridgeState {
   PluginPreflightInput preflight{};
@@ -61,11 +69,16 @@ struct BridgeState {
   bool combo_was_held = false;
   int layout_winner = -1;  // 0 base, 1 neo
   std::uint32_t layout_streak = 0;
-  // Image-enhance CPU pass budget (pixels/flip); starts at
-  // quarter surface, halved (floor eighth) when frame time
-  // runs long, regrown when comfortable.
+  // Once the winner is consistent the layout locks and scoring
+  // stops (dense scoring every flip was pure hook cost); the
+  // signature guards against geometry/format changes.
+  bool layout_locked = false;
+  DisplaySurface locked_surface{};
+  // Image-enhance CPU pass budget (pixels/flip), sized from
+  // measured pass time under kEnhanceCapUs.
   std::uint64_t enhance_budget = 0;
   std::uint32_t enhance_last_pixels = 0;
+  std::uint32_t enhance_last_us = 0;
   std::uint64_t enhance_total_pixels = 0;
   std::uint32_t enhance_frames = 0;
   // Overlay draw diagnosis (klog): last gate outcome.
@@ -78,6 +91,12 @@ struct BridgeState {
 };
 
 BridgeState g_state{};
+
+// Adapt the C clock seam to the host contract's ctx clock.
+std::uint64_t clock_trampoline(void* ctx) noexcept {
+  const PneNrClockUsFn fn = (PneNrClockUsFn)ctx;
+  return fn ? fn() : 0;
+}
 
 bool gates_ok() {
   return evaluate_plugin_preflight(g_state.preflight).neural_allowed;
@@ -144,8 +163,17 @@ uint32_t pne_nr_runtime_combo_sample(int combo_held,
   const NeuralToggleVerdict v = neural_toggle_update(
       &g_state.toggle, g_state.toggle_config, combo_held != 0,
       gates_ok(), timestamp_us);
-  if (combo_held && !g_state.combo_was_held)
+  if (combo_held && !g_state.combo_was_held) {
     g_state.overlay_on = !g_state.overlay_on;
+    if (g_state.overlay_on) {
+      // Fresh session (maybe a different title): requalify the
+      // layout and restart the enhance budget tiny.
+      g_state.layout_locked = false;
+      g_state.layout_winner = -1;
+      g_state.layout_streak = 0;
+      g_state.enhance_budget = kEnhanceInitialPx;
+    }
+  }
   g_state.combo_was_held = combo_held != 0;
   uint32_t flags = 0;
   if (v.enabled) flags |= 1u;
@@ -510,7 +538,8 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
 int pne_nr_runtime_overlay_on(void) { return g_state.overlay_on ? 1 : 0; }
 uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
-    uint32_t height, uint32_t pitch, uint32_t frame_time_us) {
+    uint32_t height, uint32_t pitch, uint32_t frame_time_us,
+    PneNrClockUsFn now_us) {
   ++g_state.diag_attempts;
   g_state.diag_written_last = 0;
   if (!g_state.overlay_on) { g_state.diag_reason = 1; return 0; }
@@ -527,40 +556,64 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
   bool layout_blocked = false;
   DisplayGpuMode gpu = DisplayGpuMode::neo;
   if (tiling_mode == 0) {
-    const std::uint64_t sb = display_layout_score(
-        surf, DisplayGpuMode::base, (const std::uint8_t*)buffer, buffer_bytes);
-    const std::uint64_t sn = display_layout_score(
-        surf, DisplayGpuMode::neo, (const std::uint8_t*)buffer, buffer_bytes);
-    g_state.diag_score_base = sb;
-    g_state.diag_score_neo = sn;
-    if (sb == ~0ull || sn == ~0ull) {
-      g_state.diag_reason = 4;
-      g_state.layout_streak = 0;
-      layout_blocked = true;
+    const DisplaySurface& lk = g_state.locked_surface;
+    if (g_state.layout_locked &&
+        lk.pixel_format == surf.pixel_format &&
+        lk.tiling_mode == surf.tiling_mode &&
+        lk.width == surf.width && lk.height == surf.height &&
+        lk.pitch == surf.pitch) {
+      // Locked: no more scoring cost in the hook, bubble
+      // draws through the proven layout every flip.
+      gpu = g_state.layout_winner ? DisplayGpuMode::neo
+                                   : DisplayGpuMode::base;
     } else {
-    const int winner = sn < sb ? 1 : 0;
-    const std::uint64_t win = winner ? sn : sb, lose = winner ? sb : sn;
-    // Fail-closed but attainable: winner must beat the loser
-    // by >1.5% (win/lose <= 0.985) 3 flips in a row, with
-    // dense layout sampling. Host simulation of detailed/
-    // noisy Neo frames gives ~3% separation; pure noise
-    // gives ~0.3% and stays blocked. The old 2x margin was
-    // unreachable on real frames.
-    if (lose == 0 || win * 200 > lose * 197) {
-      g_state.diag_reason = 4;
-      g_state.layout_streak = 0;
-      g_state.layout_winner = -1;
-      layout_blocked = true;
-    }
-    if (!layout_blocked) {
-      if (winner == g_state.layout_winner) ++g_state.layout_streak;
-      else { g_state.layout_winner = winner; g_state.layout_streak = 1; }
-    }
-    if (!layout_blocked && g_state.layout_streak < 3) {
-      g_state.diag_reason = 5;
-      layout_blocked = true;
-    }
-    gpu = winner ? DisplayGpuMode::neo : DisplayGpuMode::base;
+      g_state.layout_locked = false;
+      const std::uint64_t sb = display_layout_score(
+          surf, DisplayGpuMode::base, (const std::uint8_t*)buffer,
+          buffer_bytes);
+      const std::uint64_t sn = display_layout_score(
+          surf, DisplayGpuMode::neo, (const std::uint8_t*)buffer,
+          buffer_bytes);
+      g_state.diag_score_base = sb;
+      g_state.diag_score_neo = sn;
+      if (sb == ~0ull || sn == ~0ull) {
+        g_state.diag_reason = 4;
+        layout_blocked = true;  // streak paused, not reset
+      } else {
+        const int winner = sn < sb ? 1 : 0;
+        const std::uint64_t win = winner ? sn : sb;
+        const std::uint64_t lose = winner ? sb : sn;
+        // Fail-closed but attainable: winner must beat the
+        // loser by >1.5% on 3 consistent flips. Device
+        // evidence 2026-12-09: score_base=80 score_neo=60
+        // (25% margin, winner=1) yet streak=1 and no bubble:
+        // any ambiguous/opposite frame reset the streak, so
+        // under motion it never reached 3. Now an ambiguous
+        // frame only pauses the streak; only a clear opposite
+        // winner restarts it. Pure noise (~0.3% separation)
+        // still never accumulates a streak.
+        if (lose == 0 || win * 200 > lose * 197) {
+          g_state.diag_reason = 4;
+          layout_blocked = true;
+        } else {
+          if (winner == g_state.layout_winner)
+            ++g_state.layout_streak;
+          else {
+            g_state.layout_winner = winner;
+            g_state.layout_streak = 1;
+          }
+          gpu = winner ? DisplayGpuMode::neo
+                       : DisplayGpuMode::base;
+          if (g_state.layout_streak >= kLayoutStreakToLock) {
+            g_state.layout_locked = true;
+            g_state.locked_surface = surf;
+            // Bubble draws on this same flip (below).
+          } else {
+            g_state.diag_reason = 5;
+            layout_blocked = true;
+          }
+        }
+      }
     }
   }
   // Real image alteration first (bubble drawn after, so it is
@@ -580,42 +633,66 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
         ecfg.vibrance, ecfg.clarity, ecfg.deep_blacks,
         ecfg.color_temperature};
     const std::uint64_t full = display_surface_bytes(surf) / 4;
-    // Start at quarter surface: a full 4K CPU read+write scan
-    // is ~87ms on the host build machine and will be slower
-    // on Jaguar/WC memory, so full-frame every flip is not
-    // claimed; budget regrows only while frames stay fast.
-    if (!g_state.enhance_budget) g_state.enhance_budget = full / 4;
-    if (frame_time_us > 28000) {
-      g_state.enhance_budget /= 2;
-      if (g_state.enhance_budget < full / 8)
-        g_state.enhance_budget = full / 8;
-    } else if (frame_time_us && frame_time_us < 18000 &&
-               g_state.enhance_frames > 0 &&
-               g_state.enhance_budget < full) {
-      g_state.enhance_budget *= 2;
-      if (g_state.enhance_budget > full) g_state.enhance_budget = full;
-    }
-    const std::uint64_t budget = g_state.enhance_budget;
-    g_state.enhance_last_pixels = display_enhance_buffer(
-        surf, (std::uint8_t*)buffer, buffer_bytes, params, 0, budget);
+    if (!g_state.enhance_budget)
+      g_state.enhance_budget = kEnhanceInitialPx;
+    std::uint64_t budget = g_state.enhance_budget;
+    if (budget > full) budget = full;
+    // Hard-capped by measured pass time; no clock = no pass
+    // (fail-closed), bubble layout/draw unaffected.
+    std::uint32_t elapsed = 0;
+    g_state.enhance_last_pixels = now_us
+        ? display_enhance_buffer_timed(
+              surf, (std::uint8_t*)buffer, buffer_bytes, params, 0,
+              budget, kEnhanceCapUs, clock_trampoline,
+              (void*)now_us, &elapsed)
+        : 0;
+    g_state.enhance_last_us = elapsed;
     g_state.enhance_total_pixels += g_state.enhance_last_pixels;
     if (g_state.enhance_last_pixels) ++g_state.enhance_frames;
+    // Resize from measured cost only (never frame time, which
+    // the pass itself inflates): aim the next pass at the cap,
+    // shrink immediately, grow at most 2x per flip.
+    std::uint64_t next;
+    if (!now_us) {
+      next = kEnhanceInitialPx;
+    } else if (!g_state.enhance_last_pixels) {
+      next = kEnhanceMinPx;
+    } else if (!elapsed) {
+      next = budget * 2;
+    } else {
+      next = (std::uint64_t)g_state.enhance_last_pixels *
+             kEnhanceCapUs / elapsed;
+      if (next > budget * 2) next = budget * 2;
+    }
+    if (next < kEnhanceMinPx) next = kEnhanceMinPx;
+    if (next > full) next = full;
+    g_state.enhance_budget = next;
   }
   if (layout_blocked) return 0;
-  static std::uint8_t staging_px[512 * 2160 * 4];
-  for (std::uint32_t i = 0; i < 512u * height * 4u; ++i) staging_px[i] = 0;
-  Rgba8Staging staging{staging_px, 512, height, 512 * 4};
   const TitleRenderConfig title =
       render_config_for_title(&g_state.configs, 1);
   TitleRenderConfig cfg = title; cfg.fps_counter = true;
   const FpsOverlay overlay =
       fps_counter_update(&g_state.fps, cfg, frame_time_us);
+  // Only the bubble's bounding rows are cleared/scanned: the
+  // old full 512xheight clear + draw scan touched ~1.1M px
+  // per flip at 4K on top of the enhance pass. Rasterize
+  // still sees the full height (permille sizing), the draw
+  // view is clipped to the bubble extent.
+  std::uint32_t extent = height * (overlay.margin_permille +
+      overlay.diameter_permille) / 1000 + 2;
+  if (extent > height) extent = height;
+  static std::uint8_t staging_px[512 * 2160 * 4];
+  for (std::uint32_t i = 0; i < 512u * extent * 4u; ++i)
+    staging_px[i] = 0;
+  Rgba8Staging staging{staging_px, 512, height, 512 * 4};
   if (!fps_bubble_rasterize(overlay, &staging)) {
     g_state.diag_reason = 6;
     return 0;
   }
+  Rgba8Staging draw_view{staging_px, 512, extent, 512 * 4};
   const std::uint32_t written = display_overlay_draw(
-      surf, gpu, (std::uint8_t*)buffer, buffer_bytes, staging);
+      surf, gpu, (std::uint8_t*)buffer, buffer_bytes, draw_view);
   g_state.diag_written_last = written;
   g_state.diag_reason = written ? 0 : 7;
   if (written) ++g_state.diag_drawn_frames;
@@ -629,7 +706,11 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.score_neo = g_state.diag_score_neo;
   out.layout_winner = g_state.layout_winner;
   out.layout_streak = g_state.layout_streak;
+  out.layout_locked = g_state.layout_locked ? 1 : 0;
   out.enhance_last_pixels = g_state.enhance_last_pixels;
+  out.enhance_last_us = g_state.enhance_last_us;
+  out.enhance_budget_pixels =
+      (uint32_t)g_state.enhance_budget;
   out.written_last = g_state.diag_written_last;
   out.attempts = g_state.diag_attempts;
   out.drawn_frames = g_state.diag_drawn_frames;
@@ -641,6 +722,8 @@ PneNrEnhanceStats pne_nr_runtime_enhance_stats(void) {
   out.budget_pixels = (uint32_t)g_state.enhance_budget;
   out.total_pixels = g_state.enhance_total_pixels;
   out.frames = g_state.enhance_frames;
+  out.last_pass_us = g_state.enhance_last_us;
+  out.cap_us = kEnhanceCapUs;
   return out;
 }
 }  // extern "C"

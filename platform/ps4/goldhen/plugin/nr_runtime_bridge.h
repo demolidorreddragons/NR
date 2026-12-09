@@ -204,28 +204,40 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
     uint32_t option, int32_t result,
     PneNrDisplayBufferProbe* summary_out);
 
+// Monotonic microsecond clock from the device layer (main.c
+// wraps sceKernelGetProcessTimeCounter); NULL fails the
+// enhance pass closed (bubble layout/draw still proceed).
+typedef uint64_t (*PneNrClockUsFn)(void);
 // Draw FPS bubble into a captured display buffer (first visible
 // effect). Fail-closed on format/tiling/geometry. The pointwise
 // enhance pass is tiling-permutation invariant, so it runs on a
 // qualified surface without layout detection; only the bubble
 // needs the tiled layout (base vs Neo), which must win by a
-// clear margin 3 flips in a row before any bubble write.
+// clear margin on 3 consistent flips, then locks: scoring
+// stops and the bubble draws every flip until the surface
+// signature changes or the overlay is toggled back on.
 // Returns bubble pixels written (0 = no bubble, including
 // overlay toggled off; enhance may still have run, see diag).
 uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
-    uint32_t height, uint32_t pitch, uint32_t frame_time_us);
+    uint32_t height, uint32_t pitch, uint32_t frame_time_us,
+    PneNrClockUsFn now_us);
 int pne_nr_runtime_overlay_on(void);
 // Image-enhance pass run inside draw_bubble before the bubble:
 // menu enhance fields or the menu preset, pointwise CPU scan
-// of the qualified display buffer, pixel budget adapted from
-// frame time (starts quarter surface, halved over 28ms to
-// an eighth floor, regrown under 18ms up to full surface).
+// of the qualified display buffer. Device evidence 2026-12-09:
+// the old quarter-surface start (eighth floor = 1044480 px at
+// 4K) blocked the flip hook into slow-motion. Now the budget
+// starts at 16384 px, every pass is hard-capped in measured
+// microseconds, and the next budget is sized from the measured
+// pass time (never frame time), growing at most 2x per flip.
 typedef struct PneNrEnhanceStats {
   uint32_t last_pixels;
   uint32_t budget_pixels;
   uint64_t total_pixels;
   uint32_t frames;
+  uint32_t last_pass_us;
+  uint32_t cap_us;
 } PneNrEnhanceStats;
 PneNrEnhanceStats pne_nr_runtime_enhance_stats(void);
 // Why the last draw attempt did/did not draw, for klog
@@ -240,7 +252,10 @@ typedef struct PneNrOverlayDiag {
   uint64_t score_neo;
   int layout_winner;  // -1 none, 0 base, 1 neo
   uint32_t layout_streak;
+  int layout_locked;
   uint32_t enhance_last_pixels;
+  uint32_t enhance_last_us;
+  uint32_t enhance_budget_pixels;
   uint32_t written_last;
   uint64_t attempts;
   uint64_t drawn_frames;
