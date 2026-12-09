@@ -31,17 +31,19 @@ int main() {
   assert((flags & 8u) != 0);   // plain flip
   pne_nr_runtime_combo_sample(0, 1200000);
 
-  // Multiplier validation + per-title save.
-  assert(pne_nr_runtime_multiplier(kTitle) == 1);
+  // Multiplier validation + per-title save. No saved profile
+  // resolves to the universal default multiplier.
+  assert(pne_nr_runtime_multiplier(kTitle) == 4);
   assert(pne_nr_runtime_set_multiplier(kTitle, 0) == 0);
   assert(pne_nr_runtime_set_multiplier(kTitle, 11) == 0);
   assert(pne_nr_runtime_set_multiplier(kTitle, 4) == 1);
   assert(pne_nr_runtime_multiplier(kTitle) == 4);
-  assert(pne_nr_runtime_multiplier(0xbeefULL) == 1);
+  assert(pne_nr_runtime_multiplier(0xbeefULL) == 4);
 
-  // FPS bubble: hidden until enabled, then pinned model values.
+  // FPS bubble: universal default has the counter on; the
+  // saved profile above (multiplier-only update) preserves it.
   PneNrFpsOverlay overlay = pne_nr_runtime_fps_overlay(kTitle, 16667);
-  assert(overlay.visible == 0);
+  assert(overlay.visible == 1);
   assert(pne_nr_runtime_set_fps_counter(kTitle, 1) == 1);
   overlay = pne_nr_runtime_fps_overlay(kTitle, 16667);
   assert(overlay.visible == 1);

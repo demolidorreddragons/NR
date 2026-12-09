@@ -31,7 +31,7 @@ HOSTDIR := $(ROOT)/platform/ps4/gcn8/host
 # registers parsed and plans built, but no GNM dispatch,
 # submission, framebuffer access or overlay blit runs until
 # device evidence qualifies each gate.
-OBJS := $(OBJDIR)/main.o $(OBJDIR)/plugin_common.o $(OBJDIR)/telemetry.o $(OBJDIR)/telemetry_bridge.o $(OBJDIR)/github_client.o $(OBJDIR)/nr_runtime_bridge.o $(OBJDIR)/plugin_runtime_contract.o $(OBJDIR)/stage_sequence.o $(OBJDIR)/render_config_menu.o $(OBJDIR)/neural_toggle.o $(OBJDIR)/framebuffer_adapter.o $(OBJDIR)/adaptive_sr_scheduler.o $(OBJDIR)/gnm_cs_backend.o $(OBJDIR)/gnm_device_layer.o $(OBJDIR)/gnm_submit_gate.o $(OBJDIR)/flip_pacing_calibration.o $(OBJDIR)/fps_bubble_raster.o $(OBJDIR)/shader_binaries.o
+OBJS := $(OBJDIR)/main.o $(OBJDIR)/plugin_common.o $(OBJDIR)/telemetry.o $(OBJDIR)/telemetry_bridge.o $(OBJDIR)/github_client.o $(OBJDIR)/nr_runtime_bridge.o $(OBJDIR)/plugin_runtime_contract.o $(OBJDIR)/stage_sequence.o $(OBJDIR)/render_config_menu.o $(OBJDIR)/neural_toggle.o $(OBJDIR)/framebuffer_adapter.o $(OBJDIR)/adaptive_sr_scheduler.o $(OBJDIR)/gnm_cs_backend.o $(OBJDIR)/gnm_device_layer.o $(OBJDIR)/gnm_submit_gate.o $(OBJDIR)/flip_pacing_calibration.o $(OBJDIR)/fps_bubble_raster.o $(OBJDIR)/frame_generator.o $(OBJDIR)/shader_binaries.o
 
 .PHONY: all clean
 all: $(TARGET_PRX)

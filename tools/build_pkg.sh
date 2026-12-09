@@ -27,7 +27,7 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/sce_sys/about" "$STAGE/sce_module" "$OUT"
 test -s "$ROOT/dist/ps4/ps4_neural_engine.prx"
 cp "$ROOT/dist/ps4/ps4_neural_engine.prx" "$STAGE/ps4_neural_engine.prx"
-python3 "$ROOT/tools/make_icon.py" "$STAGE/sce_sys/icon0.png"
+cp "$ROOT/assets/icon0.png" "$STAGE/sce_sys/icon0.png"
 
 # OpenOrbis homebrew packages need these runtime support modules in app0.
 # Without them, the PKG can install but the PS4 may report that the app is

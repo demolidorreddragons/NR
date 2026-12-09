@@ -5,7 +5,9 @@
 namespace pne::gcn8 {
 
 // Host rasterizer for the FPS bubble ("bolinha"): draws the
-// round top-left badge + FPS digits into a CPU staging buffer
+// round top-left badge + FPS/temperature in the title's
+// BubbleStyle (deep lens default, inclined font, 8 free
+// styles) into a CPU staging buffer
 // (RGBA8, row-major). This is the evidenced draw logic; the
 // device blit into the title framebuffer still depends on the
 // qualified per-title adapter (docs/NR_PLAN_STAGES_2_9.md,

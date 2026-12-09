@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "frame_generator.h"
 #include "framebuffer_adapter.h"
 #include "neural_toggle.h"
 
@@ -26,11 +27,19 @@ namespace pne::gcn8 {
 // nonzero title key observed on the console, and persists the
 // serialized store where the app is qualified to write. The
 // neural on/off shortcut stays the separate toggle contract
-// (D-pad Right + Options, a plain press; neural_toggle.h).
+// (D-pad Up + Cross (X), a plain press; neural_toggle.h).
 //
 // Fail-closed semantics:
-// - 1x = no amplification (plain flip), also the default for
-//   a title with no saved configuration.
+// - 1x = no amplification (plain flip).
+// - A title with no saved configuration starts from the
+//   universal default profile (universal_default_render_
+//   config): Equilibrado, 4x ceiling with dynamic resolution,
+//   Frame Generator Auto, FPS+temperature bubble on. It only
+//   takes effect through the toggle + external gates; menu
+//   open / toggle OFF / uncalibrated cost stay plain flip.
+// - Unknown title key, insane store or a corrupt saved entry
+//   resolve to the plain fail-closed profile (1x, everything
+//   off): corrupt config never enables anything.
 // - 2x..10x cap scheduler scale (2->x2, 3-4->x4, 5-8->x8,
 //   9-10->x16, the existing chained scales) and multiply the
 //   calibrated per-unit cost (ceil(m^2/4)), so higher intensity
@@ -43,6 +52,13 @@ namespace pne::gcn8 {
 inline constexpr std::uint8_t kRenderMultiplierMin = 1;
 inline constexpr std::uint8_t kRenderMultiplierMax = 10;
 inline constexpr std::uint8_t kRenderMultiplierDefault = 1;
+// Universal default ceiling for a title with no saved profile:
+// a ceiling, not a promise -- dynamic resolution steps it down
+// on the first bad frame and budget/deadline still apply.
+inline constexpr std::uint8_t kUniversalDefaultMultiplier = 4;
+inline constexpr std::uint8_t kTemperatureAlertMinC = 60;
+inline constexpr std::uint8_t kTemperatureAlertMaxC = 100;
+inline constexpr std::uint8_t kTemperatureAlertDefaultC = 85;
 inline constexpr std::size_t kMaxTitleRenderConfigs = 64;
 
 enum class RenderMode : std::uint8_t {
@@ -57,6 +73,38 @@ enum class FpsTarget : std::uint8_t {
     unlocked,  // no pacing cap; flip deadline still applies
 };
 
+// FPS+temperature bubble ("bolinha") personalization styles
+// chosen by Deniz. deep_lens is the app default: transparent
+// glass with a magnifying-lens look. inclined keeps that lens
+// with a strongly slanted font. The remaining eight are free
+// styles. Values are persisted; do not renumber.
+enum class BubbleStyle : std::uint8_t {
+    deep_lens = 0,     // default: transparent deep lens
+    inclined = 1,      // deep lens, strongly inclined font
+    neon_cyan = 2,
+    sunset = 3,
+    frosted_glass = 4,
+    double_ring = 5,
+    green_dashed = 6,
+    purple_pink = 7,
+    light_amber = 8,
+    strong_frame = 9,
+    count = 10,
+};
+
+// Bubble size: 10 selectable scales of the default diameter
+// (72 permille = 7.2% of frame height). Index 4 = 100% =
+// current/default size (7.2% of screen height); smallest
+// 50% = 3.6%, largest 200% = 14.4% of screen height.
+inline constexpr std::uint8_t kBubbleSizePercents[10] = {
+    50, 65, 80, 90, 100, 115, 130, 150, 175, 200};
+inline constexpr std::uint8_t kBubbleSizeCount = 10;
+inline constexpr std::uint8_t kBubbleSizeDefaultIndex = 4;
+inline constexpr std::uint32_t kBubbleDiameterDefaultPermille = 72;
+// 0 for an invalid index.
+std::uint8_t bubble_size_percent(std::uint8_t index) noexcept;
+std::uint32_t bubble_diameter_permille(std::uint8_t index) noexcept;
+
 // Frame-time target for pacing/metrics; 0 when unlocked.
 std::uint32_t fps_target_frame_time_us(FpsTarget target) noexcept;
 
@@ -69,9 +117,12 @@ std::uint32_t render_multiplier_cost_factor(
 // One saved per-title configuration. title_key is opaque and
 // caller-observed (0 = unknown, never stored). Percentages are
 // 0..100 (tile budget 10..100 in the menu).
+// Field defaults ARE the universal default profile (see
+// universal_default_render_config); the plain fail-closed
+// profile is built explicitly where config cannot be trusted.
 struct TitleRenderConfig {
     std::uint64_t title_key = 0;
-    std::uint8_t multiplier = kRenderMultiplierDefault;
+    std::uint8_t multiplier = kUniversalDefaultMultiplier;
     RenderMode mode = RenderMode::balanced;
     FpsTarget fps_target = FpsTarget::fps60;
     // Lower the effective multiplier when deadline/pacing
@@ -96,11 +147,35 @@ struct TitleRenderConfig {
     std::uint8_t clarity = 0;
     std::uint8_t deep_blacks = 0;
     std::int8_t color_temperature = 0;
-    bool fps_counter = false;
+    bool fps_counter = true;
     // Precompute predicted next-frame tiles (prediction
     // contract); correction budget is always reserved.
     bool frame_prediction = true;
+    // Frame Generator (frame_generator.h): Off / 2x / Auto.
+    // Universal default is Auto (generates only while every
+    // safety gate is strong; otherwise plain flip).
+    FrameGeneratorMode frame_generator = FrameGeneratorMode::automatic;
+    // Show temperature next to FPS in the bubble when a valid
+    // caller-supplied sample exists ("--" when unknown).
+    bool temperature_display = true;
+    // Alert/block threshold in whole degrees C (60..100):
+    // bubble flags at/above it, Frame Generator blocks there.
+    std::uint8_t temperature_alert_c = kTemperatureAlertDefaultC;
+    // Bubble personalization; universal default is the deep
+    // lens style Deniz chose.
+    BubbleStyle bubble_style = BubbleStyle::deep_lens;
+    std::uint8_t bubble_size_index = kBubbleSizeDefaultIndex;
 };
+
+// Universal default profile for any game (Deniz: rendering
+// starts in a default mode that serves every title; the app
+// only exposes this configuration menu, activation is the
+// toggle). Equilibrado, 4x ceiling + dynamic resolution,
+// Frame Generator Auto, prediction on, FPS+temperature
+// bubble on, no image enhancement. Still gated by toggle,
+// menu openness, calibration and the external device gates.
+TitleRenderConfig universal_default_render_config(
+    std::uint64_t title_key) noexcept;
 
 bool title_render_config_valid(const TitleRenderConfig& config) noexcept;
 
@@ -109,7 +184,8 @@ struct RenderConfigStore {
     std::size_t count = 0;
 };
 
-// Saved config, or defaults (1x) when absent/unknown/corrupt.
+// Saved config; universal default when absent; plain
+// fail-closed profile (1x, all off) when unknown/corrupt.
 TitleRenderConfig render_config_for_title(
     const RenderConfigStore* store, std::uint64_t title_key) noexcept;
 
@@ -127,9 +203,9 @@ bool render_config_reset(RenderConfigStore* store,
                          std::uint64_t title_key,
                          bool* changed = nullptr) noexcept;
 
-// Persistence as caller-owned versioned text (V2; V1
-// multiplier-only text still parses with defaults for the
-// rest). Serialize returns bytes needed incl. NUL; too-small
+// Persistence as caller-owned versioned text (V6; V1-V5 text
+// still parses, absent fields taking the universal default).
+// Serialize returns bytes needed incl. NUL; too-small
 // buffer writes only an empty string. Deserialize clears to
 // defaults and returns false on any malformed/duplicate/
 // invalid content: corrupt config never enables anything.
@@ -158,6 +234,11 @@ enum class RenderMenuRow : std::uint8_t {
     image_enhance_preset,  // confirm applies + saves the preset
     fps_counter,
     frame_prediction,
+    frame_generator,
+    temperature_display,
+    temperature_alert,
+    bubble_style,
+    bubble_size,
     reset_default,
     close,
     count
@@ -267,7 +348,8 @@ struct FpsCounterState {
 enum class FpsOverlayShape : std::uint8_t { circle };
 enum class FpsOverlayAnchor : std::uint8_t { top_left };
 inline constexpr std::uint32_t kFpsOverlayMarginPermille = 16;
-inline constexpr std::uint32_t kFpsOverlayDiameterPermille = 72;
+inline constexpr std::uint32_t kFpsOverlayDiameterPermille =
+    kBubbleDiameterDefaultPermille;
 
 struct FpsOverlay {
     bool visible = false;
@@ -279,6 +361,16 @@ struct FpsOverlay {
     std::uint32_t frame_time_us = 0;  // smoothed (EMA)
     std::uint32_t target_frame_time_us = 0;
     bool within_target = false;
+    // Temperature next to the FPS (Deniz): shown only when the
+    // title enables it AND the caller supplies a valid sample;
+    // otherwise temperature_known=false and the raster draws
+    // "--" (never an invented value). Alert at/above the
+    // title's temperature_alert_c threshold.
+    bool temperature_display = false;
+    bool temperature_known = false;
+    std::int32_t temperature_c_x10 = 0;
+    bool temperature_alert = false;
+    BubbleStyle bubble_style = BubbleStyle::deep_lens;
 };
 
 // Feed one measured frame time. Hidden unless the title's
@@ -287,6 +379,12 @@ struct FpsOverlay {
 FpsOverlay fps_counter_update(FpsCounterState* state,
                               const TitleRenderConfig& config,
                               std::uint32_t frame_time_us) noexcept;
+// Same, with an optional caller-supplied temperature sample
+// (no sensor is assumed; absent/invalid reads as unknown).
+FpsOverlay fps_counter_update(FpsCounterState* state,
+                              const TitleRenderConfig& config,
+                              std::uint32_t frame_time_us,
+                              const TemperatureSample& temperature) noexcept;
 
 // --- Effective configuration for the frame path ---
 
@@ -302,7 +400,26 @@ struct EffectiveRenderConfig {
     bool prediction_enabled = false;
     bool fps_counter_visible = false;
     std::uint32_t target_frame_time_us = 0;
+    // Frame Generator as gated by this resolution: Off
+    // whenever plain_flip (toggle OFF / menu open / 1x /
+    // invalid), else the title's saved mode.
+    FrameGeneratorMode frame_generator = FrameGeneratorMode::off;
+    bool temperature_display = false;
+    BubbleStyle bubble_style = BubbleStyle::deep_lens;
+    std::uint8_t bubble_size_index = kBubbleSizeDefaultIndex;
+    std::uint32_t bubble_diameter_permille =
+        kBubbleDiameterDefaultPermille;
+    std::int32_t temperature_alert_c_x10 =
+        kTemperatureAlertDefaultCx10;
 };
+
+// Frame Generator config for the frame path: mode and
+// temperature limit from the effective/title config, cost
+// supplied by calibration (0 = uncalibrated = never
+// generates, per frame_generator.h).
+FrameGeneratorConfig frame_generator_config_for(
+    const EffectiveRenderConfig& effective,
+    std::uint32_t cost_per_generated_frame_us) noexcept;
 
 // Combine base config + saved title settings + toggle + menu
 // openness (+ dynamic-resolution effective multiplier when
