@@ -61,6 +61,13 @@ struct BridgeState {
   bool combo_was_held = false;
   int layout_winner = -1;  // 0 base, 1 neo
   std::uint32_t layout_streak = 0;
+  // Image-enhance CPU pass budget (pixels/flip); starts at
+  // quarter surface, halved (floor eighth) when frame time
+  // runs long, regrown when comfortable.
+  std::uint64_t enhance_budget = 0;
+  std::uint32_t enhance_last_pixels = 0;
+  std::uint64_t enhance_total_pixels = 0;
+  std::uint32_t enhance_frames = 0;
 };
 
 BridgeState g_state{};
@@ -515,16 +522,59 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     if (g_state.layout_streak < 3) return 0;
     gpu = winner ? DisplayGpuMode::neo : DisplayGpuMode::base;
   }
+  // Real image alteration first (bubble drawn after, so it is
+  // not enhanced): menu enhance fields, or the menu preset
+  // when the title has none saved. Same qualified buffer and
+  // layout detection as the bubble; fail-closed above.
+  {
+    TitleRenderConfig ecfg =
+        render_config_for_title(&g_state.configs, 1);
+    if (!ecfg.veil_reduction && !ecfg.vibrance && !ecfg.clarity &&
+        !ecfg.deep_blacks && !ecfg.color_temperature)
+      apply_image_enhance_preset(&ecfg);
+    const DisplayEnhanceParams params{ecfg.veil_reduction,
+        ecfg.vibrance, ecfg.clarity, ecfg.deep_blacks,
+        ecfg.color_temperature};
+    const std::uint64_t full = display_surface_bytes(surf) / 4;
+    // Start at quarter surface: a full 4K CPU read+write scan
+    // is ~87ms on the host build machine and will be slower
+    // on Jaguar/WC memory, so full-frame every flip is not
+    // claimed; budget regrows only while frames stay fast.
+    if (!g_state.enhance_budget) g_state.enhance_budget = full / 4;
+    if (frame_time_us > 28000) {
+      g_state.enhance_budget /= 2;
+      if (g_state.enhance_budget < full / 8)
+        g_state.enhance_budget = full / 8;
+    } else if (frame_time_us && frame_time_us < 18000 &&
+               g_state.enhance_frames > 0 &&
+               g_state.enhance_budget < full) {
+      g_state.enhance_budget *= 2;
+      if (g_state.enhance_budget > full) g_state.enhance_budget = full;
+    }
+    const std::uint64_t budget = g_state.enhance_budget;
+    g_state.enhance_last_pixels = display_enhance_buffer(
+        surf, (std::uint8_t*)buffer, buffer_bytes, params, 0, budget);
+    g_state.enhance_total_pixels += g_state.enhance_last_pixels;
+    if (g_state.enhance_last_pixels) ++g_state.enhance_frames;
+  }
   static std::uint8_t staging_px[512 * 2160 * 4];
   for (std::uint32_t i = 0; i < 512u * height * 4u; ++i) staging_px[i] = 0;
   Rgba8Staging staging{staging_px, 512, height, 512 * 4};
   const TitleRenderConfig title =
-      render_config_for_title(&g_state.configs, 0);
+      render_config_for_title(&g_state.configs, 1);
   TitleRenderConfig cfg = title; cfg.fps_counter = true;
   const FpsOverlay overlay =
       fps_counter_update(&g_state.fps, cfg, frame_time_us);
   if (!fps_bubble_rasterize(overlay, &staging)) return 0;
   return display_overlay_draw(surf, gpu, (std::uint8_t*)buffer,
                               buffer_bytes, staging);
+}
+PneNrEnhanceStats pne_nr_runtime_enhance_stats(void) {
+  PneNrEnhanceStats out{};
+  out.last_pixels = g_state.enhance_last_pixels;
+  out.budget_pixels = (uint32_t)g_state.enhance_budget;
+  out.total_pixels = g_state.enhance_total_pixels;
+  out.frames = g_state.enhance_frames;
+  return out;
 }
 }  // extern "C"

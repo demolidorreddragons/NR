@@ -110,6 +110,188 @@ std::uint64_t display_layout_score(const DisplaySurface& s,
     }
   return samples ? score / samples : ~0ull;
 }
+bool display_enhance_enabled(const DisplayEnhanceParams& p) noexcept {
+  return p.veil_reduction || p.vibrance || p.clarity ||
+         p.deep_blacks || p.color_temperature;
+}
+namespace {
+std::int32_t clamp_chan(std::int32_t v, std::int32_t mx) {
+  return v < 0 ? 0 : (v > mx ? mx : v);
+}
+}  // namespace
+std::uint32_t display_enhance_packed_pixel(
+    std::int32_t format, std::uint32_t packed,
+    const DisplayEnhanceParams& p) noexcept {
+  std::int32_t r, g, b, mx;
+  std::uint32_t alpha;
+  if (format == kFmtA2R10G10B10) {
+    mx = 1023; alpha = packed & 0xc0000000u;
+    r = (packed >> 20) & 0x3ff; g = (packed >> 10) & 0x3ff;
+    b = packed & 0x3ff;
+  } else if (format == kFmtA8R8G8B8) {
+    mx = 255; alpha = packed & 0xff000000u;
+    r = (packed >> 16) & 0xff; g = (packed >> 8) & 0xff;
+    b = packed & 0xff;
+  } else return packed;
+  if (!display_enhance_enabled(p)) return packed;
+  // Color temperature: warm raises red, lowers blue.
+  const std::int32_t temp = p.color_temperature * mx / 500;
+  r += temp; b -= temp;
+  // Veil + clarity: contrast around mid, light black lift-off
+  // for veil only (keeps atmosphere, no fog removal).
+  const std::int32_t factor =
+      1000 + p.veil_reduction * 4 + p.clarity * 3;
+  const std::int32_t veil_cut = p.veil_reduction * mx / 1000;
+  const std::int32_t mid = mx / 2;
+  std::int32_t ch[3] = {r, g, b};
+  for (int i = 0; i < 3; ++i) {
+    std::int32_t c = ch[i] - veil_cut;
+    c = mid + (c - mid) * factor / 1000;
+    // Deep blacks: proportional shadow darkening.
+    if (c > 0 && c < mx)
+      c -= c * (mx - c) / mx * p.deep_blacks / 200;
+    ch[i] = clamp_chan(c, mx);
+  }
+  r = ch[0]; g = ch[1]; b = ch[2];
+  // Vibrance: saturation gain damped on already-saturated and
+  // skin-like pixels (menu skin/HUD protection intent).
+  if (p.vibrance) {
+    const std::int32_t avg = (r + g + b) / 3;
+    const std::int32_t hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    const std::int32_t lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    std::int32_t excess = 6 * p.vibrance;  // permille over 1000
+    if (hi - lo > mx / 2) excess /= 2;
+    if (r > g && g > b && r - b > mx / 16 && r - b < mx / 2)
+      excess = excess * 7 / 10;
+    const std::int32_t gain = 1000 + excess;
+    r = clamp_chan(avg + (r - avg) * gain / 1000, mx);
+    g = clamp_chan(avg + (g - avg) * gain / 1000, mx);
+    b = clamp_chan(avg + (b - avg) * gain / 1000, mx);
+  }
+  if (format == kFmtA2R10G10B10)
+    return alpha | (std::uint32_t)r << 20 | (std::uint32_t)g << 10 |
+           (std::uint32_t)b;
+  return alpha | (std::uint32_t)r << 16 | (std::uint32_t)g << 8 |
+         (std::uint32_t)b;
+}
+std::uint64_t display_surface_bytes(const DisplaySurface& s) noexcept {
+  if (!display_surface_qualified(s)) return 0;
+  const std::uint32_t padded_h =
+      s.tiling_mode == 1 ? s.height : (s.height + 127) / 128 * 128;
+  return (std::uint64_t)s.pitch * padded_h * 4;
+}
+std::uint32_t display_enhance_buffer(const DisplaySurface& s,
+                                     std::uint8_t* buffer,
+                                     std::uint64_t buffer_bytes,
+                                     const DisplayEnhanceParams& p,
+                                     std::uint64_t start_pixel,
+                                     std::uint64_t max_pixels) noexcept {
+  if (!buffer || !display_enhance_enabled(p) ||
+      !display_surface_qualified(s) || max_pixels == 0)
+    return 0;
+  std::uint64_t total = display_surface_bytes(s) / 4;
+  if (total > buffer_bytes / 4) total = buffer_bytes / 4;
+  if (start_pixel >= total) return 0;
+  std::uint64_t count = total - start_pixel;
+  if (count > max_pixels) count = max_pixels;
+  // Per-channel curve (temperature/veil/clarity/blacks) as
+  // LUTs; only vibrance runs per pixel. Sequential raw scan,
+  // no volatile: same CPU buffer the overlay already writes.
+  const bool ten_bit = s.pixel_format == kFmtA2R10G10B10;
+  const std::int32_t mx = ten_bit ? 1023 : 255;
+  std::uint16_t lut[3][1024];
+  for (int ch = 0; ch < 3; ++ch)
+    for (std::int32_t v = 0; v <= mx; ++v) {
+      std::int32_t c = v;
+      if (ch == 0) c += p.color_temperature * mx / 500;
+      if (ch == 2) c -= p.color_temperature * mx / 500;
+      const std::int32_t factor =
+          1000 + p.veil_reduction * 4 + p.clarity * 3;
+      c -= p.veil_reduction * mx / 1000;
+      c = mx / 2 + (c - mx / 2) * factor / 1000;
+      if (c > 0 && c < mx)
+        c -= c * (mx - c) / mx * p.deep_blacks / 200;
+      lut[ch][v] = (std::uint16_t)clamp_chan(c, mx);
+    }
+  std::uint32_t* px = (std::uint32_t*)buffer + start_pixel;
+  const std::int32_t vib = 6 * p.vibrance;
+  // Vibrance gains (x1024) for sat/skin damping variants.
+  std::int32_t gains[4];
+  for (int i = 0; i < 4; ++i) {
+    std::int32_t excess = vib;
+    if (i & 1) excess /= 2;
+    if (i & 2) excess = excess * 7 / 10;
+    gains[i] = 1024 + excess * 1024 / 1000;
+  }
+  for (std::uint64_t i = 0; i < count; ++i) {
+    const std::uint32_t v = px[i];
+    std::int32_t r, g, b;
+    std::uint32_t alpha;
+    if (ten_bit) {
+      alpha = v & 0xc0000000u;
+      r = lut[0][(v >> 20) & 0x3ff]; g = lut[1][(v >> 10) & 0x3ff];
+      b = lut[2][v & 0x3ff];
+    } else {
+      alpha = v & 0xff000000u;
+      r = lut[0][(v >> 16) & 0xff]; g = lut[1][(v >> 8) & 0xff];
+      b = lut[2][v & 0xff];
+    }
+    if (vib) {
+      const std::int32_t avg = (r + g + b) / 3;
+      const std::int32_t hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      const std::int32_t lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      int variant = 0;
+      if (hi - lo > mx / 2) variant |= 1;
+      if (r > g && g > b && r - b > mx / 16 && r - b < mx / 2)
+        variant |= 2;
+      const std::int32_t gain = gains[variant];
+      r = clamp_chan(avg + ((r - avg) * gain >> 10), mx);
+      g = clamp_chan(avg + ((g - avg) * gain >> 10), mx);
+      b = clamp_chan(avg + ((b - avg) * gain >> 10), mx);
+    }
+    px[i] = ten_bit ? alpha | (std::uint32_t)r << 20 |
+                          (std::uint32_t)g << 10 | (std::uint32_t)b
+                    : alpha | (std::uint32_t)r << 16 |
+                          (std::uint32_t)g << 8 | (std::uint32_t)b;
+  }
+  return (std::uint32_t)count;
+}
+std::uint32_t display_read_tile_rgba8(const DisplaySurface& s,
+                                      DisplayGpuMode gpu,
+                                      const std::uint8_t* buffer,
+                                      std::uint64_t buffer_bytes,
+                                      std::uint32_t x, std::uint32_t y,
+                                      std::uint32_t width,
+                                      std::uint32_t height,
+                                      std::uint8_t* out_rgba8,
+                                      std::uint32_t out_stride) noexcept {
+  if (!buffer || !out_rgba8 || width == 0 || height == 0 ||
+      width > 256 || height > 256 || out_stride < width * 4 ||
+      x + width > s.width || y + height > s.height ||
+      !display_surface_qualified(s))
+    return 0;
+  for (std::uint32_t row = 0; row < height; ++row)
+    for (std::uint32_t col = 0; col < width; ++col) {
+      const std::uint64_t off =
+          display_pixel_offset(s, gpu, x + col, y + row);
+      if (off == ~0ull || off + 4 > buffer_bytes) return 0;
+      const std::uint32_t v = (std::uint32_t)buffer[off] |
+          buffer[off+1] << 8 | buffer[off+2] << 16 |
+          (std::uint32_t)buffer[off+3] << 24;
+      std::uint8_t* dst = out_rgba8 + row * out_stride + col * 4;
+      if (s.pixel_format == kFmtA2R10G10B10) {
+        dst[0] = (std::uint8_t)(((v >> 20) & 0x3ff) >> 2);
+        dst[1] = (std::uint8_t)(((v >> 10) & 0x3ff) >> 2);
+        dst[2] = (std::uint8_t)((v & 0x3ff) >> 2);
+      } else {
+        dst[0] = (std::uint8_t)(v >> 16);
+        dst[1] = (std::uint8_t)(v >> 8);
+        dst[2] = (std::uint8_t)v;
+      }
+      dst[3] = 255;
+    }
+  return width * height;
+}
 std::uint32_t display_overlay_draw(const DisplaySurface& s,
                                    DisplayGpuMode gpu,
                                    std::uint8_t* buffer,
