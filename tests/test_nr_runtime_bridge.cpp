@@ -263,6 +263,19 @@ int main() {
   assert(diag.layout_locked == 1 && diag.score_base == sb &&
          diag.score_neo == sn && diag.drawn_frames == 2);
 
+  // Build identity + coherent bubble target (flip-event
+  // draw): klog must prove which binary ran, and only a
+  // qualified rotation/index may be drawn into.
+  const char* build_id = pne_nr_runtime_build_id();
+  assert(build_id && build_id[0] != '\0');
+  assert(pne_nr_runtime_bubble_target_index(0, 3, 0) == 0);
+  assert(pne_nr_runtime_bubble_target_index(0, 3, 2) == 2);
+  assert(pne_nr_runtime_bubble_target_index(2, 3, 4) == 2);
+  assert(pne_nr_runtime_bubble_target_index(0, 3, 3) == -1);
+  assert(pne_nr_runtime_bubble_target_index(0, 3, -1) == -1);
+  assert(pne_nr_runtime_bubble_target_index(0, 1, 0) == -1);
+  assert(pne_nr_runtime_bubble_target_index(-1, 3, 0) == -1);
+
   // GPU probe: one-shot, permanent dispatch blockers stay.
   assert(pne_nr_runtime_gpu_probe_blockers() != 0);
   assert(pne_nr_runtime_gpu_probe_begin() == 1);

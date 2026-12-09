@@ -127,3 +127,35 @@ running artifact across the screen and over the bubble.
 CPU enhance write is now disabled until GPU dispatch
 proves (bubble still draws, enhance_px=0 in klog); partial
 CPU slices cannot cover 4K per flip.
+
+## Update 2026-12-09: stale-binary diagnosis, build id, flip-event bubble
+
+After the PR #95 merge (config read, GPU plan gated, direct
+GNM imports, CPU enhance write disabled) and a successful
+observe-only deploy + GoldHEN restart, klog still showed
+pre-fix values (`gpu_probe resolved=0`, `enhance_px~4000`)
+and the same bubble/enhance artifacts. Code audit findings:
+
+1. Deploy race (proven in the workflow): the deploy picks
+   the latest successful main `ps4-prx.yml` push run with
+   no check that its `head_sha` is current main. Dispatched
+   before the new main build finishes, it ships the previous
+   PRX and reports success. Fix is ready in
+   `docs/deploy-build-race.patch.txt` (workflow files need a
+   credential with `workflows` permission to land).
+2. No build identity in klog: `git_ver.h` was an unused
+   placeholder. The plugin now logs `build=git-<HEAD>`
+   (Makefile-injected) at `plugin_load`, on every toggle
+   edge, and when the flip-event registration succeeds, so
+   any capture proves which binary ran and stale ring-buffer
+   lines are distinguishable.
+3. Bubble tearing (structural): the bubble was drawn in
+   the submit hook into the previously flipped buffer,
+   racing active scanout. It now draws from a flip-event
+   thread (`sceVideoOutAddFlipEvent`, evidenced in
+   `installer/menu_app.cpp`) into the just-displayed buffer
+   at vblank, mirroring the reference GoldHEN overlay.
+   Fail-closed: unresolved symbol, equeue failure, or a
+   rejected registration means no bubble -- never a
+   fallback to the tearing write. Target-index selection
+   is a host-tested bridge contract.

@@ -1,0 +1,30 @@
+Deploy build-race fix -- READY TO APPLY, not applied.
+=====================================================
+Why: .github/workflows/nr-prx-deploy-observeonly.yml picks
+the latest SUCCESSFUL main-branch ps4-prx.yml push run and
+deploys its artifact, without checking that the run's
+head_sha is the current main HEAD. If deploy is dispatched
+right after a merge, before the push build for the new main
+HEAD finishes (or if that build fails / is cancelled by the
+ps4-prx concurrency group), deploy silently ships the
+PREVIOUS main build and still reports success. On device
+that looks exactly like "the fix did not take": klog keeps
+showing pre-fix values (2026-12-09: gpu_probe resolved=0,
+enhance_px~4000 after the PR #95 merge + deploy success).
+The plugin now logs build=git-<head> at plugin_load and on
+every toggle edge, so the next capture proves which binary
+ran; this patch closes the race itself.
+
+Apply to .github/workflows/nr-prx-deploy-observeonly.yml
+(workflow files cannot be pushed by the GitHub App /
+runner credential -- no `workflows` permission -- so this
+needs the GitHub web editor or a credential with that
+permission). Insert after the BUILD_RUN_ID line:
+
+          $main = Invoke-RestMethod -Headers $headers -Uri "$api/branches/main"
+          if ($run.head_sha -ne $main.commit.sha) {
+            throw "BUILD_NOT_CURRENT_MAIN build_head=$($run.head_sha) main_head=$($main.commit.sha) -- wait for the ps4-prx push build of current main to succeed, then redeploy"
+          }
+
+Fail-closed: deploy refuses instead of shipping a stale
+PRX. No other deploy step changes.

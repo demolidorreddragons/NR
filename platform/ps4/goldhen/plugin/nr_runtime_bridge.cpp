@@ -972,6 +972,19 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.drawn_frames = g_state.diag_drawn_frames;
   return out;
 }
+const char* pne_nr_runtime_build_id(void) {
+#ifdef PNE_BUILD_ID
+  return PNE_BUILD_ID;
+#else
+  return "2026-12-09-flip-event-bubble-v1";
+#endif
+}
+int32_t pne_nr_runtime_bubble_target_index(int32_t start_index,
+    int32_t buffer_num, int32_t flipped_index) {
+  if (start_index < 0 || buffer_num < 2) return -1;
+  const int32_t rel = flipped_index - start_index;
+  return (rel >= 0 && rel < buffer_num) ? rel : -1;
+}
 PneNrEnhanceStats pne_nr_runtime_enhance_stats(void) {
   PneNrEnhanceStats out{};
   out.last_pixels = g_state.enhance_last_pixels;
