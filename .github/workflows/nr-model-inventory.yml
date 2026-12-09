@@ -1,0 +1,20 @@
+name: NR model inventory (read-only)
+on:
+  workflow_dispatch:
+jobs:
+  inventory:
+    runs-on: [self-hosted, Windows, X64, ps4-lan]
+    steps:
+      - name: Inventory model folders
+        shell: powershell
+        run: |
+          $roots = @("$env:USERPROFILE\Desktop\NR\original", "$env:USERPROFILE\Desktop\NR\originals", "$env:USERPROFILE\Desktop\NR\models")
+          foreach ($root in $roots) {
+            Write-Host "ROOT $root exists=$(Test-Path $root)"
+            if (Test-Path $root) {
+              Get-ChildItem $root -Recurse -File | ForEach-Object {
+                $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+                Write-Host "FILE $($_.FullName) bytes=$($_.Length) sha256=$hash"
+              }
+            }
+          }
