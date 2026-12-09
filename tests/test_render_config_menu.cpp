@@ -57,9 +57,36 @@ int main() {
     assert(fps_target_frame_time_us(FpsTarget::fps60) == 16667);
     assert(fps_target_frame_time_us(FpsTarget::unlocked) == 0);
 
-    // Per-title store: defaults, isolation, full features.
+    // Per-title store: universal default, isolation, features.
     RenderConfigStore store;
-    assert(render_config_for_title(&store, 42).multiplier == 1);
+    const auto universal = render_config_for_title(&store, 42);
+    assert(universal.multiplier == kUniversalDefaultMultiplier);
+    assert(universal.mode == RenderMode::balanced);
+    assert(universal.dynamic_resolution);
+    assert(universal.frame_generator ==
+           FrameGeneratorMode::automatic);
+    assert(universal.fps_counter && universal.temperature_display);
+    assert(universal.temperature_alert_c ==
+           kTemperatureAlertDefaultC);
+    assert(universal.bubble_style == BubbleStyle::deep_lens);
+    assert(universal.bubble_size_index ==
+           kBubbleSizeDefaultIndex);
+    assert(bubble_size_percent(0) == 50 &&
+           bubble_size_percent(kBubbleSizeDefaultIndex) == 100 &&
+           bubble_size_percent(9) == 200 &&
+           bubble_size_percent(10) == 0);
+    assert(bubble_diameter_permille(0) == 36 &&
+           bubble_diameter_permille(kBubbleSizeDefaultIndex) ==
+               72 &&
+           bubble_diameter_permille(9) == 144 &&
+           bubble_diameter_permille(10) == 0);
+    assert(render_config_for_title(nullptr, 42).bubble_style ==
+           BubbleStyle::deep_lens);  // plain fail-closed
+    // Unknown title key: plain fail-closed profile.
+    assert(render_config_for_title(&store, 0).multiplier == 1);
+    assert(render_config_for_title(nullptr, 42).multiplier == 1);
+    assert(render_config_for_title(nullptr, 42).frame_generator ==
+           FrameGeneratorMode::off);
     TitleRenderConfig gow = title(42, 6);
     gow.mode = RenderMode::performance;
     gow.fps_target = FpsTarget::fps30;
@@ -84,7 +111,8 @@ int main() {
     bad.tile_budget_percent = 5;
     assert(!render_config_set(&store, bad));
     assert(render_config_reset(&store, 7, &changed) && changed);
-    assert(render_config_for_title(&store, 7).multiplier == 1);
+    assert(render_config_for_title(&store, 7).multiplier ==
+           kUniversalDefaultMultiplier);  // reset -> universal
 
     // Persistence V2 roundtrip; V1 parses; corrupt clears.
     char text[4096];
@@ -105,7 +133,10 @@ int main() {
     assert(!render_config_store_deserialize(&loaded, corrupt,
                                             sizeof(corrupt) - 1));
     assert(loaded.count == 0);
-    assert(render_config_for_title(&loaded, 42).multiplier == 1);
+    // Absent after corrupt clear: universal default again
+    // (toggle/gates still required to enable anything).
+    assert(render_config_for_title(&loaded, 42).multiplier ==
+           kUniversalDefaultMultiplier);
 
     // Menu navigation/selection across every row.
     RenderConfigStore menu_store;
@@ -113,7 +144,8 @@ int main() {
     assert(!render_menu_open(&menu, &menu_store, 0));
     assert(render_menu_open(&menu, &menu_store, 42));
     auto v = render_menu_update(&menu, &menu_store, RenderMenuAction::none);
-    assert(v.open && v.plain_flip && v.pending.multiplier == 1);
+    assert(v.open && v.plain_flip &&
+           v.pending.multiplier == kUniversalDefaultMultiplier);
     for (int i = 0; i < 12; ++i) {
         v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
     }
@@ -172,23 +204,88 @@ int main() {
     assert(v.saved_config.color_temperature == 0);
     assert(render_config_for_title(&menu_store, 42).veil_reduction == 25);
     render_menu_update(&menu, &menu_store, RenderMenuAction::down);
+    // Universal default has the counter on; row toggles it.
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(!v.pending.fps_counter);
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
     assert(v.pending.fps_counter);
     render_menu_update(&menu, &menu_store, RenderMenuAction::down);
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
     assert(!v.pending.frame_prediction);
+    // Frame Generator row cycles Auto -> Off -> 2x -> Auto.
+    render_menu_update(&menu, &menu_store, RenderMenuAction::down);
+    assert(menu.row == RenderMenuRow::frame_generator);
+    assert(v.pending.frame_generator ==
+           FrameGeneratorMode::automatic);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(v.pending.frame_generator == FrameGeneratorMode::off);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(v.pending.frame_generator == FrameGeneratorMode::x2);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(v.pending.frame_generator ==
+           FrameGeneratorMode::automatic);
+    // Temperature display + alert rows.
+    render_menu_update(&menu, &menu_store, RenderMenuAction::down);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(!v.pending.temperature_display);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(v.pending.temperature_display);
+    render_menu_update(&menu, &menu_store, RenderMenuAction::down);
+    assert(menu.row == RenderMenuRow::temperature_alert);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(v.pending.temperature_alert_c == 90);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::left);
+    assert(v.pending.temperature_alert_c == 85);
+    // Bubble style row cycles all 10 styles and wraps.
+    render_menu_update(&menu, &menu_store, RenderMenuAction::down);
+    assert(menu.row == RenderMenuRow::bubble_style);
+    assert(v.pending.bubble_style == BubbleStyle::deep_lens);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(v.pending.bubble_style == BubbleStyle::inclined);
+    for (int i = 0; i < 9; ++i) {
+        v = render_menu_update(&menu, &menu_store,
+                               RenderMenuAction::right);
+    }
+    assert(v.pending.bubble_style == BubbleStyle::deep_lens);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::left);
+    assert(v.pending.bubble_style == BubbleStyle::strong_frame);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(v.pending.bubble_style == BubbleStyle::deep_lens);
+    // Bubble size row cycles all 10 sizes and wraps.
+    render_menu_update(&menu, &menu_store, RenderMenuAction::down);
+    assert(menu.row == RenderMenuRow::bubble_size);
+    assert(v.pending.bubble_size_index ==
+           kBubbleSizeDefaultIndex);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(v.pending.bubble_size_index == 5);
+    for (int i = 0; i < 9; ++i) {
+        v = render_menu_update(&menu, &menu_store,
+                               RenderMenuAction::right);
+    }
+    assert(v.pending.bubble_size_index ==
+           kBubbleSizeDefaultIndex);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::left);
+    assert(v.pending.bubble_size_index == 3);
+    v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
+    assert(v.pending.bubble_size_index ==
+           kBubbleSizeDefaultIndex);
     // Back discards unsaved edits; saved multiplier stays 9.
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::back);
     assert(!v.open && !v.plain_flip && v.pending.mode == RenderMode::performance);  // preset save kept it
     assert(render_config_for_title(&menu_store, 42).multiplier == 9);
     // Reset row saves defaults.
     assert(render_menu_open(&menu, &menu_store, 42));
-    for (int i = 0; i < 15; ++i) {
+    for (int i = 0; i < 20; ++i) {
         render_menu_update(&menu, &menu_store, RenderMenuAction::down);
     }
     assert(menu.row == RenderMenuRow::reset_default);
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::confirm);
-    assert(v.saved && v.flush_temporal_cache && v.saved_config.multiplier == 1);
+    assert(v.saved && v.flush_temporal_cache &&
+           v.saved_config.multiplier == kUniversalDefaultMultiplier);
+    assert(v.saved_config.bubble_style ==
+           BubbleStyle::deep_lens);
+    assert(v.saved_config.bubble_size_index ==
+           kBubbleSizeDefaultIndex);
     render_menu_update(&menu, &menu_store, RenderMenuAction::back);
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
     assert(!v.open);  // closed menu is a no-op
@@ -352,5 +449,118 @@ int main() {
     assert(!image_enhance_settings(no_clean).enabled);
     eff = resolve_render_config(base, no_clean, toggle_on(), false);
     assert(eff.adapter.cost_per_budget_unit_us == 400);
+
+    // V6 persistence: frame generator + temperature + bubble
+    // style/size roundtrip; older text parses with defaults.
+    {
+        RenderConfigStore fg_store;
+        TitleRenderConfig fg = title(42, 4);
+        fg.frame_generator = FrameGeneratorMode::x2;
+        fg.temperature_display = false;
+        fg.temperature_alert_c = 75;
+        fg.bubble_style = BubbleStyle::purple_pink;
+        fg.bubble_size_index = 9;
+        assert(render_config_set(&fg_store, fg));
+        char fg_text[4096];
+        const std::size_t fg_needed = render_config_store_serialize(
+            &fg_store, fg_text, sizeof(fg_text));
+        RenderConfigStore fg_loaded;
+        assert(render_config_store_deserialize(
+            &fg_loaded, fg_text, fg_needed - 1));
+        const auto fg_back = render_config_for_title(&fg_loaded, 42);
+        assert(fg_back.frame_generator == FrameGeneratorMode::x2);
+        assert(!fg_back.temperature_display);
+        assert(fg_back.temperature_alert_c == 75);
+        assert(fg_back.bubble_style ==
+               BubbleStyle::purple_pink);
+        assert(fg_back.bubble_size_index == 9);
+        const char v3[] =
+            "PNE_RENDER_CONFIG_V3\n"
+            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1\n";
+        assert(render_config_store_deserialize(
+            &fg_loaded, v3, sizeof(v3) - 1));
+        const auto v3_back = render_config_for_title(&fg_loaded, 42);
+        assert(v3_back.frame_generator ==
+               FrameGeneratorMode::automatic);
+        assert(v3_back.temperature_alert_c ==
+               kTemperatureAlertDefaultC);
+        assert(v3_back.bubble_style == BubbleStyle::deep_lens);
+        assert(v3_back.bubble_size_index ==
+               kBubbleSizeDefaultIndex);
+        const char v5[] =
+            "PNE_RENDER_CONFIG_V5\n"
+            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 2\n";
+        assert(render_config_store_deserialize(
+            &fg_loaded, v5, sizeof(v5) - 1));
+        const auto v5_back = render_config_for_title(&fg_loaded, 42);
+        assert(v5_back.bubble_style == BubbleStyle::neon_cyan);
+        assert(v5_back.bubble_size_index ==
+               kBubbleSizeDefaultIndex);
+        const char bad_style[] =
+            "PNE_RENDER_CONFIG_V6\n"
+            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 10 4\n";
+        assert(!render_config_store_deserialize(
+            &fg_loaded, bad_style, sizeof(bad_style) - 1));
+        assert(fg_loaded.count == 0);
+        const char bad_size[] =
+            "PNE_RENDER_CONFIG_V6\n"
+            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 10\n";
+        assert(!render_config_store_deserialize(
+            &fg_loaded, bad_size, sizeof(bad_size) - 1));
+        assert(fg_loaded.count == 0);
+        const char bad_fg[] =
+            "PNE_RENDER_CONFIG_V4\n"
+            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 9 1 85\n";
+        assert(!render_config_store_deserialize(
+            &fg_loaded, bad_fg, sizeof(bad_fg) - 1));
+    }
+    // Effective config gates Frame Generator with plain flip.
+    {
+        TitleRenderConfig fg = title(42, 4);
+        fg.frame_generator = FrameGeneratorMode::automatic;
+        eff = resolve_render_config(base, fg, toggle_on(), false);
+        assert(eff.frame_generator ==
+               FrameGeneratorMode::automatic);
+        assert(eff.temperature_alert_c_x10 == 850);
+        auto fg_cfg = frame_generator_config_for(eff, 4000);
+        assert(fg_cfg.mode == FrameGeneratorMode::automatic);
+        assert(fg_cfg.temperature_limit_c_x10 == 850);
+        assert(fg_cfg.cost_per_generated_frame_us == 4000);
+        eff = resolve_render_config(base, fg, off, false);
+        assert(eff.plain_flip &&
+               eff.frame_generator == FrameGeneratorMode::off);
+        assert(frame_generator_config_for(eff, 4000).mode ==
+               FrameGeneratorMode::off);
+    }
+    // Bubble temperature: known/alert/unknown/disabled.
+    {
+        TitleRenderConfig tc = title(42, 4);
+        tc.fps_counter = true;
+        tc.temperature_display = true;
+        tc.temperature_alert_c = 85;
+        tc.bubble_style = BubbleStyle::neon_cyan;
+        tc.bubble_size_index = 9;
+        FpsCounterState ts;
+        auto to = fps_counter_update(&ts, tc, 16667,
+                                     TemperatureSample{true, 720});
+        assert(to.bubble_style == BubbleStyle::neon_cyan);
+        assert(to.diameter_permille == 144);
+        assert(to.visible && to.temperature_display &&
+               to.temperature_known &&
+               to.temperature_c_x10 == 720 && !to.temperature_alert);
+        to = fps_counter_update(&ts, tc, 16667,
+                                TemperatureSample{true, 860});
+        assert(to.temperature_known && to.temperature_alert);
+        to = fps_counter_update(&ts, tc, 16667, TemperatureSample{});
+        assert(to.visible && !to.temperature_known &&
+               !to.temperature_alert);
+        to = fps_counter_update(&ts, tc, 16667,
+                                TemperatureSample{true, 9999});
+        assert(!to.temperature_known);  // invalid never shown
+        tc.temperature_display = false;
+        to = fps_counter_update(&ts, tc, 16667,
+                                TemperatureSample{true, 720});
+        assert(!to.temperature_display && !to.temperature_known);
+    }
     return 0;
 }

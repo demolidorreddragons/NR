@@ -5,7 +5,7 @@ No PS4 UI/input/filesystem ABI is claimed; a future device
 layer maps input to abstract menu actions, renders menu and
 overlay state, supplies an opaque title key observed on the
 console, and persists the serialized store where qualified.
-The on/off shortcut remains D-pad Right + Options (plain
+The on/off shortcut remains D-pad Up + Cross (X) (plain
 press, `neural_toggle.h`); the menu only sets intensity and
 features. Menu open, toggle OFF, 1x or invalid config all
 fail closed to a plain flip. Saving a change flushes the
@@ -13,7 +13,14 @@ temporal cache.
 
 ## Per-title settings (saved in the profile store)
 
-- **Render multiplier 1x–10x** (default 1x = no amplification).
+- **Universal default profile**: a title with no saved
+  configuration starts Equilibrado with a 4x multiplier
+  ceiling + dynamic resolution, Frame Generator Auto,
+  prediction on and the FPS+temperature bubble on, so
+  rendering starts in a default mode that serves any game.
+  Activation is still the toggle plus the external device
+  gates; unknown/corrupt config resolves to plain 1x.
+- **Render multiplier 1x–10x** (1x = no amplification).
   Caps scheduler scale (2→x2, 3–4→x4, 5–8→x8, 9–10→x16) and
   multiplies calibrated per-unit cost by ceil(m²/4), so it
   enters the flip-deadline budget directly.
@@ -47,13 +54,44 @@ temporal cache.
   fixed in the top-left corner whenever enabled (margin 16‰,
   diameter 72‰ of frame height; smoothed FPS and frame time
   vs target; stays pinned even before valid timing, reading
-  0). Rasterizing it is device work.
+  0). The bubble also shows temperature next to the FPS when
+  enabled and a valid caller-supplied sample exists ("--"
+  when unknown, red at/above the per-title alert threshold,
+  default 85 C; no sensor is assumed). Personalization:
+  10 selectable styles -- deep lens (transparent glass,
+  magnifying-lens look; the app default), inclined font,
+  neon cyan, sunset, frosted glass, double ring, green
+  dashed, purple/pink, light amber, strong frame -- and
+  10 selectable sizes (50/65/80/90/100/115/130/150/175/
+  200% of the default diameter; default 100% = 72 permille
+  = 7.2% of screen height, smallest 3.6%, largest 14.4%).
+  Style and size persist per title; the host raster draws
+  each style/size into RGBA8 staging (the lens is staging
+  alpha/highlight only, no frame readback assumed).
+  Rasterizing/blitting it into the title frame is device
+  work.
 - **Frame prediction**: gates next-frame tile precompute
   (`adaptive_sr_prediction.h`); precompute gets at most half
   the effective budget scaled by confidence, reserving the
   rest for reconciliation/correction. Scene cut or zero
   confidence disables it.
 
-Persistence is versioned text (V3; V1/V2 still parse with
-defaults). Corrupt data clears to defaults and enables
-nothing.
+- **Frame Generator** (`frame_generator.h`): Off / 2x / Auto.
+  Estimates motion from frame metadata history only (no game
+  motion vectors/depth -- unlike AMD/NVIDIA FG inside the
+  game) and decides whether one interpolated frame may be
+  inserted midway (30 real -> 60 presented). Fail-closed on
+  toggle OFF, menu open, invalid frame pair, geometry change,
+  scene cut, low confidence, too-fast motion, unstable
+  pacing, uncalibrated cost, deadline overflow or
+  temperature at/above the alert threshold. Auto is stricter
+  (higher confidence floor, pacing evidence, 30-frame
+  warm-up streak). This contract decides and budgets; pixel
+  synthesis is future device work behind the qualified
+  framebuffer adapter.
+
+Persistence is versioned text (V6; V1-V5 still parse, absent
+fields taking the universal default -- deep lens before V5,
+default bubble size before V6). Corrupt data (including an
+out-of-range bubble style/size) clears the store and enables
+nothing by itself.

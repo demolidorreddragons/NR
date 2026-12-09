@@ -87,12 +87,17 @@ add_test(NAME neural_toggle COMMAND test_neural_toggle)
 
 # Per-title render config menu (multiplier/mode/FPS/dynamic/
 # temporal/budget/sharpness/cleanup/counter/prediction, host)
-add_executable(test_render_config_menu tests/test_render_config_menu.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+add_executable(test_render_config_menu tests/test_render_config_menu.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_render_config_menu PRIVATE platform/ps4/gcn8/host)
 add_test(NAME render_config_menu COMMAND test_render_config_menu)
 
+# Frame Generator decision contract (Off/2x/Auto, fail-closed)
+add_executable(test_frame_generator tests/test_frame_generator.cpp platform/ps4/gcn8/host/frame_generator.cpp)
+target_include_directories(test_frame_generator PRIVATE platform/ps4/gcn8/host)
+add_test(NAME frame_generator COMMAND test_frame_generator)
+
 # FPS bubble rasterizer into CPU staging (host-side draw logic)
-add_executable(test_fps_bubble_raster tests/test_fps_bubble_raster.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+add_executable(test_fps_bubble_raster tests/test_fps_bubble_raster.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_fps_bubble_raster PRIVATE platform/ps4/gcn8/host)
 add_test(NAME fps_bubble_raster COMMAND test_fps_bubble_raster)
 
@@ -115,7 +120,7 @@ target_include_directories(test_flip_pacing_calibration PRIVATE platform/ps4/gcn
 add_test(NAME flip_pacing_calibration COMMAND test_flip_pacing_calibration)
 
 # PRX bridge seam (host contracts behind the plugin C ABI)
-add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
+add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
 target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/gcn8/ps4 platform/ps4/goldhen/plugin)
 add_test(NAME nr_runtime_bridge COMMAND test_nr_runtime_bridge)
 

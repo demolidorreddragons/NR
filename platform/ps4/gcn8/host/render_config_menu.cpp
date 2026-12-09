@@ -31,12 +31,30 @@ bool configs_equal(const TitleRenderConfig& a,
            a.deep_blacks == b.deep_blacks &&
            a.color_temperature == b.color_temperature &&
            a.fps_counter == b.fps_counter &&
-           a.frame_prediction == b.frame_prediction;
+           a.frame_prediction == b.frame_prediction &&
+           a.frame_generator == b.frame_generator &&
+           a.temperature_display == b.temperature_display &&
+           a.temperature_alert_c == b.temperature_alert_c &&
+           a.bubble_style == b.bubble_style &&
+           a.bubble_size_index == b.bubble_size_index;
 }
 
 TitleRenderConfig defaults_for(std::uint64_t title_key) noexcept {
+    return universal_default_render_config(title_key);
+}
+
+// Plain fail-closed profile for unknown/corrupt config:
+// 1x, Frame Generator off, counter off, prediction off.
+TitleRenderConfig plain_for(std::uint64_t title_key) noexcept {
     TitleRenderConfig config;
     config.title_key = title_key;
+    config.multiplier = kRenderMultiplierDefault;
+    config.fps_counter = false;
+    config.frame_prediction = false;
+    config.frame_generator = FrameGeneratorMode::off;
+    config.temperature_display = false;
+    config.bubble_style = BubbleStyle::deep_lens;
+    config.bubble_size_index = kBubbleSizeDefaultIndex;
     return config;
 }
 
@@ -49,6 +67,9 @@ RenderMenuVerdict verdict_for(const RenderMenuState& state) noexcept {
     return verdict;
 }
 
+constexpr char kHeaderV6[] = "PNE_RENDER_CONFIG_V6\n";
+constexpr char kHeaderV5[] = "PNE_RENDER_CONFIG_V5\n";
+constexpr char kHeaderV4[] = "PNE_RENDER_CONFIG_V4\n";
 constexpr char kHeaderV3[] = "PNE_RENDER_CONFIG_V3\n";
 constexpr char kHeaderV2[] = "PNE_RENDER_CONFIG_V2\n";
 constexpr char kHeaderV1[] = "PNE_RENDER_CONFIG_V1\n";
@@ -95,6 +116,17 @@ std::uint32_t fps_target_frame_time_us(FpsTarget target) noexcept {
     return 0;
 }
 
+std::uint8_t bubble_size_percent(std::uint8_t index) noexcept {
+    return index < kBubbleSizeCount ? kBubbleSizePercents[index] : 0;
+}
+
+std::uint32_t bubble_diameter_permille(std::uint8_t index) noexcept {
+    const std::uint8_t percent = bubble_size_percent(index);
+    return percent == 0
+               ? 0
+               : kBubbleDiameterDefaultPermille * percent / 100;
+}
+
 bool render_multiplier_valid(std::uint8_t multiplier) noexcept {
     return multiplier >= kRenderMultiplierMin &&
            multiplier <= kRenderMultiplierMax;
@@ -117,6 +149,25 @@ std::uint32_t render_multiplier_cost_factor(
     return (m * m + 3) / 4;
 }
 
+TitleRenderConfig universal_default_render_config(
+    std::uint64_t title_key) noexcept {
+    // Field defaults already are the universal profile; spell
+    // the load-bearing ones out so the intent survives edits.
+    TitleRenderConfig config;
+    config.title_key = title_key;
+    config.multiplier = kUniversalDefaultMultiplier;
+    config.mode = RenderMode::balanced;
+    config.dynamic_resolution = true;
+    config.frame_prediction = true;
+    config.frame_generator = FrameGeneratorMode::automatic;
+    config.fps_counter = true;
+    config.temperature_display = true;
+    config.temperature_alert_c = kTemperatureAlertDefaultC;
+    config.bubble_style = BubbleStyle::deep_lens;
+    config.bubble_size_index = kBubbleSizeDefaultIndex;
+    return config;
+}
+
 bool title_render_config_valid(const TitleRenderConfig& c) noexcept {
     return c.title_key != 0 && render_multiplier_valid(c.multiplier) &&
            static_cast<std::uint8_t>(c.mode) <=
@@ -128,17 +179,28 @@ bool title_render_config_valid(const TitleRenderConfig& c) noexcept {
            c.sharpness <= 100 && c.veil_reduction <= 100 &&
            c.vibrance <= 100 && c.clarity <= 100 &&
            c.deep_blacks <= 100 && c.color_temperature >= -100 &&
-           c.color_temperature <= 100;
+           c.color_temperature <= 100 &&
+           static_cast<std::uint8_t>(c.frame_generator) <=
+               static_cast<std::uint8_t>(FrameGeneratorMode::automatic) &&
+           c.temperature_alert_c >= kTemperatureAlertMinC &&
+           c.temperature_alert_c <= kTemperatureAlertMaxC &&
+           static_cast<std::uint8_t>(c.bubble_style) <
+               static_cast<std::uint8_t>(BubbleStyle::count) &&
+           c.bubble_size_index < kBubbleSizeCount;
 }
 
 TitleRenderConfig render_config_for_title(
     const RenderConfigStore* store, std::uint64_t title_key) noexcept {
     if (!store_sane(store) || title_key == 0) {
-        return defaults_for(title_key);
+        return plain_for(title_key);
     }
     const std::size_t i = find_entry(store, title_key);
-    if (i >= store->count || !title_render_config_valid(store->entries[i])) {
+    if (i >= store->count) {
+        // No saved profile: universal default for any game.
         return defaults_for(title_key);
+    }
+    if (!title_render_config_valid(store->entries[i])) {
+        return plain_for(title_key);
     }
     return store->entries[i];
 }
@@ -195,8 +257,8 @@ std::size_t render_config_store_serialize(
     std::size_t capacity) noexcept {
     if (out != nullptr && capacity > 0) out[0] = '\0';
     if (!store_sane(store)) return 0;
-    char scratch[sizeof(kHeaderV3) + kMaxTitleRenderConfigs * 96];
-    int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV3);
+    char scratch[sizeof(kHeaderV6) + kMaxTitleRenderConfigs * 128];
+    int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV6);
     if (n < 0) return 0;
     std::size_t used = static_cast<std::size_t>(n);
     for (std::size_t i = 0; i < store->count; ++i) {
@@ -204,7 +266,7 @@ std::size_t render_config_store_serialize(
         if (!title_render_config_valid(e)) return 0;
         n = std::snprintf(
             scratch + used, sizeof(scratch) - used,
-            "%llu %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+            "%llu %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
             static_cast<unsigned long long>(e.title_key),
             static_cast<unsigned>(e.multiplier),
             static_cast<unsigned>(e.mode),
@@ -218,7 +280,12 @@ std::size_t render_config_store_serialize(
             static_cast<unsigned>(e.clarity),
             static_cast<unsigned>(e.deep_blacks),
             static_cast<unsigned>(e.color_temperature + 100),
-            e.fps_counter ? 1u : 0u, e.frame_prediction ? 1u : 0u);
+            e.fps_counter ? 1u : 0u, e.frame_prediction ? 1u : 0u,
+            static_cast<unsigned>(e.frame_generator),
+            e.temperature_display ? 1u : 0u,
+            static_cast<unsigned>(e.temperature_alert_c),
+            static_cast<unsigned>(e.bubble_style),
+            static_cast<unsigned>(e.bubble_size_index));
         if (n < 0 || static_cast<std::size_t>(n) >= sizeof(scratch) - used) {
             return 0;
         }
@@ -239,7 +306,19 @@ bool render_config_store_deserialize(RenderConfigStore* store,
     const char* p = text;
     const char* end = text + length;
     int version = 1;
-    if (length >= sizeof(kHeaderV3) - 1 &&
+    if (length >= sizeof(kHeaderV6) - 1 &&
+        std::memcmp(p, kHeaderV6, sizeof(kHeaderV6) - 1) == 0) {
+        version = 6;
+        p += sizeof(kHeaderV6) - 1;
+    } else if (length >= sizeof(kHeaderV5) - 1 &&
+        std::memcmp(p, kHeaderV5, sizeof(kHeaderV5) - 1) == 0) {
+        version = 5;
+        p += sizeof(kHeaderV5) - 1;
+    } else if (length >= sizeof(kHeaderV4) - 1 &&
+        std::memcmp(p, kHeaderV4, sizeof(kHeaderV4) - 1) == 0) {
+        version = 4;
+        p += sizeof(kHeaderV4) - 1;
+    } else if (length >= sizeof(kHeaderV3) - 1 &&
         std::memcmp(p, kHeaderV3, sizeof(kHeaderV3) - 1) == 0) {
         version = 3;
         p += sizeof(kHeaderV3) - 1;
@@ -255,8 +334,9 @@ bool render_config_store_deserialize(RenderConfigStore* store,
     }
     RenderConfigStore parsed;
     while (p < end) {
-        std::uint64_t fields[16] = {};
-        const int field_count = version == 3 ? 15 : version == 2 ? 10 : 2;
+        std::uint64_t fields[20] = {};
+        const int field_count =
+            version == 6 ? 20 : version == 5 ? 19 : version == 4 ? 18 : version == 3 ? 15 : version == 2 ? 10 : 2;
         for (int f = 0; f < field_count; ++f) {
             const char separator = f + 1 == field_count ? '\n' : ' ';
             if (!parse_field(p, end, separator, &fields[f])) return false;
@@ -277,11 +357,20 @@ bool render_config_store_deserialize(RenderConfigStore* store,
             config.tile_budget_percent =
                 static_cast<std::uint8_t>(fields[6]);
             config.sharpness = static_cast<std::uint8_t>(fields[7]);
-            if (version == 3) {
+            if (version >= 3) {
                 if (fields[8] > 100 || fields[9] > 100 ||
                     fields[10] > 100 || fields[11] > 100 ||
                     fields[12] > 200 || fields[13] > 1 ||
-                    fields[14] > 1) {
+                    fields[14] > 1 ||
+                    (version >= 4 &&
+                     (fields[15] > 2 || fields[16] > 1 ||
+                      fields[17] < kTemperatureAlertMinC ||
+                      fields[17] > kTemperatureAlertMaxC ||
+                      (version >= 5 &&
+                       (fields[18] >= static_cast<std::uint64_t>(
+                            BubbleStyle::count) ||
+                        (version == 6 &&
+                         fields[19] >= kBubbleSizeCount)))))) {
                     return false;
                 }
                 config.veil_reduction = static_cast<std::uint8_t>(fields[8]);
@@ -293,6 +382,25 @@ bool render_config_store_deserialize(RenderConfigStore* store,
                     static_cast<int>(fields[12]) - 100);
                 config.fps_counter = fields[13] != 0;
                 config.frame_prediction = fields[14] != 0;
+                if (version >= 4) {
+                    config.frame_generator =
+                        static_cast<FrameGeneratorMode>(fields[15]);
+                    config.temperature_display = fields[16] != 0;
+                    config.temperature_alert_c =
+                        static_cast<std::uint8_t>(fields[17]);
+                }
+                if (version >= 5) {
+                    config.bubble_style =
+                        static_cast<BubbleStyle>(fields[18]);
+                }
+                if (version == 6) {
+                    config.bubble_size_index =
+                        static_cast<std::uint8_t>(fields[19]);
+                }
+                // Older versions: absent fields take the
+                // universal default already in `config`
+                // (deep lens before V5, default size
+                // before V6).
             } else {
                 config.fps_counter = fields[8] != 0;
                 config.frame_prediction = fields[9] != 0;
@@ -435,6 +543,46 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                     break;
                 case RenderMenuRow::frame_prediction:
                     pending.frame_prediction = !pending.frame_prediction;
+                    break;
+                case RenderMenuRow::frame_generator: {
+                    const int fg =
+                        static_cast<int>(pending.frame_generator);
+                    pending.frame_generator =
+                        static_cast<FrameGeneratorMode>(
+                            (fg + (right ? 1 : 2)) % 3);
+                    break;
+                }
+                case RenderMenuRow::temperature_display:
+                    pending.temperature_display =
+                        !pending.temperature_display;
+                    break;
+                case RenderMenuRow::temperature_alert: {
+                    const int alert = pending.temperature_alert_c +
+                                      (right ? 5 : -5);
+                    pending.temperature_alert_c =
+                        static_cast<std::uint8_t>(
+                            alert < kTemperatureAlertMinC
+                                ? kTemperatureAlertMinC
+                                : alert > kTemperatureAlertMaxC
+                                      ? kTemperatureAlertMaxC
+                                      : alert);
+                    break;
+                }
+                case RenderMenuRow::bubble_style: {
+                    const int style =
+                        static_cast<int>(pending.bubble_style);
+                    constexpr int kStyles =
+                        static_cast<int>(BubbleStyle::count);
+                    pending.bubble_style = static_cast<BubbleStyle>(
+                        (style + (right ? 1 : kStyles - 1)) % kStyles);
+                    break;
+                }
+                case RenderMenuRow::bubble_size:
+                    pending.bubble_size_index =
+                        static_cast<std::uint8_t>(
+                            (pending.bubble_size_index +
+                             (right ? 1 : kBubbleSizeCount - 1)) %
+                            kBubbleSizeCount);
                     break;
                 case RenderMenuRow::reset_default:
                 case RenderMenuRow::close:
@@ -580,11 +728,31 @@ DynamicResolutionVerdict dynamic_resolution_update(
 FpsOverlay fps_counter_update(FpsCounterState* state,
                               const TitleRenderConfig& config,
                               std::uint32_t frame_time_us) noexcept {
+    return fps_counter_update(state, config, frame_time_us,
+                              TemperatureSample{});
+}
+
+FpsOverlay fps_counter_update(FpsCounterState* state,
+                              const TitleRenderConfig& config,
+                              std::uint32_t frame_time_us,
+                              const TemperatureSample& temperature) noexcept {
     FpsOverlay overlay;
     overlay.target_frame_time_us =
         fps_target_frame_time_us(config.fps_target);
     if (!title_render_config_valid(config) || !config.fps_counter) {
         return overlay;  // hidden: counter off / invalid config
+    }
+    overlay.temperature_display = config.temperature_display;
+    overlay.bubble_style = config.bubble_style;
+    overlay.diameter_permille =
+        bubble_diameter_permille(config.bubble_size_index);
+    if (config.temperature_display &&
+        temperature_sample_valid(temperature)) {
+        overlay.temperature_known = true;
+        overlay.temperature_c_x10 = temperature.celsius_x10;
+        overlay.temperature_alert =
+            temperature.celsius_x10 >=
+            static_cast<std::int32_t>(config.temperature_alert_c) * 10;
     }
     // Enabled: the round badge is always pinned top-left, even
     // before the first valid timing sample (fps reads 0).
@@ -632,6 +800,19 @@ EffectiveRenderConfig resolve_render_config(
     effective.target_frame_time_us =
         config_ok ? fps_target_frame_time_us(title.fps_target) : 0;
     effective.fps_counter_visible = config_ok && title.fps_counter;
+    effective.temperature_display =
+        config_ok && title.temperature_display;
+    effective.bubble_style =
+        config_ok ? title.bubble_style : BubbleStyle::deep_lens;
+    effective.bubble_size_index =
+        config_ok ? title.bubble_size_index
+                  : kBubbleSizeDefaultIndex;
+    effective.bubble_diameter_permille =
+        bubble_diameter_permille(effective.bubble_size_index);
+    if (config_ok) {
+        effective.temperature_alert_c_x10 =
+            static_cast<std::int32_t>(title.temperature_alert_c) * 10;
+    }
 
     const bool allowed = config_ok && toggle.enabled && !menu_open &&
                          effective.multiplier > kRenderMultiplierMin;
@@ -707,6 +888,7 @@ EffectiveRenderConfig resolve_render_config(
     effective.sharpness = title.sharpness;
     effective.image_enhance = enhance;
     effective.prediction_enabled = title.frame_prediction;
+    effective.frame_generator = title.frame_generator;
     effective.neural_allowed = true;
     effective.plain_flip = false;
     return effective;
@@ -717,6 +899,19 @@ EffectiveRenderConfig resolve_render_config(
     const NeuralToggleState& toggle, bool menu_open) noexcept {
     return resolve_render_config(base, title, toggle, menu_open,
                                  title.multiplier);
+}
+
+FrameGeneratorConfig frame_generator_config_for(
+    const EffectiveRenderConfig& effective,
+    std::uint32_t cost_per_generated_frame_us) noexcept {
+    FrameGeneratorConfig config;
+    config.mode = effective.plain_flip || !effective.neural_allowed
+                      ? FrameGeneratorMode::off
+                      : effective.frame_generator;
+    config.temperature_limit_c_x10 =
+        effective.temperature_alert_c_x10;
+    config.cost_per_generated_frame_us = cost_per_generated_frame_us;
+    return config;
 }
 
 PredictionPlan resolve_prediction_plan(
