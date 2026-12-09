@@ -10,27 +10,30 @@ namespace {
 // validate_psbc_sb.py PASS). Bindings per stage file headers.
 const StageInfo kStages[] = {
     // block_input: s1 reads input image [0] -> [12]; s2 [12] -> [11].
-    {"block_input_s1", StageBlock::input, 0, 2, 0, 12, 628},
-    {"block_input_s2", StageBlock::input, 1, 2, 12, 11, 368},
+    {"block_input_s1", StageBlock::input, 0, 2, 0, 12, 628, true},
+    {"block_input_s2", StageBlock::input, 1, 2, 12, 11, 368, true},
     // block_fused: [11] -> [12] -> [11] -> [12].
-    {"block_fused_s1", StageBlock::fused, 0, 3, 11, 12, 600},
-    {"block_fused_s2", StageBlock::fused, 1, 3, 12, 11, 1004},
-    {"block_fused_s3", StageBlock::fused, 2, 3, 11, 12, 748},
+    {"block_fused_s1", StageBlock::fused, 0, 3, 11, 12, 600, true},
+    {"block_fused_s2", StageBlock::fused, 1, 3, 12, 11, 1004, true},
+    {"block_fused_s3", StageBlock::fused, 2, 3, 11, 12, 748, true},
     // block_split_512: [11] -> [12] (2 planes) -> [11] -> [12] plane 0.
-    {"block_split_512_s1", StageBlock::split_512, 0, 3, 11, 12, 980},
-    {"block_split_512_s2", StageBlock::split_512, 1, 3, 12, 11, 488},
-    {"block_split_512_s3", StageBlock::split_512, 2, 3, 11, 12, 876},
+    {"block_split_512_s1", StageBlock::split_512, 0, 3, 11, 12, 980, true},
+    {"block_split_512_s2", StageBlock::split_512, 1, 3, 12, 11, 488, true},
+    {"block_split_512_s3", StageBlock::split_512, 2, 3, 11, 12, 876, true},
     // block_vit: [11] -> [12] (3 planes) -> [11] -> [12].
-    {"block_vit_s1", StageBlock::vit, 0, 3, 11, 12, 984},
-    {"block_vit_s2", StageBlock::vit, 1, 3, 12, 11, 684},
-    {"block_vit_s3", StageBlock::vit, 2, 3, 11, 12, 856},
+    {"block_vit_s1", StageBlock::vit, 0, 3, 11, 12, 984, true},
+    {"block_vit_s2", StageBlock::vit, 1, 3, 12, 11, 684, true},
+    {"block_vit_s3", StageBlock::vit, 2, 3, 11, 12, 856, true},
     // block_final: [11] -> [12] -> [11] (final moved 12 -> 11).
-    {"block_final_s1", StageBlock::final, 0, 2, 11, 12, 584},
-    {"block_final_s2", StageBlock::final, 1, 2, 12, 11, 264},
+    {"block_final_s1", StageBlock::final, 0, 2, 11, 12, 584, true},
+    {"block_final_s2", StageBlock::final, 1, 2, 12, 11, 264, true},
 };
 
+// Template/no-op (audit 2026-12-09): 24 B of GCN, writes no
+// output. semantics_complete=false keeps every dispatch gate
+// closed even with all 20 .sb embedded and hash-verified.
 const StageInfo kUpsample = {"block_upsample", StageBlock::upsample,
-                             0, 1, 11, 12, 0};
+                             0, 1, 11, 12, 24, false};
 
 const StageSequence kSequences[] = {
     {StageBlock::input, "block_input", &kStages[0], 2, 11, 1, 1, 32},
@@ -121,6 +124,36 @@ bool validate_stage_sequence(const StageSequence* sequence) noexcept {
     }
     const StageInfo& last = sequence->stages[sequence->stage_count - 1];
     return sequence->final_output_binding == last.write_binding;
+}
+
+const char* first_incomplete_stage(const StageBlock* blocks,
+                                   std::size_t block_count) noexcept {
+    if (!blocks) return nullptr;
+    for (std::size_t i = 0; i < block_count; ++i) {
+        const StageSequence* seq = stage_sequence_for(blocks[i]);
+        if (!seq) continue;  // unknown: completeness check fails
+        for (std::uint8_t s = 0; s < seq->stage_count; ++s) {
+            if (!seq->stages[s].semantics_complete)
+                return seq->stages[s].shader_name;
+        }
+    }
+    return nullptr;
+}
+
+bool stage_semantics_complete(const StageBlock* blocks,
+                              std::size_t block_count) noexcept {
+    if (!blocks || block_count == 0) return false;
+    for (std::size_t i = 0; i < block_count; ++i) {
+        if (!stage_sequence_for(blocks[i])) return false;
+    }
+    return first_incomplete_stage(blocks, block_count) == nullptr;
+}
+
+bool all_registered_stage_semantics_complete() noexcept {
+    for (const StageSequence& seq : kSequences) {
+        if (!stage_semantics_complete(&seq.block, 1)) return false;
+    }
+    return true;
 }
 
 bool validate_all_stage_sequences() noexcept {

@@ -20,6 +20,26 @@ static void test_all_sequences_valid() {
         assert(find_stage_info(stages[i].shader_name) == &stages[i]);
     }
     assert(find_stage_info("block_upsample") != nullptr);
+    // Semantic gate: block_upsample is a template/no-op, so
+    // any list naming it (or the whole registry) is incomplete
+    // even though its .sb is embedded and valid.
+    assert(!find_stage_info("block_upsample")->semantics_complete);
+    assert(find_stage_info("block_upsample")->gcn_code_bytes == 24);
+    for (std::size_t i = 0; i < count; ++i)
+        assert(stages[i].semantics_complete);
+    const StageBlock with_upsample[] = {StageBlock::input,
+                                        StageBlock::upsample,
+                                        StageBlock::final};
+    assert(!stage_semantics_complete(with_upsample, 3));
+    assert(std::strcmp(first_incomplete_stage(with_upsample, 3),
+                       "block_upsample") == 0);
+    const StageBlock without_upsample[] = {StageBlock::input,
+                                           StageBlock::final};
+    assert(stage_semantics_complete(without_upsample, 2));
+    assert(first_incomplete_stage(without_upsample, 2) == nullptr);
+    assert(!stage_semantics_complete(nullptr, 0));
+    assert(!stage_semantics_complete(without_upsample, 0));
+    assert(!all_registered_stage_semantics_complete());
     assert(find_stage_info("block_vit") == nullptr);  // monolith gone
     assert(find_stage_info(nullptr) == nullptr);
 }

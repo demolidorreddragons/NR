@@ -17,6 +17,7 @@ static PluginPreflightInput ready_input() {
     in.gnm_backend_present = true;
     in.embedded_shader_count = kExpectedEmbeddedShaders;
     in.embedded_hashes_verified = true;
+    in.shader_semantics_complete = true;  // host fiction
     in.user_confirmed_activation = true;
     return in;
 }
@@ -40,6 +41,13 @@ int main() {
     in = ready_input();
     in.user_confirmed_activation = false;
     assert(!evaluate_plugin_preflight(in).neural_allowed);
+    // 20 embedded + hashes green, semantics incomplete: blocked.
+    in = ready_input();
+    in.shader_semantics_complete = false;
+    v = evaluate_plugin_preflight(in);
+    assert(!v.neural_allowed);
+    assert(v.blockers == static_cast<std::uint32_t>(
+               PluginPreflightBlocker::shader_semantics_incomplete));
 
     const StageBlock blocks[] = {StageBlock::input, StageBlock::final};
     PlanStep steps[16];
@@ -81,6 +89,19 @@ int main() {
     plan = build_plugin_frame_plan(in, obs, 0.9f, blocks, 2, steps, 16);
     assert(plan.kind == PluginFramePlanKind::observe_only);
     assert(plan.blockers != 0);
+
+    // Green preflight still cannot dispatch block_upsample.
+    {
+        const StageBlock bad[] = {StageBlock::input,
+                                  StageBlock::upsample};
+        auto gated = build_plugin_frame_plan(ready_input(), obs, 0.9f,
+                                             bad, 2, steps, 16);
+        assert(gated.kind == PluginFramePlanKind::observe_only);
+        assert(gated.step_count == 0);
+        assert(gated.blockers & static_cast<std::uint32_t>(
+                   PluginPreflightBlocker::
+                       shader_semantics_incomplete));
+    }
 
     // Undersized step buffer fails closed.
     plan = build_plugin_frame_plan(ready_input(), obs, 0.9f, blocks, 2,

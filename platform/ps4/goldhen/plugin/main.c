@@ -90,6 +90,12 @@ static bool g_display_hook_installed = false;
 typedef int32_t (*PneVideoOutAddFlipEventFn)(
     OrbisKernelEqueue queue, int32_t handle, void *ident);
 static PneVideoOutAddFlipEventFn g_add_flip_event = NULL;
+// Mirror-image delete, resolved the same way. If it does not
+// resolve, a handle change must NOT register a second flip
+// event (duplicate events / double draw): the flip thread
+// stays on the old registration and the bubble fails closed
+// for the new handle instead.
+static PneVideoOutAddFlipEventFn g_delete_flip_event = NULL;
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
  void *const *addresses, int32_t bufferNum,
  const PneVideoOutBufferAttribute *attribute);
@@ -120,6 +126,15 @@ static void install_display_probe_hook(void) {
       (PneVideoOutAddFlipEventFn)flip_event_address;
  else
   final_printf("flip_event unresolved; bubble fail-closed\n");
+ void *delete_flip_event_address = NULL;
+ if (sceKernelDlsym(module, "sceVideoOutDeleteFlipEvent",
+      &delete_flip_event_address) == 0 &&
+     delete_flip_event_address)
+  g_delete_flip_event =
+      (PneVideoOutAddFlipEventFn)delete_flip_event_address;
+ else
+  final_printf("flip_event delete unresolved; handle "
+   "change fails closed\n");
  g_display_hook_installed = true;
 }
 static void remove_display_probe_hook(void) {
@@ -136,6 +151,40 @@ static void remove_display_probe_hook(void) {
 static void *g_disp_buffers[PNE_MAX_DISPLAY_BUFFERS];
 static PneVideoOutBufferAttribute g_disp_attr;
 static int32_t g_disp_handle = 0, g_disp_start = 0, g_disp_num = 0;
+// Seqlock over the display globals above: written by the
+// register-buffers hook (game thread), read by the flip-event
+// thread, the flip hook and the input thread. Writers bump
+// the sequence to odd, publish, then bump to even; readers
+// copy under an even, unchanged sequence or fail closed.
+// Without this the flip thread could draw with a torn
+// handle/buffer/attribute mix from two registrations.
+static atomic_uint g_disp_seq = ATOMIC_VAR_INIT(0);
+typedef struct PneDispSnapshot {
+ void *buffers[PNE_MAX_DISPLAY_BUFFERS];
+ PneVideoOutBufferAttribute attr;
+ int32_t handle, start, num;
+} PneDispSnapshot;
+static void disp_publish(void) {
+ atomic_fetch_add_explicit(&g_disp_seq, 1u, memory_order_acq_rel);
+}
+static bool disp_snapshot(PneDispSnapshot *out) {
+ for (int attempt = 0; attempt < 1000; ++attempt) {
+  const unsigned before =
+      atomic_load_explicit(&g_disp_seq, memory_order_acquire);
+  if (before & 1u) continue;
+  for (int i = 0; i < PNE_MAX_DISPLAY_BUFFERS; ++i)
+   out->buffers[i] = g_disp_buffers[i];
+  out->attr = g_disp_attr;
+  out->handle = g_disp_handle;
+  out->start = g_disp_start;
+  out->num = g_disp_num;
+  atomic_thread_fence(memory_order_acquire);
+  if (atomic_load_explicit(&g_disp_seq, memory_order_acquire) ==
+      before)
+   return true;
+ }
+ return false;
+}
 static uint64_t g_last_flip_counter = 0;
 static atomic_int g_last_flipped_index = ATOMIC_VAR_INIT(-1);
 static atomic_uint g_last_frame_us = ATOMIC_VAR_INIT(0);
@@ -209,7 +258,8 @@ static void probe_flip_submits(uint32_t count, void *dcbGpuAddrs[],
 // No silent gate: while the overlay is on, log the draw
 // diagnosis periodically so klog names the blocker.
 static void log_overlay_diag(int32_t flip_result, int handle_ok,
- int index_ok, uint32_t displayBufferIndex) {
+ int index_ok, uint32_t displayBufferIndex,
+ int32_t disp_start, int32_t disp_num) {
  if (!pne_nr_runtime_overlay_on() ||
      (++g_overlay_log_counter % PNE_OVERLAY_LOG_INTERVAL_FLIPS) != 1)
   return;
@@ -220,7 +270,7 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   "enhance_px=%u enhance_us=%u budget=%u cursor=%llu "
   "written=%u attempts=%llu drawn=%llu\n",
   d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
-  displayBufferIndex, g_disp_start, g_disp_num,
+  displayBufferIndex, disp_start, disp_num,
   (unsigned long long)d.score_base,
   (unsigned long long)d.score_neo, d.layout_winner,
   d.layout_streak, d.layout_locked, d.enhance_last_pixels,
@@ -243,14 +293,20 @@ static void record_flip_for_overlay(int32_t flip_result,
  const uint32_t frame_us = (g_frequency && g_last_flip_counter)
      ? (uint32_t)((now - g_last_flip_counter) * 1000000ULL / g_frequency) : 0;
  g_last_flip_counter = now;
- const int handle_ok = (int32_t)videoOutHandle == g_disp_handle;
- const int index_ok = pne_nr_runtime_bubble_target_index(
-     g_disp_start, g_disp_num, (int32_t)displayBufferIndex) >= 0;
+ PneDispSnapshot disp;
+ const bool have_disp = disp_snapshot(&disp);
+ const int handle_ok =
+     have_disp && (int32_t)videoOutHandle == disp.handle;
+ const int index_ok = have_disp &&
+     pne_nr_runtime_bubble_target_index(
+         disp.start, disp.num, (int32_t)displayBufferIndex) >= 0;
  if (flip_result == 0 && handle_ok && index_ok) {
   atomic_store(&g_last_flipped_index, (int)displayBufferIndex);
   atomic_store(&g_last_frame_us, frame_us);
  }
- log_overlay_diag(flip_result, handle_ok, index_ok, displayBufferIndex);
+ log_overlay_diag(flip_result, handle_ok, index_ok,
+  displayBufferIndex, have_disp ? disp.start : 0,
+  have_disp ? disp.num : 0);
 }
 
 // Flip-event thread: registers for flip events on the
@@ -263,28 +319,61 @@ static void *flip_event_thread(void *arg) {
  (void)arg;
  OrbisKernelEqueue queue = 0;
  int32_t registered_handle = 0;
- bool registration_failed = false;
+ // Transient failure retry with backoff (100 ms doubling to
+ // 5 s), reset on success: a one-off equeue/registration
+ // failure must not kill the bubble until game restart.
+ uint32_t backoff_us = 100000;
+ uint64_t retry_after_us = 0;
+ // Handle we refused to register because the old registration
+ // could not be deleted; log once per such handle.
+ int32_t blocked_handle = 0;
  while (atomic_load(&g_running)) {
-  const int32_t handle = g_disp_handle;
-  if (!g_add_flip_event || handle <= 0 ||
-      registration_failed) {
+  PneDispSnapshot disp;
+  if (!g_add_flip_event || !disp_snapshot(&disp) ||
+      disp.handle <= 0) {
    sceKernelUsleep(100000);
    continue;
   }
+  const int32_t handle = disp.handle;
   if (handle != registered_handle) {
+   if (pne_now_us() < retry_after_us) {
+    sceKernelUsleep(100000);
+    continue;
+   }
+   if (registered_handle != 0) {
+    // Deregister the old handle first; never stack a second
+    // registration (duplicate events, double draw).
+    if (!g_delete_flip_event ||
+        g_delete_flip_event(queue, registered_handle,
+                            NULL) != 0) {
+     if (blocked_handle != handle)
+      final_printf("flip_event delete failed old=%d "
+       "new=%d; bubble fail-closed\n",
+       registered_handle, handle);
+     blocked_handle = handle;
+     sceKernelUsleep(100000);
+     continue;
+    }
+    registered_handle = 0;
+   }
    if (!queue &&
        sceKernelCreateEqueue(&queue, "pne flips") != 0) {
-    final_printf("flip_event equeue failed; bubble off\n");
-    registration_failed = true;
+    final_printf("flip_event equeue failed; retrying\n");
+    retry_after_us = pne_now_us() + backoff_us;
+    if (backoff_us < 5000000u) backoff_us *= 2;
     continue;
    }
    if (g_add_flip_event(queue, handle, NULL) != 0) {
     final_printf("flip_event add failed handle=%d; "
-     "bubble off\n", handle);
-    registration_failed = true;
+     "retrying\n", handle);
+    retry_after_us = pne_now_us() + backoff_us;
+    if (backoff_us < 5000000u) backoff_us *= 2;
     continue;
    }
    registered_handle = handle;
+   blocked_handle = 0;
+   backoff_us = 100000;
+   retry_after_us = 0;
    final_printf("flip_event registered build=%s\n",
     pne_nr_runtime_build_id());
   }
@@ -294,17 +383,21 @@ static void *flip_event_thread(void *arg) {
       out < 1)
    continue;
   if (!pne_nr_runtime_overlay_on()) continue;
+  // Fresh snapshot for the draw: the registration may have
+  // changed while waiting; never draw from torn globals.
+  if (!disp_snapshot(&disp) || disp.handle != registered_handle)
+   continue;
   const int32_t rel = pne_nr_runtime_bubble_target_index(
-      g_disp_start, g_disp_num,
+      disp.start, disp.num,
       atomic_load(&g_last_flipped_index));
-  if (rel < 0 || !g_disp_buffers[rel]) continue;
+  if (rel < 0 || !disp.buffers[rel]) continue;
   (void)pne_nr_runtime_draw_bubble(
-   g_disp_buffers[rel],
-   (uint64_t)g_disp_attr.pitchInPixel *
-       (g_disp_attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
-   g_disp_attr.pixelFormat, g_disp_attr.tilingMode,
-   g_disp_attr.width, g_disp_attr.height,
-   g_disp_attr.pitchInPixel,
+   disp.buffers[rel],
+   (uint64_t)disp.attr.pitchInPixel *
+       (disp.attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
+   disp.attr.pixelFormat, disp.attr.tilingMode,
+   disp.attr.width, disp.attr.height,
+   disp.attr.pitchInPixel,
    atomic_load(&g_last_frame_us), pne_now_us);
  }
  return NULL;
@@ -322,7 +415,19 @@ static void load_saved_config(void) {
   return;
  }
  size_t n = fread(text, 1, sizeof(text) - 1, f);
+ // Oversize fails closed: a truncated store could parse as a
+ // valid partial profile, so never hand a prefix to the
+ // bridge. One extra byte distinguishes full-buffer-exact
+ // from too-big; a read error also fails closed.
+ const bool oversize = n == sizeof(text) - 1 &&
+     fgetc(f) != EOF;
+ const bool read_error = ferror(f) != 0;
  fclose(f);
+ if (oversize || read_error) {
+  final_printf("config %s, keeping current profile\n",
+   oversize ? "oversize" : "read error");
+  return;
+ }
  text[n] = 0;
  if (pne_nr_runtime_load_config_text(text, (uint32_t)n))
   final_printf("config loaded entries=%u\n",
@@ -337,10 +442,15 @@ static void load_saved_config(void) {
 // proven hook submit). Today it stays gated; CPU enhance
 // remains the only write. No dispatch is submitted here.
 static void log_gpu_enhance_plan(void) {
+ PneDispSnapshot disp;
+ if (!disp_snapshot(&disp)) {
+  final_printf("gpu_enhance ready=0 blockers=snapshot\n");
+  return;
+ }
  PneNrGpuEnhancePlan plan;
- (void)pne_nr_runtime_gpu_enhance_plan(g_disp_attr.pixelFormat,
-  g_disp_attr.tilingMode, g_disp_attr.width, g_disp_attr.height,
-  g_disp_attr.pitchInPixel, &plan);
+ (void)pne_nr_runtime_gpu_enhance_plan(disp.attr.pixelFormat,
+  disp.attr.tilingMode, disp.attr.width, disp.attr.height,
+  disp.attr.pitchInPixel, &plan);
  final_printf("gpu_enhance ready=%d blockers=%u groups=%ux%u "
   "pixels=%llu\n", plan.ready, plan.blockers, plan.groups_x,
   plan.groups_y, (unsigned long long)plan.pixel_count);
@@ -400,7 +510,10 @@ static void run_gpu_probe(void) {
     sizeof(uint64_t));
   *label = 0;
   uint32_t *dcb = (uint32_t *)g_gpu_probe_arena;
-  if (r.cpu_rw_ok &&
+  // Submit only on a positive AreSubmitsAllowed answer; any
+  // other value leaves submit/done NOT_RUN and the verdict
+  // names submits_not_allowed instead of risking the queue.
+  if (r.cpu_rw_ok && r.submits_allowed == 1 &&
       pne_nr_runtime_gpu_probe_build_dcb(
        (uint64_t)(uintptr_t)label, dcb)) {
    void *dcb_addrs[1] = {g_gpu_probe_arena};
@@ -462,10 +575,12 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
   handle,startIndex,addresses,bufferNum,attribute);
  if (result == 0 && addresses && attribute && bufferNum > 0 &&
      bufferNum <= PNE_MAX_DISPLAY_BUFFERS && startIndex >= 0) {
-  for (int32_t i = 0; i < bufferNum; ++i)
-   g_disp_buffers[i] = addresses[i];
+  disp_publish();  // odd: snapshot readers retry/fail closed
+  for (int32_t i = 0; i < PNE_MAX_DISPLAY_BUFFERS; ++i)
+   g_disp_buffers[i] = i < bufferNum ? addresses[i] : NULL;
   g_disp_attr = *attribute; g_disp_handle = handle;
   g_disp_start = startIndex; g_disp_num = bufferNum;
+  disp_publish();  // even: coherent snapshot available
  }
  // Read-only probe: count nulls only, never log addresses.
  uint32_t nulls = 0;
@@ -654,9 +769,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
 s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  (void)argc; (void)argv;
  remove_display_probe_hook();
+ disp_publish();
  for (int i = 0; i < PNE_MAX_DISPLAY_BUFFERS; ++i)
   g_disp_buffers[i] = NULL;
  g_disp_handle = 0; g_disp_start = 0; g_disp_num = 0;
+ disp_publish();
  g_last_flip_counter = 0;
  g_overlay_log_counter = 0;
  atomic_store(&g_last_flipped_index, -1);

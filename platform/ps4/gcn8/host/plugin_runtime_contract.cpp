@@ -23,6 +23,8 @@ PluginPreflightVerdict evaluate_plugin_preflight(
         add(PluginPreflightBlocker::shaders_not_embedded);
     if (!input.embedded_hashes_verified)
         add(PluginPreflightBlocker::hashes_unverified);
+    if (!input.shader_semantics_complete)
+        add(PluginPreflightBlocker::shader_semantics_incomplete);
     if (!input.user_confirmed_activation)
         add(PluginPreflightBlocker::activation_unconfirmed);
     return PluginPreflightVerdict{blockers == 0, blockers};
@@ -41,6 +43,13 @@ PluginFramePlan build_plugin_frame_plan(
         evaluate_plugin_preflight(preflight);
     plan.blockers = verdict.blockers;
     if (!verdict.neural_allowed) return plan;
+    // Defense in depth: even a green preflight cannot dispatch
+    // a semantically incomplete kernel named in the block list.
+    if (!stage_semantics_complete(blocks, block_count)) {
+        plan.blockers |= static_cast<std::uint32_t>(
+            PluginPreflightBlocker::shader_semantics_incomplete);
+        return plan;
+    }
     if (!observation.recording_enabled || observation.timestamp_us == 0)
         return plan;
     if (!(prediction_confidence > 0.0f) || prediction_confidence > 1.0f)
@@ -100,6 +109,8 @@ PreflightChecklist build_preflight_checklist(
     set(PreflightCheck::embedded_shaders,
         input.embedded_shader_count == kExpectedEmbeddedShaders);
     set(PreflightCheck::embedded_hashes, input.embedded_hashes_verified);
+    set(PreflightCheck::shader_semantics,
+        input.shader_semantics_complete);
     set(PreflightCheck::prx_artifact_hash, is_sha256_hex(artifacts.prx_sha256));
     set(PreflightCheck::pkg_artifact_hash, is_sha256_hex(artifacts.pkg_sha256));
     set(PreflightCheck::shader_manifest_hash,

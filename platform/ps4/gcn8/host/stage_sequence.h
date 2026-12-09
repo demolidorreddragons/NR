@@ -42,9 +42,15 @@ struct StageInfo {
     std::uint8_t read_binding;
     std::uint8_t write_binding;
     // Measured GCN code size from the PSBC -n build that passed
-    // tools/validate_psbc_sb.py (docs/GCN8_SHADER_STAGES.md). Zero
-    // when not measured (block_upsample was not split/remeasured).
+    // tools/validate_psbc_sb.py (docs/GCN8_SHADER_STAGES.md).
     std::uint32_t gcn_code_bytes;
+    // Semantic completeness, audited against the .comp source
+    // (2026-12-09): false means the kernel is a template/no-op
+    // that does not write its output, however valid its .sb
+    // container is. block_upsample is the one false entry
+    // (24 B of GCN, no output store); every gate that could
+    // dispatch it must stay closed until it is implemented.
+    bool semantics_complete;
 };
 
 struct StageSequence {
@@ -82,6 +88,18 @@ const StageInfo* find_stage_info(const char* shader_name) noexcept;
 // cover the sequence. Fail-closed: false on any inconsistency.
 bool validate_stage_sequence(const StageSequence* sequence) noexcept;
 bool validate_all_stage_sequences() noexcept;
+
+// Semantic gate: true only when every stage of every listed
+// block is semantics_complete. Fail-closed on null/empty list
+// or unknown block. first_incomplete_stage names the first
+// offending kernel ("block_upsample" today) or returns null.
+// all_registered_stage_semantics_complete covers every block
+// in the registry, for callers that cannot name a block list.
+bool stage_semantics_complete(const StageBlock* blocks,
+                              std::size_t block_count) noexcept;
+const char* first_incomplete_stage(const StageBlock* blocks,
+                                   std::size_t block_count) noexcept;
+bool all_registered_stage_semantics_complete() noexcept;
 
 // Bytes one intermediate buffer must hold: planes * spatial_size *
 // channels * sizeof(float), with overflow and zero checks.

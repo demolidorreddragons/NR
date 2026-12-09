@@ -105,6 +105,12 @@ enum class NeuralDispatchBlocker : std::uint32_t {
     cmdbuf_too_small = 1u << 8,
     // Any submit-gate blocker (detail in submit_blockers).
     submit_gate_blocked = 1u << 9,
+    // A listed block's kernel is semantically incomplete
+    // (block_upsample template/no-op, stage_sequence.h).
+    // Derived from the registry + request.blocks, never from
+    // caller evidence: 20 embedded, hash-verified .sb do not
+    // clear it.
+    shader_semantics_incomplete = 1u << 10,
 };
 
 // Gate evidence, all defaulting to the safe value. The two

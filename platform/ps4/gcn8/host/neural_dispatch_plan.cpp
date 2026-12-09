@@ -145,6 +145,10 @@ NeuralDispatchError build_neural_dispatch_plan(
     if (ev.embedded_shader_count != kExpectedEmbeddedShaders ||
         ev.shader_code_bytes == 0)
         blockers |= bit(NeuralDispatchBlocker::shaders_incomplete);
+    if (!stage_semantics_complete(request.blocks,
+                                  request.block_count))
+        blockers |=
+            bit(NeuralDispatchBlocker::shader_semantics_incomplete);
     if (!ev.scratch_clear)
         blockers |= bit(NeuralDispatchBlocker::scratch_blocked);
     if (!ev.submit_gate.may_submit_own_dcb ||
@@ -247,6 +251,8 @@ const char* neural_dispatch_blocker_string(
             return "cmdbuf_too_small";
         case NeuralDispatchBlocker::submit_gate_blocked:
             return "submit_gate_blocked";
+        case NeuralDispatchBlocker::shader_semantics_incomplete:
+            return "shader_semantics_incomplete";
     }
     return "unknown";
 }
