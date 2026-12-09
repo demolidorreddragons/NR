@@ -1,0 +1,125 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+// Image enhance (GPU) -- pointwise mirror of the CPU reference in
+// host/display_overlay.cpp (enhance_channel + vibrance, as applied by
+// display_enhance_packed_pixel). Integer math is transcribed exactly,
+// including truncating division order, so results are bit-identical to
+// the CPU packed-pixel reference for both qualified formats:
+//   ten_bit != 0: A2R10G10B10 (mx 1023, alpha bits 31:30 preserved)
+//   ten_bit == 0: A8R8G8B8    (mx 255,  alpha bits 31:24 preserved)
+// Pointwise and in-place on the raw surface scan (tiling permutation
+// invariant, same argument as display_enhance_buffer): one thread per
+// raw pixel, no LDS, no local arrays (ACO GFX8 store_deref), no
+// subgroup ops. Thread group 8x8x1 = 64 (wave64), as the stage kernels.
+// Channel loops are rolled with [[dont_unroll]] (stage-kernel technique)
+// so the enhance/vibrance bodies exist once in GCN code, keeping the
+// kernel well under the ~1016 B .sb ceiling (uint8
+// chunkusagebaseoffsetdwords; docs/GCN8_CHUNK_USAGE_OFFSET.md).
+// Dispatch must cover pixel_count threads (grid x*y*64 >= pixel_count);
+// surplus threads return. Params use DisplayEnhanceParams ranges
+// (veil/vibrance/clarity/deep_blacks 0..100, color_temperature -50..50);
+// the host must not dispatch when all params are zero (CPU returns the
+// pixel unchanged then; this kernel is also identity in that case, but
+// the dispatch itself would be wasted work on the display buffer).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Push Constants Layout (same 25-dword size/offsets convention as the
+// stage kernels: SGPR 2 = resource table lo, SGPR 3 = hi; enhance
+// fields occupy the following dwords, padding keeps the total size).
+layout(push_constant) uniform PushConstants {
+    uint resource_table_base_lo;
+    uint resource_table_base_hi;
+    uint ten_bit;            // 1 = A2R10G10B10, 0 = A8R8G8B8
+    uint pixel_count;        // raw surface pixels to process
+    uint veil_reduction;     // 0..100
+    uint vibrance;           // 0..100
+    uint clarity;            // 0..100
+    uint deep_blacks;        // 0..100
+    int color_temperature;   // -50..50
+    uint _pad[16];
+} push;
+
+// Display buffer, enhanced in place (read-write, own pixel per thread).
+layout(set = 0, binding = 0, std430) buffer DisplayBuffer {
+    uint pixels[];
+};
+
+// enhance_channel with uniform terms hoisted by the caller:
+// temp_delta is +temp_off (red), 0 (green) or -temp_off (blue), where
+// temp_off = color_temperature * mx / 500; factor = 1000 +
+// veil_reduction * 4 + clarity * 3; veil_off = veil_reduction * mx /
+// 1000; mid = mx / 2.
+int enhance_channel(int v, int temp_delta, int mx, int factor,
+                    int veil_off, int mid) {
+    int c = v + temp_delta - veil_off;
+    c = mid + (c - mid) * factor / 1000;
+    if (c > 0 && c < mx) {
+        // c * (mx - c) / mx with mx a compile-time constant per arm
+        // (1023 or 255) so the division stays a magic-number sequence
+        // instead of a generic SDiv; value identical to the CPU term.
+        int q = push.ten_bit != 0u ? c * (1023 - c) / 1023
+                                   : c * (255 - c) / 255;
+        c -= q * int(push.deep_blacks) / 200;
+    }
+    return clamp(c, 0, mx);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x +
+               gl_GlobalInvocationID.y * gl_WorkGroupSize.x *
+                   gl_NumWorkGroups.x;
+    if (gid >= push.pixel_count) return;
+
+    bool ten = push.ten_bit != 0u;
+    int mx = ten ? 1023 : 255;
+    uint px = pixels[gid];
+    uint alpha = px & (ten ? 0xc0000000u : 0xff000000u);
+    uint r_shift = ten ? 20u : 16u;
+    uint g_shift = ten ? 10u : 8u;
+    int r = int((px >> r_shift) & uint(mx));
+    int g = int((px >> g_shift) & uint(mx));
+    int b = int(px & uint(mx));
+
+    int temp_off = push.color_temperature * mx / 500;
+    int factor = 1000 + int(push.veil_reduction) * 4 +
+                 int(push.clarity) * 3;
+    int veil_off = int(push.veil_reduction) * mx / 1000;
+    int mid = mx / 2;
+
+    [[dont_unroll]]
+    for (uint i = 0u; i < 3u; ++i) {
+        int v = i == 0u ? r : (i == 1u ? g : b);
+        int td = i == 0u ? temp_off : (i == 1u ? 0 : -temp_off);
+        v = enhance_channel(v, td, mx, factor, veil_off, mid);
+        if (i == 0u) r = v;
+        else if (i == 1u) g = v;
+        else b = v;
+    }
+
+    // Vibrance (vibrance_variant + vibrance_excess + apply_vibrance,
+    // /1000 reference form). Applied unconditionally: vibrance == 0
+    // gives gain 1000 and avg + (c - avg) * 1000 / 1000 == c exactly,
+    // matching the CPU skip.
+    int hi = max(r, max(g, b));
+    int lo = min(r, min(g, b));
+    int excess = 6 * int(push.vibrance);
+    if (hi - lo > mx / 2) excess /= 2;
+    if (r > g && g > b && r - b > mx / 16 && r - b < mx / 2)
+        excess = excess * 7 / 10;
+    int gain = 1000 + excess;
+    int avg = (r + g + b) / 3;
+
+    [[dont_unroll]]
+    for (uint i = 0u; i < 3u; ++i) {
+        int v = i == 0u ? r : (i == 1u ? g : b);
+        v = clamp(avg + (v - avg) * gain / 1000, 0, mx);
+        if (i == 0u) r = v;
+        else if (i == 1u) g = v;
+        else b = v;
+    }
+
+    pixels[gid] = alpha | uint(r) << r_shift | uint(g) << g_shift |
+                  uint(b);
+}

@@ -14,6 +14,17 @@ bool same_geometry(const FbFrameDesc& a, const FbFrameDesc& b) noexcept {
 
 bool finite_score(float v) noexcept { return v == v && v - v == 0.0f; }
 
+// Frame-time bucket ceilings (us); the last bucket is "above the
+// final ceiling". Shared by fb_metrics_record/summarize so the
+// two can never disagree on bucket boundaries.
+constexpr std::uint32_t kFrameTimeBucketCeilingsUs[] = {8000, 11000,
+                                                        16667, 22000,
+                                                        33400};
+constexpr std::size_t kFrameTimeBucketCount =
+    sizeof(kFrameTimeBucketCeilingsUs) /
+        sizeof(kFrameTimeBucketCeilingsUs[0]) +
+    1;
+
 }  // namespace
 
 bool fb_tile_grid(const FbFrameDesc& desc, std::uint32_t* grid_w,
@@ -247,12 +258,13 @@ void fb_metrics_record(FbMetrics* metrics, const FbFrameVerdict& verdict,
         metrics->prediction_error_sum += prediction_error;
         ++metrics->prediction_error_samples;
     }
-    std::size_t bucket = 5;
-    if (frame_time_us <= 8000) bucket = 0;
-    else if (frame_time_us <= 11000) bucket = 1;
-    else if (frame_time_us <= 16667) bucket = 2;
-    else if (frame_time_us <= 22000) bucket = 3;
-    else if (frame_time_us <= 33400) bucket = 4;
+    std::size_t bucket = kFrameTimeBucketCount - 1;
+    for (std::size_t i = 0; i + 1 < kFrameTimeBucketCount; ++i) {
+        if (frame_time_us <= kFrameTimeBucketCeilingsUs[i]) {
+            bucket = i;
+            break;
+        }
+    }
     ++metrics->frame_time_buckets[bucket];
 }
 
@@ -272,14 +284,15 @@ FbMetricsSummary fb_metrics_summarize(
         summary.mean_prediction_error = metrics.prediction_error_sum /
                                         metrics.prediction_error_samples;
     }
-    static constexpr std::uint32_t kCeilings[6] = {8000, 11000, 16667,
-                                                   22000, 33400, 0xffffffffu};
     const std::uint64_t threshold = (metrics.frames * 95 + 99) / 100;
     std::uint64_t cumulative = 0;
-    for (std::size_t i = 0; i < 6; ++i) {
+    for (std::size_t i = 0; i < kFrameTimeBucketCount; ++i) {
         cumulative += metrics.frame_time_buckets[i];
         if (cumulative >= threshold) {
-            summary.frame_time_p95_bucket_ceiling_us = kCeilings[i];
+            summary.frame_time_p95_bucket_ceiling_us =
+                i + 1 < kFrameTimeBucketCount
+                    ? kFrameTimeBucketCeilingsUs[i]
+                    : 0xffffffffu;  // above the final ceiling
             break;
         }
     }

@@ -2,10 +2,18 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "block_graph.h"
-#include "compute_pipeline.h"
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace pne::gcn8 {
+
+// Forward declarations only: including block_graph.h/compute_pipeline.h
+// here was circular (block_graph.h includes this header) and pulled PS4
+// SDK headers into every consumer. Complete types are needed only by
+// weight_parser.cpp, which includes those headers itself.
+struct BufferAllocation;
+struct NeuralBlockGraph;
 
 // DLSS-NR 310.8.3 manifest format (from actual manifest.json)
 // This matches the actual model manifest structure from models/test/manifest.json
@@ -66,30 +74,13 @@ struct ParsedManifest {
     uint32_t topo_count;
 };
 
-// Packed stage header (for binary weights format)
-struct PackedStageHeader {
-    char magic[16];           // "PNE-DLSSNR-v1\0\0\0"
-    uint32_t version;         // 1
-    uint32_t block_count;     // 71
-    uint32_t tensor_count;    // 153
-    uint64_t total_size;      // Total payload bytes (147,683,778)
-    uint8_t sha256[32];       // SHA-256 of payload
-    uint32_t tensor_index_offset;  // Offset to tensor index table
-    uint32_t tensor_index_count;   // Number of tensor index entries
-    uint32_t payload_offset;       // Offset to tensor payload data
-    uint32_t reserved[6];
-};
-
-// Tensor index entry (in packed stage)
-struct TensorIndexEntry {
-    uint32_t block_id;
-    uint32_t layer_id;
-    char parameter_name[64];   // e.g., "layer", "blend_scale"
-    uint64_t payload_offset;   // Offset from payload start
-    uint64_t byte_length;      // Size in bytes
-    uint32_t flags;            // 0x1 = weight, 0x2 = consumed by reference graph
-    uint32_t reserved[3];
-};
+// NOTE: no PackedStageHeader/TensorIndexEntry container is declared
+// here. The audited packed stage (docs/DLSSNR_310_8_3_LAYOUT_AUDIT.md)
+// is 147,683,778 raw payload bytes whose 153 tensor slices exactly
+// cover the file with zero unreferenced bytes, i.e. it carries no
+// in-file header or index table. The earlier invented container
+// structs/loader were removed rather than validated against a format
+// that does not exist; tensor location comes from the manifest.
 
 // weights.bin header entry (after name) - 24 bytes
 struct WeightsBinEntry {
@@ -199,7 +190,7 @@ WeightLoadError load_node_weights(
     const ParsedManifest* manifest,
     const uint8_t* weights_data,
     size_t weights_size,
-    const BufferAllocation* weight_buffers[8],
+    const BufferAllocation* const weight_buffers[8],
     const NeuralBlockGraph* block_graph
 ) noexcept;
 
@@ -255,12 +246,13 @@ WeightLoadError verify_tensor_integrity(
     size_t weights_size
 ) noexcept;
 
-// Parse weights.bin header (19-entry format)
+// Parse weights.bin header (19-entry format). The output type matches
+// the definition in weight_parser.cpp exactly; the previous void*
+// declaration was a divergent overload with no definition.
 WeightLoadError parse_weights_bin_header(
     const uint8_t* data,
     size_t data_size,
-    // Output: vector of (name, entry) pairs
-    void* out_entries  // std::vector<std::pair<std::string, WeightsBinEntry>>*
+    std::vector<std::pair<std::string, WeightsBinEntry>>* out_entries
 ) noexcept;
 
 // Extract tensor from payload using manifest sequential layout
@@ -290,7 +282,7 @@ WeightLoadError load_block_weights_from_manifest(
     const ParsedManifest* manifest,
     const uint8_t* weights_data,
     size_t weights_size,
-    const BufferAllocation* weight_buffers[8]
+    const BufferAllocation* const weight_buffers[8]
 ) noexcept;
 
 // Extract tensor by index in weight-tensor sequence (0-152)
@@ -303,11 +295,6 @@ WeightLoadError extract_tensor_by_weight_index(
     size_t out_buffer_size,
     const ManifestTensor** out_tensor,
     size_t* out_copied_size
-) noexcept;
-
-// Load all weights from manifest into weight buffers (full model load)
-WeightLoadResult load_weights_from_manifest(
-    const WeightLoadConfig* config
 ) noexcept;
 
 } // namespace pne::gcn8

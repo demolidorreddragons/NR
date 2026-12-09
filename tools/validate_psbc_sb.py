@@ -56,6 +56,7 @@ _CRC32_TABLE = _make_crc32_table()
 def crc32_sb(data, crc=0xFFFFFFFF):
     """Replicate crc32_sb() from opengnm-psbc cmd/psbc/crc32_sb.c exactly,
     including its non-standard index transformation."""
+    table = _CRC32_TABLE
     for byte in data:
         index = (byte ^ crc) & 0xFF
         if index < 0xE0:
@@ -64,7 +65,7 @@ def crc32_sb(data, crc=0xFFFFFFFF):
             index = 0
         if not 0 <= index < 256:
             raise ValueError(f"crc32_sb index out of range: {index}")
-        crc = _CRC32_TABLE[index] ^ (crc >> 8)
+        crc = table[index] ^ (crc >> 8)
     return crc & 0xFFFFFFFF
 
 

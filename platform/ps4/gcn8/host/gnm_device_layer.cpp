@@ -9,6 +9,12 @@ constexpr std::uint32_t kStageDwords = 41;  // gnm_cs_backend budget
 constexpr std::uint32_t kEopDwords = 6;
 constexpr std::uint32_t kWaitDwords = 7;
 constexpr std::uint32_t kDmaChunkMax = 0x1ffffc;
+constexpr std::uint64_t kGpuAlignment = 256;     // cmdbuf/code/table
+constexpr std::uint64_t kStagingAlignment = 64;
+constexpr std::uint64_t kFenceLabelBytes = 8;    // EOP label
+constexpr std::uint32_t kDwordBytes = 4;
+constexpr std::uint32_t kDmaPacketDwords = 7;    // per DMA_DATA packet
+constexpr std::uint32_t kBytesPerPixel = 4;      // RGBA8
 
 bool align_up(std::uint64_t v, std::uint64_t a, std::uint64_t* out) noexcept {
     if (v > ~0ull - (a - 1)) return false;
@@ -32,11 +38,12 @@ GnmDeviceError build_device_arena(const DeviceArenaRequest& req,
         cursor = *offset + size;
         return true;
     };
-    if (!place(req.cmdbuf_bytes, 256, &layout.cmdbuf_offset) ||
-        !place(req.code_bytes, 256, &layout.code_offset) ||
-        !place(req.table_bytes, 256, &layout.table_offset) ||
-        !place(req.staging_bytes, 64, &layout.staging_offset) ||
-        !place(8, 8, &layout.fence_offset))
+    if (!place(req.cmdbuf_bytes, kGpuAlignment, &layout.cmdbuf_offset) ||
+        !place(req.code_bytes, kGpuAlignment, &layout.code_offset) ||
+        !place(req.table_bytes, kGpuAlignment, &layout.table_offset) ||
+        !place(req.staging_bytes, kStagingAlignment,
+               &layout.staging_offset) ||
+        !place(kFenceLabelBytes, kFenceLabelBytes, &layout.fence_offset))
         return GnmDeviceError::overflow;
     if (!align_up(cursor, kArenaAlignment, &layout.total_bytes))
         return GnmDeviceError::overflow;
@@ -49,7 +56,7 @@ GnmDeviceError build_fence_plan(std::uint64_t label_gpu_addr,
                                 std::uint64_t sequence,
                                 FencePlan* out) noexcept {
     if (!out) return GnmDeviceError::null_input;
-    if (!label_gpu_addr || (label_gpu_addr & 7) ||
+    if (!label_gpu_addr || (label_gpu_addr & (kFenceLabelBytes - 1)) ||
         (label_gpu_addr >> 48))
         return GnmDeviceError::bad_address;
     if (!sequence) return GnmDeviceError::bad_size;
@@ -79,7 +86,7 @@ GnmDeviceError build_submission_plan(std::uint32_t stage_count,
     SubmissionPlan plan{};
     plan.stage_count = stage_count;
     plan.total_dwords = static_cast<std::uint32_t>(total);
-    plan.dcb_size_bytes = plan.total_dwords * 4;
+    plan.dcb_size_bytes = plan.total_dwords * kDwordBytes;
     *out = plan;
     return GnmDeviceError::none;
 }
@@ -92,19 +99,23 @@ GnmDeviceError build_blit_plan(std::uint32_t width_px,
                                BlitPlan* out) noexcept {
     if (!out) return GnmDeviceError::null_input;
     if (!frame_linear) return GnmDeviceError::bad_blit_geometry;
-    const std::uint64_t row_bytes = static_cast<std::uint64_t>(width_px) * 4;
-    if (!width_px || !height_px || (row_bytes & 3) ||
-        staging_pitch_bytes < row_bytes || frame_pitch_bytes < row_bytes ||
-        (staging_pitch_bytes & 3) || (frame_pitch_bytes & 3))
+    const std::uint64_t row_bytes =
+        static_cast<std::uint64_t>(width_px) * kBytesPerPixel;
+    // row_bytes is a multiple of kBytesPerPixel by construction;
+    // the pitches still have to be dword-aligned.
+    if (!width_px || !height_px || staging_pitch_bytes < row_bytes ||
+        frame_pitch_bytes < row_bytes || (staging_pitch_bytes & 3) ||
+        (frame_pitch_bytes & 3))
         return GnmDeviceError::bad_blit_geometry;
     const std::uint64_t chunks_per_row =
         (row_bytes + kDmaChunkMax - 1) / kDmaChunkMax;
     const std::uint64_t packets = chunks_per_row * height_px;
-    if (packets > 0xffffffffull / 7) return GnmDeviceError::overflow;
+    if (packets > 0xffffffffull / kDmaPacketDwords)
+        return GnmDeviceError::overflow;
     BlitPlan plan{};
     plan.row_count = height_px;
     plan.packets = static_cast<std::uint32_t>(packets);
-    plan.cmdbuf_dwords = plan.packets * 7;
+    plan.cmdbuf_dwords = plan.packets * kDmaPacketDwords;
     plan.bytes_copied = row_bytes * height_px;
     *out = plan;
     return GnmDeviceError::none;

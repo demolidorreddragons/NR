@@ -98,7 +98,7 @@ def render_cpp(blobs):
                      f"gcn_sha256={info['gcn_sha256']}")
         lines.append(f"alignas(16) const uint8_t kBlob_{name}[] = {{")
         for i in range(0, len(data), 16):
-            chunk = ", ".join(f"0x{b:02x}" for b in data[i:i + 16])
+            chunk = ", ".join(map("0x{:02x}".format, data[i:i + 16]))
             lines.append(f"    {chunk},")
         lines.append("};")
     lines += ["}  // namespace", ""]
