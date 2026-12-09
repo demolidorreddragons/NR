@@ -50,6 +50,8 @@ void pne_nr_runtime_set_calibration(uint32_t cost_per_budget_unit_us,
 // monotonic timestamp -- no pad ABI crosses this seam).
 // Returns flag bits: 1=enabled, 2=changed, 4=flush temporal
 // cache, 8=plain flip.
+// Flag 16 in combo_sample return: FPS bubble overlay on
+// (toggled by the same Up+X press, independent of neural gates).
 uint32_t pne_nr_runtime_combo_sample(int combo_held,
                                      uint64_t timestamp_us);
 
@@ -201,6 +203,17 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
     uint32_t width, uint32_t height, uint32_t pitch_in_pixel,
     uint32_t option, int32_t result,
     PneNrDisplayBufferProbe* summary_out);
+
+// Draw FPS bubble into a captured display buffer (first visible
+// effect). Fail-closed on format/tiling/geometry; tiled layout
+// (base vs Neo) must win detection clearly 3 flips in a row
+// before any write. Returns pixels written (0 = nothing drawn,
+// including overlay toggled off).
+uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
+    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t frame_time_us);
+int pne_nr_runtime_overlay_on(void);
+
 #ifdef __cplusplus
 }
 #endif
