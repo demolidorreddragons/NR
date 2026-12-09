@@ -6,6 +6,7 @@
 #include <Common.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <orbis/Pad.h>
@@ -59,6 +60,15 @@ int32_t sceGnmSubmitCommandBuffers(uint32_t count,
  void *const dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
  void *const ccbGpuAddrs[], uint32_t *ccbSizesInBytes);
 int sceGnmSubmitDone(void);
+// Compute dispatch via driver imports, not hand-encoded PM4:
+// the pinned OpenGNM's two encodings disagree (see
+// gnm_enhance_dispatch.h). A missing stub export fails the
+// PRX link in CI, before deploy -- fail-closed.
+int32_t sceGnmSetCsShader(uint32_t *cmdbuf, uint32_t size,
+ const uint32_t *cs_regs);
+int32_t sceGnmDispatchDirect(uint32_t *cmdbuf, uint32_t size,
+ uint32_t threads_x, uint32_t threads_y, uint32_t threads_z,
+ uint32_t flags);
 // Public shadPS4/OpenOrbis-evidenced PS4 signature and attribute
 // layout (pixelFormat, tilingMode 0=tile/1=linear, aspectRatio,
 // width, height, pitchInPixel, option, reserved0, reserved1).
@@ -718,6 +728,73 @@ static void run_gpu_probe(void) {
   atomic_load(&g_hook_allowed_samples));
 }
 
+// First real compute dispatch: image_enhance on a 64x64
+// surface in our own arena (gnm_enhance_dispatch.h), never
+// the display buffer. One-shot, only after the fence probe
+// proved arena+submit+fence in this load; CPU-verified
+// against the reference and logged. DCB layout: driver
+// SetCsShader (25) + user-data SET_SH_REG (10) + driver
+// DispatchDirect (12) + proven EOP fence (6) = 53 dwords.
+static void run_gpu_enhance_selftest(void) {
+ if (!g_gpu_probe_arena) return;
+ PneNrGpuEnhanceSelfTest t;
+ if (!pne_nr_runtime_gpu_enhance_selftest_prepare(
+      (uint64_t)(uintptr_t)g_gpu_probe_arena, &t)) {
+  final_printf("gpu_enhance_selftest skipped=gate\n");
+  return;
+ }
+ uint8_t *arena = (uint8_t *)g_gpu_probe_arena;
+ memcpy(arena + t.code_offset, t.code_data, t.code_bytes);
+ memcpy(arena + t.table_offset, t.descriptor,
+  sizeof(t.descriptor));
+ uint32_t *surface =
+  (uint32_t *)(arena + t.surface_offset);
+ pne_nr_runtime_gpu_enhance_selftest_fill(surface);
+ volatile uint64_t *label = (volatile uint64_t *)
+  (arena + PNE_GPU_PROBE_ARENA_BYTES - sizeof(uint64_t));
+ *label = 0;
+ uint32_t *dcb = (uint32_t *)arena;
+ int32_t set_result = sceGnmSetCsShader(dcb, 25,
+  t.stage_registers);
+ memcpy(dcb + 25, t.user_data_dcb, sizeof(t.user_data_dcb));
+ int32_t dispatch_result = sceGnmDispatchDirect(dcb + 35, 12,
+  t.groups_x, t.groups_y, 1, 0);
+ const int fence_ok = pne_nr_runtime_gpu_probe_build_dcb(
+  (uint64_t)(uintptr_t)label, dcb + 47);
+ int32_t submit_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
+ int32_t done_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
+ int label_seen = 0;
+ const uint64_t start_us = pne_now_us();
+ if (set_result == 0 && dispatch_result == 0 && fence_ok &&
+     sceGnmAreSubmitsAllowed() == 1) {
+  void *dcb_addrs[1] = {g_gpu_probe_arena};
+  uint32_t dcb_sizes[1] = {53u * sizeof(uint32_t)};
+  submit_result = sceGnmSubmitCommandBuffers(1, dcb_addrs,
+   dcb_sizes, NULL, NULL);
+  if (submit_result == 0) {
+   done_result = sceGnmSubmitDone();
+   while (!label_seen &&
+          pne_now_us() - start_us < PNE_GPU_PROBE_POLL_LIMIT_US) {
+    if (*label != 0) label_seen = 1;
+    else sceKernelUsleep(1000);
+   }
+   if (*label != 0) label_seen = 1;
+  }
+ }
+ uint32_t first_index = 0, first_expected = 0, first_got = 0;
+ const uint32_t mismatches = label_seen
+  ? pne_nr_runtime_gpu_enhance_selftest_verify(surface,
+     &first_index, &first_expected, &first_got)
+  : t.pixel_count;
+ final_printf("gpu_enhance_selftest set=%d dispatch=%d "
+  "submit=%d done=%d label=%d pixels=%u mismatches=%u "
+  "first=%u expected=%08x got=%08x elapsed_us=%u\n",
+  set_result, dispatch_result, submit_result, done_result,
+  label_seen, t.pixel_count, mismatches, first_index,
+  first_expected, first_got,
+  (uint32_t)(pne_now_us() - start_us));
+}
+
 int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg) {
@@ -898,6 +975,7 @@ static void *input_thread(void *arg) {
         (flags & PNE_NR_FLAG_OVERLAY_ON)) {
      load_saved_config();
      run_gpu_probe();
+     run_gpu_enhance_selftest();
      log_gpu_enhance_plan();
     }
    }

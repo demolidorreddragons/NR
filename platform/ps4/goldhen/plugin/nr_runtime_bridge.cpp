@@ -12,6 +12,7 @@
 #include "fps_bubble_raster.h"
 #include "framebuffer_adapter.h"
 #include "gnm_cs_backend.h"
+#include "gnm_enhance_dispatch.h"
 #include "gnm_device_layer.h"
 #include "gnm_gpu_probe.h"
 #include "gnm_submit_gate.h"
@@ -111,6 +112,7 @@ struct BridgeState {
   SubmitFlightGuard flight_guard{};
   // Minimal GPU proof probe (one-shot, input thread).
   GpuProbeGate gpu_probe_gate{};
+  bool enhance_selftest_attempted = false;
   GpuProbeVerdict gpu_probe_verdict =
       evaluate_gpu_probe(GpuProbeSteps{});
   // Flip pacing ring (observe-only stage-8 evidence).
@@ -898,6 +900,86 @@ int pne_nr_runtime_gpu_probe_build_dcb(uint64_t label_gpu_addr,
   return to_c_bool(build_gpu_probe_fence_dcb(
                        label_gpu_addr, kGpuProbeFenceValue,
                        out_dwords) == GpuProbeError::none);
+}
+
+int pne_nr_runtime_gpu_enhance_selftest_prepare(
+    uint64_t arena_base, PneNrGpuEnhanceSelfTest* out) {
+  StateLock lock;
+  if (!out || g_state.enhance_selftest_attempted) return 0;
+  // Only behind a fence the GPU actually wrote in this load.
+  if ((g_state.gpu_probe_verdict.proven_mask &
+       kGpuProbeProvenFence) == 0)
+    return 0;
+  if (arena_base == 0 || (arena_base & 0xffu) != 0) return 0;
+  const ShaderBinary* shader = find_shader_binary("image_enhance");
+  if (!shader || !shader->data) return 0;
+  SbCsRegisters regs{};
+  if (parse_sb_cs_registers(shader->data, shader->size, &regs) !=
+      GnmCsError::none)
+    return 0;
+  // Evidenced shape only: 8x8x1, indirect table at SGPR2,
+  // no scratch (scratch programming is unqualified).
+  if (regs.num_thread_x != 8 || regs.num_thread_y != 8 ||
+      regs.num_thread_z != 1 || !regs.needs_indirect_table ||
+      regs.table_start_register != 2 || regs.scratch_bytes != 0)
+    return 0;
+  *out = PneNrGpuEnhanceSelfTest{};
+  out->code_data = shader->data + regs.code_offset;
+  out->code_bytes = regs.code_bytes;
+  out->code_offset = kEnhanceSelfTestCodeOffset;
+  out->table_offset = kEnhanceSelfTestTableOffset;
+  out->surface_offset = kEnhanceSelfTestSurfaceOffset;
+  out->groups_x = kEnhanceSelfTestGroupsX;
+  out->groups_y = kEnhanceSelfTestGroupsY;
+  out->pixel_count = kEnhanceSelfTestPixels;
+  if (build_cs_stage_registers(
+          regs, arena_base + kEnhanceSelfTestCodeOffset,
+          out->stage_registers) != GnmCsError::none)
+    return 0;
+  if (build_enhance_buffer_descriptor(
+          arena_base + kEnhanceSelfTestSurfaceOffset,
+          kEnhanceSelfTestPixels * 4u, out->descriptor) !=
+      EnhanceDispatchError::none)
+    return 0;
+  if (build_enhance_user_data_dcb(
+          arena_base + kEnhanceSelfTestTableOffset,
+          out->user_data_dcb) != EnhanceDispatchError::none)
+    return 0;
+  g_state.enhance_selftest_attempted = true;
+  return 1;
+}
+
+void pne_nr_runtime_gpu_enhance_selftest_fill(uint32_t* surface) {
+  if (!surface) return;
+  for (std::uint32_t i = 0; i < kEnhanceSelfTestPixels; ++i)
+    surface[i] = enhance_selftest_pattern_pixel(i);
+}
+
+uint32_t pne_nr_runtime_gpu_enhance_selftest_verify(
+    const uint32_t* surface, uint32_t* first_index,
+    uint32_t* first_expected, uint32_t* first_got) {
+  if (!surface) return kEnhanceSelfTestPixels;
+  const DisplayEnhanceParams params{
+      static_cast<std::uint8_t>(kEnhanceSelfTestVeil),
+      static_cast<std::uint8_t>(kEnhanceSelfTestVibrance),
+      static_cast<std::uint8_t>(kEnhanceSelfTestClarity),
+      static_cast<std::uint8_t>(kEnhanceSelfTestDeepBlacks),
+      static_cast<std::int8_t>(kEnhanceSelfTestTemperature)};
+  std::uint32_t mismatches = 0;
+  for (std::uint32_t i = 0; i < kEnhanceSelfTestPixels; ++i) {
+    const std::uint32_t expected = display_enhance_packed_pixel(
+        static_cast<std::int32_t>(0x88000000u),
+        enhance_selftest_pattern_pixel(i), params);
+    if (surface[i] != expected) {
+      if (mismatches == 0) {
+        if (first_index) *first_index = i;
+        if (first_expected) *first_expected = expected;
+        if (first_got) *first_got = surface[i];
+      }
+      ++mismatches;
+    }
+  }
+  return mismatches;
 }
 
 PneNrPacing pne_nr_runtime_pacing(void) {
