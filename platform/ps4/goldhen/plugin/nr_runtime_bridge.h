@@ -333,6 +333,10 @@ typedef uint64_t (*PneNrClockUsFn)(void);
 // signature changes or the overlay is toggled back on.
 // Returns bubble pixels written (0 = no bubble, including
 // overlay toggled off; enhance may still have run, see diag).
+// Currently always 0 with reason DISPLAY_IDENTITY_UNPROVEN:
+// the displayed buffer's identity is not proven on device
+// (device flicker/darkening 2026-12-09), so no CPU read or
+// write touches the display buffer at all.
 uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
@@ -385,7 +389,11 @@ enum PneNrOverlayReason {
   PNE_NR_REASON_LAYOUT_AMBIGUOUS = 4,  // margin too small
   PNE_NR_REASON_LAYOUT_STREAK = 5,     // streak < lock count
   PNE_NR_REASON_RASTER_FAILED = 6,
-  PNE_NR_REASON_DRAW_WROTE_NOTHING = 7
+  PNE_NR_REASON_DRAW_WROTE_NOTHING = 7,
+  // Displayed-buffer identity unproven (flip event carries
+  // no evidenced index; FIFO pairing is an assumption):
+  // CPU display write gated off, image untouched.
+  PNE_NR_REASON_DISPLAY_IDENTITY_UNPROVEN = 8
 };
 // Layout winner values in the diagnosis below.
 enum PneNrLayoutWinner {

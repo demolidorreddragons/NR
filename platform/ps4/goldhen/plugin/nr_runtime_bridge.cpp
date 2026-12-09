@@ -40,6 +40,18 @@ constexpr std::uint32_t kEnhanceCapUs = 1500;
 // zero so klog shows enhance_px=0. Re-enable only behind a
 // proven GPU dispatch, never as a partial CPU slice.
 constexpr bool kCpuEnhanceWriteEnabled = false;
+// CPU display-buffer write DISABLED until the displayed
+// buffer's identity is proven on device: the flip event
+// carries no evidenced buffer index in this repo, so FIFO
+// pairing is an assumption, not proof. Device 2026-12-09
+// (builds 1ed5e57 and c8e477d): bubble invisible while the
+// image flickered/darkened -- CPU glass writes landing in a
+// buffer that was not the displayed one (or after scanout
+// passed). No setter exists yet: re-enable only behind an
+// evidenced identity source (event payload / flip status)
+// or an ordered GPU DCB, never by flipping this alone
+// without that proof in the same change.
+constexpr bool kCpuDisplayWriteEnabled = false;
 constexpr std::uint64_t kEnhanceInitialPx = 16384;
 constexpr std::uint64_t kEnhanceMinPx = 1024;
 constexpr std::uint32_t kLayoutStreakToLock = 3;
@@ -1068,6 +1080,15 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
   }
   if (!buffer || height > kMaxOverlayHeight) {
     g_state.diag_reason = PNE_NR_REASON_BAD_BUFFER;
+    return 0;
+  }
+  if (!kCpuDisplayWriteEnabled) {
+    // Fail-closed before any display read/write: layout
+    // scoring reads the surface and the composite writes it;
+    // neither may touch a buffer whose displayed identity is
+    // unproven. Diag/log and the GPU probe stay live.
+    g_state.diag_reason =
+        PNE_NR_REASON_DISPLAY_IDENTITY_UNPROVEN;
     return 0;
   }
   const DisplaySurface surf{pixel_format, tiling_mode, width, height,

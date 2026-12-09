@@ -434,8 +434,15 @@ static void *flip_event_thread(void *arg) {
  int32_t blocked_handle = 0;
  while (atomic_load(&g_running)) {
   PneDispSnapshot disp;
-  if (!g_add_flip_event || !disp_snapshot(&disp) ||
-      disp.handle <= 0) {
+  // No flip-event registration before the user toggles the
+  // overlay on: plugin load must not touch the VideoOut
+  // event subsystem (or draw) while the effect is off.
+  // Once registered it stays registered across toggles to
+  // avoid churn; the bridge write gate keeps it harmless.
+  if (!g_add_flip_event ||
+      (registered_handle == 0 &&
+       !pne_nr_runtime_overlay_on()) ||
+      !disp_snapshot(&disp) || disp.handle <= 0) {
    sceKernelUsleep(100000);
    continue;
   }
@@ -880,8 +887,11 @@ static void *input_thread(void *arg) {
         nr_combo_down ? 1 : 0, flags,
         pne_nr_runtime_build_id());
     if (flags & PNE_NR_FLAG_CHANGED)
+     // Honest label: display write is gated until buffer
+     // identity is proven, so ON means probe/diag only --
+     // no bubble will appear and the image stays untouched.
      NotifyStatic(TEX_ICON_SYSTEM, (flags & PNE_NR_FLAG_OVERLAY_ON)
-        ? "PNE: FPS bubble ON" : "PNE: FPS bubble OFF");
+        ? "PNE: probe ON (bubble gated)" : "PNE: probe OFF");
     // One-shot GPU proof on the ON edge, here on the input
     // thread (never in the flip hook); later toggles no-op.
     if ((flags & PNE_NR_FLAG_CHANGED) &&

@@ -158,10 +158,10 @@ int main() {
   assert(pne_nr_runtime_blit_plan(64, 64, 256, 1920 * 4, 0,
                                   &packets, &dwords) == 0);
 
-  // CPU enhance write disabled until GPU dispatch proves
-  // (device 2026-12-09: rotating ~4500 px/flip slice is a
-  // running artifact; whole-frame CPU is slow-motion).
-  // Bubble still draws; no pixel outside it is altered and
+  // CPU display write disabled until displayed-buffer
+  // identity is proven (device 2026-12-09: bubble invisible,
+  // image flickering/dark on 1ed5e57 and c8e477d). Draw is
+  // a no-op: zero written, reason 8, every pixel untouched,
   // enhance stats stay zero.
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);  // overlay on
@@ -174,17 +174,19 @@ int main() {
   }
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
-      fake_now_fast) > 0);
-  std::uint32_t center; std::memcpy(&center,
-      frame + (540 * 1920 + 960) * 4, 4);
-  assert(center == 0xff6a5a4au);  // image NOT altered by CPU
+      fake_now_fast) == 0);
+  assert(pne_nr_runtime_overlay_diag().reason == 8);
+  for (std::uint32_t i = 0; i < 1920u * 1080u; ++i) {
+    std::uint32_t v; std::memcpy(&v, frame + i * 4, 4);
+    assert(v == 0xff6a5a4au);  // no pixel altered, incl. bubble area
+  }
   PneNrEnhanceStats stats = pne_nr_runtime_enhance_stats();
   assert(stats.frames == 0 && stats.last_pixels == 0 &&
          stats.total_pixels == 0 && stats.cursor == 0);
   // Repeated flips: still no slice, cursor never advances.
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
-      fake_now_slow) > 0);
+      fake_now_slow) == 0);
   stats = pne_nr_runtime_enhance_stats();
   assert(stats.last_pixels == 0 && stats.cursor == 0);
   // Overlay off: nothing drawn.
@@ -195,9 +197,8 @@ int main() {
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
       fake_now_fast) == 0);
 
-  // Tiled 4K (device geometry): layout-ambiguous uniform
-  // frame draws no bubble and (CPU enhance disabled) alters
-  // no pixel; diag names the bubble blocker, enhance_px=0.
+  // Tiled 4K (device geometry): gated draw alters no pixel
+  // and diag names the identity blocker, enhance_px=0.
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);
   pne_nr_runtime_combo_sample(0, 1200000);
@@ -206,68 +207,17 @@ int main() {
       (std::int32_t)0x88000000u, 0xff6a5a4au);
   for (std::uint64_t i = 0; i < 3840ull * 2176; ++i)
     std::memcpy(tiled + i * 4, &muted10, 4);
-  assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
-      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
-      fake_now_fast) == 0);
-  PneNrOverlayDiag diag = pne_nr_runtime_overlay_diag();
-  assert(diag.reason == 4 && diag.enhance_last_pixels == 0);
-  std::uint32_t px0; std::memcpy(&px0, tiled, 4);
-  assert(px0 == muted10);  // no CPU slice artifact
-  // Detailed Neo frame: smooth gradient + deterministic noise.
-  const pne::gcn8::DisplaySurface surf{
-      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840};
-  std::uint32_t rng = 12345;
-  for (std::uint32_t y = 0; y < 2160; ++y)
-    for (std::uint32_t x = 0; x < 3840; ++x) {
-      rng = rng * 1664525u + 1013904223u;
-      const std::uint32_t n = (rng >> 24) % 21;
-      const std::uint32_t rgba =
-          (60 + x * 120 / 3840 + n) |
-          (60 + y * 100 / 2160 + n) << 8 |
-          (90 + n) << 16 | 255u << 24;
-      const std::uint32_t packed = pne::gcn8::display_pack_pixel(
-          surf.pixel_format, rgba);
-      std::memcpy(tiled + pne::gcn8::display_pixel_offset(
-          surf, pne::gcn8::DisplayGpuMode::neo, x, y), &packed, 4);
-    }
-  // Ambiguous frame pauses (not resets) the streak: device
-  // evidence had winner=1 streak=1 forever under motion.
-  static std::uint8_t saved[3840ull * 2176 * 4];
-  std::memcpy(saved, tiled, sizeof(tiled));
-  assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
-      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
-      fake_now_fast) == 0);
-  diag = pne_nr_runtime_overlay_diag();
-  assert(diag.reason == 5 && diag.layout_streak == 1);
-  for (std::uint64_t i = 0; i < 3840ull * 2176; ++i)
-    std::memcpy(tiled + i * 4, &muted10, 4);
-  assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
-      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
-      fake_now_fast) == 0);
-  diag = pne_nr_runtime_overlay_diag();
-  assert(diag.reason == 4 && diag.layout_streak == 1 &&
-         diag.layout_winner == 1);
-  std::memcpy(tiled, saved, sizeof(tiled));
-  std::uint32_t drawn = 0;
-  for (int i = 0; i < 2; ++i)
-    drawn = pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
+  for (int i = 0; i < 3; ++i)
+    assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
         (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
-        fake_now_fast);
-  diag = pne_nr_runtime_overlay_diag();
-  assert(drawn > 0 && diag.reason == 0 && diag.layout_winner == 1);
-  assert(diag.drawn_frames == 1 && diag.layout_locked == 1);
-  // Locked: scoring stops, so even a now-uniform (ambiguous)
-  // frame still draws through the locked Neo layout and the
-  // recorded scores do not change.
-  const std::uint64_t sb = diag.score_base, sn = diag.score_neo;
-  for (std::uint64_t i = 0; i < 3840ull * 2176; ++i)
-    std::memcpy(tiled + i * 4, &muted10, 4);
-  assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
-      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
-      fake_now_fast) > 0);
-  diag = pne_nr_runtime_overlay_diag();
-  assert(diag.layout_locked == 1 && diag.score_base == sb &&
-         diag.score_neo == sn && diag.drawn_frames == 2);
+        fake_now_fast) == 0);
+  PneNrOverlayDiag diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == 8 && diag.enhance_last_pixels == 0);
+  assert(diag.written_last == 0 && diag.drawn_frames == 0);
+  for (std::uint64_t i = 0; i < 3840ull * 2176; ++i) {
+    std::uint32_t v; std::memcpy(&v, tiled + i * 4, 4);
+    assert(v == muted10);  // image untouched while gated
+  }
 
   // Build identity + coherent bubble target (flip-event
   // draw): klog must prove which binary ran, and only a
