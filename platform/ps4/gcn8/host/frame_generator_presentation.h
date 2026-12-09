@@ -1,0 +1,264 @@
+#ifndef PNE_GCN8_FRAME_GENERATOR_PRESENTATION_H
+#define PNE_GCN8_FRAME_GENERATOR_PRESENTATION_H
+
+#include <cstddef>
+#include <cstdint>
+
+#include "display_overlay.h"
+#include "frame_generator.h"
+
+namespace pne::gcn8 {
+
+// Frame Generator presentation contract: fail-closed gate
+// between "a generated frame was synthesized" and "a generated
+// frame may be shown". It deliberately defines NO flip/submit
+// ABI and contains no executor: no sceVideoOut/GNM call shape
+// is invented here. Consequently this revision can never
+// authorize presenting a generated frame -- the strongest
+// verdict is evidence_complete=true with the single remaining
+// blocker presentation_executor_unimplemented, and the action
+// is always the plain-flip fallback (present real frames only,
+// exactly as the game would without NR). A future executor may
+// only be wired behind this gate once every named blocker
+// below is cleared by on-device evidence, not by assumption.
+//
+// Named blockers (bitmask: all that apply are reported, so a
+// log line shows every missing proof at once):
+// - display_identity_unproven: which registered buffer is
+//   actually scanned out is not proven (the known open gap:
+//   3 buffers 3840x2160 pitch 3840 tiling=0 A2R10G10B10 were
+//   registered, but displayed-buffer identity/coherency is
+//   not established, which is also why the bubble is gated).
+// - display_surface_unqualified: surface is not the qualified
+//   A2R10G10B10 display surface (format/tiling/geometry/pitch).
+// - coherent_two_frame_capture_missing: no proven coherent
+//   capture of two consecutive real frames (distinct buffers,
+//   consecutive sequences, monotonic sane timestamps, same
+//   registration generation and geometry, capture complete).
+// - generated_surface_missing: no owned generated-frame
+//   surface distinct from every display/capture buffer.
+// - own_flip_unproven: presenting an extra frame with our
+//   own flip is not proven on device.
+// - own_pacing_unproven: midpoint pacing is not proven
+//   (generated frame halfway, current real frame delayed by
+//   the same half interval, deadlines still in the future).
+// - fallback_unproven: abandoning the generated frame and
+//   plain-flipping the real frame is not proven executable
+//   before the generated frame's presentation deadline.
+// - fg_decision_blocked: frame_generator_evaluate did not
+//   authorize generation for this pair.
+// - presentation_executor_unimplemented: always set in this
+//   revision (see above); no ABI is invented to clear it.
+//
+// Evidence structs are claims supplied by a future device
+// layer; this contract cross-checks their mutual consistency
+// (generations, geometry, indices, sequences, timestamps,
+// pacing arithmetic) so stale or mismatched proof from a
+// previous registration/title cannot combine into a pass.
+
+enum class FrameGenPresentationBlocker : std::uint32_t {
+    none = 0,
+    display_identity_unproven = 1u << 0,
+    display_surface_unqualified = 1u << 1,
+    coherent_two_frame_capture_missing = 1u << 2,
+    generated_surface_missing = 1u << 3,
+    own_flip_unproven = 1u << 4,
+    own_pacing_unproven = 1u << 5,
+    fallback_unproven = 1u << 6,
+    fg_decision_blocked = 1u << 7,
+    presentation_executor_unimplemented = 1u << 8,
+};
+
+constexpr std::uint32_t frame_gen_presentation_blocker_bit(
+    FrameGenPresentationBlocker blocker) noexcept {
+    return static_cast<std::uint32_t>(blocker);
+}
+
+struct FrameGenDisplayIdentityEvidence {
+    // Proven on device that display_buffer_index is the buffer
+    // scanout presents for registration_generation, and that
+    // layout (base/Neo tiling interpretation) is the proven one.
+    bool scanout_identity_proven = false;
+    bool layout_proven = false;
+    DisplayGpuMode layout = DisplayGpuMode::base;
+    std::uint64_t registration_generation = 0;
+    std::uint32_t registered_buffer_count = 0;
+    std::int32_t display_buffer_index = -1;
+    DisplaySurface surface{};
+};
+
+struct FrameGenCapturedFrameEvidence {
+    // capture_complete: the frame's pixels are fully written
+    // and readable; coherent: readback is one whole frame, not
+    // a torn mix of two. Both are device proofs, not defaults.
+    bool capture_complete = false;
+    bool coherent = false;
+    std::uint64_t sequence = 0;
+    std::uint64_t timestamp_us = 0;
+    std::int32_t buffer_index = -1;
+    std::uint64_t registration_generation = 0;
+    DisplaySurface surface{};
+};
+
+struct FrameGenCaptureEvidence {
+    FrameGenCapturedFrameEvidence previous;
+    FrameGenCapturedFrameEvidence current;
+};
+
+struct FrameGenGeneratedSurfaceEvidence {
+    // Owned by NR (not one of the game's registered buffers),
+    // so writing it can never corrupt a real frame.
+    bool owned = false;
+    std::int32_t buffer_index = -1;  // must differ from all above
+    std::uint64_t registration_generation = 0;
+    DisplaySurface surface{};
+};
+
+struct FrameGenOwnFlipEvidence {
+    bool flip_proven = false;
+    bool pacing_proven = false;
+    std::uint64_t proof_generation = 0;
+    // Planned presentation timeline (hook-clock microseconds):
+    // generated exactly halfway between previous and current,
+    // i.e. the current real frame is delayed by half an
+    // interval; without that delay the midpoint is already
+    // past when the current frame exists.
+    std::uint64_t now_us = 0;
+    std::uint64_t previous_present_us = 0;
+    std::uint64_t generated_present_us = 0;
+    std::uint64_t current_present_us = 0;
+};
+
+struct FrameGenFallbackEvidence {
+    // Plain-flip fallback proven executable, with the decision
+    // to abandon still available at fallback_decision_by_us.
+    bool plain_flip_fallback_proven = false;
+    std::uint64_t proof_generation = 0;
+    std::uint64_t fallback_decision_by_us = 0;
+};
+
+struct FrameGenPresentationInput {
+    FrameGeneratorDecision decision;
+    FrameGenDisplayIdentityEvidence identity;
+    FrameGenCaptureEvidence capture;
+    FrameGenGeneratedSurfaceEvidence generated_surface;
+    FrameGenOwnFlipEvidence own_flip;
+    FrameGenFallbackEvidence fallback;
+};
+
+enum class FrameGenPresentationAction : std::uint8_t {
+    // Only action this revision can return.
+    fallback_plain_flip,
+};
+
+struct FrameGenPresentationVerdict {
+    FrameGenPresentationAction action =
+        FrameGenPresentationAction::fallback_plain_flip;
+    // Always false in this revision (no executor/ABI).
+    bool may_present_generated = false;
+    // Always true: real frames only, game pacing untouched.
+    bool fallback_plain_flip = true;
+    // True when every evidence blocker except the always-set
+    // executor blocker is cleared by consistent evidence.
+    bool evidence_complete = false;
+    std::uint32_t blockers = 0;  // FrameGenPresentationBlocker bits
+    // Lowest set blocker bit, for one-line logging.
+    FrameGenPresentationBlocker primary_blocker =
+        FrameGenPresentationBlocker::presentation_executor_unimplemented;
+};
+
+FrameGenPresentationVerdict frame_generator_presentation_evaluate(
+    const FrameGenPresentationInput& input) noexcept;
+
+const char* frame_gen_presentation_blocker_string(
+    FrameGenPresentationBlocker blocker) noexcept;
+
+// ---- A2R10G10B10 reference conversion / synthesis --------------
+//
+// Logical row-major A2R10G10B10 (alpha 2 bits, R/G/B 10 bits,
+// pitch in pixels). This is a host reference for the real
+// display format; it does NOT read or write the tiled
+// (tiling=0) scanout buffers and claims no de-tile/re-tile or
+// coherency. Feeding it requires the coherent capture above;
+// presenting its output requires the executor above. Neither
+// exists yet, so nothing here reaches the screen.
+//
+// Synthesis is the native-depth counterpart of the RGBA8
+// global-translation warp+blend: previous sampled at
+// (x + offset, y + offset_y), current at (x - offset,
+// y - offset_y), edge-clamped, blended in 10-bit by permille
+// weights. It is a reference, not block matching and not a
+// shader; CPU cost at 3840x2160 is not realtime and no such
+// claim is made.
+
+struct A2R10Pixel {
+    std::uint8_t alpha2 = 0;   // 0..3
+    std::uint16_t r10 = 0;     // 0..1023
+    std::uint16_t g10 = 0;
+    std::uint16_t b10 = 0;
+};
+
+// False (out untouched) when any channel is out of range.
+bool a2r10_pack(const A2R10Pixel& pixel,
+                std::uint32_t* out_packed) noexcept;
+A2R10Pixel a2r10_unpack(std::uint32_t packed) noexcept;
+
+// RGBA8 <-> A2R10G10B10, rounded scaling. RGB round-trips
+// exactly for all 256 values; alpha keeps only 4 levels
+// (0/85/170/255), which is inherent to the format.
+std::uint32_t a2r10_from_rgba8(std::uint8_t r, std::uint8_t g,
+                               std::uint8_t b,
+                               std::uint8_t a) noexcept;
+void a2r10_to_rgba8(std::uint32_t packed, std::uint8_t* r,
+                    std::uint8_t* g, std::uint8_t* b,
+                    std::uint8_t* a) noexcept;
+
+struct A2R10ImageView {
+    const std::uint32_t* pixels = nullptr;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t pitch_pixels = 0;  // >= width
+};
+
+struct A2R10ImageMutableView {
+    std::uint32_t* pixels = nullptr;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t pitch_pixels = 0;  // >= width
+};
+
+enum class A2R10Result : std::uint8_t {
+    ok,
+    invalid_argument,   // null pixels / zero geometry / bad pitch
+    invalid_format,     // RGBA8 side is not FramePixelFormat::rgba8
+    geometry_mismatch,  // input/output dimensions differ
+    invalid_weights,    // permille weights do not sum to 1000
+    invalid_offset,     // offset magnitude beyond the frame
+    output_aliases_input,
+};
+
+// On any result other than ok the output is not written at
+// all (padding beyond width in each row is never written).
+A2R10Result a2r10_convert_from_rgba8(
+    const FrameImageView& rgba8,
+    const A2R10ImageMutableView& output) noexcept;
+A2R10Result a2r10_convert_to_rgba8(
+    const A2R10ImageView& input,
+    const FrameImageMutableView& rgba8_output) noexcept;
+
+// Warp+blend synthesis in native 10-bit depth (alpha2 blended
+// the same way, rounded). offset_*_pixels is the integer
+// half-step content offset; see sign convention above.
+A2R10Result a2r10_synthesize(const A2R10ImageView& previous,
+                             const A2R10ImageView& current,
+                             const A2R10ImageMutableView& output,
+                             std::int32_t offset_x_pixels,
+                             std::int32_t offset_y_pixels,
+                             std::uint32_t previous_weight_permille,
+                             std::uint32_t current_weight_permille) noexcept;
+
+const char* a2r10_result_string(A2R10Result result) noexcept;
+
+}  // namespace pne::gcn8
+
+#endif
