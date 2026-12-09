@@ -1,0 +1,96 @@
+name: NR klog read (read-only)
+
+# Manual, strictly read-only GoldHEN klog capture.
+# Connects to the PS4 klog TCP stream for a limited time, saves the raw
+# log as an artifact and prints lines mentioning plugin/PNE/GoldHEN.
+# No upload to the PS4, no commands sent, no install or activation.
+on:
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: Capture duration in seconds (5-120)
+        required: false
+        default: "30"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nr-klog-read
+  cancel-in-progress: false
+
+jobs:
+  klog-read:
+    runs-on: [self-hosted, Windows, X64, ps4-lan]
+    timeout-minutes: 10
+    steps:
+      - name: Capture PS4 klog (read-only)
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          PS4_IP: 192.168.0.17
+          KLOG_PORT: "3232"
+          DURATION_SECONDS: ${{ inputs.duration_seconds }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $duration = 0
+          if (-not [int]::TryParse($env:DURATION_SECONDS, [ref]$duration) -or
+              $duration -lt 5 -or $duration -gt 120) {
+            throw "duration_seconds must be an integer between 5 and 120."
+          }
+          $outDir = Join-Path $env:RUNNER_TEMP "nr-klog-read-$env:GITHUB_RUN_ID"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $logPath = Join-Path $outDir "klog.txt"
+          [System.IO.File]::WriteAllText($logPath, "")
+
+          $client = New-Object System.Net.Sockets.TcpClient
+          try {
+            $connect = $client.BeginConnect($env:PS4_IP, [int]$env:KLOG_PORT, $null, $null)
+            if (-not $connect.AsyncWaitHandle.WaitOne(5000)) {
+              throw "Timed out connecting to klog at $($env:PS4_IP):$($env:KLOG_PORT)."
+            }
+            $client.EndConnect($connect)
+            Write-Host "Connected to klog at $($env:PS4_IP):$($env:KLOG_PORT); capturing for $duration s."
+            $stream = $client.GetStream()
+            $stream.ReadTimeout = 1000
+            $buffer = New-Object byte[] 8192
+            $deadline = (Get-Date).AddSeconds($duration)
+            $writer = New-Object System.IO.StreamWriter($logPath, $false, [System.Text.Encoding]::UTF8)
+            try {
+              while ((Get-Date) -lt $deadline) {
+                try {
+                  $read = $stream.Read($buffer, 0, $buffer.Length)
+                } catch [System.IO.IOException] {
+                  continue
+                }
+                if ($read -le 0) { break }
+                $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read)
+                $writer.Write($text)
+                $writer.Flush()
+              }
+            } finally {
+              $writer.Dispose()
+            }
+          } finally {
+            $client.Close()
+          }
+
+          $size = (Get-Item $logPath).Length
+          Write-Host "KLOG_CAPTURED bytes=$size path=$logPath"
+          $matches = Select-String -Path $logPath -Pattern "plugin|PNE|GoldHEN" -CaseSensitive:$false
+          if ($matches) {
+            Write-Host "--- lines matching plugin|PNE|GoldHEN ---"
+            $matches | ForEach-Object { Write-Host $_.Line }
+          } else {
+            Write-Host "No lines matching plugin|PNE|GoldHEN in captured klog."
+          }
+
+      - name: Preserve klog evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nr-klog-read-${{ github.run_id }}
+          path: ${{ runner.temp }}/nr-klog-read-${{ github.run_id }}/*
+          if-no-files-found: warn
+          retention-days: 30
