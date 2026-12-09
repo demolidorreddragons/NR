@@ -65,19 +65,22 @@ int main() {
   assert(overlay.diameter_permille == 72);
   assert(overlay.fps_x10 > 0);
 
-  // All gates green but toggle OFF and uncalibrated: still plain.
+  // Every caller-asserted gate green, but the bridge derives
+  // shader semantics from the registry: block_upsample is
+  // incomplete, so exactly that blocker remains and neural
+  // planning stays off (overlay flag is independent).
   all_gates();
-  assert(pne_nr_runtime_blockers() == 0);
+  assert(pne_nr_runtime_blockers() == (1u << 8));
   assert(flip(2 * kFreq) == 0);
   flags = pne_nr_runtime_combo_sample(1, 2000000);
-  assert((flags & 1u) != 0);   // enabled
-  assert((flags & 2u) != 0);   // changed
+  assert((flags & 1u) == 0);   // neural not enabled
+  assert((flags & 16u) == 0);  // overlay toggled back off
   pne_nr_runtime_combo_sample(0, 2200000);
-  assert(flip(3 * kFreq) == 0);  // uncalibrated cost = plain
+  assert(flip(3 * kFreq) == 0);
 
-  // Calibrated: neural planning allowed.
+  // Calibrated: still plain while semantics incomplete.
   pne_nr_runtime_set_calibration(10, 100000);
-  assert(flip(4 * kFreq) == 1);
+  assert(flip(4 * kFreq) == 0);
 
   // Losing a gate forces OFF + plain flip at once.
   pne_nr_runtime_set_preflight(1, 1, 1, 1, 0, 20, 1, 1);
@@ -108,13 +111,14 @@ int main() {
   pne_nr_runtime_set_submit_evidence(1, 1, 1, 1);
   assert(pne_nr_runtime_may_submit() == 0);  // preflight empty
   all_gates();
-  assert(pne_nr_runtime_may_submit() == 1);
-  assert(pne_nr_runtime_submit_blockers() == 0);
+  // Semantics gate (block_upsample) keeps preflight red, so
+  // submit stays blocked despite every device proof asserted.
+  assert(pne_nr_runtime_may_submit() == 0);
+  assert(pne_nr_runtime_submit_blockers() != 0);
   assert(pne_nr_runtime_submit_guard_acquire() == 1);
-  assert(pne_nr_runtime_may_submit() == 0);  // single-flight
   assert(pne_nr_runtime_submit_guard_acquire() == 0);
   pne_nr_runtime_submit_guard_release();
-  assert(pne_nr_runtime_may_submit() == 1);
+  assert(pne_nr_runtime_may_submit() == 0);
 
   // Pacing: recorded observe-only from flip metadata.
   pne_nr_runtime_reset();

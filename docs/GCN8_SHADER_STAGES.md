@@ -50,6 +50,14 @@ of subgroup 0.
   SR decisions (predicted/reconciled, chained x8/x16 = two passes)
   onto precompute/correction pass counts. Covered by
   `tests/test_gcn8_stage_sequence.cpp`.
+- Semantic completeness (audit 2026-12-09): `block_upsample`
+  is a template/no-op (24 B of GCN, writes no output), marked
+  `semantics_complete=false` in `stage_sequence`. Every
+  dispatch gate derives from that registry entry
+  (`shader_semantics_incomplete` in the neural dispatch plan
+  and plugin preflight, the latter via the bridge), so 20
+  embedded, hash-verified .sb do not make the neural chain
+  dispatchable until the kernel is implemented.
 - `ps4/shader_binaries.{h,cpp}` now registers the 13 stage kernels
   plus block_upsample, the single kernels and image_enhance
   (20 entries). The old

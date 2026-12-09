@@ -100,7 +100,12 @@ int main() {
     assert(build_neural_dispatch_plan(req, tiles.data(), tiles.size(),
                                       &plan) ==
            NeuralDispatchError::none);
-    assert(plan.ready && !plan.skip_neural_pass && plan.blockers == 0);
+    // Full evidence + 20 embedded still cannot dispatch: the
+    // template pass names block_upsample, semantically
+    // incomplete. Budget arithmetic below stays visible.
+    assert(!plan.ready && !plan.skip_neural_pass);
+    assert(plan.blockers ==
+           bit(NeuralDispatchBlocker::shader_semantics_incomplete));
     assert(plan.grid_w == 30 && plan.grid_h == 17);
     assert(plan.tile_count == 510 && plan.neural_tiles == 510);
     assert(plan.stages_per_pass == 14 && plan.total_passes == 510);
@@ -155,7 +160,9 @@ int main() {
     assert(build_neural_dispatch_plan(req, mixed_tiles, 2, &plan) ==
            NeuralDispatchError::none);
     assert(plan.skip_neural_pass && !plan.ready);
-    assert(plan.dispatch_count == 0 && plan.blockers == 0);
+    assert(plan.dispatch_count == 0);
+    assert(plan.blockers ==
+           bit(NeuralDispatchBlocker::shader_semantics_incomplete));
     assert(!plan.arena_valid && !plan.submission_valid);
 
     // Default evidence (today on device): every named blocker,
@@ -283,6 +290,10 @@ int main() {
     assert(std::strcmp(neural_dispatch_blocker_string(
                            bit(NeuralDispatchBlocker::weights_absent)),
                        "weights_absent") == 0);
+    assert(std::strcmp(neural_dispatch_blocker_string(
+                           bit(NeuralDispatchBlocker::
+                                   shader_semantics_incomplete)),
+                       "shader_semantics_incomplete") == 0);
     assert(std::strcmp(neural_dispatch_blocker_string(0), "none") == 0);
     assert(std::strcmp(neural_dispatch_blocker_string(1u << 31),
                        "unknown") == 0);

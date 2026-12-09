@@ -37,6 +37,12 @@ struct PluginPreflightInput {
     // blob hash matched its manifest.
     std::uint32_t embedded_shader_count = 0;
     bool embedded_hashes_verified = false;
+    // Every registered stage kernel implements its semantics
+    // (stage_sequence.h). Derived from the registry by the
+    // bridge, not caller-asserted: block_upsample is a
+    // template/no-op today, so this stays false even with all
+    // 20 .sb embedded and hash-verified.
+    bool shader_semantics_complete = false;
     // Deniz confirmed install/activation on the console. Without
     // it the runtime must not activate anything.
     bool user_confirmed_activation = false;
@@ -52,6 +58,7 @@ enum class PluginPreflightBlocker : std::uint32_t {
     shaders_not_embedded = 1u << 5,
     hashes_unverified = 1u << 6,
     activation_unconfirmed = 1u << 7,
+    shader_semantics_incomplete = 1u << 8,
 };
 
 struct PluginPreflightVerdict {
@@ -138,6 +145,7 @@ enum class PreflightCheck : std::uint8_t {
     gnm_backend,
     embedded_shaders,
     embedded_hashes,
+    shader_semantics,
     prx_artifact_hash,
     pkg_artifact_hash,
     shader_manifest_hash,

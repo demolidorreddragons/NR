@@ -490,6 +490,10 @@ void pne_nr_runtime_set_preflight(int plugin_loaded,
   in.gnm_backend_present = from_c_bool(gnm_backend_present);
   in.embedded_shader_count = embedded_shader_count;
   in.embedded_hashes_verified = from_c_bool(embedded_hashes_verified);
+  // Derived from the stage registry, never caller-asserted:
+  // block_upsample is semantically incomplete today.
+  in.shader_semantics_complete =
+      all_registered_stage_semantics_complete();
   in.user_confirmed_activation =
       from_c_bool(user_confirmed_activation);
   g_state.preflight = in;
