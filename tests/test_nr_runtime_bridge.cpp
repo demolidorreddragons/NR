@@ -286,6 +286,20 @@ int main() {
   assert(pne_nr_runtime_gpu_probe_blockers() != 0);
   assert(pne_nr_runtime_gpu_probe_begin() == 1);
   assert(pne_nr_runtime_gpu_probe_begin() == 0);
+  // Device 2026-12-09: allowed=0, submit NOT_RUN. That must
+  // rearm for the next ON edge instead of latching forever.
+  {
+    PneNrGpuProbeResult denied{};
+    denied.resolved_mask = 7;
+    denied.submits_allowed = 0;
+    denied.alloc_result = denied.map_result = 0;
+    denied.cpu_rw_ok = 1;
+    denied.submit_result = denied.submit_done_result =
+        PNE_NR_GPU_PROBE_STEP_NOT_RUN;
+    (void)pne_nr_runtime_gpu_probe_report(&denied);
+    assert(pne_nr_runtime_gpu_probe_begin() == 1);
+    assert(pne_nr_runtime_gpu_probe_begin() == 0);
+  }
   std::uint32_t probe_dcb[6] = {};
   assert(pne_nr_runtime_gpu_probe_build_dcb(0x200000ull,
                                             probe_dcb) == 1);

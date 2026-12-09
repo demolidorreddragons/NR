@@ -366,7 +366,7 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   "handle_ok=%d index_ok=%d disp=%u/%d+%d score_base=%llu "
   "score_neo=%llu winner=%d streak=%u locked=%d "
   "enhance_px=%u enhance_us=%u budget=%u cursor=%llu "
-  "written=%u attempts=%llu drawn=%llu\n",
+  "written=%u attempts=%llu drawn=%llu draw_us=%u/%u\n",
   d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
   displayBufferIndex, disp_start, disp_num,
   (unsigned long long)d.score_base,
@@ -375,7 +375,8 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   d.enhance_last_us, d.enhance_budget_pixels,
   (unsigned long long)d.enhance_cursor, d.written_last,
   (unsigned long long)d.attempts,
-  (unsigned long long)d.drawn_frames);
+  (unsigned long long)d.drawn_frames, d.draw_last_us,
+  d.draw_max_us);
 }
 
 // Record the flipped buffer for the flip-event thread.
@@ -613,6 +614,13 @@ static void log_gpu_enhance_plan(void) {
 #define PNE_GPU_PROBE_POLL_LIMIT_US 200000u
 #define PNE_GPU_PROBE_CPU_PATTERN 0x504e4547u /* "PNEG" */
 static void *g_gpu_probe_arena = NULL;
+// AreSubmitsAllowed sampled in the title submit-hook context
+// (every 60th flip) vs the input thread that runs the probe:
+// device allowed=0 came from the input thread at one instant;
+// these counters prove whether the answer is contextual.
+static atomic_uint g_hook_allowed_samples = ATOMIC_VAR_INIT(0);
+static atomic_uint g_hook_allowed_ones = ATOMIC_VAR_INIT(0);
+static atomic_uint g_hook_allowed_counter = ATOMIC_VAR_INIT(0);
 
 static void run_gpu_probe(void) {
  if (!pne_nr_runtime_gpu_probe_begin()) return;
@@ -628,16 +636,33 @@ static void run_gpu_probe(void) {
  final_printf("gpu_probe symbols=linked "
   "sceGnmAreSubmitsAllowed sceGnmSubmitCommandBuffers "
   "sceGnmSubmitDone\n");
- r.submits_allowed = sceGnmAreSubmitsAllowed();
- off_t direct = -1;
- r.alloc_result = sceKernelAllocateDirectMemory(0,
-  (off_t)sceKernelGetDirectMemorySize(),
-  PNE_GPU_PROBE_ARENA_BYTES, PNE_GPU_PROBE_ARENA_ALIGN,
-  PNE_GPU_PROBE_MEMORY_TYPE, &direct);
- if (r.alloc_result == 0)
-  r.map_result = sceKernelMapDirectMemory(&g_gpu_probe_arena,
-   PNE_GPU_PROBE_ARENA_BYTES, PNE_GPU_PROBE_PROTECTION, 0,
-   direct, PNE_GPU_PROBE_ARENA_ALIGN);
+ // Poll briefly instead of trusting one instant on the
+ // input thread; still submit only on a positive answer,
+ // rechecked immediately before the submit below.
+ unsigned allowed_samples = 0;
+ r.submits_allowed = 0;
+ while (allowed_samples < 50) {
+  r.submits_allowed = sceGnmAreSubmitsAllowed();
+  ++allowed_samples;
+  if (r.submits_allowed == 1) break;
+  sceKernelUsleep(5000);
+ }
+ if (g_gpu_probe_arena) {
+  // Retry after allowed!=1 reuses the retained arena;
+  // allocating a fresh 2 MiB per retry would leak it.
+  r.alloc_result = 0;
+  r.map_result = 0;
+ } else {
+  off_t direct = -1;
+  r.alloc_result = sceKernelAllocateDirectMemory(0,
+   (off_t)sceKernelGetDirectMemorySize(),
+   PNE_GPU_PROBE_ARENA_BYTES, PNE_GPU_PROBE_ARENA_ALIGN,
+   PNE_GPU_PROBE_MEMORY_TYPE, &direct);
+  if (r.alloc_result == 0)
+   r.map_result = sceKernelMapDirectMemory(&g_gpu_probe_arena,
+    PNE_GPU_PROBE_ARENA_BYTES, PNE_GPU_PROBE_PROTECTION, 0,
+    direct, PNE_GPU_PROBE_ARENA_ALIGN);
+ }
  if (r.map_result == 0 && g_gpu_probe_arena) {
   uint32_t *pattern = (uint32_t *)((uint8_t *)g_gpu_probe_arena +
    4096);
@@ -653,6 +678,7 @@ static void run_gpu_probe(void) {
   // other value leaves submit/done NOT_RUN and the verdict
   // names submits_not_allowed instead of risking the queue.
   if (r.cpu_rw_ok && r.submits_allowed == 1 &&
+      (r.submits_allowed = sceGnmAreSubmitsAllowed()) == 1 &&
       pne_nr_runtime_gpu_probe_build_dcb(
        (uint64_t)(uintptr_t)label, dcb)) {
    void *dcb_addrs[1] = {g_gpu_probe_arena};
@@ -675,11 +701,14 @@ static void run_gpu_probe(void) {
  const uint32_t blockers = pne_nr_runtime_gpu_probe_report(&r);
  final_printf("gpu_probe resolved=%u allowed=%d alloc=%d "
   "map=%d cpu_rw=%d submit=%d done=%d label=%d "
-  "elapsed_us=%u blockers=%u submit_blockers=%u\n",
+  "elapsed_us=%u blockers=%u submit_blockers=%u "
+  "allowed_samples=%u hook_allowed=%u/%u\n",
   r.resolved_mask, r.submits_allowed, r.alloc_result,
   r.map_result, r.cpu_rw_ok, r.submit_result,
   r.submit_done_result, r.label_seen, r.elapsed_us, blockers,
-  pne_nr_runtime_submit_blockers());
+  pne_nr_runtime_submit_blockers(), allowed_samples,
+  atomic_load(&g_hook_allowed_ones),
+  atomic_load(&g_hook_allowed_samples));
 }
 
 int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs[],
@@ -695,6 +724,11 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  (void)pne_nr_runtime_on_flip(sceKernelGetProcessTimeCounter(),
   g_frequency, displayBufferIndex, count,
   atomic_load_explicit(&g_recording, memory_order_relaxed) ? 1 : 0, 0);
+ if ((atomic_fetch_add(&g_hook_allowed_counter, 1) % 60u) == 0) {
+  atomic_fetch_add(&g_hook_allowed_samples, 1);
+  if (sceGnmAreSubmitsAllowed() == 1)
+   atomic_fetch_add(&g_hook_allowed_ones, 1);
+ }
  probe_flip_submits(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs,
   ccbSizesInBytes, videoOutHandle, displayBufferIndex, flipMode,
   flipArg);

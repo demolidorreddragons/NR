@@ -137,6 +137,20 @@ int main() {
     assert(gpu_probe_gate_try_begin(&gate));
     assert(!gpu_probe_gate_try_begin(&gate));
     assert(!gpu_probe_gate_try_begin(nullptr));
+    // allowed!=1 with submit NOT_RUN rearms; a submitted
+    // probe never rearms.
+    GpuProbeSteps not_allowed{};
+    not_allowed.submits_allowed = 0;
+    assert(gpu_probe_gate_rearm_if_not_submitted(&gate,
+                                                  not_allowed));
+    assert(gpu_probe_gate_try_begin(&gate));
+    GpuProbeSteps submitted = not_allowed;
+    submitted.submit_result = 0;
+    assert(!gpu_probe_gate_rearm_if_not_submitted(&gate,
+                                                   submitted));
+    GpuProbeSteps allowed = not_allowed;
+    allowed.submits_allowed = 1;
+    assert(!gpu_probe_gate_rearm_if_not_submitted(&gate, allowed));
 
     std::printf("gnm_device_layer ok\n");
     return 0;
