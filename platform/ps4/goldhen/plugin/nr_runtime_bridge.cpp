@@ -3,6 +3,8 @@
 // device calls. See nr_runtime_bridge.h for the contract.
 #include "nr_runtime_bridge.h"
 
+#include <pthread.h>
+
 #include "display_buffer_probe.h"
 #include "display_overlay.h"
 #include "flip_pacing_calibration.h"
@@ -107,8 +109,12 @@ struct BridgeState {
   FlipProbeState flip_probe{};
   DisplayBufferState display_probe{};
   std::uint32_t calibration_count = 0;
+  // Single user-intent state machine: overlay_on IS the
+  // toggled intent (bubble visible); neural enabled is
+  // intent && gates, derived in combo_sample/set_preflight.
+  // There is no second combo tracker: edge/debounce state
+  // lives only in NeuralToggleState (toggle.combo_down).
   bool overlay_on = false;
-  bool combo_was_held = false;
   int layout_winner = PNE_NR_LAYOUT_NONE;
   std::uint32_t layout_streak = 0;
   // Once the winner is consistent the layout locks and scoring
@@ -149,6 +155,32 @@ struct BridgeState {
 };
 
 BridgeState g_state{};
+
+// Every g_state access is serialized by this mutex: the flip
+// hook, flip-event thread, input thread and plugin load/unload
+// all reach the bridge concurrently. pthread_mutex is the
+// primitive already used in this same PRX (github_client.cpp
+// g_lock, PTHREAD_MUTEX_INITIALIZER); no std::mutex/libc++
+// threading surface is assumed. Internal helpers below assume
+// the lock is held; only the extern "C" entries acquire it.
+// The flip-hook observe-only entries (on_flip, probe_*) and
+// overlay_on try-lock and fail closed when contended (e.g. a
+// bubble draw in progress) instead of stalling the game's
+// submit thread; dropped observations are the documented cost.
+pthread_mutex_t g_state_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+struct StateLock {
+  bool locked;
+  explicit StateLock(bool try_only = false)
+      : locked(try_only
+                   ? pthread_mutex_trylock(&g_state_mutex) == 0
+                   : (pthread_mutex_lock(&g_state_mutex), true)) {}
+  ~StateLock() {
+    if (locked) pthread_mutex_unlock(&g_state_mutex);
+  }
+  StateLock(const StateLock&) = delete;
+  StateLock& operator=(const StateLock&) = delete;
+};
 
 // C ABI booleans cross as int; convert in exactly one place.
 bool from_c_bool(int value) { return value != 0; }
@@ -203,6 +235,31 @@ std::uint64_t clock_trampoline(void* ctx) noexcept {
 
 bool gates_ok() {
   return evaluate_plugin_preflight(g_state.preflight).neural_allowed;
+}
+
+// Derive neural enabled from intent + gates. Gate loss turns
+// neural off but preserves intent (the bubble is independent
+// of the neural gates); gates returning while intent is on
+// re-enable neural without a second press. Explicit
+// force_off/reset are the only paths that clear intent.
+void sync_neural_to_intent() {
+  g_state.toggle.enabled = g_state.overlay_on && gates_ok();
+}
+
+bool set_arena_base_locked(std::uint64_t base_addr) {
+  if (!g_state.prepared || base_addr == 0 ||
+      (base_addr & kArenaBaseAlignMask) != 0)
+    return false;
+  FencePlan fence{};
+  if (build_fence_plan(base_addr + g_state.arena.fence_offset,
+                       kFenceSequence, &fence) !=
+      GnmDeviceError::none)
+    return false;
+  g_state.fence = fence;
+  g_state.arena_base = base_addr;
+  g_state.arena_qualified = true;
+  g_state.fence_qualified = true;
+  return true;
 }
 
 SubmitGateVerdict submit_verdict() {
@@ -472,7 +529,23 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
 
 extern "C" {
 
-void pne_nr_runtime_reset(void) { g_state = BridgeState{}; }
+void pne_nr_runtime_reset(void) {
+  StateLock lock;
+  g_state = BridgeState{};
+}
+
+// Explicit off for quit/unload: clears BOTH
+// neural and overlay intent and the combo level, so the next
+// held sample after reconnect is a fresh press edge (subject
+// to debounce) instead of desyncing against a stale
+// combo_down the device layer already forgot.
+void pne_nr_runtime_force_off(void) {
+  StateLock lock;
+  (void)neural_toggle_force_off(&g_state.toggle);
+  g_state.toggle.combo_down = false;
+  g_state.overlay_on = false;
+  g_state.diag_reason = PNE_NR_REASON_OVERLAY_OFF;
+}
 
 void pne_nr_runtime_set_preflight(int plugin_loaded,
                                   int firmware_identified,
@@ -482,6 +555,7 @@ void pne_nr_runtime_set_preflight(int plugin_loaded,
                                   uint32_t embedded_shader_count,
                                   int embedded_hashes_verified,
                                   int user_confirmed_activation) {
+  StateLock lock;
   PluginPreflightInput in{};
   in.goldhen_plugin_loaded = from_c_bool(plugin_loaded);
   in.firmware_identified = from_c_bool(firmware_identified);
@@ -497,40 +571,64 @@ void pne_nr_runtime_set_preflight(int plugin_loaded,
   in.user_confirmed_activation =
       from_c_bool(user_confirmed_activation);
   g_state.preflight = in;
-  // Losing any gate while ON forces OFF immediately.
-  if (!gates_ok()) neural_toggle_force_off(&g_state.toggle);
+  // Gate loss turns neural off immediately; intent (bubble)
+  // is preserved, and returning gates re-enable neural.
+  sync_neural_to_intent();
 }
 
 uint32_t pne_nr_runtime_blockers(void) {
+  StateLock lock;
   return evaluate_plugin_preflight(g_state.preflight).blockers;
 }
 
 void pne_nr_runtime_set_calibration(uint32_t cost_per_budget_unit_us,
                                     uint32_t tile_budget) {
+  StateLock lock;
   g_state.cost_per_budget_unit_us = cost_per_budget_unit_us;
   g_state.tile_budget = tile_budget;
 }
 
 uint32_t pne_nr_runtime_combo_sample(int combo_held,
                                      uint64_t timestamp_us) {
+  StateLock lock;
   const bool held = from_c_bool(combo_held);
+  const bool was_intent = g_state.overlay_on;
+  const bool was_combo_down = g_state.toggle.combo_down;
+  const bool non_monotonic =
+      timestamp_us < g_state.toggle.last_timestamp_us;
   const NeuralToggleVerdict v = neural_toggle_update(
       &g_state.toggle, g_state.toggle_config, held, gates_ok(),
       timestamp_us);
-  if (held && !g_state.combo_was_held) {
+  if (non_monotonic) {
+    // Fail closed: an untrusted clock clears intent too, not
+    // just neural (neural_toggle_update already forced off).
+    g_state.overlay_on = false;
+  } else if (held && !was_combo_down &&
+             g_state.toggle.combo_down) {
+    // Accepted press edge: neural_toggle_update took the
+    // transition (not bounce), so this is the one place
+    // intent toggles. A bounced press leaves combo_down
+    // unchanged and toggles nothing; a held combo toggles
+    // once. Overlay intent is not gate-blocked (bubble works
+    // observe-only); neural is derived below.
     g_state.overlay_on = !g_state.overlay_on;
     if (g_state.overlay_on) begin_overlay_session();
   }
-  g_state.combo_was_held = held;
-  return flag_if(v.enabled, PNE_NR_FLAG_ENABLED) |
-         flag_if(v.changed, PNE_NR_FLAG_CHANGED) |
+  sync_neural_to_intent();
+  const bool intent_changed = g_state.overlay_on != was_intent;
+  return flag_if(g_state.toggle.enabled, PNE_NR_FLAG_ENABLED) |
+         flag_if(v.changed || intent_changed,
+                 PNE_NR_FLAG_CHANGED) |
          flag_if(g_state.overlay_on, PNE_NR_FLAG_OVERLAY_ON) |
-         flag_if(v.flush_temporal_cache, PNE_NR_FLAG_FLUSH_CACHE) |
-         flag_if(v.plain_flip, PNE_NR_FLAG_PLAIN_FLIP);
+         flag_if(v.flush_temporal_cache ||
+                     (was_intent && !g_state.overlay_on),
+                 PNE_NR_FLAG_FLUSH_CACHE) |
+         flag_if(!g_state.toggle.enabled, PNE_NR_FLAG_PLAIN_FLIP);
 }
 
 int pne_nr_runtime_set_multiplier(uint64_t title_key,
                                   uint32_t multiplier) {
+  StateLock lock;
   if (multiplier > kMaxMultiplierInput) return 0;
   return to_c_bool(render_config_set(
       &g_state.configs, title_key,
@@ -538,6 +636,7 @@ int pne_nr_runtime_set_multiplier(uint64_t title_key,
 }
 
 uint32_t pne_nr_runtime_multiplier(uint64_t title_key) {
+  StateLock lock;
   return title_config(title_key).multiplier;
 }
 
@@ -549,15 +648,18 @@ int pne_nr_runtime_load_config_text(const char* text,
   RenderConfigStore parsed{};
   if (!render_config_store_deserialize(&parsed, text, length))
     return 0;
+  StateLock lock;
   g_state.configs = parsed;
   return 1;
 }
 
 uint32_t pne_nr_runtime_config_entries(void) {
+  StateLock lock;
   return static_cast<uint32_t>(g_state.configs.count);
 }
 
 int pne_nr_runtime_set_fps_counter(uint64_t title_key, int enabled) {
+  StateLock lock;
   TitleRenderConfig config = title_config(title_key);
   config.title_key = title_key;
   config.fps_counter = from_c_bool(enabled);
@@ -569,6 +671,8 @@ int pne_nr_runtime_on_flip(uint64_t process_counter,
                            uint32_t display_buffer_index,
                            uint32_t submit_count, int recording,
                            uint64_t title_key) {
+  StateLock lock(true);
+  if (!lock.locked) return 0;  // contended: fail closed
   ScaffoldFlipMetadata meta{};
   meta.process_counter = process_counter;
   meta.counter_frequency_hz = counter_frequency_hz;
@@ -593,6 +697,7 @@ int pne_nr_runtime_on_flip(uint64_t process_counter,
 
 PneNrFpsOverlay pne_nr_runtime_fps_overlay(uint64_t title_key,
                                            uint32_t frame_time_us) {
+  StateLock lock;
   const FpsOverlay overlay =
       update_fps_overlay(title_key, frame_time_us);
   PneNrFpsOverlay out{};
@@ -607,6 +712,7 @@ PneNrFpsOverlay pne_nr_runtime_fps_overlay(uint64_t title_key,
 // --- Observe-only device preparation ---
 
 uint32_t pne_nr_runtime_prepare(void) {
+  StateLock lock;
   if (g_state.prepared) return g_state.parsed_shaders;
   std::size_t count = 0;
   const ShaderBinary* const* binaries = get_shader_binaries(&count);
@@ -646,32 +752,24 @@ uint32_t pne_nr_runtime_prepare(void) {
 }
 
 int pne_nr_runtime_scratch_clear(void) {
+  StateLock lock;
   return to_c_bool(scratch_clear());
 }
 
 uint64_t pne_nr_runtime_arena_bytes(void) {
+  StateLock lock;
   return g_state.prepared ? g_state.arena.total_bytes : 0;
 }
 
 int pne_nr_runtime_set_arena_base(uint64_t base_addr) {
-  if (!g_state.prepared || base_addr == 0 ||
-      (base_addr & kArenaBaseAlignMask) != 0)
-    return 0;
-  FencePlan fence{};
-  if (build_fence_plan(base_addr + g_state.arena.fence_offset,
-                       kFenceSequence, &fence) !=
-      GnmDeviceError::none)
-    return 0;
-  g_state.fence = fence;
-  g_state.arena_base = base_addr;
-  g_state.arena_qualified = true;
-  g_state.fence_qualified = true;
-  return 1;
+  StateLock lock;
+  return to_c_bool(set_arena_base_locked(base_addr));
 }
 
 void pne_nr_runtime_set_submit_evidence(
     int submits_allowed, int hook_reentrancy_proven,
     int flip_ordering_proven, int queue_full_fallback_proven) {
+  StateLock lock;
   g_state.submits_allowed = from_c_bool(submits_allowed);
   g_state.hook_reentrancy_proven = from_c_bool(hook_reentrancy_proven);
   g_state.flip_ordering_proven = from_c_bool(flip_ordering_proven);
@@ -680,27 +778,33 @@ void pne_nr_runtime_set_submit_evidence(
 }
 
 uint32_t pne_nr_runtime_submit_blockers(void) {
+  StateLock lock;
   return submit_verdict().blockers;
 }
 
 int pne_nr_runtime_may_submit(void) {
+  StateLock lock;
   return to_c_bool(submit_verdict().may_submit_own_dcb);
 }
 
 int pne_nr_runtime_submit_guard_acquire(void) {
+  StateLock lock;
   return to_c_bool(submit_guard_try_acquire(&g_state.flight_guard));
 }
 
 void pne_nr_runtime_submit_guard_release(void) {
+  StateLock lock;
   submit_guard_release(&g_state.flight_guard);
 }
 
 int pne_nr_runtime_gpu_probe_begin(void) {
+  StateLock lock;
   return to_c_bool(gpu_probe_gate_try_begin(&g_state.gpu_probe_gate));
 }
 
 uint32_t pne_nr_runtime_gpu_probe_report(
     const PneNrGpuProbeResult* result) {
+  StateLock lock;
   if (!result) return g_state.gpu_probe_verdict.blockers;
   GpuProbeSteps steps{};
   steps.resolved_mask = result->resolved_mask;
@@ -718,17 +822,19 @@ uint32_t pne_nr_runtime_gpu_probe_report(
   // a merely allocated arena stays unqualified.
   if ((g_state.gpu_probe_verdict.proven_mask &
        kGpuProbeProvenFence) != 0)
-    (void)pne_nr_runtime_set_arena_base(result->arena_base);
+    (void)set_arena_base_locked(result->arena_base);
   return g_state.gpu_probe_verdict.blockers;
 }
 
 uint32_t pne_nr_runtime_gpu_probe_blockers(void) {
+  StateLock lock;
   return g_state.gpu_probe_verdict.blockers;
 }
 
 int pne_nr_runtime_gpu_enhance_plan(int32_t pixel_format,
     int32_t tiling_mode, uint32_t width, uint32_t height,
     uint32_t pitch, PneNrGpuEnhancePlan* out) {
+  StateLock lock;
   if (!out) return 0;
   *out = PneNrGpuEnhancePlan{};
   std::uint32_t blockers = g_state.gpu_probe_verdict.blockers;
@@ -776,6 +882,7 @@ int pne_nr_runtime_gpu_probe_build_dcb(uint64_t label_gpu_addr,
 }
 
 PneNrPacing pne_nr_runtime_pacing(void) {
+  StateLock lock;
   PneNrPacing out{};
   if (g_state.flip_count < kMinPacingFlips) return out;
   // Chronological copy out of the ring.
@@ -801,6 +908,7 @@ PneNrPacing pne_nr_runtime_pacing(void) {
 
 void pne_nr_runtime_add_calibration_sample(uint32_t budget_units,
                                            uint32_t elapsed_us) {
+  StateLock lock;
   if (g_state.calibration_count >= kMaxCalibrationSamples)
     return;
   g_state.calibration[g_state.calibration_count++] =
@@ -809,6 +917,7 @@ void pne_nr_runtime_add_calibration_sample(uint32_t budget_units,
 
 int pne_nr_runtime_apply_calibration(uint32_t frame_time_p95_us,
                                      uint32_t reserve_us) {
+  StateLock lock;
   CostCalibration cal{};
   if (calibrate_cost(g_state.calibration,
                      g_state.calibration_count, &cal) !=
@@ -824,11 +933,13 @@ int pne_nr_runtime_apply_calibration(uint32_t frame_time_p95_us,
 }
 
 int pne_nr_runtime_menu_open(uint64_t title_key) {
+  StateLock lock;
   return to_c_bool(
       render_menu_open(&g_state.menu, &g_state.configs, title_key));
 }
 
 uint32_t pne_nr_runtime_menu_action(uint32_t action) {
+  StateLock lock;
   if (action > kMenuActionMax) return PNE_NR_MENU_FLAG_PLAIN_FLIP;
   const RenderMenuVerdict v = render_menu_update(
       &g_state.menu, &g_state.configs,
@@ -846,6 +957,7 @@ uint32_t pne_nr_runtime_rasterize_overlay(uint64_t title_key,
                                           uint32_t width,
                                           uint32_t height,
                                           uint32_t stride_bytes) {
+  StateLock lock;
   Rgba8Staging staging{pixels, width, height, stride_bytes};
   if (g_state.menu.open)
     return render_menu_rasterize(g_state.menu, &staging);
@@ -878,6 +990,8 @@ int pne_nr_runtime_probe_flip(uint64_t timestamp_us,
     uint32_t display_buffer_index, uint32_t flip_mode,
     int64_t flip_arg, int arrays_truncated,
     PneNrFlipProbe* summary_out) {
+  StateLock lock(true);
+  if (!lock.locked) return 0;  // contended: fail closed
   FlipProbeSample in{};
   in.timestamp_us = timestamp_us;
   in.submit_count = submit_count;
@@ -906,6 +1020,8 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
     uint32_t width, uint32_t height, uint32_t pitch_in_pixel,
     uint32_t option, int32_t result,
     PneNrDisplayBufferProbe* summary_out) {
+  StateLock lock(true);
+  if (!lock.locked) return 0;  // contended: fail closed
   DisplayBufferSample in{};
   in.handle = handle;
   in.start_index = start_index;
@@ -926,11 +1042,17 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
   return to_c_bool(log);
 }
 
-int pne_nr_runtime_overlay_on(void) { return g_state.overlay_on ? 1 : 0; }
+int pne_nr_runtime_overlay_on(void) {
+  StateLock lock(true);
+  // Contended (draw/toggle in progress): report off so the
+  // caller skips this frame instead of stalling or racing.
+  return lock.locked && g_state.overlay_on ? 1 : 0;
+}
 uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
     PneNrClockUsFn now_us) {
+  StateLock lock;
   ++g_state.diag_attempts;
   g_state.diag_written_last = 0;
   if (!g_state.overlay_on) {
@@ -958,6 +1080,7 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
                              height, frame_time_us);
 }
 PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
+  StateLock lock;
   PneNrOverlayDiag out{};
   out.reason = g_state.diag_reason;
   out.overlay_on = g_state.overlay_on ? 1 : 0;
@@ -980,7 +1103,7 @@ const char* pne_nr_runtime_build_id(void) {
 #ifdef PNE_BUILD_ID
   return PNE_BUILD_ID;
 #else
-  return "2026-12-09-flip-event-bubble-v1";
+  return "2026-12-09-threadsafe-toggle-v2";
 #endif
 }
 int32_t pne_nr_runtime_bubble_target_index(int32_t start_index,
@@ -990,6 +1113,7 @@ int32_t pne_nr_runtime_bubble_target_index(int32_t start_index,
   return (rel >= 0 && rel < buffer_num) ? rel : -1;
 }
 PneNrEnhanceStats pne_nr_runtime_enhance_stats(void) {
+  StateLock lock;
   PneNrEnhanceStats out{};
   out.last_pixels = g_state.enhance_last_pixels;
   out.budget_pixels = static_cast<uint32_t>(g_state.enhance_budget);

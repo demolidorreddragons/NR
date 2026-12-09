@@ -23,9 +23,22 @@ extern "C" {
 // path is the FPS bubble + image-enhance overlay drawn into
 // the captured display buffer behind the toggle (below).
 
+// Threading: every entry below is safe to call concurrently
+// from the flip hook, flip-event and input threads (one
+// internal mutex serializes the state). The flip-hook
+// observe-only entries (on_flip, probe_*) and overlay_on
+// try-lock and fail closed when contended instead of
+// stalling the submit thread. Pure helpers (build_id,
+// bubble_target_index, blit_plan, gpu_probe_build_dcb) touch
+// no state.
+//
 // Reset all bridge state (toggle OFF, empty preflight, default
 // per-title config, zero calibration). Call from plugin_load.
 void pne_nr_runtime_reset(void);
+// Explicit off (quit/unload): clears neural
+// AND overlay intent plus the combo level, so reconnect
+// cannot desync against a stale combo_down.
+void pne_nr_runtime_force_off(void);
 
 // Record read-only preflight evidence gathered by the device
 // layer. Any zero keeps its blocker; see PluginPreflightInput.
@@ -59,6 +72,12 @@ enum PneNrComboFlags {
 // Feed one combo-level sample (D-pad Up + Cross (X), plain
 // press; the device layer reports only held/not-held plus a
 // monotonic timestamp -- no pad ABI crosses this seam).
+// Sample every input poll, not only on level change, so a
+// debounced release is eventually accepted. One state
+// machine: an accepted (debounced) press edge toggles the
+// overlay intent; neural enabled is intent && preflight
+// gates. Gate loss turns neural off but preserves intent;
+// non-monotonic timestamps fail closed (intent cleared).
 // Returns PneNrComboFlags bits.
 uint32_t pne_nr_runtime_combo_sample(int combo_held,
                                      uint64_t timestamp_us);

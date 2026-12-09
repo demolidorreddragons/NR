@@ -21,6 +21,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 extern "C" {
 #include <orbis/Pad.h>
@@ -39,6 +43,11 @@ using namespace pne::gcn8;
 
 constexpr const char* kConfigPath =
     "/data/GoldHEN/ps4_neural_engine_config.txt";
+constexpr const char* kConfigTmpPath =
+    "/data/GoldHEN/ps4_neural_engine_config.txt.pne-tmp";
+// ~30 s at the 60 Hz flip cadence with no connected pad: exit instead
+// of running forever on a screen nobody can dismiss.
+constexpr int kMaxFramesWithoutPad = 1800;
 constexpr std::uint64_t kUniversalTitleKey = 1;
 constexpr int kBufferCount = 2;
 
@@ -100,7 +109,13 @@ void load_store(RenderConfigStore* store) {
     if (!f) return;
     char text[8192];
     std::size_t n = std::fread(text, 1, sizeof(text) - 1, f);
+    // Oversize or unreadable config: keep defaults, never deserialize
+    // a silently truncated store.
+    const bool oversize =
+        n == sizeof(text) - 1 && std::fgetc(f) != EOF;
+    const bool read_error = std::ferror(f) != 0;
     std::fclose(f);
+    if (oversize || read_error) return;
     text[n] = 0;
     // Corrupt text clears to defaults inside deserialize.
     (void)render_config_store_deserialize(store, text, n);
@@ -111,11 +126,27 @@ bool save_store(const RenderConfigStore& store) {
     std::size_t need =
         render_config_store_serialize(&store, text, sizeof(text));
     if (need == 0 || need > sizeof(text)) return false;
-    FILE* f = std::fopen(kConfigPath, "wb");
-    if (!f) return false;
-    bool ok = std::fwrite(text, 1, need - 1, f) == need - 1;
-    if (std::fclose(f) != 0) ok = false;
-    return ok;
+    // Atomic replace: write a fresh 0644 tmp file, fsync, rename over
+    // the config. A crash mid-save leaves the previous config intact.
+    const std::size_t length = need - 1;
+    (void)std::remove(kConfigTmpPath);
+    const int fd = ::open(kConfigTmpPath, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return false;
+    bool ok = true;
+    std::size_t offset = 0;
+    while (offset < length) {
+        const ssize_t written = ::write(fd, text + offset, length - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) { ok = false; break; }
+        offset += static_cast<std::size_t>(written);
+    }
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
+    if (!ok || std::rename(kConfigTmpPath, kConfigPath) != 0) {
+        (void)std::remove(kConfigTmpPath);
+        return false;
+    }
+    return true;
 }
 
 int open_pad() {
@@ -206,21 +237,32 @@ extern "C" int pne_menu_app_run(void) {
                                  ORBIS_PAD_BUTTON_CIRCLE};
     PneMenuInput input{0};
     int64_t frame = 0;
+    int frames_without_pad = 0;
     bool running = true;
     while (running) {
         if (pad <= 0 && pad_ok) pad = open_pad();
         OrbisPadData data{};
-        if (pad > 0 && scePadReadState(pad, &data) == 0 &&
-            data.connected) {
+        const bool pad_connected = pad > 0 &&
+            scePadReadState(pad, &data) == 0 && data.connected;
+        if (pad_connected) {
+            frames_without_pad = 0;
             PneMenuAction action = pne_menu_input_sample(
                 &input, &buttons, data.buttons);
             if (action != PNE_MENU_NONE) {
                 RenderMenuVerdict verdict = render_menu_update(
                     &menu, &store,
                     static_cast<RenderMenuAction>(action));
-                if (verdict.saved) (void)save_store(store);
-                if (!verdict.open) running = false;
+                // A failed save keeps the menu open so the user can
+                // retry instead of believing the config persisted.
+                const bool persisted =
+                    !verdict.saved || save_store(store);
+                if (!verdict.open && persisted) running = false;
             }
+        } else if (++frames_without_pad > kMaxFramesWithoutPad) {
+            for (int i = 0; i < kBufferCount; ++i)
+                vo.unregister_buffers(handle, i);
+            vo.close(handle);
+            return 18;
         }
         const int index = static_cast<int>(frame % kBufferCount);
         auto* pixels = static_cast<uint8_t*>(addresses[index]);

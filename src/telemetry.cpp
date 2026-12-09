@@ -4,29 +4,73 @@
 #include <string.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <pthread.h>
+// No <map>/<mutex>/<thread> here: this file links into the PRX and
+// the OpenOrbis libc++ __threading_support uses nanosleep, which its
+// headers do not declare. pthread only.
 
 namespace pne::telemetry {
 namespace {
 void put16(FILE* f, uint16_t v) { fputc(v & 0xff, f); fputc((v >> 8) & 0xff, f); }
 void put32(FILE* f, uint32_t v) { put16(f, static_cast<uint16_t>(v)); put16(f, static_cast<uint16_t>(v >> 16)); }
+// fflush per frame puts filesystem latency on the present path. Batch
+// flushes instead: at most kFlushEveryLines-1 lines sit in the stdio
+// buffer, stop() always flushes, and a hard crash can lose that tail.
+constexpr unsigned kFlushEveryLines = 60;
+pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
+// Fixed registry instead of std::map (see include note above). If it
+// ever fills, note_appended reports the flush threshold so the caller
+// flushes on every line: slower, never incorrect.
+struct PendingSlot { const Writer* writer; unsigned lines; };
+constexpr unsigned kMaxTrackedWriters = 16;
+PendingSlot pending_slots[kMaxTrackedWriters] = {};
+unsigned note_appended(const Writer* writer) {
+    pthread_mutex_lock(&pending_lock);
+    PendingSlot* free_slot = nullptr;
+    for (PendingSlot& slot : pending_slots) {
+        if (slot.writer == writer) {
+            unsigned n = ++slot.lines;
+            if (n >= kFlushEveryLines) slot.lines = 0;
+            pthread_mutex_unlock(&pending_lock);
+            return n;
+        }
+        if (!slot.writer && !free_slot) free_slot = &slot;
+    }
+    if (free_slot) {
+        free_slot->writer = writer;
+        free_slot->lines = 1;
+        pthread_mutex_unlock(&pending_lock);
+        return 1;
+    }
+    pthread_mutex_unlock(&pending_lock);
+    return kFlushEveryLines;
+}
+void clear_pending(const Writer* writer) {
+    pthread_mutex_lock(&pending_lock);
+    for (PendingSlot& slot : pending_slots) {
+        if (slot.writer == writer) slot = {};
+    }
+    pthread_mutex_unlock(&pending_lock);
+}
 }
 Writer::Writer(const char* directory) : csv_(nullptr), previous_ticks_(0) {
-    if (!directory) directory_[0] = '\0';
+    if (!directory || strlen(directory) >= sizeof(directory_)) directory_[0] = '\0';
     else { strncpy(directory_, directory, sizeof(directory_) - 1); directory_[sizeof(directory_) - 1] = '\0'; }
 }
 Writer::~Writer() { stop(); }
 static bool ensure_directories(const char* path) {
+    if (!path || strlen(path) >= 1024) return false;
     char copy[1024];
     strncpy(copy, path, sizeof(copy)-1);
     copy[sizeof(copy)-1] = '\0';
     for (char* p = copy + 1; *p; ++p) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(copy, 0777) != 0) { struct stat st; if (stat(copy, &st) != 0 || !S_ISDIR(st.st_mode)) return false; }
+            if (mkdir(copy, 0755) != 0) { struct stat st; if (stat(copy, &st) != 0 || !S_ISDIR(st.st_mode)) return false; }
             *p = '/';
         }
     }
-    if (mkdir(copy, 0777) == 0) return true;
+    if (mkdir(copy, 0755) == 0) return true;
     struct stat st;
     return stat(copy, &st) == 0 && S_ISDIR(st.st_mode);
 }
@@ -38,12 +82,19 @@ bool Writer::start() {
     if (snprintf(path, sizeof(path), "%s/%s", directory_, "frametimes.csv") >= static_cast<int>(sizeof(path))) return false;
     csv_ = fopen(path, "ab");
     if (!csv_) return false;
-    if (ftell(csv_) == 0) fputs("ticks,frequency,title_id,display_buffer,delta_ticks,frametime_ms\n", csv_);
-    fflush(csv_);
+    const long existing = ftell(csv_);
+    if (existing < 0 ||
+        (existing == 0 &&
+         fputs("ticks,frequency,title_id,display_buffer,delta_ticks,frametime_ms\n", csv_) == EOF) ||
+        fflush(csv_) != 0) {
+        fclose(csv_); csv_ = nullptr; return false;
+    }
+    clear_pending(this);
     previous_ticks_ = 0;
     return true;
 }
 void Writer::stop() {
+    clear_pending(this);
     if (csv_) { fflush(csv_); fclose(csv_); csv_ = nullptr; }
     previous_ticks_ = 0;
 }
@@ -56,7 +107,8 @@ bool Writer::append_present(const FrameInfo& i) {
         static_cast<unsigned long long>(i.ticks), static_cast<unsigned long long>(i.frequency),
         i.title_id, i.display_buffer, static_cast<unsigned long long>(delta), ms) < 0) return false;
     previous_ticks_ = i.ticks;
-    return fflush(csv_) == 0;
+    if (note_appended(this) >= kFlushEveryLines) return fflush(csv_) == 0;
+    return true;
 }
 bool Writer::write_rgba8_bmp(const char* filename, const uint8_t* pixels,
                              uint32_t w, uint32_t h, size_t pitch) {
@@ -82,6 +134,7 @@ bool Writer::write_rgba8_bmp(const char* filename, const uint8_t* pixels,
         ok = fwrite(row, 1, static_cast<size_t>(row_bytes), f) == row_bytes;
     }
     free(row);
+    if (fflush(f) != 0 || ferror(f)) ok = false;
     return (fclose(f) == 0) && ok;
 }
 }

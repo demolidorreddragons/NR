@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #include "display_overlay.h"
@@ -330,6 +332,101 @@ int main() {
   assert(plan.groups_x == 480 && plan.groups_y == 270);
   assert(plan.pixel_count == 3840ull * 2160);
   assert(plan.ten_bit == 1 && plan.veil_reduction == 25);
+
+  // Single toggle state machine: debounce applies to the
+  // overlay too (previously the bridge toggled overlay on
+  // every raw press edge, ignoring neural_toggle debounce).
+  pne_nr_runtime_reset();
+  flags = pne_nr_runtime_combo_sample(1, 1000000);  // press
+  assert((flags & 16u) != 0 && pne_nr_runtime_overlay_on() == 1);
+  pne_nr_runtime_combo_sample(0, 1050000);  // bounced release
+  flags = pne_nr_runtime_combo_sample(1, 1100000);  // still held
+  assert((flags & 16u) != 0);  // no second toggle
+  assert((flags & 2u) == 0);   // and no change reported
+  pne_nr_runtime_combo_sample(0, 1200000);  // accepted release
+  flags = pne_nr_runtime_combo_sample(1, 1250000);  // bounce press
+  assert((flags & 16u) != 0 && pne_nr_runtime_overlay_on() == 1);
+  pne_nr_runtime_combo_sample(0, 1400000);
+  flags = pne_nr_runtime_combo_sample(1, 1600000);  // real press
+  assert((flags & 16u) == 0 && pne_nr_runtime_overlay_on() == 0);
+  pne_nr_runtime_combo_sample(0, 1800000);
+
+  // Non-monotonic clock fails closed: intent cleared too.
+  pne_nr_runtime_combo_sample(1, 2000000);
+  assert(pne_nr_runtime_overlay_on() == 1);
+  pne_nr_runtime_combo_sample(0, 2200000);
+  flags = pne_nr_runtime_combo_sample(1, 2100000);  // backwards
+  assert(pne_nr_runtime_overlay_on() == 0);
+  assert((flags & 16u) == 0 && (flags & 8u) != 0);
+
+  // force_off clears overlay + combo level (pad disconnect /
+  // quit / unload): a still-held combo sampled afterwards is
+  // a fresh press edge, not a desync against stale combo_down.
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  assert(pne_nr_runtime_overlay_on() == 1);
+  pne_nr_runtime_force_off();  // while combo still held
+  assert(pne_nr_runtime_overlay_on() == 0);
+  flags = pne_nr_runtime_combo_sample(1, 1200000);
+  assert((flags & 16u) != 0 && pne_nr_runtime_overlay_on() == 1);
+  // Gate loss preserves intent (bubble is gate-independent)
+  // while neural stays off; explicit force_off clears it.
+  pne_nr_runtime_set_preflight(1, 0, 0, 0, 0, 0, 0, 0);
+  assert(pne_nr_runtime_overlay_on() == 1);
+  assert(flip(7 * kFreq) == 0);
+  pne_nr_runtime_force_off();
+  assert(pne_nr_runtime_overlay_on() == 0);
+
+  // Concurrency: flip hook, flip-event draw, input toggle and
+  // getters hammer the bridge at once; the internal mutex
+  // must keep every access serialized (run under TSan in CI
+  // manually -- see audit notes). Bounded and join-checked.
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  pne_nr_runtime_combo_sample(0, 1200000);
+  static std::uint8_t small[640 * 360 * 4];
+  std::atomic<std::uint64_t> clock_us{2000000};
+  std::atomic<int> workers_done{0};
+  auto bump_clock = [&]() {
+    return clock_us.fetch_add(200000);
+  };
+  std::thread t_flip([&]() {
+    for (int i = 0; i < 2000; ++i) {
+      pne_nr_runtime_on_flip(1000000ull + (std::uint64_t)i * 16667,
+                             kFreq, (std::uint32_t)(i % 2), 1, 0,
+                             kTitle);
+      PneNrFlipProbe probe{};
+      pne_nr_runtime_probe_flip(bump_clock(), 1, 64, 64, 0, 0, 0,
+                                0, 1, (std::uint32_t)(i % 2), 0,
+                                i, 0, &probe);
+    }
+    ++workers_done;
+  });
+  std::thread t_draw([&]() {
+    for (int i = 0; i < 200; ++i) {
+      pne_nr_runtime_draw_bubble(small, sizeof(small),
+          (std::int32_t)0x80000000u, 1, 640, 360, 640, 16667,
+          fake_now_fast);
+      (void)pne_nr_runtime_overlay_diag();
+      (void)pne_nr_runtime_overlay_on();
+    }
+    ++workers_done;
+  });
+  std::thread t_input([&]() {
+    for (int i = 0; i < 500; ++i) {
+      pne_nr_runtime_combo_sample(i % 2, bump_clock());
+      (void)pne_nr_runtime_blockers();
+      (void)pne_nr_runtime_multiplier(kTitle);
+    }
+    ++workers_done;
+  });
+  t_flip.join(); t_draw.join(); t_input.join();
+  assert(workers_done == 3);
+  pne_nr_runtime_force_off();
+  assert(pne_nr_runtime_overlay_on() == 0);
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  assert(pne_nr_runtime_overlay_on() == 1);
 
   std::printf("nr_runtime_bridge ok\n");
   return 0;
