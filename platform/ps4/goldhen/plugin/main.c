@@ -89,6 +89,13 @@ static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
 static OrbisPthread g_input_thread;
 
+// Monotonic us clock for the bridge enhance cap/adaptation.
+static uint64_t pne_now_us(void) {
+ return g_frequency
+     ? sceKernelGetProcessTimeCounter() * 1000000ULL / g_frequency
+     : 0;
+}
+
 int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg) {
@@ -178,7 +185,8 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
     g_disp_buffers[prev],
     (uint64_t)g_disp_attr.pitchInPixel * (g_disp_attr.height + 128) * 4,
     g_disp_attr.pixelFormat, g_disp_attr.tilingMode, g_disp_attr.width,
-    g_disp_attr.height, g_disp_attr.pitchInPixel, frame_us);
+    g_disp_attr.height, g_disp_attr.pitchInPixel, frame_us,
+    pne_now_us);
   }
   // No silent gate: while overlay is on, log the draw
   // diagnosis every 600 flips so klog names the blocker.
@@ -188,13 +196,15 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
    const PneNrOverlayDiag d = pne_nr_runtime_overlay_diag();
    final_printf("overlay_diag reason=%u overlay=%d flip_result=%d "
     "handle_ok=%d index_ok=%d disp=%u/%d+%d score_base=%llu "
-    "score_neo=%llu winner=%d streak=%u enhance_px=%u "
+    "score_neo=%llu winner=%d streak=%u locked=%d "
+    "enhance_px=%u enhance_us=%u budget=%u "
     "written=%u attempts=%llu drawn=%llu\n",
     d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
     displayBufferIndex, g_disp_start, g_disp_num,
     (unsigned long long)d.score_base,
     (unsigned long long)d.score_neo, d.layout_winner,
-    d.layout_streak, d.enhance_last_pixels, d.written_last,
+    d.layout_streak, d.layout_locked, d.enhance_last_pixels,
+    d.enhance_last_us, d.enhance_budget_pixels, d.written_last,
     (unsigned long long)d.attempts,
     (unsigned long long)d.drawn_frames);
   }

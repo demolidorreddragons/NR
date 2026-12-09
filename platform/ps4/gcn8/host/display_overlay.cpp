@@ -190,9 +190,22 @@ std::uint32_t display_enhance_buffer(const DisplaySurface& s,
                                      const DisplayEnhanceParams& p,
                                      std::uint64_t start_pixel,
                                      std::uint64_t max_pixels) noexcept {
+  return display_enhance_buffer_timed(s, buffer, buffer_bytes, p,
+                                      start_pixel, max_pixels, 0,
+                                      nullptr, nullptr, nullptr);
+}
+std::uint32_t display_enhance_buffer_timed(
+    const DisplaySurface& s, std::uint8_t* buffer,
+    std::uint64_t buffer_bytes, const DisplayEnhanceParams& p,
+    std::uint64_t start_pixel, std::uint64_t max_pixels,
+    std::uint32_t cap_us, DisplayClockUsFn now_us, void* clock_ctx,
+    std::uint32_t* elapsed_us_out) noexcept {
+  if (elapsed_us_out) *elapsed_us_out = 0;
   if (!buffer || !display_enhance_enabled(p) ||
       !display_surface_qualified(s) || max_pixels == 0)
     return 0;
+  if (cap_us && !now_us) return 0;  // capped pass needs a clock
+  const std::uint64_t t0 = now_us ? now_us(clock_ctx) : 0;
   std::uint64_t total = display_surface_bytes(s) / 4;
   if (total > buffer_bytes / 4) total = buffer_bytes / 4;
   if (start_pixel >= total) return 0;
@@ -227,7 +240,14 @@ std::uint32_t display_enhance_buffer(const DisplaySurface& s,
     if (i & 2) excess = excess * 7 / 10;
     gains[i] = 1024 + excess * 1024 / 1000;
   }
+  std::uint64_t done = 0;
   for (std::uint64_t i = 0; i < count; ++i) {
+    // Hard cap: checked every 512 px (clock call cost is
+    // negligible next to 512 WC read+writes); overshoot is at
+    // most one 512-px chunk past cap_us.
+    if (cap_us && i && (i & 511) == 0 &&
+        now_us(clock_ctx) - t0 >= cap_us)
+      break;
     const std::uint32_t v = px[i];
     std::int32_t r, g, b;
     std::uint32_t alpha;
@@ -257,8 +277,14 @@ std::uint32_t display_enhance_buffer(const DisplaySurface& s,
                           (std::uint32_t)g << 10 | (std::uint32_t)b
                     : alpha | (std::uint32_t)r << 16 |
                           (std::uint32_t)g << 8 | (std::uint32_t)b;
+    done = i + 1;
   }
-  return (std::uint32_t)count;
+  if (elapsed_us_out && now_us) {
+    const std::uint64_t dt = now_us(clock_ctx) - t0;
+    *elapsed_us_out = dt > 0xffffffffull ? 0xffffffffu
+                                         : (std::uint32_t)dt;
+  }
+  return (std::uint32_t)done;
 }
 std::uint32_t display_read_tile_rgba8(const DisplaySurface& s,
                                       DisplayGpuMode gpu,

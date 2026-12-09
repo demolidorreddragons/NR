@@ -69,6 +69,21 @@ std::uint32_t display_enhance_buffer(const DisplaySurface& s,
                                      const DisplayEnhanceParams& p,
                                      std::uint64_t start_pixel,
                                      std::uint64_t max_pixels) noexcept;
+// Monotonic microsecond clock supplied by the caller (device
+// layer on PS4, fake in host tests); no clock ABI assumed here.
+using DisplayClockUsFn = std::uint64_t (*)(void* ctx) noexcept;
+// Enhance with a hard per-call time cap: the clock is checked
+// every 512 pixels and the pass stops as soon as cap_us is
+// reached, so a flip hook can never block on a full scan.
+// cap_us > 0 without a clock fails closed (0 processed).
+// elapsed_us_out (optional) receives the measured pass time,
+// LUT build included, for budget adaptation by measured cost.
+std::uint32_t display_enhance_buffer_timed(
+    const DisplaySurface& s, std::uint8_t* buffer,
+    std::uint64_t buffer_bytes, const DisplayEnhanceParams& p,
+    std::uint64_t start_pixel, std::uint64_t max_pixels,
+    std::uint32_t cap_us, DisplayClockUsFn now_us, void* clock_ctx,
+    std::uint32_t* elapsed_us_out) noexcept;
 // Read a tile (<=256x256) as RGBA8 through the qualified
 // layout: the CPU read path a future neural tile pass feeds
 // from. Returns pixels read; 0 when unqualified/out of range.

@@ -22,6 +22,18 @@ void all_gates() {
   pne_nr_runtime_set_preflight(1, 1, 1, 1, 1, 19, 1, 1);
 }
 }  // namespace
+// Fake monotonic clocks (extern "C" to match the bridge seam):
+// fast = 1us per call, slow = 100us per call (pass hits cap).
+extern "C" std::uint64_t fake_now_fast() {
+  static std::uint64_t t = 0;
+  return t += 1;
+}
+extern "C" std::uint64_t fake_now_slow() {
+  static std::uint64_t t = 0;
+  return t += 100;
+}
+namespace {
+}  // namespace
 
 int main() {
   pne_nr_runtime_reset();
@@ -143,7 +155,7 @@ int main() {
   // Image alteration behind Up+X: linear fake display buffer,
   // muted color everywhere; enhance must change pixels far
   // from the bubble and report stats; budget adapts down on
-  // long frame time.
+  // measured pass time under a hard microsecond cap.
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);  // overlay on
   pne_nr_runtime_combo_sample(0, 1200000);
@@ -154,24 +166,33 @@ int main() {
     std::memcpy(frame + i * 4, &v, 4);
   }
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
-      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667) > 0);
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      fake_now_fast) > 0);
   std::uint32_t center; std::memcpy(&center,
-      frame + (100u * 1920 + 960) * 4, 4);
+      frame + 960 * 4, 4);
   assert(center != 0xff6a5a4au);  // image really altered
   PneNrEnhanceStats stats = pne_nr_runtime_enhance_stats();
-  assert(stats.frames == 1 &&
-         stats.last_pixels == 1920u * 1080u / 4);
+  assert(stats.frames == 1 && stats.last_pixels == 16384 &&
+         stats.cap_us == 1500 && stats.last_pass_us < stats.cap_us);
+  // Fast measured pass grows the budget at most 2x.
+  assert(stats.budget_pixels <= 16384u * 2);
+  // Slow measured pass (not frame time): hard cap stops it
+  // early and the next budget shrinks from measured cost.
+  const std::uint32_t budget_before = stats.budget_pixels;
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
-      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 40000) > 0);
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      fake_now_slow) > 0);
   stats = pne_nr_runtime_enhance_stats();
-  assert(stats.budget_pixels == 1920u * 1080u / 8);
-  assert(stats.last_pixels == stats.budget_pixels);
+  assert(stats.last_pass_us >= stats.cap_us);
+  assert(stats.last_pixels < budget_before);
+  assert(stats.budget_pixels < budget_before);
   // Overlay off: nothing altered.
   pne_nr_runtime_combo_sample(1, 2000000);
   pne_nr_runtime_combo_sample(0, 2200000);
   assert(pne_nr_runtime_overlay_on() == 0);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
-      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667) == 0);
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      fake_now_fast) == 0);
 
   // Tiled 4K (device geometry): layout-ambiguous uniform
   // frame must still get the pointwise enhance (invariant to
@@ -187,9 +208,10 @@ int main() {
   for (std::uint64_t i = 0; i < 3840ull * 2176; ++i)
     std::memcpy(tiled + i * 4, &muted10, 4);
   assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
-      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667) == 0);
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+      fake_now_fast) == 0);
   PneNrOverlayDiag diag = pne_nr_runtime_overlay_diag();
-  assert(diag.reason == 4 && diag.enhance_last_pixels > 0);
+  assert(diag.reason == 4 && diag.enhance_last_pixels == 16384);
   std::uint32_t px0; std::memcpy(&px0, tiled, 4);
   assert(px0 != muted10);  // image altered despite no bubble
   // Detailed Neo frame: smooth gradient + deterministic noise.
@@ -209,13 +231,44 @@ int main() {
       std::memcpy(tiled + pne::gcn8::display_pixel_offset(
           surf, pne::gcn8::DisplayGpuMode::neo, x, y), &packed, 4);
     }
+  // Ambiguous frame pauses (not resets) the streak: device
+  // evidence had winner=1 streak=1 forever under motion.
+  static std::uint8_t saved[3840ull * 2176 * 4];
+  std::memcpy(saved, tiled, sizeof(tiled));
+  assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+      fake_now_fast) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == 5 && diag.layout_streak == 1);
+  for (std::uint64_t i = 0; i < 3840ull * 2176; ++i)
+    std::memcpy(tiled + i * 4, &muted10, 4);
+  assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+      fake_now_fast) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == 4 && diag.layout_streak == 1 &&
+         diag.layout_winner == 1);
+  std::memcpy(tiled, saved, sizeof(tiled));
   std::uint32_t drawn = 0;
-  for (int i = 0; i < 3; ++i)
+  for (int i = 0; i < 2; ++i)
     drawn = pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
-        (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667);
+        (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+        fake_now_fast);
   diag = pne_nr_runtime_overlay_diag();
   assert(drawn > 0 && diag.reason == 0 && diag.layout_winner == 1);
-  assert(diag.drawn_frames == 1);
+  assert(diag.drawn_frames == 1 && diag.layout_locked == 1);
+  // Locked: scoring stops, so even a now-uniform (ambiguous)
+  // frame still draws through the locked Neo layout and the
+  // recorded scores do not change.
+  const std::uint64_t sb = diag.score_base, sn = diag.score_neo;
+  for (std::uint64_t i = 0; i < 3840ull * 2176; ++i)
+    std::memcpy(tiled + i * 4, &muted10, 4);
+  assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+      fake_now_fast) > 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.layout_locked == 1 && diag.score_base == sb &&
+         diag.score_neo == sn && diag.drawn_frames == 2);
 
   std::printf("nr_runtime_bridge ok\n");
   return 0;

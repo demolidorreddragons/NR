@@ -105,6 +105,22 @@ int main() {
                                 1000) == 0);
   assert(display_enhance_buffer(s, buf, sizeof(buf), preset,
                                 ~0ull - 1, 1000) == 0);
+  // Timed pass: hard cap stops early, elapsed reported, and
+  // a capped pass without a clock fails closed.
+  struct FakeClock { std::uint64_t t = 0, step = 100; };
+  FakeClock fc;
+  auto fake_now = [](void* ctx) noexcept -> std::uint64_t {
+    auto* c = (FakeClock*)ctx;
+    return c->t += c->step;
+  };
+  std::uint32_t elapsed = 0;
+  const std::uint32_t capped = display_enhance_buffer_timed(
+      s, buf, sizeof(buf), preset, 0, 1000000, 1500, fake_now,
+      &fc, &elapsed);
+  assert(capped > 0 && capped < 100000 && elapsed >= 1500);
+  assert(display_enhance_buffer_timed(s, buf, sizeof(buf),
+             preset, 0, 1000, 1500, nullptr, nullptr,
+             &elapsed) == 0);
   // Tile read through Neo layout (neural read path).
   std::memset(buf, 0, sizeof(buf));
   const std::uint32_t red =
