@@ -17,10 +17,11 @@ extern "C" {
 // The GNM backend/device/submit-gate/calibration contracts are
 // linked and prepared observe-only (embedded .sb registers
 // parsed, scratch assessed, arena/submission planned, flip
-// pacing recorded); nothing here dispatches GNM work, submits
-// a command buffer, reads a framebuffer or blits the overlay
-// until device evidence qualifies each gate
-// (docs/PRX_RUNTIME_BRIDGE.md).
+// pacing recorded); nothing here dispatches GNM work or submits
+// a command buffer until device evidence qualifies each gate
+// (docs/PRX_RUNTIME_BRIDGE.md). The one device-proven write
+// path is the FPS bubble + image-enhance overlay drawn into
+// the captured display buffer behind the toggle (below).
 
 // Reset all bridge state (toggle OFF, empty preflight, default
 // per-title config, zero calibration). Call from plugin_load.
@@ -45,13 +46,20 @@ uint32_t pne_nr_runtime_blockers(void);
 void pne_nr_runtime_set_calibration(uint32_t cost_per_budget_unit_us,
                                     uint32_t tile_budget);
 
+// Combo-sample result flags.
+enum PneNrComboFlags {
+  PNE_NR_FLAG_ENABLED = 1,
+  PNE_NR_FLAG_CHANGED = 2,
+  PNE_NR_FLAG_FLUSH_CACHE = 4,
+  PNE_NR_FLAG_PLAIN_FLIP = 8,
+  // FPS bubble overlay on (toggled by the same Up+X press,
+  // independent of the neural gates).
+  PNE_NR_FLAG_OVERLAY_ON = 16
+};
 // Feed one combo-level sample (D-pad Up + Cross (X), plain
 // press; the device layer reports only held/not-held plus a
 // monotonic timestamp -- no pad ABI crosses this seam).
-// Returns flag bits: 1=enabled, 2=changed, 4=flush temporal
-// cache, 8=plain flip.
-// Flag 16 in combo_sample return: FPS bubble overlay on
-// (toggled by the same Up+X press, independent of neural gates).
+// Returns PneNrComboFlags bits.
 uint32_t pne_nr_runtime_combo_sample(int combo_held,
                                      uint64_t timestamp_us);
 
@@ -81,8 +89,9 @@ typedef struct PneNrFpsOverlay {
   uint32_t frame_time_us;   // smoothed (EMA)
 } PneNrFpsOverlay;
 
-// FPS bubble model for the title; the device layer only
-// rasterizes it (no draw path exists in the plugin yet).
+// FPS bubble model for the title. Rasterizing into staging
+// is pne_nr_runtime_rasterize_overlay; drawing into the
+// captured display buffer is pne_nr_runtime_draw_bubble.
 PneNrFpsOverlay pne_nr_runtime_fps_overlay(uint64_t title_key,
                                            uint32_t frame_time_us);
 
@@ -143,7 +152,12 @@ int pne_nr_runtime_apply_calibration(uint32_t frame_time_p95_us,
 
 // Per-title config menu state behind the bridge. Action:
 // 0 none,1 up,2 down,3 left,4 right,5 confirm,6 back.
-// Returns flags: 1=open, 2=saved, 4=flush cache, 8=plain flip.
+enum PneNrMenuFlags {
+  PNE_NR_MENU_FLAG_OPEN = 1,
+  PNE_NR_MENU_FLAG_SAVED = 2,
+  PNE_NR_MENU_FLAG_FLUSH_CACHE = 4,
+  PNE_NR_MENU_FLAG_PLAIN_FLIP = 8
+};
 int pne_nr_runtime_menu_open(uint64_t title_key);
 uint32_t pne_nr_runtime_menu_action(uint32_t action);
 // Rasterize menu (when open) or FPS bubble into RGBA8 staging.
@@ -241,16 +255,29 @@ typedef struct PneNrEnhanceStats {
 } PneNrEnhanceStats;
 PneNrEnhanceStats pne_nr_runtime_enhance_stats(void);
 // Why the last draw attempt did/did not draw, for klog
-// diagnosis on device (no silent gate). reason: 0 drawn,
-// 1 overlay off, 2 bad buffer/height, 3 surface unqualified,
-// 4 layout ambiguous (margin too small), 5 layout streak < 3,
-// 6 bubble raster failed, 7 overlay draw wrote nothing.
+// diagnosis on device (no silent gate).
+enum PneNrOverlayReason {
+  PNE_NR_REASON_DRAWN = 0,
+  PNE_NR_REASON_OVERLAY_OFF = 1,
+  PNE_NR_REASON_BAD_BUFFER = 2,
+  PNE_NR_REASON_SURFACE_UNQUALIFIED = 3,
+  PNE_NR_REASON_LAYOUT_AMBIGUOUS = 4,  // margin too small
+  PNE_NR_REASON_LAYOUT_STREAK = 5,     // streak < lock count
+  PNE_NR_REASON_RASTER_FAILED = 6,
+  PNE_NR_REASON_DRAW_WROTE_NOTHING = 7
+};
+// Layout winner values in the diagnosis below.
+enum PneNrLayoutWinner {
+  PNE_NR_LAYOUT_NONE = -1,
+  PNE_NR_LAYOUT_BASE = 0,
+  PNE_NR_LAYOUT_NEO = 1
+};
 typedef struct PneNrOverlayDiag {
   uint32_t reason;
   int overlay_on;
   uint64_t score_base;
   uint64_t score_neo;
-  int layout_winner;  // -1 none, 0 base, 1 neo
+  int layout_winner;  // PneNrLayoutWinner
   uint32_t layout_streak;
   int layout_locked;
   uint32_t enhance_last_pixels;

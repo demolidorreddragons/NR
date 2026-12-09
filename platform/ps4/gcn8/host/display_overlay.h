@@ -42,8 +42,9 @@ std::uint64_t display_layout_score(const DisplaySurface& s,
 // pointwise on the CPU through the same evidenced buffer.
 // Pointwise math is invariant to the tiling permutation, so
 // the pass scans the surface sequentially in raw order (no
-// per-pixel offset math, cache-friendly) and only needs the
-// caller to have qualified format/tiling/layout first.
+// per-pixel offset math, cache-friendly) and does not need
+// base/Neo layout detection; format/tiling/geometry must
+// still qualify (display_surface_qualified).
 // Clarity here is midtone contrast (S-curve), not a spatial
 // unsharp mask; atmosphere is preserved (light veil lift).
 struct DisplayEnhanceParams {
