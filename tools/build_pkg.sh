@@ -50,10 +50,31 @@ clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables \
   -isystem /usr/include/x86_64-linux-gnu -I"$GOLDHEN_SDK/include" \
   -c "$ROOT/installer/main.c" -o "$STAGE/installer.o"
 
+# Config menu screen + host menu/raster contracts (same objects
+# the PRX links; no <cmath>/<algorithm> in these TUs).
+MENU_OBJS=""
+for src in installer/menu_app.cpp \
+           platform/ps4/gcn8/host/render_config_menu.cpp \
+           platform/ps4/gcn8/host/fps_bubble_raster.cpp \
+           platform/ps4/gcn8/host/frame_generator.cpp \
+           platform/ps4/gcn8/host/neural_toggle.cpp \
+           platform/ps4/gcn8/host/framebuffer_adapter.cpp \
+           platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp; do
+  obj="$STAGE/$(basename "$src" .cpp).o"
+  clang++ --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables \
+    -fno-exceptions -fno-rtti -std=c++17 \
+    -isysroot "$OO_PS4_TOOLCHAIN" -isystem "$OO_PS4_TOOLCHAIN/include" \
+    -isystem "$OO_PS4_TOOLCHAIN/include/c++/v1" \
+    -isystem /usr/include/x86_64-linux-gnu -I"$GOLDHEN_SDK/include" \
+    -c "$ROOT/$src" -o "$obj"
+  MENU_OBJS="$MENU_OBJS $obj"
+done
+
 # Match the OpenOrbis sample linker flags: let link.x/crt1.o define startup.
 ld.lld -m elf_x86_64 -pie --script "$OO_PS4_TOOLCHAIN/link.x" \
-  --eh-frame-hdr -L"$OO_PS4_TOOLCHAIN/lib" "$STAGE/installer.o" \
-  -lc -lkernel -lSceSystemService "$OO_PS4_TOOLCHAIN/lib/crt1.o" \
+  --eh-frame-hdr -L"$OO_PS4_TOOLCHAIN/lib" "$STAGE/installer.o" $MENU_OBJS \
+  -lc -lkernel -lSceSystemService -lScePad -lSceUserService -lc++ \
+  "$OO_PS4_TOOLCHAIN/lib/crt1.o" \
   -o "$STAGE/installer.elf"
 test -s "$STAGE/installer.elf"
 readelf -h "$STAGE/installer.elf" | grep -Eq 'Class:[[:space:]]+ELF64'

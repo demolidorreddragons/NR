@@ -1,0 +1,242 @@
+// NR configuration app screen: opens showing only the render
+// config menu (Deniz's product shape). Drawing/input use only
+// evidenced surfaces:
+// - VideoOut: same call sequence as opengnm/tests/
+//   hardware_smoke.c (Open/GetResolutionStatus/direct-memory
+//   buffers/SetBufferAttribute/RegisterBuffers/AddFlipEvent/
+//   SetFlipRate/SubmitFlip), resolved at runtime with
+//   sceKernelDlsym because the pinned OpenOrbis libSceVideoOut
+//   stub does not export sceVideoOutRegisterBuffers (proven by
+//   the plugin link failure; same pattern as plugin main.c).
+// - Pad/UserService: same calls/constants as the GoldHEN
+//   plugin input thread (scePadInit/Open/GetHandle/ReadState,
+//   ORBIS_PAD_BUTTON_* from orbis/Pad.h), linked -lScePad
+//   -lSceUserService like the PRX.
+// - Menu model + raster: pne::gcn8 render_config_menu /
+//   fps_bubble_raster into the linear RGBA8 VideoOut buffer
+//   (A8B8G8R8 byte order matches the staging layout).
+// Fail-closed: any unresolved symbol or VideoOut failure
+// returns nonzero and the installer keeps its notification
+// path; nothing here touches the plugin or plugins.ini.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+extern "C" {
+#include <orbis/Pad.h>
+#include <orbis/UserService.h>
+#include <orbis/VideoOut.h>
+#include <orbis/libkernel.h>
+}
+
+#include "../platform/ps4/gcn8/host/fps_bubble_raster.h"
+#include "../platform/ps4/gcn8/host/render_config_menu.h"
+#include "menu_input.h"
+
+namespace {
+
+using namespace pne::gcn8;
+
+constexpr const char* kConfigPath =
+    "/data/GoldHEN/ps4_neural_engine_config.txt";
+constexpr std::uint64_t kUniversalTitleKey = 1;
+constexpr int kBufferCount = 2;
+
+struct VideoOutFns {
+    int32_t (*open)(int32_t, int32_t, int32_t, void*);
+    int32_t (*close)(int32_t);
+    int32_t (*get_resolution)(int32_t, OrbisVideoOutResolutionStatus*);
+    void (*set_attribute)(OrbisVideoOutBufferAttribute*, uint32_t,
+                          uint32_t, uint32_t, uint32_t, uint32_t,
+                          uint32_t);
+    int32_t (*register_buffers)(int32_t, int32_t, void* const*,
+                                int32_t,
+                                const OrbisVideoOutBufferAttribute*);
+    int32_t (*unregister_buffers)(int32_t, int32_t);
+    int32_t (*add_flip_event)(OrbisKernelEqueue, int32_t, void*);
+    int32_t (*set_flip_rate)(int32_t, int32_t);
+    int32_t (*submit_flip)(int32_t, int32_t, int32_t, int64_t);
+};
+
+template <typename Fn>
+bool resolve(int32_t module, const char* name, Fn* out) {
+    void* address = nullptr;
+    if (sceKernelDlsym(module, name, &address) != 0 || !address)
+        return false;
+    *out = reinterpret_cast<Fn>(address);
+    return true;
+}
+
+bool resolve_video_out(VideoOutFns* fns) {
+    int32_t module = static_cast<int32_t>(
+        sceKernelLoadStartModule("libSceVideoOut.sprx", 0, nullptr,
+                                 0, nullptr, nullptr));
+    if (module < 0)
+        module = static_cast<int32_t>(sceKernelLoadStartModule(
+            "/system/common/lib/libSceVideoOut.sprx", 0, nullptr, 0,
+            nullptr, nullptr));
+    if (module < 0) return false;
+    return resolve(module, "sceVideoOutOpen", &fns->open) &&
+           resolve(module, "sceVideoOutClose", &fns->close) &&
+           resolve(module, "sceVideoOutGetResolutionStatus",
+                   &fns->get_resolution) &&
+           resolve(module, "sceVideoOutSetBufferAttribute",
+                   &fns->set_attribute) &&
+           resolve(module, "sceVideoOutRegisterBuffers",
+                   &fns->register_buffers) &&
+           resolve(module, "sceVideoOutUnregisterBuffers",
+                   &fns->unregister_buffers) &&
+           resolve(module, "sceVideoOutAddFlipEvent",
+                   &fns->add_flip_event) &&
+           resolve(module, "sceVideoOutSetFlipRate",
+                   &fns->set_flip_rate) &&
+           resolve(module, "sceVideoOutSubmitFlip",
+                   &fns->submit_flip);
+}
+
+void load_store(RenderConfigStore* store) {
+    *store = RenderConfigStore{};
+    FILE* f = std::fopen(kConfigPath, "rb");
+    if (!f) return;
+    char text[8192];
+    std::size_t n = std::fread(text, 1, sizeof(text) - 1, f);
+    std::fclose(f);
+    text[n] = 0;
+    // Corrupt text clears to defaults inside deserialize.
+    (void)render_config_store_deserialize(store, text, n);
+}
+
+bool save_store(const RenderConfigStore& store) {
+    char text[8192];
+    std::size_t need =
+        render_config_store_serialize(&store, text, sizeof(text));
+    if (need == 0 || need > sizeof(text)) return false;
+    FILE* f = std::fopen(kConfigPath, "wb");
+    if (!f) return false;
+    bool ok = std::fwrite(text, 1, need - 1, f) == need - 1;
+    if (std::fclose(f) != 0) ok = false;
+    return ok;
+}
+
+int open_pad() {
+    int32_t user = 0;
+    if (sceUserServiceGetInitialUser(&user) < 0) return 0;
+    int h = scePadOpen(user, 0, 0, 0);
+    if (h == ORBIS_PAD_ERROR_ALREADY_OPENED)
+        h = scePadGetHandle(user, 0, 0);
+    return h > 0 ? h : 0;
+}
+
+}  // namespace
+
+extern "C" int pne_menu_app_run(void) {
+    VideoOutFns vo{};
+    if (!resolve_video_out(&vo)) return 10;
+
+    int32_t handle = vo.open(0, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
+    if (handle < 0) return 11;
+    OrbisVideoOutResolutionStatus status{};
+    if (vo.get_resolution(handle, &status) != 0) {
+        vo.close(handle);
+        return 12;
+    }
+    const uint32_t width = status.width ? status.width : 1920;
+    const uint32_t height = status.height ? status.height : 1080;
+    const std::size_t buffer_size =
+        static_cast<std::size_t>(width) * height * 4;
+    const std::size_t stride =
+        (buffer_size + 0xffffu) & ~std::size_t(0xffffu);
+
+    off_t direct = -1;
+    if (sceKernelAllocateDirectMemory(
+            0, static_cast<off_t>(sceKernelGetDirectMemorySize()),
+            stride * kBufferCount, 64 * 1024, 3 /* WC_GARLIC */,
+            &direct) != 0) {
+        vo.close(handle);
+        return 13;
+    }
+    void* mapped = nullptr;
+    const int protection = 0x01 | 0x02 | 0x10;  // CPU R/W + GPU R
+    if (sceKernelMapDirectMemory(&mapped, stride * kBufferCount,
+                                 protection, 0, direct,
+                                 64 * 1024) != 0) {
+        vo.close(handle);
+        return 14;
+    }
+    void* addresses[kBufferCount] = {
+        mapped,
+        static_cast<uint8_t*>(mapped) + stride};
+    OrbisVideoOutBufferAttribute attr{};
+    vo.set_attribute(&attr, ORBIS_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB,
+                     ORBIS_VIDEO_OUT_TILING_MODE_LINEAR,
+                     ORBIS_VIDEO_OUT_ASPECT_RATIO_16_9, width, height,
+                     width);
+    if (vo.register_buffers(handle, 0, addresses, kBufferCount,
+                            &attr) < 0) {
+        vo.close(handle);
+        return 15;
+    }
+    OrbisKernelEqueue queue = 0;
+    if (sceKernelCreateEqueue(&queue, "pne menu flips") != 0 ||
+        vo.add_flip_event(queue, handle, nullptr) != 0) {
+        vo.close(handle);
+        return 16;
+    }
+    vo.set_flip_rate(handle, ORBIS_VIDEO_OUT_FLIP_60HZ);
+
+    OrbisUserServiceInitializeParams params{};
+    params.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
+    (void)sceUserServiceInitialize(&params);
+    const bool pad_ok = scePadInit() >= 0;
+    int pad = pad_ok ? open_pad() : 0;
+
+    RenderConfigStore store;
+    load_store(&store);
+    RenderMenuState menu{};
+    if (!render_menu_open(&menu, &store, kUniversalTitleKey)) {
+        vo.close(handle);
+        return 17;
+    }
+
+    const PneMenuButtons buttons{ORBIS_PAD_BUTTON_UP,
+                                 ORBIS_PAD_BUTTON_DOWN,
+                                 ORBIS_PAD_BUTTON_LEFT,
+                                 ORBIS_PAD_BUTTON_RIGHT,
+                                 ORBIS_PAD_BUTTON_CROSS,
+                                 ORBIS_PAD_BUTTON_CIRCLE};
+    PneMenuInput input{0};
+    int64_t frame = 0;
+    bool running = true;
+    while (running) {
+        if (pad <= 0 && pad_ok) pad = open_pad();
+        OrbisPadData data{};
+        if (pad > 0 && scePadReadState(pad, &data) == 0 &&
+            data.connected) {
+            PneMenuAction action = pne_menu_input_sample(
+                &input, &buttons, data.buttons);
+            if (action != PNE_MENU_NONE) {
+                RenderMenuVerdict verdict = render_menu_update(
+                    &menu, &store,
+                    static_cast<RenderMenuAction>(action));
+                if (verdict.saved) (void)save_store(store);
+                if (!verdict.open) running = false;
+            }
+        }
+        const int index = static_cast<int>(frame % kBufferCount);
+        auto* pixels = static_cast<uint8_t*>(addresses[index]);
+        std::memset(pixels, 0x10, buffer_size);
+        Rgba8Staging staging{pixels, width, height, width * 4};
+        (void)render_menu_rasterize(menu, &staging);
+        (void)vo.submit_flip(handle, index,
+                             ORBIS_VIDEO_OUT_FLIP_VSYNC, frame);
+        ++frame;
+        OrbisKernelEvent event{};
+        int out = 0;
+        (void)sceKernelWaitEqueue(queue, &event, 1, &out, 0);
+        sceKernelUsleep(16000);
+    }
+    for (int i = 0; i < kBufferCount; ++i)
+        vo.unregister_buffers(handle, i);
+    vo.close(handle);
+    return 0;
+}

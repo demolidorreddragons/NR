@@ -1,0 +1,15 @@
+diff --git a/tools/build_pkg.sh b/tools/build_pkg.sh
+index ed8108c..6b1dc5e 100644
+--- a/tools/build_pkg.sh
++++ b/tools/build_pkg.sh
+@@ -62,8 +62,9 @@ for src in installer/menu_app.cpp \
+            platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp; do
+   obj="$STAGE/$(basename "$src" .cpp).o"
+   clang++ --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables \
+-    -fno-exceptions -fno-rtti \
++    -fno-exceptions -fno-rtti -std=c++17 \
+     -isysroot "$OO_PS4_TOOLCHAIN" -isystem "$OO_PS4_TOOLCHAIN/include" \
++    -isystem "$OO_PS4_TOOLCHAIN/include/c++/v1" \
+     -isystem /usr/include/x86_64-linux-gnu -I"$GOLDHEN_SDK/include" \
+     -c "$ROOT/$src" -o "$obj"
+   MENU_OBJS="$MENU_OBJS $obj"
