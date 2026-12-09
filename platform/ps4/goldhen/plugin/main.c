@@ -512,7 +512,12 @@ static void *flip_event_thread(void *arg) {
   const int wait_result =
       sceKernelWaitEqueue(queue, &event, 1, &out, &timeout_us);
   if (wait_result != 0 || out < 1) {
-   if (wait_result != 0) sceKernelUsleep(1000);  // anti-spin
+   // Anti-spin for EVERY no-event outcome: a success return
+   // with out==0 (timeout semantics are not evidenced in
+   // this repo) previously looped with no sleep at all --
+   // disp_snapshot/overlay_on mutex churn at full CPU,
+   // contending the submit thread's record_flip locks.
+   sceKernelUsleep(1000);
    continue;
   }
   // Consume exactly one submitted-flip record per event,
@@ -705,8 +710,13 @@ static void run_gpu_probe(void) {
      NULL, NULL);
    if (r.submit_result == 0) {
     r.submit_done_result = sceGnmSubmitDone();
+    // Poll deadline from the submit, not from start_us: the
+    // AreSubmitsAllowed poll above can run 50x5 ms = 250 ms,
+    // longer than the 200 ms label limit, which would exit
+    // this loop before the fence could land.
+    const uint64_t submit_us = pne_now_us();
     while (!r.label_seen &&
-           pne_now_us() - start_us < PNE_GPU_PROBE_POLL_LIMIT_US) {
+           pne_now_us() - submit_us < PNE_GPU_PROBE_POLL_LIMIT_US) {
      if (*label != 0) r.label_seen = 1;
      else sceKernelUsleep(1000);
     }
@@ -737,10 +747,21 @@ static void run_gpu_probe(void) {
 // DispatchDirect (12) + proven EOP fence (6) = 53 dwords.
 static void run_gpu_enhance_selftest(void) {
  if (!g_gpu_probe_arena) return;
+ // Check submits-allowed BEFORE prepare: prepare latches
+ // the one-shot attempted flag, so discovering allowed!=1
+ // afterwards would burn the only self-test for this load.
+ // Unlatched here, the next ON edge retries.
+ if (sceGnmAreSubmitsAllowed() != 1) {
+  final_printf("gpu_enhance_selftest skipped=not_allowed\n");
+  return;
+ }
  PneNrGpuEnhanceSelfTest t;
  if (!pne_nr_runtime_gpu_enhance_selftest_prepare(
       (uint64_t)(uintptr_t)g_gpu_probe_arena, &t)) {
-  final_printf("gpu_enhance_selftest skipped=gate\n");
+  // arena_hi != 0 names the >=4 GiB table-address failure
+  // (32-bit user SGPR) instead of hiding it behind "gate".
+  final_printf("gpu_enhance_selftest skipped=gate arena_hi=%u\n",
+   (uint32_t)((uint64_t)(uintptr_t)g_gpu_probe_arena >> 32));
   return;
  }
  uint8_t *arena = (uint8_t *)g_gpu_probe_arena;
@@ -761,6 +782,16 @@ static void run_gpu_enhance_selftest(void) {
   t.groups_x, t.groups_y, 1, 0);
  const int fence_ok = pne_nr_runtime_gpu_probe_build_dcb(
   (uint64_t)(uintptr_t)label, dcb + 47);
+ // Diagnostic only (submitted bytes unchanged): dump the
+ // driver-encoded SetCsShader head/tail and the full
+ // DispatchDirect packet, so klog proves the real packet
+ // sizes/dims (groups vs total threads, NUM_THREAD rewrite)
+ // even when the surface verify only reports mismatches.
+ final_printf("gpu_enhance_encode set0=%08x set24=%08x "
+  "disp=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
+  "%08x %08x\n", dcb[0], dcb[24], dcb[35], dcb[36], dcb[37],
+  dcb[38], dcb[39], dcb[40], dcb[41], dcb[42], dcb[43],
+  dcb[44], dcb[45], dcb[46]);
  int32_t submit_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
  int32_t done_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
  int label_seen = 0;

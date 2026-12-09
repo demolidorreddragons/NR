@@ -45,6 +45,16 @@ def main():
     assert "title_profile_unqualified" in blockers(ev)
     # Empty evidence blocks everything, never allows.
     assert len(blockers({})) >= 8
+    # Malformed evidence is rejected, never crashes or allows.
+    assert blockers([]) == ["evidence_malformed_not_object"]
+    assert blockers("x") == ["evidence_malformed_not_object"]
+    assert blockers({"prx": "x"})
+    ev = copy.deepcopy(GOOD)
+    ev["prx"]["list_size_bytes"] = ev["prx"]["get_size_bytes"] = True
+    assert "prx_size_conflict" in blockers(ev)
+    ev = copy.deepcopy(GOOD)
+    ev["prx"]["list_size_bytes"] = ev["prx"]["get_size_bytes"] = 0
+    assert "prx_size_conflict" in blockers(ev)
     print("test_hardware_evidence: PASS")
 
 
