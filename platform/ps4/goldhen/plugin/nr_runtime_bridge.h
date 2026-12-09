@@ -205,10 +205,13 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
     PneNrDisplayBufferProbe* summary_out);
 
 // Draw FPS bubble into a captured display buffer (first visible
-// effect). Fail-closed on format/tiling/geometry; tiled layout
-// (base vs Neo) must win detection clearly 3 flips in a row
-// before any write. Returns pixels written (0 = nothing drawn,
-// including overlay toggled off).
+// effect). Fail-closed on format/tiling/geometry. The pointwise
+// enhance pass is tiling-permutation invariant, so it runs on a
+// qualified surface without layout detection; only the bubble
+// needs the tiled layout (base vs Neo), which must win by a
+// clear margin 3 flips in a row before any bubble write.
+// Returns bubble pixels written (0 = no bubble, including
+// overlay toggled off; enhance may still have run, see diag).
 uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us);
@@ -225,6 +228,24 @@ typedef struct PneNrEnhanceStats {
   uint32_t frames;
 } PneNrEnhanceStats;
 PneNrEnhanceStats pne_nr_runtime_enhance_stats(void);
+// Why the last draw attempt did/did not draw, for klog
+// diagnosis on device (no silent gate). reason: 0 drawn,
+// 1 overlay off, 2 bad buffer/height, 3 surface unqualified,
+// 4 layout ambiguous (margin too small), 5 layout streak < 3,
+// 6 bubble raster failed, 7 overlay draw wrote nothing.
+typedef struct PneNrOverlayDiag {
+  uint32_t reason;
+  int overlay_on;
+  uint64_t score_base;
+  uint64_t score_neo;
+  int layout_winner;  // -1 none, 0 base, 1 neo
+  uint32_t layout_streak;
+  uint32_t enhance_last_pixels;
+  uint32_t written_last;
+  uint64_t attempts;
+  uint64_t drawn_frames;
+} PneNrOverlayDiag;
+PneNrOverlayDiag pne_nr_runtime_overlay_diag(void);
 
 #ifdef __cplusplus
 }

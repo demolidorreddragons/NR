@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 
+#include "display_overlay.h"
 #include "nr_runtime_bridge.h"
 
 namespace {
@@ -171,6 +172,50 @@ int main() {
   assert(pne_nr_runtime_overlay_on() == 0);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667) == 0);
+
+  // Tiled 4K (device geometry): layout-ambiguous uniform
+  // frame must still get the pointwise enhance (invariant to
+  // tiling), with diag naming the bubble blocker; a detailed
+  // Neo frame (realistic ~1.05x score separation, far under
+  // the old unreachable 2x margin) must draw after 3 flips.
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  pne_nr_runtime_combo_sample(0, 1200000);
+  static std::uint8_t tiled[3840ull * 2176 * 4];
+  const std::uint32_t muted10 = pne::gcn8::display_pack_pixel(
+      (std::int32_t)0x88000000u, 0xff6a5a4au);
+  for (std::uint64_t i = 0; i < 3840ull * 2176; ++i)
+    std::memcpy(tiled + i * 4, &muted10, 4);
+  assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667) == 0);
+  PneNrOverlayDiag diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == 4 && diag.enhance_last_pixels > 0);
+  std::uint32_t px0; std::memcpy(&px0, tiled, 4);
+  assert(px0 != muted10);  // image altered despite no bubble
+  // Detailed Neo frame: smooth gradient + deterministic noise.
+  const pne::gcn8::DisplaySurface surf{
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840};
+  std::uint32_t rng = 12345;
+  for (std::uint32_t y = 0; y < 2160; ++y)
+    for (std::uint32_t x = 0; x < 3840; ++x) {
+      rng = rng * 1664525u + 1013904223u;
+      const std::uint32_t n = (rng >> 24) % 21;
+      const std::uint32_t rgba =
+          (60 + x * 120 / 3840 + n) |
+          (60 + y * 100 / 2160 + n) << 8 |
+          (90 + n) << 16 | 255u << 24;
+      const std::uint32_t packed = pne::gcn8::display_pack_pixel(
+          surf.pixel_format, rgba);
+      std::memcpy(tiled + pne::gcn8::display_pixel_offset(
+          surf, pne::gcn8::DisplayGpuMode::neo, x, y), &packed, 4);
+    }
+  std::uint32_t drawn = 0;
+  for (int i = 0; i < 3; ++i)
+    drawn = pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
+        (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(drawn > 0 && diag.reason == 0 && diag.layout_winner == 1);
+  assert(diag.drawn_frames == 1);
 
   std::printf("nr_runtime_bridge ok\n");
   return 0;

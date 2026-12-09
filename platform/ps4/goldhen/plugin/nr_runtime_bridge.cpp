@@ -68,6 +68,13 @@ struct BridgeState {
   std::uint32_t enhance_last_pixels = 0;
   std::uint64_t enhance_total_pixels = 0;
   std::uint32_t enhance_frames = 0;
+  // Overlay draw diagnosis (klog): last gate outcome.
+  std::uint32_t diag_reason = 1;
+  std::uint64_t diag_score_base = 0;
+  std::uint64_t diag_score_neo = 0;
+  std::uint32_t diag_written_last = 0;
+  std::uint64_t diag_attempts = 0;
+  std::uint64_t diag_drawn_frames = 0;
 };
 
 BridgeState g_state{};
@@ -504,28 +511,65 @@ int pne_nr_runtime_overlay_on(void) { return g_state.overlay_on ? 1 : 0; }
 uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us) {
-  if (!g_state.overlay_on || !buffer || height > 2160) return 0;
+  ++g_state.diag_attempts;
+  g_state.diag_written_last = 0;
+  if (!g_state.overlay_on) { g_state.diag_reason = 1; return 0; }
+  if (!buffer || height > 2160) { g_state.diag_reason = 2; return 0; }
   DisplaySurface surf{pixel_format, tiling_mode, width, height, pitch};
-  if (!display_surface_qualified(surf)) return 0;
+  if (!display_surface_qualified(surf)) {
+    g_state.diag_reason = 3;
+    return 0;
+  }
+  // Layout decision is scored BEFORE the enhance pass: the
+  // budgeted raw scan enhances only part of the surface and
+  // would corrupt the smoothness scores. A blocked layout
+  // defers only the bubble; enhance below still runs.
+  bool layout_blocked = false;
   DisplayGpuMode gpu = DisplayGpuMode::neo;
   if (tiling_mode == 0) {
     const std::uint64_t sb = display_layout_score(
         surf, DisplayGpuMode::base, (const std::uint8_t*)buffer, buffer_bytes);
     const std::uint64_t sn = display_layout_score(
         surf, DisplayGpuMode::neo, (const std::uint8_t*)buffer, buffer_bytes);
-    if (sb == ~0ull || sn == ~0ull) return 0;
+    g_state.diag_score_base = sb;
+    g_state.diag_score_neo = sn;
+    if (sb == ~0ull || sn == ~0ull) {
+      g_state.diag_reason = 4;
+      g_state.layout_streak = 0;
+      layout_blocked = true;
+    } else {
     const int winner = sn < sb ? 1 : 0;
     const std::uint64_t win = winner ? sn : sb, lose = winner ? sb : sn;
-    if (win * 2 >= lose) { g_state.layout_streak = 0; return 0; }
-    if (winner == g_state.layout_winner) ++g_state.layout_streak;
-    else { g_state.layout_winner = winner; g_state.layout_streak = 1; }
-    if (g_state.layout_streak < 3) return 0;
+    // Fail-closed but attainable: winner must beat the loser
+    // by >1.5% (win/lose <= 0.985) 3 flips in a row, with
+    // dense layout sampling. Host simulation of detailed/
+    // noisy Neo frames gives ~3% separation; pure noise
+    // gives ~0.3% and stays blocked. The old 2x margin was
+    // unreachable on real frames.
+    if (lose == 0 || win * 200 > lose * 197) {
+      g_state.diag_reason = 4;
+      g_state.layout_streak = 0;
+      g_state.layout_winner = -1;
+      layout_blocked = true;
+    }
+    if (!layout_blocked) {
+      if (winner == g_state.layout_winner) ++g_state.layout_streak;
+      else { g_state.layout_winner = winner; g_state.layout_streak = 1; }
+    }
+    if (!layout_blocked && g_state.layout_streak < 3) {
+      g_state.diag_reason = 5;
+      layout_blocked = true;
+    }
     gpu = winner ? DisplayGpuMode::neo : DisplayGpuMode::base;
+    }
   }
   // Real image alteration first (bubble drawn after, so it is
   // not enhanced): menu enhance fields, or the menu preset
-  // when the title has none saved. Same qualified buffer and
-  // layout detection as the bubble; fail-closed above.
+  // when the title has none saved. Pointwise math is invariant
+  // to the tiling permutation, so this must NOT be gated on
+  // base/Neo layout detection -- that coupling silently
+  // blocked both effects on device (real detailed frames
+  // score only ~1.05x apart, never the old 2x margin).
   {
     TitleRenderConfig ecfg =
         render_config_for_title(&g_state.configs, 1);
@@ -557,6 +601,7 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     g_state.enhance_total_pixels += g_state.enhance_last_pixels;
     if (g_state.enhance_last_pixels) ++g_state.enhance_frames;
   }
+  if (layout_blocked) return 0;
   static std::uint8_t staging_px[512 * 2160 * 4];
   for (std::uint32_t i = 0; i < 512u * height * 4u; ++i) staging_px[i] = 0;
   Rgba8Staging staging{staging_px, 512, height, 512 * 4};
@@ -565,9 +610,30 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
   TitleRenderConfig cfg = title; cfg.fps_counter = true;
   const FpsOverlay overlay =
       fps_counter_update(&g_state.fps, cfg, frame_time_us);
-  if (!fps_bubble_rasterize(overlay, &staging)) return 0;
-  return display_overlay_draw(surf, gpu, (std::uint8_t*)buffer,
-                              buffer_bytes, staging);
+  if (!fps_bubble_rasterize(overlay, &staging)) {
+    g_state.diag_reason = 6;
+    return 0;
+  }
+  const std::uint32_t written = display_overlay_draw(
+      surf, gpu, (std::uint8_t*)buffer, buffer_bytes, staging);
+  g_state.diag_written_last = written;
+  g_state.diag_reason = written ? 0 : 7;
+  if (written) ++g_state.diag_drawn_frames;
+  return written;
+}
+PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
+  PneNrOverlayDiag out{};
+  out.reason = g_state.diag_reason;
+  out.overlay_on = g_state.overlay_on ? 1 : 0;
+  out.score_base = g_state.diag_score_base;
+  out.score_neo = g_state.diag_score_neo;
+  out.layout_winner = g_state.layout_winner;
+  out.layout_streak = g_state.layout_streak;
+  out.enhance_last_pixels = g_state.enhance_last_pixels;
+  out.written_last = g_state.diag_written_last;
+  out.attempts = g_state.diag_attempts;
+  out.drawn_frames = g_state.diag_drawn_frames;
+  return out;
 }
 PneNrEnhanceStats pne_nr_runtime_enhance_stats(void) {
   PneNrEnhanceStats out{};
