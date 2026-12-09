@@ -52,7 +52,8 @@ constexpr bool kCpuEnhanceWriteEnabled = false;
 // evidenced identity source (event payload / flip status)
 // or an ordered GPU DCB, never by flipping this alone
 // without that proof in the same change.
-constexpr bool kCpuDisplayWriteEnabled = false;
+constexpr bool kCpuDisplayWriteEnabled =
+    PNE_NR_CPU_DISPLAY_WRITE_ENABLED != 0;
 constexpr std::uint64_t kEnhanceInitialPx = 16384;
 constexpr std::uint64_t kEnhanceMinPx = 1024;
 constexpr std::uint32_t kLayoutStreakToLock = 3;
