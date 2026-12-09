@@ -1,4 +1,5 @@
 #include "gnm_device_layer.h"
+#include "gnm_gpu_probe.h"
 
 #include <cassert>
 #include <cstdio>
@@ -70,6 +71,72 @@ int main() {
            GnmDeviceError::bad_blit_geometry);
     assert(build_blit_plan(96, 96, 100, 7680, true, &blit) ==
            GnmDeviceError::bad_blit_geometry);
+
+    // GPU probe fence DCB: exact EVENT_WRITE_EOP encoding
+    // (opengnm drawcommandbuffer.c / test_drawcmd layout).
+    std::uint32_t dcb[kGpuProbeDcbDwords] = {};
+    assert(build_gpu_probe_fence_dcb(0x0000000123456780ull,
+                                     0x1122334455667788ull, dcb) ==
+           GpuProbeError::none);
+    assert(dcb[0] == ((3u << 30) | (4u << 16) | (0x47u << 8)));
+    assert(dcb[1] == (0x14u | (5u << 8)));
+    assert(dcb[2] == 0x23456780u);
+    assert(dcb[3] == (0x1u | (3u << 24) | (2u << 29)));
+    assert(dcb[4] == 0x55667788u && dcb[5] == 0x11223344u);
+    assert(build_gpu_probe_fence_dcb(0, 1, dcb) ==
+           GpuProbeError::bad_label_address);
+    assert(build_gpu_probe_fence_dcb(0x100004, 1, dcb) ==
+           GpuProbeError::bad_label_address);
+    assert(build_gpu_probe_fence_dcb(1ull << 48, 1, dcb) ==
+           GpuProbeError::bad_label_address);
+    assert(build_gpu_probe_fence_dcb(0x100000, 0, dcb) ==
+           GpuProbeError::bad_value);
+    assert(build_gpu_probe_fence_dcb(0x100000, 1, nullptr) ==
+           GpuProbeError::null_input);
+    assert(kGpuProbeArenaBytes == 2ull * 1024 * 1024);
+    assert((kGpuProbeLabelOffset & 7) == 0);
+    assert(kGpuProbeFenceValue != 0);
+
+    // Probe verdict: nothing proven by default; permanent
+    // enhance-dispatch blockers always reported.
+    const std::uint32_t permanent =
+        kGpuProbeBlockerEnhanceShaderAbsent |
+        kGpuProbeBlockerDisplayDescriptorUnqualified |
+        kGpuProbeBlockerHookSubmitUnproven;
+    GpuProbeVerdict verdict = evaluate_gpu_probe(GpuProbeSteps{});
+    assert(verdict.proven_mask == 0);
+    assert((verdict.blockers & permanent) == permanent);
+    assert(verdict.blockers & kGpuProbeBlockerArenaUnproven);
+    assert(verdict.blockers & kGpuProbeBlockerFenceUnproven);
+    // Full success proves arena/submit/fence only.
+    GpuProbeSteps steps{};
+    steps.resolved_mask = kGpuProbeSymAll;
+    steps.submits_allowed = 1;
+    steps.alloc_result = steps.map_result = 0;
+    steps.cpu_rw_ok = true;
+    steps.submit_result = steps.submit_done_result = 0;
+    steps.label_seen = true;
+    verdict = evaluate_gpu_probe(steps);
+    assert(verdict.proven_mask ==
+           (kGpuProbeProvenArena | kGpuProbeProvenSubmit |
+            kGpuProbeProvenFence));
+    assert(verdict.blockers == permanent);
+    // Label timeout: arena/submit proven, fence not.
+    steps.label_seen = false;
+    verdict = evaluate_gpu_probe(steps);
+    assert(!(verdict.proven_mask & kGpuProbeProvenFence));
+    assert(verdict.blockers & kGpuProbeBlockerFenceUnproven);
+    // Alloc failure proves nothing downstream.
+    steps.alloc_result = -1;
+    steps.label_seen = true;
+    verdict = evaluate_gpu_probe(steps);
+    assert(verdict.proven_mask == 0);
+
+    // One-shot gate.
+    GpuProbeGate gate{};
+    assert(gpu_probe_gate_try_begin(&gate));
+    assert(!gpu_probe_gate_try_begin(&gate));
+    assert(!gpu_probe_gate_try_begin(nullptr));
 
     std::printf("gnm_device_layer ok\n");
     return 0;

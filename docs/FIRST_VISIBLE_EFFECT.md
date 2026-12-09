@@ -90,3 +90,20 @@ display_read_tile_rgba8 adds the bounded CPU tile-read path
 dispatch yet. Also fixed: bridge config lookup used
 title_key 0 (invalid/plain, bubble hidden); now universal
 profile key 1. Host: 31/31 Debug (asserts live).
+
+## Update 2026-12-09: minimal GPU proof probe
+CPU enhance cannot cover 4K per flip (device: ~3-4k px/flip
+at the 1500us cap, artifact band, no visible improvement),
+so the next proof is GPU-side. Behind the same Up+X ON edge,
+once per plugin load and from the input thread (never the
+flip hook), the plugin resolves sceGnmAreSubmitsAllowed /
+sceGnmSubmitCommandBuffers / sceGnmSubmitDone at runtime,
+allocates/maps one 2 MiB WC_GARLIC arena, submits a
+fence-only EVENT_WRITE_EOP DCB of its own (hardware_smoke.c
+pattern, encoding in gnm_gpu_probe) and polls the EOP label
+with a 200ms bound, logging one gpu_probe klog line with
+step codes and the blocker mask. No shader dispatch and no
+title/display buffer access. Still unproven/blocked after a
+clean probe: enhance compute shader (none embedded), GPU
+descriptor writing the tiled display buffer, and submitting
+from inside the flip hook. Host: 31/31.

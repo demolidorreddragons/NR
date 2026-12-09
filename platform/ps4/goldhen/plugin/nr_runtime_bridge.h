@@ -4,8 +4,8 @@
 extern "C" {
 #endif
 
-// C ABI seam between the GoldHEN plugin scaffold (main.c, C) and
-// the host contracts (platform/ps4/gcn8/host/*.hpp-style C++):
+// C ABI seam between the GoldHEN plugin (main.c, C) and the
+// host contracts (platform/ps4/gcn8/host/*.h, C++):
 // plugin preflight, neural toggle, per-title render config menu,
 // framebuffer adapter config and the FPS bubble overlay model.
 //
@@ -127,6 +127,44 @@ int pne_nr_runtime_may_submit(void);
 int pne_nr_runtime_submit_guard_acquire(void);
 void pne_nr_runtime_submit_guard_release(void);
 
+// --- Minimal GPU proof probe (gnm_gpu_probe.h) ---
+// One-shot, behind the Up+X toggle, run by the plugin input
+// thread (never the flip hook): resolve the GNM submit
+// symbols, allocate/map a garlic arena, submit a fence-only
+// DCB of our own and poll the EOP label. No shader dispatch,
+// no title/display buffer access. Step codes are raw driver
+// returns; kPneNrGpuProbeStepNotRun marks a step never run.
+#define PNE_NR_GPU_PROBE_STEP_NOT_RUN 0x7fffffff
+typedef struct PneNrGpuProbeResult {
+  uint32_t resolved_mask;  // GpuProbeSymbol bits
+  int32_t submits_allowed;  // raw AreSubmitsAllowed return
+  int32_t alloc_result;
+  int32_t map_result;
+  int cpu_rw_ok;
+  int32_t submit_result;
+  int32_t submit_done_result;
+  int label_seen;
+  uint32_t elapsed_us;
+  uint64_t arena_base;  // never logged; qualifies the arena
+} PneNrGpuProbeResult;
+// 1 exactly once per reset; later calls return 0.
+int pne_nr_runtime_gpu_probe_begin(void);
+// Record the probe outcome; returns the GpuProbeBlocker mask
+// still blocking a GPU enhance dispatch (shader absent,
+// display descriptor unqualified and hook submit unproven
+// stay set until device evidence exists). A proven arena +
+// fence qualifies arena/fence in the submit gate and a
+// positive AreSubmitsAllowed answer is recorded; hook
+// reentrancy/ordering/queue-full stay unproven, so
+// may_submit stays 0.
+uint32_t pne_nr_runtime_gpu_probe_report(
+    const PneNrGpuProbeResult* result);
+uint32_t pne_nr_runtime_gpu_probe_blockers(void);
+// Build the 6-dword fence DCB for the probe arena label.
+// Returns 1 on success, 0 fail-closed (bad address/value).
+int pne_nr_runtime_gpu_probe_build_dcb(uint64_t label_gpu_addr,
+                                       uint32_t out_dwords[6]);
+
 // Flip pacing recorded from on_flip metadata (observe-only
 // stage-8 evidence). valid=0 until >=120 flips with sane
 // intervals are recorded.
@@ -151,7 +189,7 @@ int pne_nr_runtime_apply_calibration(uint32_t frame_time_p95_us,
                                      uint32_t reserve_us);
 
 // Per-title config menu state behind the bridge. Action:
-// 0 none,1 up,2 down,3 left,4 right,5 confirm,6 back.
+// 0 none, 1 up, 2 down, 3 left, 4 right, 5 confirm, 6 back.
 enum PneNrMenuFlags {
   PNE_NR_MENU_FLAG_OPEN = 1,
   PNE_NR_MENU_FLAG_SAVED = 2,
