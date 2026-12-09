@@ -152,10 +152,11 @@ int main() {
   assert(pne_nr_runtime_blit_plan(64, 64, 256, 1920 * 4, 0,
                                   &packets, &dwords) == 0);
 
-  // Image alteration behind Up+X: linear fake display buffer,
-  // muted color everywhere; enhance must change pixels far
-  // from the bubble and report stats; budget adapts down on
-  // measured pass time under a hard microsecond cap.
+  // CPU enhance write disabled until GPU dispatch proves
+  // (device 2026-12-09: rotating ~4500 px/flip slice is a
+  // running artifact; whole-frame CPU is slow-motion).
+  // Bubble still draws; no pixel outside it is altered and
+  // enhance stats stay zero.
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);  // overlay on
   pne_nr_runtime_combo_sample(0, 1200000);
@@ -169,24 +170,18 @@ int main() {
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
       fake_now_fast) > 0);
   std::uint32_t center; std::memcpy(&center,
-      frame + 960 * 4, 4);
-  assert(center != 0xff6a5a4au);  // image really altered
+      frame + (540 * 1920 + 960) * 4, 4);
+  assert(center == 0xff6a5a4au);  // image NOT altered by CPU
   PneNrEnhanceStats stats = pne_nr_runtime_enhance_stats();
-  assert(stats.frames == 1 && stats.last_pixels == 16384 &&
-         stats.cap_us == 1500 && stats.last_pass_us < stats.cap_us);
-  // Fast measured pass grows the budget at most 2x.
-  assert(stats.budget_pixels <= 16384u * 2);
-  // Slow measured pass (not frame time): hard cap stops it
-  // early and the next budget shrinks from measured cost.
-  const std::uint32_t budget_before = stats.budget_pixels;
+  assert(stats.frames == 0 && stats.last_pixels == 0 &&
+         stats.total_pixels == 0 && stats.cursor == 0);
+  // Repeated flips: still no slice, cursor never advances.
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
       fake_now_slow) > 0);
   stats = pne_nr_runtime_enhance_stats();
-  assert(stats.last_pass_us >= stats.cap_us);
-  assert(stats.last_pixels < budget_before);
-  assert(stats.budget_pixels < budget_before);
-  // Overlay off: nothing altered.
+  assert(stats.last_pixels == 0 && stats.cursor == 0);
+  // Overlay off: nothing drawn.
   pne_nr_runtime_combo_sample(1, 2000000);
   pne_nr_runtime_combo_sample(0, 2200000);
   assert(pne_nr_runtime_overlay_on() == 0);
@@ -194,48 +189,9 @@ int main() {
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
       fake_now_fast) == 0);
 
-  // Rotating coverage: the enhance slice must advance
-  // instead of re-enhancing the fixed start=0 band every
-  // flip (device artifact, ~3-4k px/flip at the cap).
-  pne_nr_runtime_reset();
-  pne_nr_runtime_combo_sample(1, 1000000);
-  pne_nr_runtime_combo_sample(0, 1200000);
-  for (std::uint32_t i = 0; i < 1920u * 1080u; ++i) {
-    const std::uint32_t v = 0xff6a5a4au;
-    std::memcpy(frame + i * 4, &v, 4);
-  }
-  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
-      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
-      fake_now_fast) > 0);
-  stats = pne_nr_runtime_enhance_stats();
-  assert(stats.cursor == stats.last_pixels && stats.cursor > 0);
-  const std::uint64_t cursor_after_first = stats.cursor;
-  for (std::uint32_t i = 0; i < 1920u * 1080u; ++i) {
-    const std::uint32_t v = 0xff6a5a4au;
-    std::memcpy(frame + i * 4, &v, 4);
-  }
-  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
-      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
-      fake_now_fast) > 0);
-  stats = pne_nr_runtime_enhance_stats();
-  assert(stats.cursor == cursor_after_first + stats.last_pixels);
-  std::uint32_t px_first, px_rotated;
-  std::memcpy(&px_first, frame, 4);
-  std::memcpy(&px_rotated, frame + (cursor_after_first + 100) * 4, 4);
-  // Bubble may overwrite the top-left, so probe just past it:
-  // the rotated slice changed, the pre-cursor slice did not
-  // (except bubble rows, avoided by the offset below).
-  std::uint32_t px_before;
-  std::memcpy(&px_before, frame + 8000 * 4, 4);
-  assert(px_rotated != 0xff6a5a4au);
-  assert(px_before == 0xff6a5a4au);
-  (void)px_first;
-
   // Tiled 4K (device geometry): layout-ambiguous uniform
-  // frame must still get the pointwise enhance (invariant to
-  // tiling), with diag naming the bubble blocker; a detailed
-  // Neo frame (realistic ~1.05x score separation, far under
-  // the old unreachable 2x margin) must draw after 3 flips.
+  // frame draws no bubble and (CPU enhance disabled) alters
+  // no pixel; diag names the bubble blocker, enhance_px=0.
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);
   pne_nr_runtime_combo_sample(0, 1200000);
@@ -248,9 +204,9 @@ int main() {
       (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
       fake_now_fast) == 0);
   PneNrOverlayDiag diag = pne_nr_runtime_overlay_diag();
-  assert(diag.reason == 4 && diag.enhance_last_pixels == 16384);
+  assert(diag.reason == 4 && diag.enhance_last_pixels == 0);
   std::uint32_t px0; std::memcpy(&px0, tiled, 4);
-  assert(px0 != muted10);  // image altered despite no bubble
+  assert(px0 == muted10);  // no CPU slice artifact
   // Detailed Neo frame: smooth gradient + deterministic noise.
   const pne::gcn8::DisplaySurface surf{
       (std::int32_t)0x88000000u, 0, 3840, 2160, 3840};

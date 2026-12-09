@@ -137,8 +137,9 @@ void pne_nr_runtime_submit_guard_release(void);
 
 // --- Minimal GPU proof probe (gnm_gpu_probe.h) ---
 // One-shot, behind the Up+X toggle, run by the plugin input
-// thread (never the flip hook): resolve the GNM submit
-// symbols, allocate/map a garlic arena, submit a fence-only
+// thread (never the flip hook): direct GNM submit imports
+// (runtime module/dlsym resolved 0/3 on device), allocate/map
+// a garlic arena, submit a fence-only
 // DCB of our own and poll the EOP label. No shader dispatch,
 // no title/display buffer access. Step codes are raw driver
 // returns; kPneNrGpuProbeStepNotRun marks a step never run.
@@ -176,8 +177,9 @@ uint32_t pne_nr_runtime_gpu_probe_blockers(void);
 // for the display buffer and proven hook submit. The last
 // three have no device evidence yet (shader not in the
 // embedded 19, descriptor/coherence unproven), so today
-// ready stays 0 and blockers name why; the CPU pass remains
-// the only enhance write. Bits 0..6 mirror GpuProbeBlocker.
+// ready stays 0 and blockers name why; the CPU enhance
+// write is disabled until then (running-slice artifact on
+// device). Bits 0..6 mirror GpuProbeBlocker.
 enum PneNrGpuEnhanceBlocker {
   PNE_NR_GPU_BLOCK_SYMBOLS = 1u << 0,
   PNE_NR_GPU_BLOCK_SUBMITS = 1u << 1,
@@ -317,17 +319,14 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
     PneNrClockUsFn now_us);
 int pne_nr_runtime_overlay_on(void);
-// Image-enhance pass run inside draw_bubble before the bubble:
-// menu enhance fields or the menu preset, pointwise CPU scan
-// of the qualified display buffer. Device evidence 2026-12-09:
-// the old quarter-surface start (eighth floor = 1044480 px at
-// 4K) blocked the flip hook into slow-motion. Now the budget
-// starts at 16384 px, every pass is hard-capped in measured
-// microseconds, and the next budget is sized from the measured
-// pass time (never frame time), growing at most 2x per flip.
-// Coverage rotates (cursor advances/wraps) instead of the
-// fixed start=0 band that artifacted on device; CPU still
-// cannot enhance a whole 4K frame per flip (see bridge).
+// Image-enhance stats. The CPU write pass is DISABLED until
+// the GPU dispatch proves: device 2026-12-09 showed both
+// failure modes -- whole-frame coverage blocked the flip
+// hook into slow-motion, and the budgeted rotating slice
+// (~4500 px/flip at 4K) is a visibly running artifact.
+// Stats therefore stay zero (enhance_px=0 in klog) while
+// the bubble keeps drawing. Formula/params live on in
+// display_overlay + the GPU plan above.
 typedef struct PneNrEnhanceStats {
   uint32_t last_pixels;
   uint32_t budget_pixels;

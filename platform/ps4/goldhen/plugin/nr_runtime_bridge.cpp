@@ -29,6 +29,15 @@ constexpr std::uint32_t kFlipRing = 512;
 // measured microseconds; budget starts tiny and is resized
 // from measured pass time, at most doubling per flip.
 constexpr std::uint32_t kEnhanceCapUs = 1500;
+// CPU enhance write DISABLED until the GPU path proves:
+// device 2026-12-09, rotating cursor at ~4500 px/flip on an
+// 8.3M px surface is a visibly running enhanced slice
+// (artifact across the screen and over the bubble), and no
+// CPU budget fixes that -- covering the frame per flip is
+// the slow-motion failure. Bubble still draws; stats stay
+// zero so klog shows enhance_px=0. Re-enable only behind a
+// proven GPU dispatch, never as a partial CPU slice.
+constexpr bool kCpuEnhanceWriteEnabled = false;
 constexpr std::uint64_t kEnhanceInitialPx = 16384;
 constexpr std::uint64_t kEnhanceMinPx = 1024;
 constexpr std::uint32_t kLayoutStreakToLock = 3;
@@ -343,6 +352,12 @@ void run_enhance_pass(const DisplaySurface& surf,
                       std::uint8_t* buffer,
                       std::uint64_t buffer_bytes,
                       PneNrClockUsFn now_us) {
+  if (!kCpuEnhanceWriteEnabled) {
+    (void)surf; (void)buffer; (void)buffer_bytes; (void)now_us;
+    g_state.enhance_last_pixels = 0;
+    g_state.enhance_last_us = 0;
+    return;
+  }
   TitleRenderConfig config =
       render_config_for_title(&g_state.configs, kUniversalTitleKey);
   if (!config.veil_reduction && !config.vibrance &&
@@ -929,8 +944,8 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     return 0;
   }
   std::uint8_t* pixels = static_cast<std::uint8_t*>(buffer);
-  // Layout first (scoring must precede the enhance scan),
-  // then enhance (never gated on layout), then the bubble.
+  // Layout first, then the (currently disabled) CPU enhance
+  // pass, then the bubble.
   const LayoutDecision layout =
       decide_layout(surf, pixels, buffer_bytes);
   run_enhance_pass(surf, pixels, buffer_bytes, now_us);

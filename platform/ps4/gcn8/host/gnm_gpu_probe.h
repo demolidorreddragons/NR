@@ -27,9 +27,13 @@ namespace pne::gcn8 {
 // - Submit: sceGnmSubmitCommandBuffers(1, addrs, sizes, NULL,
 //   NULL) then sceGnmSubmitDone (gnmdriver.h, smoke test);
 //   sceGnmAreSubmitsAllowed is the evidenced query. The
-//   plugin resolves these at runtime (sceKernelDlsym on
-//   libSceGnmDriver.sprx, same pattern as the VideoOut hook)
-//   so a missing export fails closed instead of not loading.
+//   plugin imports these directly (-lSceGnmDriver, same
+//   binding as the device-proven flip hook): runtime
+//   LoadStartModule+dlsym on libSceGnmDriver.sprx resolved
+//   0/3 on device 2026-12-09 (arena alloc/map fine), so the
+//   module-name/load path was the failure, not the symbols.
+//   A missing stub export now fails the PRX link in CI,
+//   before deploy -- fail-closed.
 //
 // NOT evidenced, therefore never attempted here and always
 // reported as blockers: an enhance compute shader (none in

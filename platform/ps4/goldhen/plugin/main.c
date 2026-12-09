@@ -39,6 +39,23 @@ int32_t sceGnmSubmitAndFlipCommandBuffers(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg);
 HOOK_INIT(sceGnmSubmitAndFlipCommandBuffers);
+// GPU probe submit symbols as direct imports, same as the
+// flip hook above: the plugin already links -lSceGnmDriver
+// (Makefile) and that import binding is device-proven (the
+// hook fires). Runtime sceKernelLoadStartModule+dlsym on
+// "libSceGnmDriver.sprx" resolved 0/3 on device 2026-12-09
+// (gpu_probe resolved=0, arena alloc/map=0, cpu_rw=1) while
+// the same pattern worked for libSceVideoOut, so the module
+// name/load path -- not the symbols (gnmdriver.h declares
+// them, hardware_smoke.c links them) -- is the failing step.
+// Direct imports remove the module-name guess entirely; if
+// the stub lacked a symbol the PRX link would fail in CI,
+// before any deploy (fail-closed).
+int sceGnmAreSubmitsAllowed(void);
+int32_t sceGnmSubmitCommandBuffers(uint32_t count,
+ void *const dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
+ void *const ccbGpuAddrs[], uint32_t *ccbSizesInBytes);
+int sceGnmSubmitDone(void);
 // Public shadPS4/OpenOrbis-evidenced PS4 signature and attribute
 // layout (pixelFormat, tilingMode 0=tile/1=linear, aspectRatio,
 // width, height, pitchInPixel, option, reserved0, reserved1).
@@ -259,8 +276,8 @@ static void log_gpu_enhance_plan(void) {
 
 // Minimal GPU proof probe (gnm_gpu_probe.h): one-shot from
 // the input thread on the Up+X ON edge, never in the flip
-// hook. Resolves the GNM submit symbols at runtime (missing
-// export = fail-closed, plugin still loads), allocates/maps
+// hook. Uses the direct GNM submit imports above (runtime
+// module/dlsym resolution resolved 0/3 on device), allocates/maps
 // one garlic arena (hardware_smoke.c pattern), submits a
 // fence-only DCB of our own and polls the EOP label with a
 // bounded wait. No shader dispatch, no title/display buffer
@@ -274,20 +291,7 @@ static void log_gpu_enhance_plan(void) {
 #define PNE_GPU_PROBE_PROTECTION 0x33 /* CPU R/W + GPU R/W */
 #define PNE_GPU_PROBE_POLL_LIMIT_US 200000u
 #define PNE_GPU_PROBE_CPU_PATTERN 0x504e4547u /* "PNEG" */
-typedef int (*PneGnmAreSubmitsAllowedFn)(void);
-typedef int32_t (*PneGnmSubmitCommandBuffersFn)(uint32_t count,
- void *const dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
- void *const ccbGpuAddrs[], uint32_t *ccbSizesInBytes);
-typedef int (*PneGnmSubmitDoneFn)(void);
 static void *g_gpu_probe_arena = NULL;
-
-static void *resolve_gnm_symbol(int32_t module, const char *name) {
- void *address = NULL;
- if (module < 0 ||
-     sceKernelDlsym(module, name, &address) != 0)
-  return NULL;
- return address;
-}
 
 static void run_gpu_probe(void) {
  if (!pne_nr_runtime_gpu_probe_begin()) return;
@@ -295,25 +299,15 @@ static void run_gpu_probe(void) {
  r.alloc_result = r.map_result = r.submit_result =
   r.submit_done_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
  const uint64_t start_us = pne_now_us();
- int32_t module = (int32_t)sceKernelLoadStartModule(
-  "libSceGnmDriver.sprx", 0, NULL, 0, NULL, NULL);
- if (module < 0)
-  module = (int32_t)sceKernelLoadStartModule(
-   "/system/common/lib/libSceGnmDriver.sprx", 0, NULL, 0,
-   NULL, NULL);
- PneGnmAreSubmitsAllowedFn are_allowed =
-  (PneGnmAreSubmitsAllowedFn)resolve_gnm_symbol(
-   module, "sceGnmAreSubmitsAllowed");
- PneGnmSubmitCommandBuffersFn submit =
-  (PneGnmSubmitCommandBuffersFn)resolve_gnm_symbol(
-   module, "sceGnmSubmitCommandBuffers");
- PneGnmSubmitDoneFn submit_done =
-  (PneGnmSubmitDoneFn)resolve_gnm_symbol(
-   module, "sceGnmSubmitDone");
- if (are_allowed) r.resolved_mask |= 1u;
- if (submit) r.resolved_mask |= 2u;
- if (submit_done) r.resolved_mask |= 4u;
- if (are_allowed) r.submits_allowed = are_allowed();
+ // Direct imports (see declarations above): reaching here
+ // means the loader bound all three, so the mask is full.
+ // Log the names so klog proves which path ran; a missing
+ // export would have failed the PRX link/load, not here.
+ r.resolved_mask = 7u;
+ final_printf("gpu_probe symbols=linked "
+  "sceGnmAreSubmitsAllowed sceGnmSubmitCommandBuffers "
+  "sceGnmSubmitDone\n");
+ r.submits_allowed = sceGnmAreSubmitsAllowed();
  off_t direct = -1;
  r.alloc_result = sceKernelAllocateDirectMemory(0,
   (off_t)sceKernelGetDirectMemorySize(),
@@ -334,15 +328,16 @@ static void run_gpu_probe(void) {
     sizeof(uint64_t));
   *label = 0;
   uint32_t *dcb = (uint32_t *)g_gpu_probe_arena;
-  if (submit && submit_done && r.cpu_rw_ok &&
+  if (r.cpu_rw_ok &&
       pne_nr_runtime_gpu_probe_build_dcb(
        (uint64_t)(uintptr_t)label, dcb)) {
    void *dcb_addrs[1] = {g_gpu_probe_arena};
    uint32_t dcb_sizes[1] = {6u * sizeof(uint32_t)};
    r.submit_result =
-    submit(1, dcb_addrs, dcb_sizes, NULL, NULL);
+    sceGnmSubmitCommandBuffers(1, dcb_addrs, dcb_sizes,
+     NULL, NULL);
    if (r.submit_result == 0) {
-    r.submit_done_result = submit_done();
+    r.submit_done_result = sceGnmSubmitDone();
     while (!r.label_seen &&
            pne_now_us() - start_us < PNE_GPU_PROBE_POLL_LIMIT_US) {
      if (*label != 0) r.label_seen = 1;
@@ -521,10 +516,11 @@ static void *input_thread(void *arg) {
     // One-shot GPU proof on the ON edge, here on the input
     // thread (never in the flip hook); later toggles no-op.
     if ((flags & PNE_NR_FLAG_CHANGED) &&
-        (flags & PNE_NR_FLAG_OVERLAY_ON))
+        (flags & PNE_NR_FLAG_OVERLAY_ON)) {
      load_saved_config();
      run_gpu_probe();
      log_gpu_enhance_plan();
+    }
    }
    nr_combo_was_down = nr_combo_down;
    const uint32_t quit = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 |
