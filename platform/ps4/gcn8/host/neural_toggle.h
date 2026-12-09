@@ -12,9 +12,11 @@ namespace pne::gcn8 {
 // This is deliberately NOT an input ABI: no pad button codes,
 // touchpad semantics or GoldHEN/input API cross this seam. A
 // future device layer reports only whether the chosen combo
-// (D-pad Right + Options, a plain press, chosen by Deniz) is
-// currently held, with a monotonic timestamp. Conflict with the
-// title's own bindings is still a device-validation question;
+// (D-pad Up + Cross (X), a plain press, chosen by Deniz) is
+// currently held, with a monotonic timestamp. The earlier
+// D-pad Right + Options combo conflicted on device (Options
+// opens the God of War Ragnarok menu); conflict of the new
+// combo with the title's bindings is still to validate;
 // this contract only guarantees the
 // toggle behaviour once a combo level is supplied:
 //

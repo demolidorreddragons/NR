@@ -40,6 +40,7 @@ def validate(manifest_path: Path, inventory_path: Path | None = None,
     if expected_blocks is not None and blocks != expected_blocks:
         raise ValidationError(f"blockCount {blocks} != expected {expected_blocks}")
 
+    model_base = (root / "model").resolve()
     stages = m.get("stages")
     if not isinstance(stages, list) or not stages: raise ValidationError("stages must be a non-empty array")
     stage_map = {}
@@ -52,9 +53,8 @@ def validate(manifest_path: Path, inventory_path: Path | None = None,
         if p.is_absolute() or any(x in ("", ".", "..") for x in p.parts) or "\\" in rel or ":" in rel:
             raise ValidationError(f"{sid}: unsafe stage path {rel!r}")
         path = root / "model" / Path(*p.parts)
-        base = (root / "model").resolve()
         resolved = path.resolve(strict=False)
-        if resolved != base and base not in resolved.parents: raise ValidationError(f"{sid}: path escapes model directory")
+        if resolved != model_base and model_base not in resolved.parents: raise ValidationError(f"{sid}: path escapes model directory")
         if path.is_symlink() or not path.is_file(): raise ValidationError(f"{sid}: stage file missing or symlink: {path}")
         size = integer(size, f"{sid}.packedByteLength", 1)
         if not isinstance(digest, str) or not SHA.fullmatch(digest): raise ValidationError(f"{sid}: invalid SHA-256")
@@ -93,6 +93,7 @@ def validate(manifest_path: Path, inventory_path: Path | None = None,
     if missing_blocks:
         raise ValidationError(f"manifest is missing tensor records for blocks: {missing_blocks}")
 
+    actual_sizes = {t["name"]: t["byteLength"] for t in tensors}
     coverage = {}
     for sid, s in stage_map.items():
         spans = sorted(s["spans"]); end = 0; gaps = 0
@@ -114,15 +115,14 @@ def validate(manifest_path: Path, inventory_path: Path | None = None,
             n = r["name"]
             if n in expected: raise ValidationError(f"duplicate inventory record {n}")
             expected[n] = integer(r.get("payload_bytes"), f"{n}.payload_bytes", 1)
-        actual = {t["name"]: t["byteLength"] for t in tensors}
-        if expected != actual: raise ValidationError("manifest tensor names/byte lengths differ from source inventory")
+        if expected != actual_sizes: raise ValidationError("manifest tensor names/byte lengths differ from source inventory")
 
     reference_layout_count = 0
     reference_consumed_count = 0
     reference_unread_names = []
     if reference_layout:
         expected_layout = reference_layout_sizes()
-        actual_layout = {t["name"]: t["byteLength"] for t in tensors}
+        actual_layout = actual_sizes
         if actual_layout != expected_layout:
             missing = sorted(set(expected_layout) - set(actual_layout))[:5]
             extra = sorted(set(actual_layout) - set(expected_layout))[:5]
@@ -144,13 +144,14 @@ def validate(manifest_path: Path, inventory_path: Path | None = None,
 def reference_layout_sizes() -> dict[str, int]:
     """Expected record byte lengths from OpenDLSS-NR's pinned nr_graph.cpp."""
     def align_up(v, a): return (v + a - 1) // a * a
-    def fused_end(c):
-        heads = c // 32
+    def weights_end(c):
         expert = c >= 64
         count = c // 32 if expert else 0
         expand = count * c * 128 if expert else c * 128
-        weights = expand + (count * 128 * 32 + count * 32 * c if expert else 128 * c)
-        ffn_skip = weights + 16
+        return expand + (count * 128 * 32 + count * 32 * c if expert else 128 * c)
+    def fused_end(c):
+        heads = c // 32
+        ffn_skip = weights_end(c) + 16
         qkv = ffn_skip + c * 2 + 16
         relative = qkv + 3 * c * c
         scale = relative + heads * 8192
@@ -159,12 +160,8 @@ def reference_layout_sizes() -> dict[str, int]:
         return attention_skip + c * 2
     def upsample_size(input_channels, c):
         heads = c // 32
-        expert = c >= 64
-        count = c // 32 if expert else 0
-        expand = count * c * 128 if expert else c * 128
-        weights = expand + (count * 128 * 32 + count * 32 * c if expert else 128 * c)
         narrow_padding = 16 if c == 32 else 0
-        ffn_skip = weights + input_channels * c + narrow_padding
+        ffn_skip = weights_end(c) + input_channels * c + narrow_padding
         transition_scale = ffn_skip + c * 2 + narrow_padding
         qkv = transition_scale + c * 2
         relative = qkv + 3 * c * c

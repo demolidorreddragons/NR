@@ -4,173 +4,100 @@ Validate GCN8 source files for basic syntax and structure.
 This is a lightweight check that doesn't require a full compiler.
 """
 
-import os
 import re
 import sys
 from pathlib import Path
 
+# (opening, closing, label) delimiter pairs checked for balance.
+_DELIMITERS = (("{", "}", "brace", "braces"),
+               ("(", ")", "paren", "parentheses"),
+               ("[", "]", "bracket", "brackets"))
+_GLSL_SUFFIXES = (".comp", ".glsl", ".vert", ".frag")
+
+
+def _read(filepath):
+    with open(filepath, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def _delimiter_errors(content):
+    errors = []
+    for opening, closing, label, plural in _DELIMITERS:
+        count = 0
+        for i, ch in enumerate(content):
+            if ch == opening:
+                count += 1
+            elif ch == closing:
+                count -= 1
+                if count < 0:
+                    errors.append(
+                        f"Unbalanced closing {label} at position {i}")
+        if count != 0:
+            errors.append(f"Unbalanced {plural}: {count} unclosed")
+    return errors
+
+
+def _cpp_errors(content):
+    return _delimiter_errors(content)
+
+
+def _glsl_errors(content):
+    errors = _delimiter_errors(content)
+    if "#version" not in content:
+        errors.append("Missing #version directive")
+    if "void main()" not in content and "main()" not in content:
+        errors.append("Missing main() function")
+    return errors
+
+
+def _header_guard_errors(filepath, content):
+    if str(filepath).endswith((".h", ".hpp")):
+        if "#pragma once" not in content:
+            if (not re.search(r"#ifndef\s+\w+", content)
+                    or not re.search(r"#define\s+\w+", content)
+                    or not re.search(r"#endif", content)):
+                return ["Missing header guard "
+                        "(#pragma once or #ifndef/#define/#endif)"]
+    return []
+
+
+def _namespace_errors(filepath, content):
+    if "namespace pne::gcn8" not in content and "namespace pne {" not in content:
+        if str(filepath).endswith((".cpp", ".h")):
+            if "pne::gcn8" in content:
+                return ["Uses pne::gcn8 but doesn't declare namespace"]
+    return []
+
+
 def check_cpp_syntax(filepath):
     """Basic C++ syntax validation."""
-    with open(filepath, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    errors = []
-
-    # Check for balanced braces
-    brace_count = 0
-    for i, ch in enumerate(content):
-        if ch == '{':
-            brace_count += 1
-        elif ch == '}':
-            brace_count -= 1
-            if brace_count < 0:
-                errors.append(f"Unbalanced closing brace at position {i}")
-
-    if brace_count != 0:
-        errors.append(f"Unbalanced braces: {brace_count} unclosed")
-
-    # Check for balanced parentheses
-    paren_count = 0
-    for i, ch in enumerate(content):
-        if ch == '(':
-            paren_count += 1
-        elif ch == ')':
-            paren_count -= 1
-            if paren_count < 0:
-                errors.append(f"Unbalanced closing paren at position {i}")
-
-    if paren_count != 0:
-        errors.append(f"Unbalanced parentheses: {paren_count} unclosed")
-
-    # Check for balanced brackets
-    bracket_count = 0
-    for i, ch in enumerate(content):
-        if ch == '[':
-            bracket_count += 1
-        elif ch == ']':
-            bracket_count -= 1
-            if bracket_count < 0:
-                errors.append(f"Unbalanced closing bracket at position {i}")
-
-    if bracket_count != 0:
-        errors.append(f"Unbalanced brackets: {bracket_count} unclosed")
-
-    # Check for obvious syntax issues
-    lines = content.split('\n')
-    for i, line in enumerate(lines, 1):
-        stripped = line.strip()
-        # Check for missing semicolons after statements (basic heuristic)
-        if stripped and not stripped.startswith('//') and not stripped.startswith('#') and not stripped.startswith('/*'):
-            if stripped.endswith('{') or stripped.endswith('}') or stripped.startswith('if') or stripped.startswith('for') or stripped.startswith('while') or stripped.startswith('switch') or stripped.startswith('namespace') or stripped.startswith('class') or stripped.startswith('struct') or stripped.startswith('enum'):
-                continue
-            if ';' not in line and '=' in line and not line.strip().endswith('\\'):
-                # Might be missing semicolon
-                pass
-
-    return errors
+    return _cpp_errors(_read(filepath))
 
 
 def check_glsl_syntax(filepath):
     """Basic GLSL syntax validation."""
-    with open(filepath, 'r', encoding='utf-8') as f:
-        content = f.read()
+    return _glsl_errors(_read(filepath))
 
-    errors = []
-
-    # Check for balanced braces
-    brace_count = 0
-    for i, ch in enumerate(content):
-        if ch == '{':
-            brace_count += 1
-        elif ch == '}':
-            brace_count -= 1
-            if brace_count < 0:
-                errors.append(f"Unbalanced closing brace at position {i}")
-
-    if brace_count != 0:
-        errors.append(f"Unbalanced braces: {brace_count} unclosed")
-
-    # Check for balanced parentheses
-    paren_count = 0
-    for i, ch in enumerate(content):
-        if ch == '(':
-            paren_count += 1
-        elif ch == ')':
-            paren_count -= 1
-            if paren_count < 0:
-                errors.append(f"Unbalanced closing paren at position {i}")
-
-    if paren_count != 0:
-        errors.append(f"Unbalanced parentheses: {paren_count} unclosed")
-
-    # Check for balanced brackets
-    bracket_count = 0
-    for i, ch in enumerate(content):
-        if ch == '[':
-            bracket_count += 1
-        elif ch == ']':
-            bracket_count -= 1
-            if bracket_count < 0:
-                errors.append(f"Unbalanced closing bracket at position {i}")
-
-    if bracket_count != 0:
-        errors.append(f"Unbalanced brackets: {bracket_count} unclosed")
-
-    # Check for #version directive
-    if '#version' not in content:
-        errors.append("Missing #version directive")
-
-    # Check for main function
-    if 'void main()' not in content and 'main()' not in content:
-        errors.append("Missing main() function")
-
-    return errors
 
 def check_header_guards(filepath):
     """Check for proper header guards."""
-    with open(filepath, 'r', encoding='utf-8') as f:
-        content = f.read()
+    return _header_guard_errors(filepath, _read(filepath))
 
-    errors = []
-
-    filepath_str = str(filepath)
-    if filepath_str.endswith('.h') or filepath_str.endswith('.hpp'):
-        # Check for #pragma once or header guards
-        if '#pragma once' not in content:
-            # Check for traditional guards
-            if not re.search(r'#ifndef\s+\w+', content) or not re.search(r'#define\s+\w+', content) or not re.search(r'#endif', content):
-                errors.append("Missing header guard (#pragma once or #ifndef/#define/#endif)")
-
-    return errors
 
 def check_namespace_consistency(filepath):
     """Check namespace usage consistency."""
-    with open(filepath, 'r', encoding='utf-8') as f:
-        content = f.read()
+    return _namespace_errors(filepath, _read(filepath))
 
-    errors = []
-
-    filepath_str = str(filepath)
-    # Check for pne::gcn8 namespace
-    if 'namespace pne::gcn8' not in content and 'namespace pne {' not in content:
-        if filepath_str.endswith('.cpp') or filepath_str.endswith('.h'):
-            if 'pne::gcn8' in content:
-                errors.append("Uses pne::gcn8 but doesn't declare namespace")
-
-    return errors
 
 def validate_file(filepath):
-    """Validate a single file."""
-    all_errors = []
-    filepath_str = str(filepath)
+    """Validate a single file (read once, all checks on the text)."""
+    content = _read(filepath)
+    if str(filepath).endswith(_GLSL_SUFFIXES):
+        return _glsl_errors(content)
+    return (_cpp_errors(content)
+            + _header_guard_errors(filepath, content)
+            + _namespace_errors(filepath, content))
 
-    if filepath_str.endswith('.comp') or filepath_str.endswith('.glsl') or filepath_str.endswith('.vert') or filepath_str.endswith('.frag'):
-        all_errors.extend(check_glsl_syntax(filepath))
-    else:
-        all_errors.extend(check_cpp_syntax(filepath))
-        all_errors.extend(check_header_guards(filepath))
-        all_errors.extend(check_namespace_consistency(filepath))
-    return all_errors
 
 def main():
     base = Path(__file__).parent.parent
@@ -215,6 +142,7 @@ def main():
         "platform/ps4/gcn8/shaders/gemm_fp16_accum.comp",
         "platform/ps4/gcn8/shaders/gemm_fp32.comp",
         "platform/ps4/gcn8/shaders/gemm_fp32_wave64_tiled.comp",
+        "platform/ps4/gcn8/shaders/image_enhance.comp",
     ]
 
     # Host-side test files
@@ -229,7 +157,14 @@ def main():
         "tests/test_vulkan_backend.cpp",
     ]
 
-    all_files = gcn8_files + test_files + glsl_files
+    # Also validate host-side resource table contract
+    host_files = [
+        "platform/ps4/gcn8/host/resource_table_contract.h",
+        "platform/ps4/gcn8/host/resource_table_contract.cpp",
+        "tests/test_gcn8_resource_table.cpp",
+    ]
+
+    all_files = gcn8_files + test_files + glsl_files + host_files
 
     total_errors = 0
     for rel_path in all_files:
@@ -248,31 +183,9 @@ def main():
         else:
             print(f"OK: {rel_path}")
 
-    # Also validate host-side resource table contract
-    host_files = [
-        "platform/ps4/gcn8/host/resource_table_contract.h",
-        "platform/ps4/gcn8/host/resource_table_contract.cpp",
-        "tests/test_gcn8_resource_table.cpp",
-    ]
-
-    for rel_path in host_files:
-        filepath = base / rel_path
-        if not filepath.exists():
-            print(f"MISSING: {rel_path}")
-            total_errors += 1
-            continue
-
-        errors = validate_file(filepath)
-        if errors:
-            print(f"ERRORS in {rel_path}:")
-            for err in errors:
-                print(f"  - {err}")
-            total_errors += len(errors)
-        else:
-            print(f"OK: {rel_path}")
-
     print(f"\nTotal errors: {total_errors}")
     return 0 if total_errors == 0 else 1
+
 
 if __name__ == "__main__":
     sys.exit(main())

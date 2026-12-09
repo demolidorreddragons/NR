@@ -10,6 +10,13 @@ import re
 import sys
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+EXPECTED_FIRMWARE = "14.02"
+EXPECTED_GOLDHEN = "2.4b18.14"
+EXPECTED_SHADER_COUNT = 19
+
+
+def _is_sha256(value):
+    return isinstance(value, str) and SHA256.match(value) is not None
 
 
 def blockers(ev):
@@ -17,7 +24,7 @@ def blockers(ev):
     prx = ev.get("prx", {})
     hashes = [prx.get(k) for k in
               ("build_sha256", "installed_get_sha256", "manifest_sha256")]
-    if not all(isinstance(h, str) and SHA256.match(h) for h in hashes):
+    if not all(_is_sha256(h) for h in hashes):
         b.append("prx_hash_missing_or_malformed")
     elif len(set(hashes)) != 1:
         b.append("prx_identity_conflict")
@@ -25,12 +32,11 @@ def blockers(ev):
             not isinstance(prx.get("get_size_bytes"), int):
         b.append("prx_size_conflict")
     fw = ev.get("firmware", {})
-    if fw.get("version") != "14.02" or fw.get("source") != "device":
+    if fw.get("version") != EXPECTED_FIRMWARE or fw.get("source") != "device":
         b.append("firmware_not_device_verified")
     gh = ev.get("goldhen", {})
-    if gh.get("version") != "2.4b18.14" or gh.get("source") != "device" or \
-            not (isinstance(gh.get("payload_sha256"), str)
-                 and SHA256.match(gh["payload_sha256"])):
+    if gh.get("version") != EXPECTED_GOLDHEN or gh.get("source") != "device" or \
+            not _is_sha256(gh.get("payload_sha256")):
         b.append("goldhen_not_device_verified")
     if ev.get("plugin_loader_enabled") is not True:
         b.append("plugin_loader_unconfirmed")
@@ -46,7 +52,8 @@ def blockers(ev):
     if ev.get("gnm_backend_present") is not True:
         b.append("gnm_backend_absent")
     sh = ev.get("shaders", {})
-    if sh.get("embedded_count") != 19 or sh.get("hashes_verified") is not True:
+    if sh.get("embedded_count") != EXPECTED_SHADER_COUNT or \
+            sh.get("hashes_verified") is not True:
         b.append("shaders_unverified")
     if ev.get("user_confirmed_activation") is not True:
         b.append("activation_unconfirmed")

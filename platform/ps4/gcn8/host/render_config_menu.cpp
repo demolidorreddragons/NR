@@ -7,6 +7,46 @@
 namespace pne::gcn8 {
 namespace {
 
+// Percent fields are 0..100 (tile budget has a higher floor).
+constexpr std::uint8_t kPercentMax = 100;
+constexpr std::uint8_t kPercentStep = 10;
+constexpr std::uint8_t kTileBudgetMinPercent = 10;
+constexpr std::uint32_t kPercentDenominator = 100;
+
+// Color temperature is -100 (cool) .. +100 (warm), stored offset by
+// +100 in the serialized form so every field stays unsigned.
+constexpr int kColorTemperatureMin = -100;
+constexpr int kColorTemperatureMax = 100;
+constexpr int kColorTemperatureStep = 10;
+constexpr int kColorTemperatureSerializedOffset = 100;
+constexpr std::uint64_t kColorTemperatureSerializedMax = 200;
+
+constexpr int kTemperatureAlertStepC = 5;
+constexpr std::int32_t kTenthsPerDegree = 10;
+
+constexpr std::uint32_t kFrameTime30FpsUs = 33333;
+constexpr std::uint32_t kFrameTime60FpsUs = 16667;
+
+// Serialized store: V6 has 20 fields per entry; older versions fewer.
+constexpr int kMaxSerializedFields = 20;
+constexpr std::size_t kSerializedEntryScratchBytes = 128;
+constexpr std::uint64_t kSerializedBoolMax = 1;
+
+int clamp_int(int value, int low, int high) noexcept {
+    return value < low ? low : value > high ? high : value;
+}
+
+bool percent_valid(std::uint8_t value) noexcept {
+    return value <= kPercentMax;
+}
+
+// Next/previous value of a small enum, wrapping around `count` values.
+template <typename Enum>
+Enum cycle_enum(Enum value, bool right, int count) noexcept {
+    const int current = static_cast<int>(value);
+    return static_cast<Enum>((current + (right ? 1 : count - 1)) % count);
+}
+
 bool store_sane(const RenderConfigStore* store) noexcept {
     return store != nullptr && store->count <= kMaxTitleRenderConfigs;
 }
@@ -37,10 +77,6 @@ bool configs_equal(const TitleRenderConfig& a,
            a.temperature_alert_c == b.temperature_alert_c &&
            a.bubble_style == b.bubble_style &&
            a.bubble_size_index == b.bubble_size_index;
-}
-
-TitleRenderConfig defaults_for(std::uint64_t title_key) noexcept {
-    return universal_default_render_config(title_key);
 }
 
 // Plain fail-closed profile for unknown/corrupt config:
@@ -74,6 +110,27 @@ constexpr char kHeaderV3[] = "PNE_RENDER_CONFIG_V3\n";
 constexpr char kHeaderV2[] = "PNE_RENDER_CONFIG_V2\n";
 constexpr char kHeaderV1[] = "PNE_RENDER_CONFIG_V1\n";
 
+template <std::size_t N>
+bool consume_header(const char*& p, std::size_t length,
+                    const char (&header)[N]) noexcept {
+    if (length < N - 1 || std::memcmp(p, header, N - 1) != 0) {
+        return false;
+    }
+    p += N - 1;
+    return true;
+}
+
+int serialized_field_count(int version) noexcept {
+    switch (version) {
+        case 6: return 20;
+        case 5: return 19;
+        case 4: return 18;
+        case 3: return 15;
+        case 2: return 10;
+        default: return 2;  // V1
+    }
+}
+
 bool parse_u64(const char*& p, const char* end,
                std::uint64_t* out) noexcept {
     if (p >= end || *p < '0' || *p > '9') return false;
@@ -101,16 +158,35 @@ bool parse_field(const char*& p, const char* end, char separator,
 
 std::uint8_t step_percent(std::uint8_t value, bool up,
                           std::uint8_t low) noexcept {
-    if (up) return value >= 90 ? 100 : static_cast<std::uint8_t>(value + 10);
-    return value <= low + 10 ? low : static_cast<std::uint8_t>(value - 10);
+    if (up) {
+        return value >= kPercentMax - kPercentStep
+                   ? kPercentMax
+                   : static_cast<std::uint8_t>(value + kPercentStep);
+    }
+    return value <= low + kPercentStep
+               ? low
+               : static_cast<std::uint8_t>(value - kPercentStep);
+}
+
+// Fail closed: no neural work, plain flip.
+void disable_neural(EffectiveRenderConfig* effective) noexcept {
+    effective->adapter.schedule.budget = 0;
+    effective->adapter.schedule.max_scale = SrScale::fallback;
+    effective->max_scale = SrScale::fallback;
+    effective->cost_factor = 0;
+}
+
+SrScale min_scale(SrScale a, SrScale b) noexcept {
+    return static_cast<std::uint8_t>(a) < static_cast<std::uint8_t>(b) ? a
+                                                                        : b;
 }
 
 }  // namespace
 
 std::uint32_t fps_target_frame_time_us(FpsTarget target) noexcept {
     switch (target) {
-        case FpsTarget::fps30: return 33333;
-        case FpsTarget::fps60: return 16667;
+        case FpsTarget::fps30: return kFrameTime30FpsUs;
+        case FpsTarget::fps60: return kFrameTime60FpsUs;
         case FpsTarget::unlocked: return 0;
     }
     return 0;
@@ -124,7 +200,8 @@ std::uint32_t bubble_diameter_permille(std::uint8_t index) noexcept {
     const std::uint8_t percent = bubble_size_percent(index);
     return percent == 0
                ? 0
-               : kBubbleDiameterDefaultPermille * percent / 100;
+               : kBubbleDiameterDefaultPermille * percent /
+                     kPercentDenominator;
 }
 
 bool render_multiplier_valid(std::uint8_t multiplier) noexcept {
@@ -174,12 +251,14 @@ bool title_render_config_valid(const TitleRenderConfig& c) noexcept {
                static_cast<std::uint8_t>(RenderMode::quality) &&
            static_cast<std::uint8_t>(c.fps_target) <=
                static_cast<std::uint8_t>(FpsTarget::unlocked) &&
-           c.temporal_strength <= 100 &&
-           c.tile_budget_percent >= 10 && c.tile_budget_percent <= 100 &&
-           c.sharpness <= 100 && c.veil_reduction <= 100 &&
-           c.vibrance <= 100 && c.clarity <= 100 &&
-           c.deep_blacks <= 100 && c.color_temperature >= -100 &&
-           c.color_temperature <= 100 &&
+           percent_valid(c.temporal_strength) &&
+           c.tile_budget_percent >= kTileBudgetMinPercent &&
+           percent_valid(c.tile_budget_percent) &&
+           percent_valid(c.sharpness) && percent_valid(c.veil_reduction) &&
+           percent_valid(c.vibrance) && percent_valid(c.clarity) &&
+           percent_valid(c.deep_blacks) &&
+           c.color_temperature >= kColorTemperatureMin &&
+           c.color_temperature <= kColorTemperatureMax &&
            static_cast<std::uint8_t>(c.frame_generator) <=
                static_cast<std::uint8_t>(FrameGeneratorMode::automatic) &&
            c.temperature_alert_c >= kTemperatureAlertMinC &&
@@ -197,7 +276,7 @@ TitleRenderConfig render_config_for_title(
     const std::size_t i = find_entry(store, title_key);
     if (i >= store->count) {
         // No saved profile: universal default for any game.
-        return defaults_for(title_key);
+        return universal_default_render_config(title_key);
     }
     if (!title_render_config_valid(store->entries[i])) {
         return plain_for(title_key);
@@ -222,7 +301,8 @@ bool render_config_set(RenderConfigStore* store,
     if (store->count >= kMaxTitleRenderConfigs) return false;
     store->entries[store->count++] = config;
     if (changed != nullptr) {
-        *changed = !configs_equal(defaults_for(config.title_key), config);
+        *changed = !configs_equal(
+            universal_default_render_config(config.title_key), config);
     }
     return true;
 }
@@ -241,8 +321,8 @@ bool render_config_reset(RenderConfigStore* store,
     const std::size_t i = find_entry(store, title_key);
     if (i >= store->count) return true;
     if (changed != nullptr) {
-        *changed = !configs_equal(store->entries[i],
-                                  defaults_for(title_key));
+        *changed = !configs_equal(
+            store->entries[i], universal_default_render_config(title_key));
     }
     for (std::size_t k = i + 1; k < store->count; ++k) {
         store->entries[k - 1] = store->entries[k];
@@ -257,7 +337,8 @@ std::size_t render_config_store_serialize(
     std::size_t capacity) noexcept {
     if (out != nullptr && capacity > 0) out[0] = '\0';
     if (!store_sane(store)) return 0;
-    char scratch[sizeof(kHeaderV6) + kMaxTitleRenderConfigs * 128];
+    char scratch[sizeof(kHeaderV6) +
+                 kMaxTitleRenderConfigs * kSerializedEntryScratchBytes];
     int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV6);
     if (n < 0) return 0;
     std::size_t used = static_cast<std::size_t>(n);
@@ -279,7 +360,8 @@ std::size_t render_config_store_serialize(
             static_cast<unsigned>(e.vibrance),
             static_cast<unsigned>(e.clarity),
             static_cast<unsigned>(e.deep_blacks),
-            static_cast<unsigned>(e.color_temperature + 100),
+            static_cast<unsigned>(e.color_temperature +
+                                  kColorTemperatureSerializedOffset),
             e.fps_counter ? 1u : 0u, e.frame_prediction ? 1u : 0u,
             static_cast<unsigned>(e.frame_generator),
             e.temperature_display ? 1u : 0u,
@@ -306,48 +388,38 @@ bool render_config_store_deserialize(RenderConfigStore* store,
     const char* p = text;
     const char* end = text + length;
     int version = 1;
-    if (length >= sizeof(kHeaderV6) - 1 &&
-        std::memcmp(p, kHeaderV6, sizeof(kHeaderV6) - 1) == 0) {
+    if (consume_header(p, length, kHeaderV6)) {
         version = 6;
-        p += sizeof(kHeaderV6) - 1;
-    } else if (length >= sizeof(kHeaderV5) - 1 &&
-        std::memcmp(p, kHeaderV5, sizeof(kHeaderV5) - 1) == 0) {
+    } else if (consume_header(p, length, kHeaderV5)) {
         version = 5;
-        p += sizeof(kHeaderV5) - 1;
-    } else if (length >= sizeof(kHeaderV4) - 1 &&
-        std::memcmp(p, kHeaderV4, sizeof(kHeaderV4) - 1) == 0) {
+    } else if (consume_header(p, length, kHeaderV4)) {
         version = 4;
-        p += sizeof(kHeaderV4) - 1;
-    } else if (length >= sizeof(kHeaderV3) - 1 &&
-        std::memcmp(p, kHeaderV3, sizeof(kHeaderV3) - 1) == 0) {
+    } else if (consume_header(p, length, kHeaderV3)) {
         version = 3;
-        p += sizeof(kHeaderV3) - 1;
-    } else if (length >= sizeof(kHeaderV2) - 1 &&
-               std::memcmp(p, kHeaderV2, sizeof(kHeaderV2) - 1) == 0) {
+    } else if (consume_header(p, length, kHeaderV2)) {
         version = 2;
-        p += sizeof(kHeaderV2) - 1;
-    } else if (length >= sizeof(kHeaderV1) - 1 &&
-               std::memcmp(p, kHeaderV1, sizeof(kHeaderV1) - 1) == 0) {
-        p += sizeof(kHeaderV1) - 1;
-    } else {
+    } else if (!consume_header(p, length, kHeaderV1)) {
         return false;
     }
     RenderConfigStore parsed;
     while (p < end) {
-        std::uint64_t fields[20] = {};
-        const int field_count =
-            version == 6 ? 20 : version == 5 ? 19 : version == 4 ? 18 : version == 3 ? 15 : version == 2 ? 10 : 2;
+        std::uint64_t fields[kMaxSerializedFields] = {};
+        const int field_count = serialized_field_count(version);
         for (int f = 0; f < field_count; ++f) {
             const char separator = f + 1 == field_count ? '\n' : ' ';
             if (!parse_field(p, end, separator, &fields[f])) return false;
         }
-        TitleRenderConfig config = defaults_for(fields[0]);
+        TitleRenderConfig config =
+            universal_default_render_config(fields[0]);
         config.multiplier = static_cast<std::uint8_t>(fields[1]);
         if (fields[1] > kRenderMultiplierMax) return false;
         if (version >= 2) {
-            if (fields[2] > 2 || fields[3] > 2 || fields[4] > 1 ||
-                fields[5] > 100 || fields[6] > 100 || fields[7] > 100 ||
-                (version == 2 && (fields[8] > 1 || fields[9] > 1))) {
+            if (fields[2] > static_cast<std::uint64_t>(RenderMode::quality) ||
+                fields[3] > static_cast<std::uint64_t>(FpsTarget::unlocked) ||
+                fields[4] > kSerializedBoolMax || fields[5] > kPercentMax ||
+                fields[6] > kPercentMax || fields[7] > kPercentMax ||
+                (version == 2 && (fields[8] > kSerializedBoolMax ||
+                                  fields[9] > kSerializedBoolMax))) {
                 return false;
             }
             config.mode = static_cast<RenderMode>(fields[2]);
@@ -358,12 +430,15 @@ bool render_config_store_deserialize(RenderConfigStore* store,
                 static_cast<std::uint8_t>(fields[6]);
             config.sharpness = static_cast<std::uint8_t>(fields[7]);
             if (version >= 3) {
-                if (fields[8] > 100 || fields[9] > 100 ||
-                    fields[10] > 100 || fields[11] > 100 ||
-                    fields[12] > 200 || fields[13] > 1 ||
-                    fields[14] > 1 ||
+                if (fields[8] > kPercentMax || fields[9] > kPercentMax ||
+                    fields[10] > kPercentMax || fields[11] > kPercentMax ||
+                    fields[12] > kColorTemperatureSerializedMax ||
+                    fields[13] > kSerializedBoolMax ||
+                    fields[14] > kSerializedBoolMax ||
                     (version >= 4 &&
-                     (fields[15] > 2 || fields[16] > 1 ||
+                     (fields[15] > static_cast<std::uint64_t>(
+                                       FrameGeneratorMode::automatic) ||
+                      fields[16] > kSerializedBoolMax ||
                       fields[17] < kTemperatureAlertMinC ||
                       fields[17] > kTemperatureAlertMaxC ||
                       (version >= 5 &&
@@ -379,7 +454,8 @@ bool render_config_store_deserialize(RenderConfigStore* store,
                 config.deep_blacks =
                     static_cast<std::uint8_t>(fields[11]);
                 config.color_temperature = static_cast<std::int8_t>(
-                    static_cast<int>(fields[12]) - 100);
+                    static_cast<int>(fields[12]) -
+                    kColorTemperatureSerializedOffset);
                 config.fps_counter = fields[13] != 0;
                 config.frame_prediction = fields[14] != 0;
                 if (version >= 4) {
@@ -482,18 +558,16 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                         --pending.multiplier;
                     }
                     break;
-                case RenderMenuRow::mode: {
-                    const int mode = static_cast<int>(pending.mode);
-                    pending.mode = static_cast<RenderMode>(
-                        (mode + (right ? 1 : 2)) % 3);
+                case RenderMenuRow::mode:
+                    pending.mode = cycle_enum(
+                        pending.mode, right,
+                        static_cast<int>(RenderMode::quality) + 1);
                     break;
-                }
-                case RenderMenuRow::fps_target: {
-                    const int fps = static_cast<int>(pending.fps_target);
-                    pending.fps_target = static_cast<FpsTarget>(
-                        (fps + (right ? 1 : 2)) % 3);
+                case RenderMenuRow::fps_target:
+                    pending.fps_target = cycle_enum(
+                        pending.fps_target, right,
+                        static_cast<int>(FpsTarget::unlocked) + 1);
                     break;
-                }
                 case RenderMenuRow::dynamic_resolution:
                     pending.dynamic_resolution = !pending.dynamic_resolution;
                     break;
@@ -503,7 +577,8 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                     break;
                 case RenderMenuRow::tile_budget:
                     pending.tile_budget_percent =
-                        step_percent(pending.tile_budget_percent, right, 10);
+                        step_percent(pending.tile_budget_percent, right,
+                                     kTileBudgetMinPercent);
                     break;
                 case RenderMenuRow::sharpness:
                     pending.sharpness =
@@ -526,15 +601,11 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                     break;
                 case RenderMenuRow::color_temperature:
                     pending.color_temperature = static_cast<std::int8_t>(
-                        pending.color_temperature +
-                        (right ? 10 : -10) > 100
-                            ? 100
-                            : pending.color_temperature +
-                                      (right ? 10 : -10) <
-                                  -100
-                              ? -100
-                              : pending.color_temperature +
-                                    (right ? 10 : -10));
+                        clamp_int(pending.color_temperature +
+                                      (right ? kColorTemperatureStep
+                                             : -kColorTemperatureStep),
+                                  kColorTemperatureMin,
+                                  kColorTemperatureMax));
                     break;
                 case RenderMenuRow::image_enhance_preset:
                     break;  // confirm applies the preset
@@ -544,39 +615,28 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                 case RenderMenuRow::frame_prediction:
                     pending.frame_prediction = !pending.frame_prediction;
                     break;
-                case RenderMenuRow::frame_generator: {
-                    const int fg =
-                        static_cast<int>(pending.frame_generator);
-                    pending.frame_generator =
-                        static_cast<FrameGeneratorMode>(
-                            (fg + (right ? 1 : 2)) % 3);
+                case RenderMenuRow::frame_generator:
+                    pending.frame_generator = cycle_enum(
+                        pending.frame_generator, right,
+                        static_cast<int>(FrameGeneratorMode::automatic) + 1);
                     break;
-                }
                 case RenderMenuRow::temperature_display:
                     pending.temperature_display =
                         !pending.temperature_display;
                     break;
-                case RenderMenuRow::temperature_alert: {
-                    const int alert = pending.temperature_alert_c +
-                                      (right ? 5 : -5);
-                    pending.temperature_alert_c =
-                        static_cast<std::uint8_t>(
-                            alert < kTemperatureAlertMinC
-                                ? kTemperatureAlertMinC
-                                : alert > kTemperatureAlertMaxC
-                                      ? kTemperatureAlertMaxC
-                                      : alert);
+                case RenderMenuRow::temperature_alert:
+                    pending.temperature_alert_c = static_cast<std::uint8_t>(
+                        clamp_int(pending.temperature_alert_c +
+                                      (right ? kTemperatureAlertStepC
+                                             : -kTemperatureAlertStepC),
+                                  kTemperatureAlertMinC,
+                                  kTemperatureAlertMaxC));
                     break;
-                }
-                case RenderMenuRow::bubble_style: {
-                    const int style =
-                        static_cast<int>(pending.bubble_style);
-                    constexpr int kStyles =
-                        static_cast<int>(BubbleStyle::count);
-                    pending.bubble_style = static_cast<BubbleStyle>(
-                        (style + (right ? 1 : kStyles - 1)) % kStyles);
+                case RenderMenuRow::bubble_style:
+                    pending.bubble_style = cycle_enum(
+                        pending.bubble_style, right,
+                        static_cast<int>(BubbleStyle::count));
                     break;
-                }
                 case RenderMenuRow::bubble_size:
                     pending.bubble_size_index =
                         static_cast<std::uint8_t>(
@@ -597,7 +657,8 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                 break;
             }
             if (state->row == RenderMenuRow::reset_default) {
-                state->pending = defaults_for(state->title_key);
+                state->pending =
+                    universal_default_render_config(state->title_key);
             }
             if (state->row == RenderMenuRow::image_enhance_preset) {
                 apply_image_enhance_preset(&state->pending);
@@ -624,6 +685,7 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
 
 void apply_image_enhance_preset(TitleRenderConfig* config) noexcept {
     if (config == nullptr) return;
+    // Preset strengths (percent); temperature stays neutral.
     config->veil_reduction = 25;
     config->vibrance = 35;
     config->clarity = 40;
@@ -643,12 +705,15 @@ ImageEnhanceSettings image_enhance_settings(
     settings.enabled = config.veil_reduction > 0 || config.vibrance > 0 ||
                        config.clarity > 0 || config.deep_blacks > 0 ||
                        config.color_temperature != 0;
+    // +0.6 saturation at full vibrance, with skin/HUD protection.
     settings.saturation_gain =
-        1.0f + 0.6f * static_cast<float>(config.vibrance) / 100.0f;
+        1.0f + 0.6f * static_cast<float>(config.vibrance) /
+                   static_cast<float>(kPercentDenominator);
     if (config.vibrance > 0) {
         settings.skin_protection = 0.7f;
         settings.hud_protection = 0.8f;
     }
+    // 20 K of white-balance shift per temperature point.
     settings.temperature_shift_k =
         static_cast<std::int32_t>(config.color_temperature) * 20;
     const std::uint32_t temp = config.color_temperature < 0
@@ -707,9 +772,11 @@ DynamicResolutionVerdict dynamic_resolution_update(
             state->good_streak = 0;
         } else {
             const bool comfortable =
-                target == 0 || frame_time_us <= target * 85 / 100;
+                target == 0 ||
+                frame_time_us <= target * 85 / kPercentDenominator;
             if (comfortable &&
                 state->current_multiplier < config.multiplier) {
+                // Step up only after 60 comfortable frames in a row.
                 if (++state->good_streak >= 60) {
                     ++state->current_multiplier;
                     state->good_streak = 0;
@@ -752,7 +819,8 @@ FpsOverlay fps_counter_update(FpsCounterState* state,
         overlay.temperature_c_x10 = temperature.celsius_x10;
         overlay.temperature_alert =
             temperature.celsius_x10 >=
-            static_cast<std::int32_t>(config.temperature_alert_c) * 10;
+            static_cast<std::int32_t>(config.temperature_alert_c) *
+                kTenthsPerDegree;
     }
     // Enabled: the round badge is always pinned top-left, even
     // before the first valid timing sample (fps reads 0).
@@ -767,11 +835,11 @@ FpsOverlay fps_counter_update(FpsCounterState* state,
     if (state->ema_frame_time_us == 0) {
         state->ema_frame_time_us = frame_time_us;
     } else {
+        // EMA with weight 7/8 on history.
         state->ema_frame_time_us =
             (state->ema_frame_time_us * 7 + frame_time_us) / 8;
     }
     ++state->frames;
-    overlay.visible = true;
     overlay.frame_time_us = state->ema_frame_time_us;
     overlay.fps_x10 = static_cast<std::uint32_t>(
         10000000ull / state->ema_frame_time_us);
@@ -811,16 +879,14 @@ EffectiveRenderConfig resolve_render_config(
         bubble_diameter_permille(effective.bubble_size_index);
     if (config_ok) {
         effective.temperature_alert_c_x10 =
-            static_cast<std::int32_t>(title.temperature_alert_c) * 10;
+            static_cast<std::int32_t>(title.temperature_alert_c) *
+            kTenthsPerDegree;
     }
 
     const bool allowed = config_ok && toggle.enabled && !menu_open &&
                          effective.multiplier > kRenderMultiplierMin;
     if (!allowed) {
-        effective.adapter.schedule.budget = 0;
-        effective.adapter.schedule.max_scale = SrScale::fallback;
-        effective.max_scale = SrScale::fallback;
-        effective.cost_factor = 0;
+        disable_neural(&effective);
         return effective;
     }
 
@@ -845,20 +911,19 @@ EffectiveRenderConfig resolve_render_config(
     }
     const std::uint64_t budget =
         static_cast<std::uint64_t>(base.schedule.budget) *
-        title.tile_budget_percent / 100 * mode_budget_percent / 100;
+        title.tile_budget_percent / kPercentDenominator *
+        mode_budget_percent / kPercentDenominator;
     // Sharpness (+0.5%/point) and image-enhance pass costs.
     const ImageEnhanceSettings enhance = image_enhance_settings(title);
     const std::uint64_t scaled_cost =
         static_cast<std::uint64_t>(base.cost_per_budget_unit_us) *
         effective.cost_factor *
-        (100 + title.sharpness / 2 + enhance.cost_percent) / 100;
+        (kPercentDenominator + title.sharpness / 2 + enhance.cost_percent) /
+        kPercentDenominator;
     if (budget == 0 || reserve > std::numeric_limits<std::uint32_t>::max() ||
         scaled_cost > std::numeric_limits<std::uint32_t>::max() ||
         scaled_cost == 0) {
-        effective.adapter.schedule.budget = 0;
-        effective.adapter.schedule.max_scale = SrScale::fallback;
-        effective.max_scale = SrScale::fallback;
-        effective.cost_factor = 0;
+        disable_neural(&effective);
         return effective;
     }
     effective.adapter.schedule.budget = static_cast<std::uint32_t>(budget);
@@ -867,22 +932,17 @@ EffectiveRenderConfig resolve_render_config(
         static_cast<std::uint32_t>(reserve);
     effective.adapter.cost_per_budget_unit_us =
         static_cast<std::uint32_t>(scaled_cost);
+    // Temporal strength maps to a cache age of up to 16 frames.
     effective.adapter.max_cache_age_frames =
-        static_cast<std::uint64_t>(title.temporal_strength) * 16 / 100;
+        static_cast<std::uint64_t>(title.temporal_strength) * 16 /
+        kPercentDenominator;
     effective.adapter.target_frame_time_us =
         effective.target_frame_time_us != 0
             ? effective.target_frame_time_us
             : base.target_frame_time_us;
 
-    SrScale cap = effective.max_scale;
-    if (static_cast<std::uint8_t>(mode_cap) <
-        static_cast<std::uint8_t>(cap)) {
-        cap = mode_cap;
-    }
-    if (static_cast<std::uint8_t>(base.schedule.max_scale) <
-        static_cast<std::uint8_t>(cap)) {
-        cap = base.schedule.max_scale;
-    }
+    const SrScale cap = min_scale(
+        min_scale(effective.max_scale, mode_cap), base.schedule.max_scale);
     effective.max_scale = cap;
     effective.adapter.schedule.max_scale = cap;
     effective.sharpness = title.sharpness;

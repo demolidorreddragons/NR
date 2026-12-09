@@ -3,14 +3,11 @@
 Download GCN8 compute shader artifacts from GitHub Actions and embed them into shader_binaries.cpp
 """
 
-import os
 import sys
-import json
 import hashlib
 import struct
 import subprocess
 import tempfile
-import shutil
 from pathlib import Path
 
 # GitHub repository info
@@ -189,90 +186,36 @@ def generate_shader_binaries_cpp(shader_data, output_path):
 
     for name in SHADER_NAMES:
         info = shader_data[name]
-        var_name = name.replace("-", "_").replace(".", "_")
         lines.append(format_bytes_for_cpp(info["full_data"], f"k{name.replace('_', '').replace('-', '').title().replace('Fp', 'Fp').replace('Gemm', 'Gemm').replace('E4m3', 'E4m3')}"))
         lines.append("")
 
-    # Build the ShaderBinary structs
-    lines.append("const ShaderBinary kShaderGemmFp32Wave64Tiled = {")
-    lines.append('    "gemm_fp32_wave64_tiled",')
-    lines.append("    kGemmFp32Wave64TiledData,")
-    lines.append(f"    {EXPECTED_SIZES['gemm_fp32_wave64_tiled']},")
-    lines.append(f"    0x{EXPECTED_CRC32['gemm_fp32_wave64_tiled']:08x},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32_wave64_tiled']['vgpr']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32_wave64_tiled']['sgpr']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32_wave64_tiled']['lds']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32_wave64_tiled']['lds']},")  # scratch
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32_wave64_tiled']['wavefront']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32_wave64_tiled']['tg'][0]},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32_wave64_tiled']['tg'][1]},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32_wave64_tiled']['tg'][2]}")
-    lines.append("};")
-    lines.append("")
-
-    lines.append("const ShaderBinary kShaderGemmFp32 = {")
-    lines.append('    "gemm_fp32",')
-    lines.append("    kGemmFp32Data,")
-    lines.append(f"    {EXPECTED_SIZES['gemm_fp32']},")
-    lines.append(f"    0x{EXPECTED_CRC32['gemm_fp32']:08x},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32']['vgpr']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32']['sgpr']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32']['lds']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32']['lds']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32']['wavefront']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32']['tg'][0]},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32']['tg'][1]},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp32']['tg'][2]}")
-    lines.append("};")
-    lines.append("")
-
-    lines.append("const ShaderBinary kShaderGemmFp16Accum = {")
-    lines.append('    "gemm_fp16_accum",')
-    lines.append("    kGemmFp16AccumData,")
-    lines.append(f"    {EXPECTED_SIZES['gemm_fp16_accum']},")
-    lines.append(f"    0x{EXPECTED_CRC32['gemm_fp16_accum']:08x},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp16_accum']['vgpr']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp16_accum']['sgpr']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp16_accum']['lds']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp16_accum']['lds']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp16_accum']['wavefront']},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp16_accum']['tg'][0]},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp16_accum']['tg'][1]},")
-    lines.append(f"    {EXPECTED_METADATA['gemm_fp16_accum']['tg'][2]}")
-    lines.append("};")
-    lines.append("")
-
-    lines.append("const ShaderBinary kShaderE4m3Decode = {")
-    lines.append('    "e4m3_decode",')
-    lines.append("    kE4m3DecodeData,")
-    lines.append(f"    {EXPECTED_SIZES['e4m3_decode']},")
-    lines.append(f"    0x{EXPECTED_CRC32['e4m3_decode']:08x},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_decode']['vgpr']},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_decode']['sgpr']},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_decode']['lds']},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_decode']['lds']},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_decode']['wavefront']},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_decode']['tg'][0]},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_decode']['tg'][1]},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_decode']['tg'][2]}")
-    lines.append("};")
-    lines.append("")
-
-    lines.append("const ShaderBinary kShaderE4m3Encode = {")
-    lines.append('    "e4m3_encode",')
-    lines.append("    kE4m3EncodeData,")
-    lines.append(f"    {EXPECTED_SIZES['e4m3_encode']},")
-    lines.append(f"    0x{EXPECTED_CRC32['e4m3_encode']:08x},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_encode']['vgpr']},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_encode']['sgpr']},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_encode']['lds']},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_encode']['lds']},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_encode']['wavefront']},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_encode']['tg'][0]},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_encode']['tg'][1]},")
-    lines.append(f"    {EXPECTED_METADATA['e4m3_encode']['tg'][2]}")
-    lines.append("};")
-    lines.append("")
+    # Build the ShaderBinary structs for the five pinned shaders.
+    # (symbol, shader name, data-array reference) in registry order.
+    pinned = [
+        ("kShaderGemmFp32Wave64Tiled", "gemm_fp32_wave64_tiled",
+         "kGemmFp32Wave64TiledData"),
+        ("kShaderGemmFp32", "gemm_fp32", "kGemmFp32Data"),
+        ("kShaderGemmFp16Accum", "gemm_fp16_accum", "kGemmFp16AccumData"),
+        ("kShaderE4m3Decode", "e4m3_decode", "kE4m3DecodeData"),
+        ("kShaderE4m3Encode", "e4m3_encode", "kE4m3EncodeData"),
+    ]
+    for symbol, name, data_ref in pinned:
+        meta = EXPECTED_METADATA[name]
+        lines.append(f"const ShaderBinary {symbol} = {{")
+        lines.append(f'    "{name}",')
+        lines.append(f"    {data_ref},")
+        lines.append(f"    {EXPECTED_SIZES[name]},")
+        lines.append(f"    0x{EXPECTED_CRC32[name]:08x},")
+        lines.append(f"    {meta['vgpr']},")
+        lines.append(f"    {meta['sgpr']},")
+        lines.append(f"    {meta['lds']},")
+        lines.append(f"    {meta['lds']},")  # scratch (legacy field)
+        lines.append(f"    {meta['wavefront']},")
+        lines.append(f"    {meta['tg'][0]},")
+        lines.append(f"    {meta['tg'][1]},")
+        lines.append(f"    {meta['tg'][2]}")
+        lines.append("};")
+        lines.append("")
 
     lines.append("static const ShaderBinary* kShaderBinaries[] = {")
     lines.append("    &kShaderGemmFp32Wave64Tiled,")

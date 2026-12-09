@@ -17,6 +17,11 @@ void sort_u32(std::uint32_t* values, std::size_t count) noexcept {
     }
 }
 
+constexpr std::uint64_t kMaxIntervalUs = 1000000;  // >= 1 s: stall
+constexpr std::size_t kMaxTrackedBuffers = 16;
+constexpr std::uint64_t kMilliUsPerUs = 1000;
+constexpr std::uint64_t kMaxCalibrationSpread = 4;  // worst > 4x best
+
 std::uint32_t nearest_rank(const std::uint32_t* sorted, std::size_t count,
                            std::uint32_t percent) noexcept {
     std::size_t rank = (count * percent + 99) / 100;  // ceil
@@ -35,7 +40,7 @@ PacingError analyze_flip_pacing(const FlipSample* samples,
     if (count > kMaxPacingFlips) return PacingError::too_many_samples;
     std::uint32_t intervals[kMaxPacingFlips - 1];
     FlipPacing result{};
-    std::uint32_t seen_buffers[16];
+    std::uint32_t seen_buffers[kMaxTrackedBuffers];
     std::size_t seen_count = 0;
     for (std::size_t i = 0; i < count; ++i) {
         if (i > 0) {
@@ -43,17 +48,16 @@ PacingError analyze_flip_pacing(const FlipSample* samples,
                 return PacingError::non_monotonic;
             const std::uint64_t delta =
                 samples[i].timestamp_us - samples[i - 1].timestamp_us;
-            if (delta >= 1000000) return PacingError::bad_interval;
+            if (delta >= kMaxIntervalUs) return PacingError::bad_interval;
             intervals[i - 1] = static_cast<std::uint32_t>(delta);
             if (samples[i].display_buffer_index ==
                 samples[i - 1].display_buffer_index)
                 result.repeated_buffer_seen = true;
         }
         bool known = false;
-        for (std::size_t s = 0; s < seen_count; ++s)
-            if (seen_buffers[s] == samples[i].display_buffer_index)
-                known = true;
-        if (!known && seen_count < 16)
+        for (std::size_t s = 0; s < seen_count && !known; ++s)
+            known = seen_buffers[s] == samples[i].display_buffer_index;
+        if (!known && seen_count < kMaxTrackedBuffers)
             seen_buffers[seen_count++] = samples[i].display_buffer_index;
     }
     const std::size_t interval_count = count - 1;
@@ -82,17 +86,19 @@ CalibrationError calibrate_cost(const CalibrationSample* samples,
         if (!samples[i].budget_units || !samples[i].elapsed_us)
             return CalibrationError::bad_sample;
         const std::uint64_t per_unit =
-            (static_cast<std::uint64_t>(samples[i].elapsed_us) * 1000 +
+            (static_cast<std::uint64_t>(samples[i].elapsed_us) *
+                 kMilliUsPerUs +
              samples[i].budget_units - 1) /
             samples[i].budget_units;
         if (per_unit > worst) worst = per_unit;
         if (per_unit < best) best = per_unit;
     }
-    if (worst > best * 4) return CalibrationError::noisy_samples;
+    if (worst > best * kMaxCalibrationSpread)
+        return CalibrationError::noisy_samples;
     CostCalibration result{};
     result.qualified = true;
-    result.cost_per_budget_unit_us =
-        static_cast<std::uint32_t>((worst + 999) / 1000);
+    result.cost_per_budget_unit_us = static_cast<std::uint32_t>(
+        (worst + kMilliUsPerUs - 1) / kMilliUsPerUs);
     if (!result.cost_per_budget_unit_us)
         result.cost_per_budget_unit_us = 1;
     result.sample_count = static_cast<std::uint32_t>(count);

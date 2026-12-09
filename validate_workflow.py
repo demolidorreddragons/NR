@@ -1,5 +1,12 @@
-# Validate workflow file
-with open('.github/workflows/build-gcn8-compute-shaders.yml', 'r', encoding='utf-8') as f:
+"""Validate the GCN8 compute-shader workflow file."""
+
+WORKFLOW_PATH = '.github/workflows/build-gcn8-compute-shaders.yml'
+REQUIRED_SECTIONS = (
+    'Verify .sb', 'Disassemble GCN', 'Collect and validate',
+    'Upload shader artifacts', 'Upload shader sources',
+)
+
+with open(WORKFLOW_PATH, 'r', encoding='utf-8') as f:
     content = f.read()
 
 print('=== WORKFLOW VALIDATION ===')
@@ -15,10 +22,12 @@ checks = [
 for label, ok in checks:
     print(f"{'OK' if ok else 'WARN'}: {label}")
 
-for section in ['Verify .sb', 'Disassemble GCN', 'Collect and validate', 'Upload shader artifacts', 'Upload shader sources']:
+for section in REQUIRED_SECTIONS:
     count = content.count(section)
-    print(f"{'OK' if count == 1 else 'DUPLICATE'}: Unique: {section}" if count == 1
-          else f"DUPLICATE: \"{section}\" appears {count} times")
+    if count == 1:
+        print(f'OK: Unique: {section}')
+    else:
+        print(f'DUPLICATE: "{section}" appears {count} times')
 
 print()
 print('=== WORKFLOW STATUS ===')

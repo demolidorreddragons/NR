@@ -1,7 +1,6 @@
 #include "adaptive_sr_prediction.h"
 
-#include <algorithm>
-#include <cmath>
+#include <cmath>  // sqrt/lround only; no <algorithm> (OpenOrbis)
 
 namespace pne::gcn8 {
 namespace {
@@ -12,8 +11,24 @@ float clamp01(float v) noexcept {
 }
 
 float finite_or(float v, float fallback) noexcept {
-    return std::isfinite(v) ? v : fallback;
+    // NaN fails v == v; infinities fail v - v == 0.
+    return v == v && v - v == 0.0f ? v : fallback;
 }
+
+float max_of(float a, float b) noexcept { return a < b ? b : a; }
+
+long clamp_long(long v, long lo, long hi) noexcept {
+    return v < lo ? lo : (hi < v ? hi : v);
+}
+
+// Heuristic constants: velocity-only confidence, how fast violent
+// acceleration erodes it, the speed (tiles/frame) scored as full
+// motion, and the slow/confident envelope for carrying cache.
+constexpr float kVelocityOnlyConfidence = 0.6f;
+constexpr float kAccelerationPenalty = 0.5f;
+constexpr float kFullMotionSpeedTiles = 4.0f;
+constexpr float kCacheCarryMaxSpeedTiles = 0.5f;
+constexpr float kCacheCarryMinConfidence = 0.75f;
 
 }  // namespace
 
@@ -28,15 +43,13 @@ SrCameraMotion estimate_camera_motion(const SrFlipSample* samples,
     const SrFlipSample& last = samples[sample_count - 1];
     if (last.timestamp_us <= prev.timestamp_us) return motion;
 
-    const float dt_frames = 1.0f;  // consecutive flips
+    // Consecutive flips: velocity is the per-frame delta as-is.
     motion.velocity_x_tiles =
-        finite_or(last.camera_x_tiles - prev.camera_x_tiles, 0.0f) /
-        dt_frames;
+        finite_or(last.camera_x_tiles - prev.camera_x_tiles, 0.0f);
     motion.velocity_y_tiles =
-        finite_or(last.camera_y_tiles - prev.camera_y_tiles, 0.0f) /
-        dt_frames;
+        finite_or(last.camera_y_tiles - prev.camera_y_tiles, 0.0f);
 
-    float confidence = 0.6f;  // velocity only
+    float confidence = kVelocityOnlyConfidence;
     if (sample_count >= 3) {
         const SrFlipSample& prev2 = samples[sample_count - 3];
         if (prev.timestamp_us > prev2.timestamp_us) {
@@ -53,7 +66,7 @@ SrCameraMotion estimate_camera_motion(const SrFlipSample* samples,
             const float accel = std::sqrt(
                 motion.acceleration_x_tiles * motion.acceleration_x_tiles +
                 motion.acceleration_y_tiles * motion.acceleration_y_tiles);
-            confidence = clamp01(1.0f - 0.5f * accel);
+            confidence = clamp01(1.0f - kAccelerationPenalty * accel);
         }
     }
     motion.confidence = confidence;
@@ -92,7 +105,7 @@ SrPredictionError predict_next_frame_tiles(const SrTileInput* current,
                                    0.5f * motion.acceleration_y_tiles,
                                0.0f);
     const float speed = std::sqrt(dx * dx + dy * dy);
-    const float motion_score = clamp01(speed / 4.0f);
+    const float motion_score = clamp01(speed / kFullMotionSpeedTiles);
 
     for (std::uint32_t y = 0; y < grid_h; ++y) {
         for (std::uint32_t x = 0; x < grid_w; ++x) {
@@ -104,15 +117,17 @@ SrPredictionError predict_next_frame_tiles(const SrTileInput* current,
                                   sy > static_cast<float>(grid_h - 1);
             // Nearest source tile, clamped to the edge for entering
             // tiles (detail extrapolation from the visible edge).
-            const std::uint32_t nx = static_cast<std::uint32_t>(std::clamp(
-                std::lround(sx), 0L, static_cast<long>(grid_w - 1)));
-            const std::uint32_t ny = static_cast<std::uint32_t>(std::clamp(
-                std::lround(sy), 0L, static_cast<long>(grid_h - 1)));
+            const std::uint32_t nx = static_cast<std::uint32_t>(
+                clamp_long(std::lround(sx), 0L,
+                           static_cast<long>(grid_w - 1)));
+            const std::uint32_t ny = static_cast<std::uint32_t>(
+                clamp_long(std::lround(sy), 0L,
+                           static_cast<long>(grid_h - 1)));
             const SrTileInput& src =
                 current[static_cast<std::size_t>(ny) * grid_w + nx];
 
             out.detail = clamp01(src.detail) * (entering ? confidence : 1.0f);
-            out.motion = std::max(clamp01(src.motion), motion_score);
+            out.motion = max_of(clamp01(src.motion), motion_score);
             if (entering) {
                 // Soon-visible region: the whole point of predicting.
                 // It has no valid cache; precompute must create it.
@@ -123,8 +138,9 @@ SrPredictionError predict_next_frame_tiles(const SrTileInput* current,
                 out.visibility = clamp01(src.visibility);
                 // Carry cache only when content barely moved and the
                 // estimate is trustworthy; otherwise force recompute.
-                out.cache_valid = src.cache_valid && speed < 0.5f &&
-                                  confidence >= 0.75f;
+                out.cache_valid =
+                    src.cache_valid && speed < kCacheCarryMaxSpeedTiles &&
+                    confidence >= kCacheCarryMinConfidence;
             }
         }
     }
@@ -151,7 +167,7 @@ SrPredictionError reconcile_prediction(const SrTileInput* predicted,
     for (std::size_t i = 0; i < tile_count; ++i) {
         const float err = sr_tile_importance(actual[i]) -
                           sr_tile_importance(predicted[i]);
-        error_sum += std::fabs(err);
+        error_sum += err < 0.0f ? -err : err;  // fabs, incl. NaN
         if (err > limit) {
             // Prediction undervalued this tile: schedule it from the
             // actual scores, no stale cache credit.

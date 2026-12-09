@@ -15,6 +15,7 @@ namespace sce {
 namespace Gnm {
     struct Buffer {};
     struct ComputePipeline {};
+    struct CommandBuffer {};
     struct Fence {};
     enum BufferFlags : uint32_t { kCoherent = 1, kUncached = 2 };
     enum BufferType : uint32_t { kBufferTypeBuffer = 0 };
@@ -43,7 +44,6 @@ namespace Gnmx {
         int32_t flushBufferCache(void*, size_t) { return Gnm::kSuccess; }
         int32_t invalidateBufferCache(void*, size_t) { return Gnm::kSuccess; }
     };
-    struct CommandBuffer {};
 }
 }
 #endif

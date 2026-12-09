@@ -1,14 +1,13 @@
 #include "adaptive_sr_cmdbuf.h"
 
-#include <cmath>
-
 namespace pne::gcn8 {
 namespace {
 
 bool valid_rect(float x0, float y0, float x1, float y1) noexcept {
-    return std::isfinite(x0) && std::isfinite(y0) && std::isfinite(x1) &&
-           std::isfinite(y1) && x0 >= 0.0f && y0 >= 0.0f && x1 <= 1.0f &&
-           y1 <= 1.0f && x0 < x1 && y0 < y1;
+    // The bounds comparisons also reject NaN and infinities, so no
+    // <cmath> is needed (OpenOrbis libc++ chain, as in the scheduler).
+    return x0 >= 0.0f && y0 >= 0.0f && x1 <= 1.0f && y1 <= 1.0f &&
+           x0 < x1 && y0 < y1;
 }
 
 struct Rect {
@@ -81,15 +80,15 @@ SrCmdError parse_cmd_buffer(const std::uint32_t* dwords,
                 bound_texture_dim = p.texture_max_dim;
                 break;
             case SrCmdKind::set_viewport:
+            case SrCmdKind::set_scissor: {
                 if (!valid_rect(p.x0, p.y0, p.x1, p.y1))
                     return fail(SrCmdError::bad_packet);
-                viewport = {p.x0, p.y0, p.x1, p.y1};
+                Rect& target = p.kind == SrCmdKind::set_viewport
+                                   ? viewport
+                                   : scissor;
+                target = {p.x0, p.y0, p.x1, p.y1};
                 break;
-            case SrCmdKind::set_scissor:
-                if (!valid_rect(p.x0, p.y0, p.x1, p.y1))
-                    return fail(SrCmdError::bad_packet);
-                scissor = {p.x0, p.y0, p.x1, p.y1};
-                break;
+            }
             case SrCmdKind::dispatch:
                 if (stats) ++stats->dispatches;
                 break;

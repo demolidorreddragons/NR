@@ -292,6 +292,9 @@ static int configure_loader(char* error, size_t error_size) {
     return 1;
 }
 
+/* Config menu screen (installer/menu_app.cpp). */
+extern int pne_menu_app_run(void);
+
 int main(void) {
     char error[256];
     if (mkdir("/data/GoldHEN", 0777) != 0 && errno != EEXIST) {
@@ -323,7 +326,10 @@ int main(void) {
     }
 
     write_status("OK: PRX copied and size-verified; plugins.ini was updated without replacing existing entries. Restart GoldHEN or reboot to load.");
-    notify("PNE instalado automaticamente. Reinicie o GoldHEN/PS4 para carregar.");
-    sceKernelUsleep(3000000);
+    /* App opens on the configuration menu only. */
+    if (pne_menu_app_run() != 0) {
+        notify("PNE instalado. Menu indisponivel; reinicie o GoldHEN/PS4.");
+        sceKernelUsleep(3000000);
+    }
     return 0;
 }
