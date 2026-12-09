@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdatomic.h>
 #include <orbis/Pad.h>
+#include <orbis/VideoOut.h>
+#include <orbis/libkernel.h>
 #include <orbis/UserService.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -78,6 +80,16 @@ typedef int32_t (*PneVideoOutRegisterBuffersFn)(int32_t handle,
 // installed and the probe simply never fires.
 HOOK_INIT(sceVideoOutRegisterBuffers);
 static bool g_display_hook_installed = false;
+// sceVideoOutAddFlipEvent resolved from the same module
+// (evidenced call sequence in installer/menu_app.cpp):
+// the bubble is drawn from a flip-event thread into the
+// just-displayed buffer during vblank, like the reference
+// GoldHEN overlay plugin, instead of in the submit hook
+// into the previously flipped buffer, which races active
+// scanout and tears (device artifact 2026-12-09).
+typedef int32_t (*PneVideoOutAddFlipEventFn)(
+    OrbisKernelEqueue queue, int32_t handle, void *ident);
+static PneVideoOutAddFlipEventFn g_add_flip_event = NULL;
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
  void *const *addresses, int32_t bufferNum,
  const PneVideoOutBufferAttribute *attribute);
@@ -101,6 +113,13 @@ static void install_display_probe_hook(void) {
   final_printf("display_probe hook install failed\n");
   return;
  }
+ void *flip_event_address = NULL;
+ if (sceKernelDlsym(module, "sceVideoOutAddFlipEvent",
+      &flip_event_address) == 0 && flip_event_address)
+  g_add_flip_event =
+      (PneVideoOutAddFlipEventFn)flip_event_address;
+ else
+  final_printf("flip_event unresolved; bubble fail-closed\n");
  g_display_hook_installed = true;
 }
 static void remove_display_probe_hook(void) {
@@ -118,6 +137,10 @@ static void *g_disp_buffers[PNE_MAX_DISPLAY_BUFFERS];
 static PneVideoOutBufferAttribute g_disp_attr;
 static int32_t g_disp_handle = 0, g_disp_start = 0, g_disp_num = 0;
 static uint64_t g_last_flip_counter = 0;
+static atomic_int g_last_flipped_index = ATOMIC_VAR_INIT(-1);
+static atomic_uint g_last_frame_us = ATOMIC_VAR_INIT(0);
+static OrbisPthread g_flip_thread;
+static bool g_flip_thread_started = false;
 static uint64_t g_overlay_log_counter = 0;
 static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
@@ -207,35 +230,84 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   (unsigned long long)d.drawn_frames);
 }
 
-// After a successful flip, draw bubble + enhance into the
-// previously flipped (currently displayed) buffer, like the
-// evidenced GoldHEN overlay plugin draws after the flip
-// event. Writing the just-submitted buffer races the GPU
-// still rendering that frame into it, which overwrites the
-// bubble/enhance before scanout.
-static void draw_overlay_after_flip(int32_t flip_result,
+// Record the flipped buffer for the flip-event thread.
+// No draw here: writing the previously flipped (displayed)
+// buffer from the submit hook races active scanout -- the
+// bubble at the top-left is written after scanout passed it
+// or mid-row, which is the tearing artifact reported on
+// device 2026-12-09. The event thread below draws into the
+// just-displayed buffer at vblank instead.
+static void record_flip_for_overlay(int32_t flip_result,
  uint32_t videoOutHandle, uint32_t displayBufferIndex) {
  const uint64_t now = sceKernelGetProcessTimeCounter();
  const uint32_t frame_us = (g_frequency && g_last_flip_counter)
      ? (uint32_t)((now - g_last_flip_counter) * 1000000ULL / g_frequency) : 0;
  g_last_flip_counter = now;
  const int handle_ok = (int32_t)videoOutHandle == g_disp_handle;
- const int index_ok = g_disp_num >= 2 &&
-     displayBufferIndex >= (uint32_t)g_disp_start &&
-     displayBufferIndex < (uint32_t)(g_disp_start + g_disp_num);
- if (flip_result == 0 && pne_nr_runtime_overlay_on() &&
-     handle_ok && index_ok) {
-  const uint32_t prev = (displayBufferIndex - g_disp_start +
-      (uint32_t)g_disp_num - 1) % (uint32_t)g_disp_num;
-  (void)pne_nr_runtime_draw_bubble(
-   g_disp_buffers[prev],
-   (uint64_t)g_disp_attr.pitchInPixel *
-       (g_disp_attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
-   g_disp_attr.pixelFormat, g_disp_attr.tilingMode, g_disp_attr.width,
-   g_disp_attr.height, g_disp_attr.pitchInPixel, frame_us,
-   pne_now_us);
+ const int index_ok = pne_nr_runtime_bubble_target_index(
+     g_disp_start, g_disp_num, (int32_t)displayBufferIndex) >= 0;
+ if (flip_result == 0 && handle_ok && index_ok) {
+  atomic_store(&g_last_flipped_index, (int)displayBufferIndex);
+  atomic_store(&g_last_frame_us, frame_us);
  }
  log_overlay_diag(flip_result, handle_ok, index_ok, displayBufferIndex);
+}
+
+// Flip-event thread: registers for flip events on the
+// captured game VideoOut handle (once per handle) and draws
+// the bubble into the buffer the event just put on scanout.
+// Fail-closed: no resolved AddFlipEvent, no equeue, or a
+// rejected registration means no bubble draw at all --
+// never a fallback to the tearing submit-hook write.
+static void *flip_event_thread(void *arg) {
+ (void)arg;
+ OrbisKernelEqueue queue = 0;
+ int32_t registered_handle = 0;
+ bool registration_failed = false;
+ while (atomic_load(&g_running)) {
+  const int32_t handle = g_disp_handle;
+  if (!g_add_flip_event || handle <= 0 ||
+      registration_failed) {
+   sceKernelUsleep(100000);
+   continue;
+  }
+  if (handle != registered_handle) {
+   if (!queue &&
+       sceKernelCreateEqueue(&queue, "pne flips") != 0) {
+    final_printf("flip_event equeue failed; bubble off\n");
+    registration_failed = true;
+    continue;
+   }
+   if (g_add_flip_event(queue, handle, NULL) != 0) {
+    final_printf("flip_event add failed handle=%d; "
+     "bubble off\n", handle);
+    registration_failed = true;
+    continue;
+   }
+   registered_handle = handle;
+   final_printf("flip_event registered build=%s\n",
+    pne_nr_runtime_build_id());
+  }
+  OrbisKernelEvent event;
+  int out = 0;
+  if (sceKernelWaitEqueue(queue, &event, 1, &out, 0) != 0 ||
+      out < 1)
+   continue;
+  if (!pne_nr_runtime_overlay_on()) continue;
+  const int32_t rel = pne_nr_runtime_bubble_target_index(
+      g_disp_start, g_disp_num,
+      atomic_load(&g_last_flipped_index));
+  if (rel < 0 || !g_disp_buffers[rel]) continue;
+  (void)pne_nr_runtime_draw_bubble(
+   g_disp_buffers[rel],
+   (uint64_t)g_disp_attr.pitchInPixel *
+       (g_disp_attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
+   g_disp_attr.pixelFormat, g_disp_attr.tilingMode,
+   g_disp_attr.width, g_disp_attr.height,
+   g_disp_attr.pitchInPixel,
+   atomic_load(&g_last_frame_us), pne_now_us);
+ }
+ return NULL;
 }
 
 // Menu app saved profile: read the config store the app
@@ -377,7 +449,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
- draw_overlay_after_flip(flip_result, videoOutHandle,
+ record_flip_for_overlay(flip_result, videoOutHandle,
   displayBufferIndex);
  return flip_result;
 }
@@ -508,8 +580,9 @@ static void *input_thread(void *arg) {
    if (nr_combo_down != nr_combo_was_down) {
     const uint32_t flags = pne_nr_runtime_combo_sample(
         nr_combo_down ? 1 : 0, pne_now_us());
-    final_printf("overlay_toggle held=%d flags=%u\n",
-        nr_combo_down ? 1 : 0, flags);
+    final_printf("overlay_toggle held=%d flags=%u build=%s\n",
+        nr_combo_down ? 1 : 0, flags,
+        pne_nr_runtime_build_id());
     if (flags & PNE_NR_FLAG_CHANGED)
      NotifyStatic(TEX_ICON_SYSTEM, (flags & PNE_NR_FLAG_OVERLAY_ON)
         ? "PNE: FPS bubble ON" : "PNE: FPS bubble OFF");
@@ -541,7 +614,8 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  (void)argc; (void)argv;
  // Load proof FIRST: if this never appears, GoldHEN did not
  // load the PRX (registration/loader/imports), not a combo bug.
- final_printf("plugin_load entered\n");
+ final_printf("plugin_load entered build=%s\n",
+  pne_nr_runtime_build_id());
  NotifyStatic(TEX_ICON_SYSTEM, "PNE: plugin loading");
  g_frequency = sceKernelGetProcessTimeCounterFrequency();
  if (!g_frequency) {
@@ -568,6 +642,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
   return -1;
  }
+ if (scePthreadCreate(&g_flip_thread, NULL,
+      flip_event_thread, NULL, "pne_flip") == 0)
+  g_flip_thread_started = true;
+ else
+  final_printf("flip_event thread failed; bubble off\n");
  NotifyStatic(TEX_ICON_SYSTEM, "PNE diagnostics ready: L3+L1+Triangle");
  return 0;
 }
@@ -580,6 +659,8 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  g_disp_handle = 0; g_disp_start = 0; g_disp_num = 0;
  g_last_flip_counter = 0;
  g_overlay_log_counter = 0;
+ atomic_store(&g_last_flipped_index, -1);
+ (void)g_flip_thread_started;
  UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
  pne_nr_runtime_reset();
  atomic_store(&g_running, false);

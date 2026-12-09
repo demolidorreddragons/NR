@@ -319,6 +319,25 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
     PneNrClockUsFn now_us);
 int pne_nr_runtime_overlay_on(void);
+// Build identity logged at plugin_load and on every toggle
+// edge so a klog capture proves WHICH plugin binary is
+// running (2026-12-09: captures kept showing pre-fix values
+// -- gpu_probe resolved=0, enhance_px~4000 -- with no way to
+// tell a stale ring-buffer line / stale deploy from the new
+// binary). The PRX Makefile injects the git HEAD as
+// PNE_BUILD_ID; host/dev builds fall back to the release tag
+// below, bumped whenever behavior changes.
+const char* pne_nr_runtime_build_id(void);
+// Coherent bubble target: index (relative to start_index) of
+// the buffer a flip event just put on scanout, or -1 when the
+// rotation/index is not qualified (fail-closed: draw
+// nothing). Drawing from the flip-event thread into the
+// just-displayed buffer during vblank mirrors the evidenced
+// GoldHEN overlay plugin; drawing in the submit hook into
+// the previously flipped buffer races active scanout and
+// tears (device artifact 2026-12-09).
+int32_t pne_nr_runtime_bubble_target_index(int32_t start_index,
+    int32_t buffer_num, int32_t flipped_index);
 // Image-enhance stats. The CPU write pass is DISABLED until
 // the GPU dispatch proves: device 2026-12-09 showed both
 // failure modes -- whole-frame coverage blocked the flip
