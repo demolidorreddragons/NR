@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <orbis/Pad.h>
 #include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
@@ -145,56 +146,152 @@ static void remove_display_probe_hook(void) {
 
 // Captured display buffers (first visible effect): addresses +
 // attribute from sceVideoOutRegisterBuffers, retained only on
-// success; never logged. Draw happens after the flip submit
-// returns, into the previously flipped (displayed) buffer,
-// behind Up+X.
+// success; never logged.
+//
+// Synchronization: one mutex guards the display globals and
+// snapshot copies (the old seqlock read non-atomic fields
+// racing the writer -- UB in C11 -- and had no writer
+// exclusion between register/unload). pthread_mutex is the
+// primitive already used in this same PRX (github_client.cpp).
+// Writers are exclusive; readers copy a coherent snapshot
+// under the lock and draw from the copy, never holding the
+// lock across the draw. Lock order is disp -> flip (only
+// disp_store/disp_clear nest); no path takes flip -> disp.
 static void *g_disp_buffers[PNE_MAX_DISPLAY_BUFFERS];
 static PneVideoOutBufferAttribute g_disp_attr;
 static int32_t g_disp_handle = 0, g_disp_start = 0, g_disp_num = 0;
-// Seqlock over the display globals above: written by the
-// register-buffers hook (game thread), read by the flip-event
-// thread, the flip hook and the input thread. Writers bump
-// the sequence to odd, publish, then bump to even; readers
-// copy under an even, unchanged sequence or fail closed.
-// Without this the flip thread could draw with a torn
-// handle/buffer/attribute mix from two registrations.
-static atomic_uint g_disp_seq = ATOMIC_VAR_INIT(0);
+static uint64_t g_disp_generation = 0;
+static pthread_mutex_t g_disp_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct PneDispSnapshot {
  void *buffers[PNE_MAX_DISPLAY_BUFFERS];
  PneVideoOutBufferAttribute attr;
  int32_t handle, start, num;
+ uint64_t generation;
 } PneDispSnapshot;
-static void disp_publish(void) {
- atomic_fetch_add_explicit(&g_disp_seq, 1u, memory_order_acq_rel);
+
+// Flip-event pairing queue: the flip event carries no
+// evidenced buffer index in this repo, so pairing is FIFO --
+// the nth event consumes the nth successfully submitted flip
+// record (handle/index/frame time/display generation). The
+// old code read a single g_last_flipped_index that a later
+// submit could advance before the event thread woke, drawing
+// into a buffer that was not the one just displayed. Records
+// are queued regardless of overlay state and popped even
+// when the overlay is off, so toggling cannot desync the
+// pairing. Overflow, a stale head record, or a generation/
+// handle mismatch latches desync: no draw until the next
+// buffer registration (disp_store) or flip-event
+// registration resets the queue. Fail-closed over guessing.
+#define PNE_FLIP_QUEUE_CAP 8
+#define PNE_FLIP_RECORD_MAX_AGE_US 250000
+typedef struct PneFlipRecord {
+ int32_t handle, index;
+ uint32_t frame_us;
+ uint64_t generation, submit_us;
+} PneFlipRecord;
+static PneFlipRecord g_flip_queue[PNE_FLIP_QUEUE_CAP];
+static int g_flip_head = 0, g_flip_count = 0;
+static bool g_flip_desync = false;
+static uint64_t g_last_flip_counter = 0;  // under g_flip_lock
+static pthread_mutex_t g_flip_lock = PTHREAD_MUTEX_INITIALIZER;
+static void flip_queue_clear_locked(void) {
+ g_flip_head = 0; g_flip_count = 0; g_flip_desync = false;
+}
+static void flip_queue_reset(void) {
+ pthread_mutex_lock(&g_flip_lock);
+ flip_queue_clear_locked();
+ pthread_mutex_unlock(&g_flip_lock);
+}
+static void flip_queue_desync(void) {
+ pthread_mutex_lock(&g_flip_lock);
+ g_flip_desync = true; g_flip_head = 0; g_flip_count = 0;
+ pthread_mutex_unlock(&g_flip_lock);
+}
+static void flip_queue_push(const PneFlipRecord *rec) {
+ bool overflow = false;
+ pthread_mutex_lock(&g_flip_lock);
+ if (g_flip_desync) {
+  // Dropped until resync; queue stays empty.
+ } else if (g_flip_count >= PNE_FLIP_QUEUE_CAP) {
+  g_flip_desync = true; g_flip_head = 0; g_flip_count = 0;
+  overflow = true;
+ } else {
+  g_flip_queue[(g_flip_head + g_flip_count) % PNE_FLIP_QUEUE_CAP] =
+      *rec;
+  ++g_flip_count;
+ }
+ pthread_mutex_unlock(&g_flip_lock);
+ if (overflow)
+  final_printf("flip_queue overflow; bubble desync fail-closed\n");
+}
+static bool flip_queue_pop(PneFlipRecord *out, uint64_t now_us) {
+ bool stale = false;
+ pthread_mutex_lock(&g_flip_lock);
+ if (g_flip_desync || g_flip_count == 0) {
+  pthread_mutex_unlock(&g_flip_lock);
+  return false;
+ }
+ *out = g_flip_queue[g_flip_head];
+ g_flip_head = (g_flip_head + 1) % PNE_FLIP_QUEUE_CAP;
+ --g_flip_count;
+ if (now_us && out->submit_us &&
+     now_us - out->submit_us > PNE_FLIP_RECORD_MAX_AGE_US) {
+  // Head is too old to be the buffer this event displayed
+  // (thread stall / coalesced events): pairing is lost.
+  g_flip_desync = true; g_flip_head = 0; g_flip_count = 0;
+  stale = true;
+ }
+ pthread_mutex_unlock(&g_flip_lock);
+ if (stale)
+  final_printf("flip_queue stale; bubble desync fail-closed\n");
+ return !stale;
+}
+static void disp_store(int32_t handle, int32_t start,
+ void *const *addresses, int32_t num,
+ const PneVideoOutBufferAttribute *attr) {
+ pthread_mutex_lock(&g_disp_lock);
+ pthread_mutex_lock(&g_flip_lock);
+ flip_queue_clear_locked();
+ pthread_mutex_unlock(&g_flip_lock);
+ for (int32_t i = 0; i < PNE_MAX_DISPLAY_BUFFERS; ++i)
+  g_disp_buffers[i] = i < num ? addresses[i] : NULL;
+ g_disp_attr = *attr; g_disp_handle = handle;
+ g_disp_start = start; g_disp_num = num;
+ ++g_disp_generation;
+ pthread_mutex_unlock(&g_disp_lock);
+}
+static void disp_clear(void) {
+ pthread_mutex_lock(&g_disp_lock);
+ pthread_mutex_lock(&g_flip_lock);
+ flip_queue_clear_locked();
+ pthread_mutex_unlock(&g_flip_lock);
+ for (int i = 0; i < PNE_MAX_DISPLAY_BUFFERS; ++i)
+  g_disp_buffers[i] = NULL;
+ g_disp_attr = (PneVideoOutBufferAttribute){0};
+ g_disp_handle = 0; g_disp_start = 0; g_disp_num = 0;
+ ++g_disp_generation;
+ pthread_mutex_unlock(&g_disp_lock);
 }
 static bool disp_snapshot(PneDispSnapshot *out) {
- for (int attempt = 0; attempt < 1000; ++attempt) {
-  const unsigned before =
-      atomic_load_explicit(&g_disp_seq, memory_order_acquire);
-  if (before & 1u) continue;
-  for (int i = 0; i < PNE_MAX_DISPLAY_BUFFERS; ++i)
-   out->buffers[i] = g_disp_buffers[i];
-  out->attr = g_disp_attr;
-  out->handle = g_disp_handle;
-  out->start = g_disp_start;
-  out->num = g_disp_num;
-  atomic_thread_fence(memory_order_acquire);
-  if (atomic_load_explicit(&g_disp_seq, memory_order_acquire) ==
-      before)
-   return true;
- }
- return false;
+ pthread_mutex_lock(&g_disp_lock);
+ for (int i = 0; i < PNE_MAX_DISPLAY_BUFFERS; ++i)
+  out->buffers[i] = g_disp_buffers[i];
+ out->attr = g_disp_attr;
+ out->handle = g_disp_handle;
+ out->start = g_disp_start;
+ out->num = g_disp_num;
+ out->generation = g_disp_generation;
+ pthread_mutex_unlock(&g_disp_lock);
+ return true;
 }
-static uint64_t g_last_flip_counter = 0;
-static atomic_int g_last_flipped_index = ATOMIC_VAR_INIT(-1);
-static atomic_uint g_last_frame_us = ATOMIC_VAR_INIT(0);
 static OrbisPthread g_flip_thread;
 static bool g_flip_thread_started = false;
-static uint64_t g_overlay_log_counter = 0;
+static atomic_uint g_overlay_log_counter = ATOMIC_VAR_INIT(0);
 static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
 static OrbisPthread g_input_thread;
+static bool g_input_thread_started = false;
 
 // Monotonic us clock for the bridge enhance cap/adaptation.
 static uint64_t pne_now_us(void) {
@@ -261,7 +358,8 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
  int index_ok, uint32_t displayBufferIndex,
  int32_t disp_start, int32_t disp_num) {
  if (!pne_nr_runtime_overlay_on() ||
-     (++g_overlay_log_counter % PNE_OVERLAY_LOG_INTERVAL_FLIPS) != 1)
+     ((atomic_fetch_add(&g_overlay_log_counter, 1) + 1) %
+      PNE_OVERLAY_LOG_INTERVAL_FLIPS) != 1)
   return;
  const PneNrOverlayDiag d = pne_nr_runtime_overlay_diag();
  final_printf("overlay_diag reason=%u overlay=%d flip_result=%d "
@@ -290,9 +388,11 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
 static void record_flip_for_overlay(int32_t flip_result,
  uint32_t videoOutHandle, uint32_t displayBufferIndex) {
  const uint64_t now = sceKernelGetProcessTimeCounter();
+ pthread_mutex_lock(&g_flip_lock);
  const uint32_t frame_us = (g_frequency && g_last_flip_counter)
      ? (uint32_t)((now - g_last_flip_counter) * 1000000ULL / g_frequency) : 0;
  g_last_flip_counter = now;
+ pthread_mutex_unlock(&g_flip_lock);
  PneDispSnapshot disp;
  const bool have_disp = disp_snapshot(&disp);
  const int handle_ok =
@@ -301,8 +401,12 @@ static void record_flip_for_overlay(int32_t flip_result,
      pne_nr_runtime_bubble_target_index(
          disp.start, disp.num, (int32_t)displayBufferIndex) >= 0;
  if (flip_result == 0 && handle_ok && index_ok) {
-  atomic_store(&g_last_flipped_index, (int)displayBufferIndex);
-  atomic_store(&g_last_frame_us, frame_us);
+  // Queue even while the overlay is off: pairing is
+  // maintained continuously, toggling cannot desync it.
+  const PneFlipRecord rec = {disp.handle,
+      (int32_t)displayBufferIndex, frame_us, disp.generation,
+      pne_now_us()};
+  flip_queue_push(&rec);
  }
  log_overlay_diag(flip_result, handle_ok, index_ok,
   displayBufferIndex, have_disp ? disp.start : 0,
@@ -363,6 +467,9 @@ static void *flip_event_thread(void *arg) {
     if (backoff_us < 5000000u) backoff_us *= 2;
     continue;
    }
+   // Pairing starts at registration: drop records submitted
+   // before this event registration existed.
+   flip_queue_reset();
    if (g_add_flip_event(queue, handle, NULL) != 0) {
     final_printf("flip_event add failed handle=%d; "
      "retrying\n", handle);
@@ -379,17 +486,35 @@ static void *flip_event_thread(void *arg) {
   }
   OrbisKernelEvent event;
   int out = 0;
-  if (sceKernelWaitEqueue(queue, &event, 1, &out, 0) != 0 ||
-      out < 1)
+  // Bounded wait (100 ms): rechecks g_running/handle changes
+  // and lets plugin_unload join this thread instead of
+  // blocking forever in the kernel. Timeout type is the
+  // libkernel header's OrbisKernelUseconds (microseconds).
+  OrbisKernelUseconds timeout_us = 100000;
+  const int wait_result =
+      sceKernelWaitEqueue(queue, &event, 1, &out, &timeout_us);
+  if (wait_result != 0 || out < 1) {
+   if (wait_result != 0) sceKernelUsleep(1000);  // anti-spin
    continue;
+  }
+  // Consume exactly one submitted-flip record per event,
+  // even when the overlay is off, so pairing never drifts.
+  PneFlipRecord rec;
+  if (!flip_queue_pop(&rec, pne_now_us())) continue;
   if (!pne_nr_runtime_overlay_on()) continue;
   // Fresh snapshot for the draw: the registration may have
-  // changed while waiting; never draw from torn globals.
-  if (!disp_snapshot(&disp) || disp.handle != registered_handle)
+  // changed while waiting; never draw from torn globals, and
+  // never draw a record from a previous registration.
+  if (!disp_snapshot(&disp) || disp.handle != registered_handle ||
+      rec.handle != registered_handle ||
+      rec.generation != disp.generation) {
+   flip_queue_desync();
+   final_printf("flip_queue generation mismatch; "
+    "bubble desync fail-closed\n");
    continue;
+  }
   const int32_t rel = pne_nr_runtime_bubble_target_index(
-      disp.start, disp.num,
-      atomic_load(&g_last_flipped_index));
+      disp.start, disp.num, rec.index);
   if (rel < 0 || !disp.buffers[rel]) continue;
   (void)pne_nr_runtime_draw_bubble(
    disp.buffers[rel],
@@ -398,7 +523,21 @@ static void *flip_event_thread(void *arg) {
    disp.attr.pixelFormat, disp.attr.tilingMode,
    disp.attr.width, disp.attr.height,
    disp.attr.pitchInPixel,
-   atomic_load(&g_last_frame_us), pne_now_us);
+   rec.frame_us, pne_now_us);
+ }
+ // Thread owns the equeue/event registration: delete both on
+ // exit (unload/quit) so nothing fires into unloaded code.
+ if (registered_handle != 0) {
+  if (!g_delete_flip_event ||
+      g_delete_flip_event(queue, registered_handle, NULL) != 0)
+   final_printf("flip_event delete on exit failed handle=%d\n",
+    registered_handle);
+  registered_handle = 0;
+ }
+ if (queue) {
+  if (sceKernelDeleteEqueue(queue) != 0)
+   final_printf("flip_event equeue delete failed\n");
+  queue = 0;
  }
  return NULL;
 }
@@ -575,12 +714,8 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
   handle,startIndex,addresses,bufferNum,attribute);
  if (result == 0 && addresses && attribute && bufferNum > 0 &&
      bufferNum <= PNE_MAX_DISPLAY_BUFFERS && startIndex >= 0) {
-  disp_publish();  // odd: snapshot readers retry/fail closed
-  for (int32_t i = 0; i < PNE_MAX_DISPLAY_BUFFERS; ++i)
-   g_disp_buffers[i] = i < bufferNum ? addresses[i] : NULL;
-  g_disp_attr = *attribute; g_disp_handle = handle;
-  g_disp_start = startIndex; g_disp_num = bufferNum;
-  disp_publish();  // even: coherent snapshot available
+  disp_store(handle, startIndex, addresses, bufferNum,
+   attribute);
  }
  // Read-only probe: count nulls only, never log addresses.
  uint32_t nulls = 0;
@@ -624,7 +759,11 @@ static int open_pad(void) {
 
 static void *input_thread(void *arg) {
  (void)arg;
- sleep(5);
+ // Interruptible startup delay: unload joins this thread and
+ // must not wait out a blind sleep(5).
+ for (int i = 0; i < 100 && atomic_load(&g_running); ++i)
+  sceKernelUsleep(50000);
+ if (!atomic_load(&g_running)) return NULL;
  OrbisUserServiceInitializeParams params = {0};
  params.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
  (void)sceUserServiceInitialize(&params);
@@ -635,11 +774,13 @@ static void *input_thread(void *arg) {
  }
  bool was_down = false, auth_was_down = false, upload_was_down = false, disconnect_was_down = false;
  bool nr_combo_was_down = false;
+ bool pad_was_connected = false;
  int handle = 0;
  while (atomic_load(&g_running)) {
   if (handle <= 0) handle = open_pad();
   OrbisPadData data = {0};
   if (handle > 0 && scePadReadState(handle, &data) == 0 && data.connected) {
+   pad_was_connected = true;
    const uint32_t toggle = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_TRIANGLE;
    const bool down = (data.buttons & toggle) == toggle;
    if (down && !was_down) {
@@ -692,10 +833,16 @@ static void *input_thread(void *arg) {
    // against the title's own bindings on device.
    const uint32_t nr_combo = ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_CROSS;
    const bool nr_combo_down = (data.buttons & nr_combo) == nr_combo;
-   if (nr_combo_down != nr_combo_was_down) {
+   // Sample every poll (50 ms), not only on level change:
+   // the bridge debounce (150 ms) can ignore a fast release,
+   // and only repeated samples let it accept the release
+   // instead of latching combo_down forever.
+   {
     const uint32_t flags = pne_nr_runtime_combo_sample(
         nr_combo_down ? 1 : 0, pne_now_us());
-    final_printf("overlay_toggle held=%d flags=%u build=%s\n",
+    if (nr_combo_down != nr_combo_was_down ||
+        (flags & PNE_NR_FLAG_CHANGED))
+     final_printf("overlay_toggle held=%d flags=%u build=%s\n",
         nr_combo_down ? 1 : 0, flags,
         pne_nr_runtime_build_id());
     if (flags & PNE_NR_FLAG_CHANGED)
@@ -713,8 +860,18 @@ static void *input_thread(void *arg) {
    nr_combo_was_down = nr_combo_down;
    const uint32_t quit = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 |
     ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_SQUARE;
-   if ((data.buttons & quit) == quit) atomic_store(&g_running, false);
+   if ((data.buttons & quit) == quit) {
+    pne_nr_runtime_force_off();
+    atomic_store(&g_running, false);
+   }
   } else {
+   if (pad_was_connected) {
+    // Tell the bridge the combo is released; zeroing only
+    // the local latch desynced its combo_down. Overlay
+    // intent is preserved across a pad disconnect.
+    (void)pne_nr_runtime_combo_sample(0, pne_now_us());
+    pad_was_connected = false;
+   }
    was_down = auth_was_down = upload_was_down = disconnect_was_down = false;
    nr_combo_was_down = false;
    if (handle > 0) handle = 0;
@@ -740,6 +897,9 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // Bridge starts fail-closed: only "plugin loaded" is evidenced
  // here; firmware/adapter/readback/backend/hashes/activation
  // stay unproven until device evidence sets them.
+ disp_clear();
+ g_input_thread_started = false;
+ g_flip_thread_started = false;
  pne_nr_runtime_reset();
  load_saved_config();
  pne_nr_runtime_set_preflight(1, 0, 0, 0, 0, 0, 0, 0);
@@ -753,10 +913,13 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  if (scePthreadCreate(&g_input_thread, NULL, input_thread, NULL, "pne_input") != 0) {
   NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (input thread)");
   atomic_store(&g_running, false);
+  pne_nr_runtime_force_off();
   remove_display_probe_hook();
   UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
+  disp_clear();
   return -1;
  }
+ g_input_thread_started = true;
  if (scePthreadCreate(&g_flip_thread, NULL,
       flip_event_thread, NULL, "pne_flip") == 0)
   g_flip_thread_started = true;
@@ -768,20 +931,31 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
 
 s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  (void)argc; (void)argv;
- remove_display_probe_hook();
- disp_publish();
- for (int i = 0; i < PNE_MAX_DISPLAY_BUFFERS; ++i)
-  g_disp_buffers[i] = NULL;
- g_disp_handle = 0; g_disp_start = 0; g_disp_num = 0;
- disp_publish();
- g_last_flip_counter = 0;
- g_overlay_log_counter = 0;
- atomic_store(&g_last_flipped_index, -1);
- (void)g_flip_thread_started;
- UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
- pne_nr_runtime_reset();
+ // Stop new work first, then join BOTH threads before
+ // resetting shared state: the flip thread deletes its flip
+ // event + equeue on exit (bounded 100 ms wait), the input
+ // thread stops sampling. Previously the flip thread was
+ // never stopped/joined and its equeue/event leaked into
+ // unloaded code.
+ pne_nr_runtime_force_off();
  atomic_store(&g_running, false);
- scePthreadJoin(g_input_thread, NULL);
+ remove_display_probe_hook();
+ UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
+ disp_clear();
+ if (g_flip_thread_started) {
+  scePthreadJoin(g_flip_thread, NULL);
+  g_flip_thread_started = false;
+ }
+ if (g_input_thread_started) {
+  scePthreadJoin(g_input_thread, NULL);
+  g_input_thread_started = false;
+ }
+ disp_clear();
+ pthread_mutex_lock(&g_flip_lock);
+ g_last_flip_counter = 0;
+ pthread_mutex_unlock(&g_flip_lock);
+ atomic_store(&g_overlay_log_counter, 0);
+ pne_nr_runtime_reset();
  if (atomic_exchange(&g_recording, false)) pne_telemetry_stop();
  pne_github_disconnect();
  return 0;

@@ -14,6 +14,10 @@ int main() {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     const auto path = dir.string();
+    // Drops are counted, never silent: presenting while stopped counts.
+    const uint64_t drops_before = pne_telemetry_dropped_count();
+    pne_telemetry_on_present(1, 1000, 0x43555341, 0);
+    assert(pne_telemetry_dropped_count() == drops_before + 1);
     assert(pne_telemetry_start(path.c_str()) == 1);
     pne_telemetry_on_present(1000, 1000, 0x43555341, 1);
     pne_telemetry_on_present(1016, 1000, 0x43555341, 0);
