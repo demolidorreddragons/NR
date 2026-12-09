@@ -1,5 +1,8 @@
-// GoldHEN PRX entry point: opt-in timing telemetry.
-// Frame pixels are accepted only from a title adapter after completed GNM readback.
+// GoldHEN PRX entry point: timing telemetry, read-only
+// flip/display probes, and the FPS bubble + image-enhance
+// overlay drawn into the captured display buffer behind the
+// Up+X toggle. Neural dispatch stays observe-only until
+// every preflight gate is proven on device.
 #include <Common.h>
 #include <stdbool.h>
 #include <stdatomic.h>
@@ -11,6 +14,17 @@
 #include "telemetry_bridge.h"
 
 #define CAPTURE_DIR "/data/PS4NeuralEngine/captures"
+// Max display buffers retained from one registration.
+#define PNE_MAX_DISPLAY_BUFFERS 16
+// Cap on the flip submit-array walk; over-cap counts are
+// reported as truncated, not trusted.
+#define PNE_FLIP_SUBMIT_WALK_CAP 1024
+// Overlay diagnosis log cadence while the overlay is on.
+#define PNE_OVERLAY_LOG_INTERVAL_FLIPS 600
+// Height padding allowance for the captured surface byte
+// size handed to the bridge (it clamps to the exact padded
+// surface size); covers the 128-row tiled height alignment.
+#define PNE_DISPLAY_HEIGHT_PAD 128
 extern int pne_github_begin_authorization(void);
 extern int pne_github_upload_confirmed_log(void);
 extern void pne_github_disconnect(void);
@@ -79,11 +93,13 @@ static void remove_display_probe_hook(void) {
 // Captured display buffers (first visible effect): addresses +
 // attribute from sceVideoOutRegisterBuffers, retained only on
 // success; never logged. Draw happens after the flip submit
-// returns, into the just-submitted buffer, behind Up+X.
-static void *g_disp_buffers[16];
+// returns, into the previously flipped (displayed) buffer,
+// behind Up+X.
+static void *g_disp_buffers[PNE_MAX_DISPLAY_BUFFERS];
 static PneVideoOutBufferAttribute g_disp_attr;
 static int32_t g_disp_handle = 0, g_disp_start = 0, g_disp_num = 0;
 static uint64_t g_last_flip_counter = 0;
+static uint64_t g_overlay_log_counter = 0;
 static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
@@ -96,119 +112,133 @@ static uint64_t pne_now_us(void) {
      : 0;
 }
 
+// Read-only flip probe: only size-array values and null
+// checks are read; GPU addresses are never dereferenced and
+// never logged.
+static void probe_flip_submits(uint32_t count, void *dcbGpuAddrs[],
+ uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[],
+ uint32_t *ccbSizesInBytes, uint32_t videoOutHandle,
+ uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg) {
+ const int truncated = count > PNE_FLIP_SUBMIT_WALK_CAP;
+ const uint32_t n = truncated ? 0 : count;
+ uint64_t dcb_total = 0, ccb_total = 0;
+ uint32_t dcb_max = 0, ccb_max = 0, nulls = 0, zeros = 0;
+ for (uint32_t i = 0; i < n; ++i) {
+  if (!dcbGpuAddrs || !dcbGpuAddrs[i]) ++nulls;
+  if (!ccbGpuAddrs || !ccbGpuAddrs[i]) ++nulls;
+  const uint32_t ds = dcbSizesInBytes ? dcbSizesInBytes[i] : 0;
+  const uint32_t cs = ccbSizesInBytes ? ccbSizesInBytes[i] : 0;
+  if (!ds) ++zeros;
+  if (!cs) ++zeros;
+  dcb_total += ds; ccb_total += cs;
+  if (ds > dcb_max) dcb_max = ds;
+  if (cs > ccb_max) ccb_max = cs;
+ }
+ PneNrFlipProbe probe;
+ if (pne_nr_runtime_probe_flip(pne_now_us(), count, dcb_total, dcb_max,
+      ccb_total, ccb_max, nulls, zeros, videoOutHandle,
+      displayBufferIndex, flipMode, flipArg, truncated, &probe))
+  final_printf("flip_probe flips=%llu invalid=%llu count=%u-%u "
+   "dcb=%llu-%llu/%u ccb=%llu-%llu/%u null_flips=%llu "
+   "zero_flips=%llu trunc=%llu voh=%u/%llu disp_max=%u "
+   "disp_mask=%llu disp_repeat=%llu mode=%u/%llu "
+   "arg=%lld..%lld/%llu\n",
+   (unsigned long long)probe.flips,
+   (unsigned long long)probe.invalid_samples,
+   probe.submit_count_min, probe.submit_count_max,
+   (unsigned long long)probe.dcb_total_min,
+   (unsigned long long)probe.dcb_total_max, probe.dcb_max_bytes,
+   (unsigned long long)probe.ccb_total_min,
+   (unsigned long long)probe.ccb_total_max, probe.ccb_max_bytes,
+   (unsigned long long)probe.null_gpu_addr_flips,
+   (unsigned long long)probe.zero_size_flips,
+   (unsigned long long)probe.truncated_flips,
+   probe.video_out_handle_first,
+   (unsigned long long)probe.video_out_handle_changes,
+   probe.display_index_max,
+   (unsigned long long)probe.display_index_mask,
+   (unsigned long long)probe.repeated_display_index,
+   probe.flip_mode_first,
+   (unsigned long long)probe.flip_mode_changes,
+   (long long)probe.flip_arg_first, (long long)probe.flip_arg_last,
+   (unsigned long long)probe.flip_arg_changes);
+}
+
+// No silent gate: while the overlay is on, log the draw
+// diagnosis periodically so klog names the blocker.
+static void log_overlay_diag(int32_t flip_result, int handle_ok,
+ int index_ok, uint32_t displayBufferIndex) {
+ if (!pne_nr_runtime_overlay_on() ||
+     (++g_overlay_log_counter % PNE_OVERLAY_LOG_INTERVAL_FLIPS) != 1)
+  return;
+ const PneNrOverlayDiag d = pne_nr_runtime_overlay_diag();
+ final_printf("overlay_diag reason=%u overlay=%d flip_result=%d "
+  "handle_ok=%d index_ok=%d disp=%u/%d+%d score_base=%llu "
+  "score_neo=%llu winner=%d streak=%u locked=%d "
+  "enhance_px=%u enhance_us=%u budget=%u "
+  "written=%u attempts=%llu drawn=%llu\n",
+  d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
+  displayBufferIndex, g_disp_start, g_disp_num,
+  (unsigned long long)d.score_base,
+  (unsigned long long)d.score_neo, d.layout_winner,
+  d.layout_streak, d.layout_locked, d.enhance_last_pixels,
+  d.enhance_last_us, d.enhance_budget_pixels, d.written_last,
+  (unsigned long long)d.attempts,
+  (unsigned long long)d.drawn_frames);
+}
+
+// After a successful flip, draw bubble + enhance into the
+// previously flipped (currently displayed) buffer, like the
+// evidenced GoldHEN overlay plugin draws after the flip
+// event. Writing the just-submitted buffer races the GPU
+// still rendering that frame into it, which overwrites the
+// bubble/enhance before scanout.
+static void draw_overlay_after_flip(int32_t flip_result,
+ uint32_t videoOutHandle, uint32_t displayBufferIndex) {
+ const uint64_t now = sceKernelGetProcessTimeCounter();
+ const uint32_t frame_us = (g_frequency && g_last_flip_counter)
+     ? (uint32_t)((now - g_last_flip_counter) * 1000000ULL / g_frequency) : 0;
+ g_last_flip_counter = now;
+ const int handle_ok = (int32_t)videoOutHandle == g_disp_handle;
+ const int index_ok = g_disp_num >= 2 &&
+     displayBufferIndex >= (uint32_t)g_disp_start &&
+     displayBufferIndex < (uint32_t)(g_disp_start + g_disp_num);
+ if (flip_result == 0 && pne_nr_runtime_overlay_on() &&
+     handle_ok && index_ok) {
+  const uint32_t prev = (displayBufferIndex - g_disp_start +
+      (uint32_t)g_disp_num - 1) % (uint32_t)g_disp_num;
+  (void)pne_nr_runtime_draw_bubble(
+   g_disp_buffers[prev],
+   (uint64_t)g_disp_attr.pitchInPixel *
+       (g_disp_attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
+   g_disp_attr.pixelFormat, g_disp_attr.tilingMode, g_disp_attr.width,
+   g_disp_attr.height, g_disp_attr.pitchInPixel, frame_us,
+   pne_now_us);
+ }
+ log_overlay_diag(flip_result, handle_ok, index_ok, displayBufferIndex);
+}
+
 int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg) {
  if (atomic_load_explicit(&g_recording, memory_order_relaxed))
   pne_telemetry_on_present(sceKernelGetProcessTimeCounter(), g_frequency, 0, displayBufferIndex);
- // Host-contract verdict only; no dispatch exists yet, so the
- // result is observe-only until every preflight gate is proven
- // on device. Title key 0 = unknown title (default 1x config).
+ // Host-contract verdict only; no neural dispatch exists
+ // yet, so the result is observe-only until every preflight
+ // gate is proven on device. Title key 0 = unknown title for
+ // neural planning; the overlay effect uses the universal
+ // default profile inside the bridge.
  (void)pne_nr_runtime_on_flip(sceKernelGetProcessTimeCounter(),
   g_frequency, displayBufferIndex, count,
   atomic_load_explicit(&g_recording, memory_order_relaxed) ? 1 : 0, 0);
- // Read-only flip probe (first visible effect is blocked: the
- // hook evidences no display-buffer base/pitch/format/tiling).
- // Only size-array values and null checks are read; GPU
- // addresses are never dereferenced and never logged. Cap the
- // array walk; an over-cap count is reported, not trusted.
- {
-  const uint32_t cap = 1024;
-  const int truncated = count > cap;
-  const uint32_t n = truncated ? 0 : count;
-  uint64_t dcb_total = 0, ccb_total = 0;
-  uint32_t dcb_max = 0, ccb_max = 0, nulls = 0, zeros = 0;
-  for (uint32_t i = 0; i < n; ++i) {
-   if (!dcbGpuAddrs || !dcbGpuAddrs[i]) ++nulls;
-   if (!ccbGpuAddrs || !ccbGpuAddrs[i]) ++nulls;
-   const uint32_t ds = dcbSizesInBytes ? dcbSizesInBytes[i] : 0;
-   const uint32_t cs = ccbSizesInBytes ? ccbSizesInBytes[i] : 0;
-   if (!ds) ++zeros;
-   if (!cs) ++zeros;
-   dcb_total += ds; ccb_total += cs;
-   if (ds > dcb_max) dcb_max = ds;
-   if (cs > ccb_max) ccb_max = cs;
-  }
-  PneNrFlipProbe probe;
-  const uint64_t now_us = g_frequency
-      ? sceKernelGetProcessTimeCounter() * 1000000ULL / g_frequency : 0;
-  if (pne_nr_runtime_probe_flip(now_us, count, dcb_total, dcb_max,
-       ccb_total, ccb_max, nulls, zeros, videoOutHandle,
-       displayBufferIndex, flipMode, flipArg, truncated, &probe))
-   final_printf("flip_probe flips=%llu invalid=%llu count=%u-%u "
-    "dcb=%llu-%llu/%u ccb=%llu-%llu/%u null_flips=%llu "
-    "zero_flips=%llu trunc=%llu voh=%u/%llu disp_max=%u "
-    "disp_mask=%llu disp_repeat=%llu mode=%u/%llu "
-    "arg=%lld..%lld/%llu\n",
-    (unsigned long long)probe.flips,
-    (unsigned long long)probe.invalid_samples,
-    probe.submit_count_min, probe.submit_count_max,
-    (unsigned long long)probe.dcb_total_min,
-    (unsigned long long)probe.dcb_total_max, probe.dcb_max_bytes,
-    (unsigned long long)probe.ccb_total_min,
-    (unsigned long long)probe.ccb_total_max, probe.ccb_max_bytes,
-    (unsigned long long)probe.null_gpu_addr_flips,
-    (unsigned long long)probe.zero_size_flips,
-    (unsigned long long)probe.truncated_flips,
-    probe.video_out_handle_first,
-    (unsigned long long)probe.video_out_handle_changes,
-    probe.display_index_max,
-    (unsigned long long)probe.display_index_mask,
-    (unsigned long long)probe.repeated_display_index,
-    probe.flip_mode_first,
-    (unsigned long long)probe.flip_mode_changes,
-    (long long)probe.flip_arg_first, (long long)probe.flip_arg_last,
-    (unsigned long long)probe.flip_arg_changes);
- }
+ probe_flip_submits(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs,
+  ccbSizesInBytes, videoOutHandle, displayBufferIndex, flipMode,
+  flipArg);
  int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
- {
-  const uint64_t now = sceKernelGetProcessTimeCounter();
-  const uint32_t frame_us = (g_frequency && g_last_flip_counter)
-      ? (uint32_t)((now - g_last_flip_counter) * 1000000ULL / g_frequency) : 0;
-  g_last_flip_counter = now;
-  const int handle_ok = (int32_t)videoOutHandle == g_disp_handle;
-  const int index_ok = g_disp_num >= 2 &&
-      displayBufferIndex >= (uint32_t)g_disp_start &&
-      displayBufferIndex < (uint32_t)(g_disp_start + g_disp_num);
-  if (flip_result == 0 && pne_nr_runtime_overlay_on() &&
-      handle_ok && index_ok) {
-   // Draw into the previously flipped (currently displayed)
-   // buffer, like the evidenced GoldHEN overlay plugin draws
-   // after the flip event. Writing the just-submitted buffer
-   // races the GPU still rendering that frame into it, which
-   // overwrites the bubble/enhance before scanout.
-   const uint32_t prev = (displayBufferIndex - g_disp_start +
-       (uint32_t)g_disp_num - 1) % (uint32_t)g_disp_num;
-   (void)pne_nr_runtime_draw_bubble(
-    g_disp_buffers[prev],
-    (uint64_t)g_disp_attr.pitchInPixel * (g_disp_attr.height + 128) * 4,
-    g_disp_attr.pixelFormat, g_disp_attr.tilingMode, g_disp_attr.width,
-    g_disp_attr.height, g_disp_attr.pitchInPixel, frame_us,
-    pne_now_us);
-  }
-  // No silent gate: while overlay is on, log the draw
-  // diagnosis every 600 flips so klog names the blocker.
-  static uint64_t overlay_log_counter = 0;
-  if (pne_nr_runtime_overlay_on() &&
-      (++overlay_log_counter % 600) == 1) {
-   const PneNrOverlayDiag d = pne_nr_runtime_overlay_diag();
-   final_printf("overlay_diag reason=%u overlay=%d flip_result=%d "
-    "handle_ok=%d index_ok=%d disp=%u/%d+%d score_base=%llu "
-    "score_neo=%llu winner=%d streak=%u locked=%d "
-    "enhance_px=%u enhance_us=%u budget=%u "
-    "written=%u attempts=%llu drawn=%llu\n",
-    d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
-    displayBufferIndex, g_disp_start, g_disp_num,
-    (unsigned long long)d.score_base,
-    (unsigned long long)d.score_neo, d.layout_winner,
-    d.layout_streak, d.layout_locked, d.enhance_last_pixels,
-    d.enhance_last_us, d.enhance_budget_pixels, d.written_last,
-    (unsigned long long)d.attempts,
-    (unsigned long long)d.drawn_frames);
-  }
- }
+ draw_overlay_after_flip(flip_result, videoOutHandle,
+  displayBufferIndex);
  return flip_result;
 }
 
@@ -219,7 +249,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
   PneVideoOutRegisterBuffersFn,
   handle,startIndex,addresses,bufferNum,attribute);
  if (result == 0 && addresses && attribute && bufferNum > 0 &&
-     bufferNum <= 16 && startIndex >= 0) {
+     bufferNum <= PNE_MAX_DISPLAY_BUFFERS && startIndex >= 0) {
   for (int32_t i = 0; i < bufferNum; ++i)
    g_disp_buffers[i] = addresses[i];
   g_disp_attr = *attribute; g_disp_handle = handle;
@@ -227,7 +257,8 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
  }
  // Read-only probe: count nulls only, never log addresses.
  uint32_t nulls = 0;
- if (addresses && bufferNum > 0 && bufferNum <= 16)
+ if (addresses && bufferNum > 0 &&
+     bufferNum <= PNE_MAX_DISPLAY_BUFFERS)
   for (int32_t i = 0; i < bufferNum; ++i) if (!addresses[i]) ++nulls;
  PneNrDisplayBufferProbe probe;
  if (pne_nr_runtime_probe_display_buffers(handle,startIndex,bufferNum,
@@ -335,14 +366,12 @@ static void *input_thread(void *arg) {
    const uint32_t nr_combo = ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_CROSS;
    const bool nr_combo_down = (data.buttons & nr_combo) == nr_combo;
    if (nr_combo_down != nr_combo_was_down) {
-    const uint64_t now_us = g_frequency
-        ? sceKernelGetProcessTimeCounter() * 1000000ULL / g_frequency : 0;
     const uint32_t flags = pne_nr_runtime_combo_sample(
-        nr_combo_down ? 1 : 0, now_us);
+        nr_combo_down ? 1 : 0, pne_now_us());
     final_printf("overlay_toggle held=%d flags=%u\n",
         nr_combo_down ? 1 : 0, flags);
-    if (flags & 2)
-     NotifyStatic(TEX_ICON_SYSTEM, (flags & 16)
+    if (flags & PNE_NR_FLAG_CHANGED)
+     NotifyStatic(TEX_ICON_SYSTEM, (flags & PNE_NR_FLAG_OVERLAY_ON)
         ? "PNE: FPS bubble ON" : "PNE: FPS bubble OFF");
    }
    nr_combo_was_down = nr_combo_down;
@@ -397,6 +426,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
 s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  (void)argc; (void)argv;
  remove_display_probe_hook();
+ for (int i = 0; i < PNE_MAX_DISPLAY_BUFFERS; ++i)
+  g_disp_buffers[i] = NULL;
+ g_disp_handle = 0; g_disp_start = 0; g_disp_num = 0;
+ g_last_flip_counter = 0;
+ g_overlay_log_counter = 0;
  UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
  pne_nr_runtime_reset();
  atomic_store(&g_running, false);
