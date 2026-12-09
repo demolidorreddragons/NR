@@ -307,6 +307,30 @@ int main() {
   assert(diag.layout_locked == 1 && diag.score_base == sb &&
          diag.score_neo == sn && diag.drawn_frames == 2);
 
+  // GPU probe: one-shot, permanent dispatch blockers stay.
+  assert(pne_nr_runtime_gpu_probe_blockers() != 0);
+  assert(pne_nr_runtime_gpu_probe_begin() == 1);
+  assert(pne_nr_runtime_gpu_probe_begin() == 0);
+  std::uint32_t probe_dcb[6] = {};
+  assert(pne_nr_runtime_gpu_probe_build_dcb(0x200000ull,
+                                            probe_dcb) == 1);
+  assert(probe_dcb[0] != 0 && probe_dcb[4] != 0);
+  assert(pne_nr_runtime_gpu_probe_build_dcb(0, probe_dcb) == 0);
+  PneNrGpuProbeResult probe{};
+  probe.resolved_mask = 7;
+  probe.submits_allowed = 1;
+  probe.alloc_result = probe.map_result = 0;
+  probe.cpu_rw_ok = 1;
+  probe.submit_result = probe.submit_done_result = 0;
+  probe.label_seen = 1;
+  probe.arena_base = 0x200000000ull;
+  const std::uint32_t probe_blockers =
+      pne_nr_runtime_gpu_probe_report(&probe);
+  // Shader/descriptor/hook blockers (bits 4-6) remain.
+  assert(probe_blockers == 0x70u);
+  assert(pne_nr_runtime_gpu_probe_blockers() == 0x70u);
+  assert(pne_nr_runtime_gpu_probe_report(nullptr) == 0x70u);
+
   std::printf("nr_runtime_bridge ok\n");
   return 0;
 }

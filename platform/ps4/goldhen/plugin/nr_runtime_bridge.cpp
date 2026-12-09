@@ -1,16 +1,17 @@
 // Bridge implementation: owns the host-contract state the PRX
-// will carry. No allocation, no exceptions/RTTI (PRX flags),
-// no device calls. See nr_runtime_bridge.h for the contract.
+// carries. No allocation, no exceptions/RTTI (PRX flags), no
+// device calls. See nr_runtime_bridge.h for the contract.
 #include "nr_runtime_bridge.h"
 
-#include "flip_pacing_calibration.h"
 #include "display_buffer_probe.h"
 #include "display_overlay.h"
+#include "flip_pacing_calibration.h"
 #include "flip_probe.h"
 #include "fps_bubble_raster.h"
 #include "framebuffer_adapter.h"
 #include "gnm_cs_backend.h"
 #include "gnm_device_layer.h"
+#include "gnm_gpu_probe.h"
 #include "gnm_submit_gate.h"
 #include "neural_toggle.h"
 #include "plugin_runtime_contract.h"
@@ -45,7 +46,20 @@ constexpr std::uint32_t kBubbleStagingHeight = 2160;
 constexpr std::uint32_t kMaxOverlayHeight = kBubbleStagingHeight;
 constexpr std::uint32_t kFlipProbeLogInterval = 600;
 constexpr std::uint32_t kMenuActionMax = 6;  // back
+// Multiplier crosses to the host store as uint8; anything
+// wider is rejected instead of truncating.
 constexpr std::uint32_t kMaxMultiplierInput = 255;
+constexpr std::uint64_t kMicrosecondsPerSecond = 1000000ull;
+// Arena/submission capacity choices for our own allocation,
+// not ABI: 1M-dword command-buffer budget, one indirect
+// table page per stage, 256x256 RGBA8 staging.
+constexpr std::uint32_t kCmdbufCapacityDwords = 1u << 20;
+constexpr std::uint64_t kTableBytesPerStage = 4096;
+constexpr std::uint64_t kArenaStagingBytes = 256ull * 256 * 4;
+// Arena base must be 256-byte aligned (code offset / pgmlo).
+constexpr std::uint64_t kArenaBaseAlignMask = 0xffu;
+// Nonzero fence sequence, so a stale label never reads done.
+constexpr std::uint64_t kFenceSequence = 1;
 
 struct BridgeState {
   PluginPreflightInput preflight{};
@@ -72,6 +86,10 @@ struct BridgeState {
   bool flip_ordering_proven = false;
   bool queue_full_fallback_proven = false;
   SubmitFlightGuard flight_guard{};
+  // Minimal GPU proof probe (one-shot, input thread).
+  GpuProbeGate gpu_probe_gate{};
+  GpuProbeVerdict gpu_probe_verdict =
+      evaluate_gpu_probe(GpuProbeSteps{});
   // Flip pacing ring (observe-only stage-8 evidence).
   FlipSample flips[kFlipRing]{};
   std::uint32_t flip_head = 0;
@@ -123,6 +141,51 @@ struct BridgeState {
 
 BridgeState g_state{};
 
+// C ABI booleans cross as int; convert in exactly one place.
+bool from_c_bool(int value) { return value != 0; }
+int to_c_bool(bool value) { return value ? 1 : 0; }
+std::uint32_t flag_if(bool condition, std::uint32_t flag) {
+  return condition ? flag : 0;
+}
+
+bool scratch_clear() {
+  return g_state.prepared && !g_state.scratch.dispatch_blocked;
+}
+
+TitleRenderConfig title_config(std::uint64_t title_key) {
+  return render_config_for_title(&g_state.configs, title_key);
+}
+
+FpsOverlay update_fps_overlay(std::uint64_t title_key,
+                              std::uint32_t frame_time_us) {
+  return fps_counter_update(&g_state.fps, title_config(title_key),
+                            frame_time_us);
+}
+
+// Fresh overlay session (maybe a different title): requalify
+// the layout and restart the enhance budget tiny.
+void begin_overlay_session() {
+  g_state.layout_locked = false;
+  g_state.layout_winner = PNE_NR_LAYOUT_NONE;
+  g_state.layout_streak = 0;
+  g_state.enhance_budget = kEnhanceInitialPx;
+  g_state.enhance_cursor = 0;
+}
+
+// Observe-only pacing evidence, recorded regardless of gates.
+void record_pacing_sample(std::uint64_t process_counter,
+                          std::uint64_t counter_frequency_hz,
+                          std::uint32_t display_buffer_index) {
+  if (counter_frequency_hz == 0) return;
+  FlipSample sample{};
+  sample.timestamp_us =
+      process_counter * kMicrosecondsPerSecond / counter_frequency_hz;
+  sample.display_buffer_index = display_buffer_index;
+  g_state.flips[g_state.flip_head] = sample;
+  g_state.flip_head = (g_state.flip_head + 1) % kFlipRing;
+  if (g_state.flip_count < kFlipRing) ++g_state.flip_count;
+}
+
 // Adapt the C clock seam to the host contract's ctx clock.
 std::uint64_t clock_trampoline(void* ctx) noexcept {
   const PneNrClockUsFn fn = reinterpret_cast<PneNrClockUsFn>(ctx);
@@ -138,8 +201,7 @@ SubmitGateVerdict submit_verdict() {
   ev.preflight_green = gates_ok();
   ev.activation_confirmed =
       g_state.preflight.user_confirmed_activation;
-  ev.scratch_clear = (g_state.prepared &&
-                      !g_state.scratch.dispatch_blocked);
+  ev.scratch_clear = scratch_clear();
   ev.arena_qualified = g_state.arena_qualified;
   ev.fence_qualified = g_state.fence_qualified;
   ev.submits_allowed = g_state.submits_allowed;
@@ -150,6 +212,44 @@ SubmitGateVerdict submit_verdict() {
   return evaluate_submit_gate(ev, g_state.flight_guard);
 }
 
+// --- Probe summary copies (host state -> C ABI struct) ---
+
+void fill_flip_probe_summary(const FlipProbeState& s,
+                             PneNrFlipProbe* out) {
+  *out = PneNrFlipProbe{};
+  out->flips = s.flips;
+  out->invalid_samples = s.invalid_samples;
+  out->submit_count_min = s.submit_count_min;
+  out->submit_count_max = s.submit_count_max;
+  out->dcb_total_min = s.dcb_total_min;
+  out->dcb_total_max = s.dcb_total_max;
+  out->ccb_total_min = s.ccb_total_min;
+  out->ccb_total_max = s.ccb_total_max;
+  out->dcb_max_bytes = s.dcb_max_bytes;
+  out->ccb_max_bytes = s.ccb_max_bytes;
+  out->null_gpu_addr_flips = s.null_gpu_addr_flips;
+  out->zero_size_flips = s.zero_size_flips;
+  out->truncated_flips = s.truncated_flips;
+  out->video_out_handle_first = s.video_out_handle_first;
+  out->video_out_handle_changes = s.video_out_handle_changes;
+  out->display_index_max = s.display_index_max;
+  out->display_index_mask = s.display_index_mask;
+  out->repeated_display_index = s.repeated_display_index;
+  out->flip_mode_first = s.flip_mode_first;
+  out->flip_mode_changes = s.flip_mode_changes;
+  out->flip_arg_changes = s.flip_arg_changes;
+  out->flip_arg_first = s.flip_arg_first;
+  out->flip_arg_last = s.flip_arg_last;
+}
+
+void fill_display_probe_summary(const DisplayBufferState& state,
+                                PneNrDisplayBufferProbe* out) {
+  *out = PneNrDisplayBufferProbe{};
+  out->registrations = state.registrations;
+  out->invalid = state.invalid;
+  out->failed = state.failed;
+  out->attribute_changes = state.attribute_changes;
+}
 
 // --- Overlay draw helpers (draw_bubble orchestration) ---
 
@@ -368,14 +468,15 @@ void pne_nr_runtime_set_preflight(int plugin_loaded,
                                   int embedded_hashes_verified,
                                   int user_confirmed_activation) {
   PluginPreflightInput in{};
-  in.goldhen_plugin_loaded = plugin_loaded != 0;
-  in.firmware_identified = firmware_identified != 0;
-  in.title_adapter_present = title_adapter_present != 0;
-  in.readback_fence_qualified = readback_fence_qualified != 0;
-  in.gnm_backend_present = gnm_backend_present != 0;
+  in.goldhen_plugin_loaded = from_c_bool(plugin_loaded);
+  in.firmware_identified = from_c_bool(firmware_identified);
+  in.title_adapter_present = from_c_bool(title_adapter_present);
+  in.readback_fence_qualified = from_c_bool(readback_fence_qualified);
+  in.gnm_backend_present = from_c_bool(gnm_backend_present);
   in.embedded_shader_count = embedded_shader_count;
-  in.embedded_hashes_verified = embedded_hashes_verified != 0;
-  in.user_confirmed_activation = user_confirmed_activation != 0;
+  in.embedded_hashes_verified = from_c_bool(embedded_hashes_verified);
+  in.user_confirmed_activation =
+      from_c_bool(user_confirmed_activation);
   g_state.preflight = in;
   // Losing any gate while ON forces OFF immediately.
   if (!gates_ok()) neural_toggle_force_off(&g_state.toggle);
@@ -393,54 +494,39 @@ void pne_nr_runtime_set_calibration(uint32_t cost_per_budget_unit_us,
 
 uint32_t pne_nr_runtime_combo_sample(int combo_held,
                                      uint64_t timestamp_us) {
+  const bool held = from_c_bool(combo_held);
   const NeuralToggleVerdict v = neural_toggle_update(
-      &g_state.toggle, g_state.toggle_config, combo_held != 0,
-      gates_ok(), timestamp_us);
-  if (combo_held && !g_state.combo_was_held) {
+      &g_state.toggle, g_state.toggle_config, held, gates_ok(),
+      timestamp_us);
+  if (held && !g_state.combo_was_held) {
     g_state.overlay_on = !g_state.overlay_on;
-    if (g_state.overlay_on) {
-      // Fresh session (maybe a different title): requalify the
-      // layout and restart the enhance budget tiny.
-      g_state.layout_locked = false;
-      g_state.layout_winner = PNE_NR_LAYOUT_NONE;
-      g_state.layout_streak = 0;
-      g_state.enhance_budget = kEnhanceInitialPx;
-      g_state.enhance_cursor = 0;
-    }
+    if (g_state.overlay_on) begin_overlay_session();
   }
-  g_state.combo_was_held = combo_held != 0;
-  uint32_t flags = 0;
-  if (v.enabled) flags |= PNE_NR_FLAG_ENABLED;
-  if (v.changed) flags |= PNE_NR_FLAG_CHANGED;
-  if (g_state.overlay_on) flags |= PNE_NR_FLAG_OVERLAY_ON;
-  if (v.flush_temporal_cache) flags |= PNE_NR_FLAG_FLUSH_CACHE;
-  if (v.plain_flip) flags |= PNE_NR_FLAG_PLAIN_FLIP;
-  return flags;
+  g_state.combo_was_held = held;
+  return flag_if(v.enabled, PNE_NR_FLAG_ENABLED) |
+         flag_if(v.changed, PNE_NR_FLAG_CHANGED) |
+         flag_if(g_state.overlay_on, PNE_NR_FLAG_OVERLAY_ON) |
+         flag_if(v.flush_temporal_cache, PNE_NR_FLAG_FLUSH_CACHE) |
+         flag_if(v.plain_flip, PNE_NR_FLAG_PLAIN_FLIP);
 }
 
 int pne_nr_runtime_set_multiplier(uint64_t title_key,
                                   uint32_t multiplier) {
   if (multiplier > kMaxMultiplierInput) return 0;
-  bool changed = false;
-  return render_config_set(&g_state.configs, title_key,
-                           static_cast<std::uint8_t>(multiplier),
-                           &changed)
-             ? 1
-             : 0;
+  return to_c_bool(render_config_set(
+      &g_state.configs, title_key,
+      static_cast<std::uint8_t>(multiplier)));
 }
 
 uint32_t pne_nr_runtime_multiplier(uint64_t title_key) {
-  return render_config_for_title(&g_state.configs, title_key)
-      .multiplier;
+  return title_config(title_key).multiplier;
 }
 
 int pne_nr_runtime_set_fps_counter(uint64_t title_key, int enabled) {
-  TitleRenderConfig config =
-      render_config_for_title(&g_state.configs, title_key);
+  TitleRenderConfig config = title_config(title_key);
   config.title_key = title_key;
-  config.fps_counter = enabled != 0;
-  bool changed = false;
-  return render_config_set(&g_state.configs, config, &changed) ? 1 : 0;
+  config.fps_counter = from_c_bool(enabled);
+  return to_c_bool(render_config_set(&g_state.configs, config));
 }
 
 int pne_nr_runtime_on_flip(uint64_t process_counter,
@@ -453,47 +539,35 @@ int pne_nr_runtime_on_flip(uint64_t process_counter,
   meta.counter_frequency_hz = counter_frequency_hz;
   meta.display_buffer_index = display_buffer_index;
   meta.submit_count = submit_count;
-  meta.recording_enabled = recording != 0;
+  meta.recording_enabled = from_c_bool(recording);
   PluginFlipObservation observation{};
   if (!scaffold_flip_to_observation(meta, &observation)) return 0;
-  // Observe-only pacing evidence, recorded regardless of gates.
-  if (counter_frequency_hz != 0) {
-    FlipSample sample{};
-    sample.timestamp_us = process_counter * 1000000ull /
-                          counter_frequency_hz;
-    sample.display_buffer_index = display_buffer_index;
-    g_state.flips[g_state.flip_head] = sample;
-    g_state.flip_head = (g_state.flip_head + 1) % kFlipRing;
-    if (g_state.flip_count < kFlipRing) ++g_state.flip_count;
-  }
+  record_pacing_sample(process_counter, counter_frequency_hz,
+                       display_buffer_index);
   if (!gates_ok() || !g_state.toggle.enabled) return 0;
 
   FbAdapterConfig base{};
   base.schedule.budget = g_state.tile_budget;
   base.cost_per_budget_unit_us = g_state.cost_per_budget_unit_us;
-  const TitleRenderConfig title =
-      render_config_for_title(&g_state.configs, title_key);
-  const EffectiveRenderConfig effective =
-      resolve_render_config(base, title, g_state.toggle,
-                            /*menu_open=*/false);
-  return (!effective.plain_flip && effective.neural_allowed) ? 1 : 0;
+  const EffectiveRenderConfig effective = resolve_render_config(
+      base, title_config(title_key), g_state.toggle,
+      /*menu_open=*/false);
+  return to_c_bool(!effective.plain_flip &&
+                   effective.neural_allowed);
 }
 
 PneNrFpsOverlay pne_nr_runtime_fps_overlay(uint64_t title_key,
                                            uint32_t frame_time_us) {
-  const TitleRenderConfig title =
-      render_config_for_title(&g_state.configs, title_key);
   const FpsOverlay overlay =
-      fps_counter_update(&g_state.fps, title, frame_time_us);
+      update_fps_overlay(title_key, frame_time_us);
   PneNrFpsOverlay out{};
-  out.visible = overlay.visible ? 1 : 0;
+  out.visible = to_c_bool(overlay.visible);
   out.margin_permille = overlay.margin_permille;
   out.diameter_permille = overlay.diameter_permille;
   out.fps_x10 = overlay.fps_x10;
   out.frame_time_us = overlay.frame_time_us;
   return out;
 }
-
 
 // --- Observe-only device preparation ---
 
@@ -518,7 +592,7 @@ uint32_t pne_nr_runtime_prepare(void) {
   // Whole-frame submission budget; scratch use blocks here
   // (unqualified) exactly as it blocks the submit gate.
   if (build_submission_plan(
-          static_cast<std::uint32_t>(count), 1u << 20,
+          static_cast<std::uint32_t>(count), kCmdbufCapacityDwords,
           g_state.scratch.max_scratch_bytes_per_thread,
           /*scratch_qualified=*/false, &g_state.submission) !=
       GnmDeviceError::none)
@@ -526,10 +600,8 @@ uint32_t pne_nr_runtime_prepare(void) {
   DeviceArenaRequest req{};
   req.cmdbuf_bytes = g_state.submission.dcb_size_bytes;
   req.code_bytes = code_bytes;
-  // Capacity choices for our own arena, not ABI: one indirect
-  // table page per stage and a 256x256 RGBA8 overlay staging.
-  req.table_bytes = count * 4096;
-  req.staging_bytes = 256ull * 256 * 4;
+  req.table_bytes = count * kTableBytesPerStage;
+  req.staging_bytes = kArenaStagingBytes;
   if (build_device_arena(req, &g_state.arena) !=
       GnmDeviceError::none)
     return 0;
@@ -539,9 +611,7 @@ uint32_t pne_nr_runtime_prepare(void) {
 }
 
 int pne_nr_runtime_scratch_clear(void) {
-  return (g_state.prepared && !g_state.scratch.dispatch_blocked)
-             ? 1
-             : 0;
+  return to_c_bool(scratch_clear());
 }
 
 uint64_t pne_nr_runtime_arena_bytes(void) {
@@ -550,11 +620,11 @@ uint64_t pne_nr_runtime_arena_bytes(void) {
 
 int pne_nr_runtime_set_arena_base(uint64_t base_addr) {
   if (!g_state.prepared || base_addr == 0 ||
-      (base_addr & 0xffu) != 0)
+      (base_addr & kArenaBaseAlignMask) != 0)
     return 0;
   FencePlan fence{};
   if (build_fence_plan(base_addr + g_state.arena.fence_offset,
-                       /*sequence=*/1, &fence) !=
+                       kFenceSequence, &fence) !=
       GnmDeviceError::none)
     return 0;
   g_state.fence = fence;
@@ -567,28 +637,65 @@ int pne_nr_runtime_set_arena_base(uint64_t base_addr) {
 void pne_nr_runtime_set_submit_evidence(
     int submits_allowed, int hook_reentrancy_proven,
     int flip_ordering_proven, int queue_full_fallback_proven) {
-  g_state.submits_allowed = submits_allowed != 0;
-  g_state.hook_reentrancy_proven = hook_reentrancy_proven != 0;
-  g_state.flip_ordering_proven = flip_ordering_proven != 0;
+  g_state.submits_allowed = from_c_bool(submits_allowed);
+  g_state.hook_reentrancy_proven = from_c_bool(hook_reentrancy_proven);
+  g_state.flip_ordering_proven = from_c_bool(flip_ordering_proven);
   g_state.queue_full_fallback_proven =
-      queue_full_fallback_proven != 0;
+      from_c_bool(queue_full_fallback_proven);
 }
-
 
 uint32_t pne_nr_runtime_submit_blockers(void) {
   return submit_verdict().blockers;
 }
 
 int pne_nr_runtime_may_submit(void) {
-  return submit_verdict().may_submit_own_dcb ? 1 : 0;
+  return to_c_bool(submit_verdict().may_submit_own_dcb);
 }
 
 int pne_nr_runtime_submit_guard_acquire(void) {
-  return submit_guard_try_acquire(&g_state.flight_guard) ? 1 : 0;
+  return to_c_bool(submit_guard_try_acquire(&g_state.flight_guard));
 }
 
 void pne_nr_runtime_submit_guard_release(void) {
   submit_guard_release(&g_state.flight_guard);
+}
+
+int pne_nr_runtime_gpu_probe_begin(void) {
+  return to_c_bool(gpu_probe_gate_try_begin(&g_state.gpu_probe_gate));
+}
+
+uint32_t pne_nr_runtime_gpu_probe_report(
+    const PneNrGpuProbeResult* result) {
+  if (!result) return g_state.gpu_probe_verdict.blockers;
+  GpuProbeSteps steps{};
+  steps.resolved_mask = result->resolved_mask;
+  steps.submits_allowed = result->submits_allowed;
+  steps.alloc_result = result->alloc_result;
+  steps.map_result = result->map_result;
+  steps.cpu_rw_ok = from_c_bool(result->cpu_rw_ok);
+  steps.submit_result = result->submit_result;
+  steps.submit_done_result = result->submit_done_result;
+  steps.label_seen = from_c_bool(result->label_seen);
+  steps.elapsed_us = result->elapsed_us;
+  g_state.gpu_probe_verdict = evaluate_gpu_probe(steps);
+  if (result->submits_allowed == 1) g_state.submits_allowed = true;
+  // Only a fence the GPU actually wrote qualifies the arena;
+  // a merely allocated arena stays unqualified.
+  if ((g_state.gpu_probe_verdict.proven_mask &
+       kGpuProbeProvenFence) != 0)
+    (void)pne_nr_runtime_set_arena_base(result->arena_base);
+  return g_state.gpu_probe_verdict.blockers;
+}
+
+uint32_t pne_nr_runtime_gpu_probe_blockers(void) {
+  return g_state.gpu_probe_verdict.blockers;
+}
+
+int pne_nr_runtime_gpu_probe_build_dcb(uint64_t label_gpu_addr,
+                                       uint32_t out_dwords[6]) {
+  return to_c_bool(build_gpu_probe_fence_dcb(
+                       label_gpu_addr, kGpuProbeFenceValue,
+                       out_dwords) == GpuProbeError::none);
 }
 
 PneNrPacing pne_nr_runtime_pacing(void) {
@@ -611,7 +718,7 @@ PneNrPacing pne_nr_runtime_pacing(void) {
   out.frame_time_p95_us = pacing.frame_time_p95_us;
   out.frame_time_max_us = pacing.frame_time_max_us;
   out.distinct_buffers = pacing.distinct_buffers;
-  out.repeated_buffer_seen = pacing.repeated_buffer_seen ? 1 : 0;
+  out.repeated_buffer_seen = to_c_bool(pacing.repeated_buffer_seen);
   return out;
 }
 
@@ -640,10 +747,8 @@ int pne_nr_runtime_apply_calibration(uint32_t frame_time_p95_us,
 }
 
 int pne_nr_runtime_menu_open(uint64_t title_key) {
-  return render_menu_open(&g_state.menu, &g_state.configs,
-                          title_key)
-             ? 1
-             : 0;
+  return to_c_bool(
+      render_menu_open(&g_state.menu, &g_state.configs, title_key));
 }
 
 uint32_t pne_nr_runtime_menu_action(uint32_t action) {
@@ -651,12 +756,11 @@ uint32_t pne_nr_runtime_menu_action(uint32_t action) {
   const RenderMenuVerdict v = render_menu_update(
       &g_state.menu, &g_state.configs,
       static_cast<RenderMenuAction>(action));
-  uint32_t flags = 0;
-  if (v.open) flags |= PNE_NR_MENU_FLAG_OPEN;
-  if (v.saved) flags |= PNE_NR_MENU_FLAG_SAVED;
-  if (v.flush_temporal_cache) flags |= PNE_NR_MENU_FLAG_FLUSH_CACHE;
-  if (v.plain_flip) flags |= PNE_NR_MENU_FLAG_PLAIN_FLIP;
-  return flags;
+  return flag_if(v.open, PNE_NR_MENU_FLAG_OPEN) |
+         flag_if(v.saved, PNE_NR_MENU_FLAG_SAVED) |
+         flag_if(v.flush_temporal_cache,
+                 PNE_NR_MENU_FLAG_FLUSH_CACHE) |
+         flag_if(v.plain_flip, PNE_NR_MENU_FLAG_PLAIN_FLIP);
 }
 
 uint32_t pne_nr_runtime_rasterize_overlay(uint64_t title_key,
@@ -668,10 +772,8 @@ uint32_t pne_nr_runtime_rasterize_overlay(uint64_t title_key,
   Rgba8Staging staging{pixels, width, height, stride_bytes};
   if (g_state.menu.open)
     return render_menu_rasterize(g_state.menu, &staging);
-  const TitleRenderConfig title =
-      render_config_for_title(&g_state.configs, title_key);
   const FpsOverlay overlay =
-      fps_counter_update(&g_state.fps, title, frame_time_us);
+      update_fps_overlay(title_key, frame_time_us);
   return fps_bubble_rasterize(overlay, &staging);
 }
 
@@ -683,14 +785,13 @@ int pne_nr_runtime_blit_plan(uint32_t width_px, uint32_t height_px,
                              uint32_t* cmdbuf_dwords_out) {
   BlitPlan plan{};
   if (build_blit_plan(width_px, height_px, staging_pitch_bytes,
-                      frame_pitch_bytes, frame_linear != 0,
+                      frame_pitch_bytes, from_c_bool(frame_linear),
                       &plan) != GnmDeviceError::none)
     return 0;
   if (packets_out) *packets_out = plan.packets;
   if (cmdbuf_dwords_out) *cmdbuf_dwords_out = plan.cmdbuf_dwords;
   return 1;
 }
-
 
 int pne_nr_runtime_probe_flip(uint64_t timestamp_us,
     uint32_t submit_count, uint64_t dcb_total_bytes,
@@ -713,38 +814,14 @@ int pne_nr_runtime_probe_flip(uint64_t timestamp_us,
   in.display_buffer_index = display_buffer_index;
   in.flip_mode = flip_mode;
   in.flip_arg = flip_arg;
-  in.arrays_truncated = arrays_truncated != 0;
+  in.arrays_truncated = from_c_bool(arrays_truncated);
   const bool log = flip_probe_observe(&g_state.flip_probe, in,
                                       kFlipProbeLogInterval);
-  if (log && summary_out) {
-    const FlipProbeState& s = g_state.flip_probe;
-    *summary_out = PneNrFlipProbe{};
-    summary_out->flips = s.flips;
-    summary_out->invalid_samples = s.invalid_samples;
-    summary_out->submit_count_min = s.submit_count_min;
-    summary_out->submit_count_max = s.submit_count_max;
-    summary_out->dcb_total_min = s.dcb_total_min;
-    summary_out->dcb_total_max = s.dcb_total_max;
-    summary_out->ccb_total_min = s.ccb_total_min;
-    summary_out->ccb_total_max = s.ccb_total_max;
-    summary_out->dcb_max_bytes = s.dcb_max_bytes;
-    summary_out->ccb_max_bytes = s.ccb_max_bytes;
-    summary_out->null_gpu_addr_flips = s.null_gpu_addr_flips;
-    summary_out->zero_size_flips = s.zero_size_flips;
-    summary_out->truncated_flips = s.truncated_flips;
-    summary_out->video_out_handle_first = s.video_out_handle_first;
-    summary_out->video_out_handle_changes = s.video_out_handle_changes;
-    summary_out->display_index_max = s.display_index_max;
-    summary_out->display_index_mask = s.display_index_mask;
-    summary_out->repeated_display_index = s.repeated_display_index;
-    summary_out->flip_mode_first = s.flip_mode_first;
-    summary_out->flip_mode_changes = s.flip_mode_changes;
-    summary_out->flip_arg_changes = s.flip_arg_changes;
-    summary_out->flip_arg_first = s.flip_arg_first;
-    summary_out->flip_arg_last = s.flip_arg_last;
-  }
-  return log ? 1 : 0;
+  if (log && summary_out)
+    fill_flip_probe_summary(g_state.flip_probe, summary_out);
+  return to_c_bool(log);
 }
+
 int pne_nr_runtime_probe_display_buffers(int32_t handle,
     int32_t start_index, int32_t buffer_num,
     uint32_t null_address_count, int attribute_present,
@@ -757,7 +834,7 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
   in.start_index = start_index;
   in.buffer_num = buffer_num;
   in.null_address_count = null_address_count;
-  in.attribute_present = attribute_present != 0;
+  in.attribute_present = from_c_bool(attribute_present);
   in.pixel_format = pixel_format;
   in.tiling_mode = tiling_mode;
   in.aspect_ratio = aspect_ratio;
@@ -767,15 +844,9 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
   in.option = option;
   in.result = result;
   const bool log = display_buffer_observe(&g_state.display_probe, in);
-  if (log && summary_out) {
-    const DisplayBufferState& state = g_state.display_probe;
-    *summary_out = PneNrDisplayBufferProbe{};
-    summary_out->registrations = state.registrations;
-    summary_out->invalid = state.invalid;
-    summary_out->failed = state.failed;
-    summary_out->attribute_changes = state.attribute_changes;
-  }
-  return log ? 1 : 0;
+  if (log && summary_out)
+    fill_display_probe_summary(g_state.display_probe, summary_out);
+  return to_c_bool(log);
 }
 
 int pne_nr_runtime_overlay_on(void) { return g_state.overlay_on ? 1 : 0; }

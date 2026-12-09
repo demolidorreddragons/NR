@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <orbis/Pad.h>
 #include <orbis/UserService.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
@@ -219,6 +220,112 @@ static void draw_overlay_after_flip(int32_t flip_result,
  log_overlay_diag(flip_result, handle_ok, index_ok, displayBufferIndex);
 }
 
+// Minimal GPU proof probe (gnm_gpu_probe.h): one-shot from
+// the input thread on the Up+X ON edge, never in the flip
+// hook. Resolves the GNM submit symbols at runtime (missing
+// export = fail-closed, plugin still loads), allocates/maps
+// one garlic arena (hardware_smoke.c pattern), submits a
+// fence-only DCB of our own and polls the EOP label with a
+// bounded wait. No shader dispatch, no title/display buffer
+// access; the DCB writes only our own label. The arena is
+// retained for the process lifetime: after a label timeout
+// the GPU write may still land, so freeing it is unsafe.
+// Constants mirror gnm_gpu_probe.h.
+#define PNE_GPU_PROBE_ARENA_BYTES (2u * 1024u * 1024u)
+#define PNE_GPU_PROBE_ARENA_ALIGN (2u * 1024u * 1024u)
+#define PNE_GPU_PROBE_MEMORY_TYPE 3 /* WC_GARLIC */
+#define PNE_GPU_PROBE_PROTECTION 0x33 /* CPU R/W + GPU R/W */
+#define PNE_GPU_PROBE_POLL_LIMIT_US 200000u
+#define PNE_GPU_PROBE_CPU_PATTERN 0x504e4547u /* "PNEG" */
+typedef int (*PneGnmAreSubmitsAllowedFn)(void);
+typedef int32_t (*PneGnmSubmitCommandBuffersFn)(uint32_t count,
+ void *const dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
+ void *const ccbGpuAddrs[], uint32_t *ccbSizesInBytes);
+typedef int (*PneGnmSubmitDoneFn)(void);
+static void *g_gpu_probe_arena = NULL;
+
+static void *resolve_gnm_symbol(int32_t module, const char *name) {
+ void *address = NULL;
+ if (module < 0 ||
+     sceKernelDlsym(module, name, &address) != 0)
+  return NULL;
+ return address;
+}
+
+static void run_gpu_probe(void) {
+ if (!pne_nr_runtime_gpu_probe_begin()) return;
+ PneNrGpuProbeResult r = {0};
+ r.alloc_result = r.map_result = r.submit_result =
+  r.submit_done_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
+ const uint64_t start_us = pne_now_us();
+ int32_t module = (int32_t)sceKernelLoadStartModule(
+  "libSceGnmDriver.sprx", 0, NULL, 0, NULL, NULL);
+ if (module < 0)
+  module = (int32_t)sceKernelLoadStartModule(
+   "/system/common/lib/libSceGnmDriver.sprx", 0, NULL, 0,
+   NULL, NULL);
+ PneGnmAreSubmitsAllowedFn are_allowed =
+  (PneGnmAreSubmitsAllowedFn)resolve_gnm_symbol(
+   module, "sceGnmAreSubmitsAllowed");
+ PneGnmSubmitCommandBuffersFn submit =
+  (PneGnmSubmitCommandBuffersFn)resolve_gnm_symbol(
+   module, "sceGnmSubmitCommandBuffers");
+ PneGnmSubmitDoneFn submit_done =
+  (PneGnmSubmitDoneFn)resolve_gnm_symbol(
+   module, "sceGnmSubmitDone");
+ if (are_allowed) r.resolved_mask |= 1u;
+ if (submit) r.resolved_mask |= 2u;
+ if (submit_done) r.resolved_mask |= 4u;
+ if (are_allowed) r.submits_allowed = are_allowed();
+ off_t direct = -1;
+ r.alloc_result = sceKernelAllocateDirectMemory(0,
+  (off_t)sceKernelGetDirectMemorySize(),
+  PNE_GPU_PROBE_ARENA_BYTES, PNE_GPU_PROBE_ARENA_ALIGN,
+  PNE_GPU_PROBE_MEMORY_TYPE, &direct);
+ if (r.alloc_result == 0)
+  r.map_result = sceKernelMapDirectMemory(&g_gpu_probe_arena,
+   PNE_GPU_PROBE_ARENA_BYTES, PNE_GPU_PROBE_PROTECTION, 0,
+   direct, PNE_GPU_PROBE_ARENA_ALIGN);
+ if (r.map_result == 0 && g_gpu_probe_arena) {
+  uint32_t *pattern = (uint32_t *)((uint8_t *)g_gpu_probe_arena +
+   4096);
+  *pattern = PNE_GPU_PROBE_CPU_PATTERN;
+  r.cpu_rw_ok = *pattern == PNE_GPU_PROBE_CPU_PATTERN;
+  r.arena_base = (uint64_t)(uintptr_t)g_gpu_probe_arena;
+  volatile uint64_t *label = (volatile uint64_t *)
+   ((uint8_t *)g_gpu_probe_arena + PNE_GPU_PROBE_ARENA_BYTES -
+    sizeof(uint64_t));
+  *label = 0;
+  uint32_t *dcb = (uint32_t *)g_gpu_probe_arena;
+  if (submit && submit_done && r.cpu_rw_ok &&
+      pne_nr_runtime_gpu_probe_build_dcb(
+       (uint64_t)(uintptr_t)label, dcb)) {
+   void *dcb_addrs[1] = {g_gpu_probe_arena};
+   uint32_t dcb_sizes[1] = {6u * sizeof(uint32_t)};
+   r.submit_result =
+    submit(1, dcb_addrs, dcb_sizes, NULL, NULL);
+   if (r.submit_result == 0) {
+    r.submit_done_result = submit_done();
+    while (!r.label_seen &&
+           pne_now_us() - start_us < PNE_GPU_PROBE_POLL_LIMIT_US) {
+     if (*label != 0) r.label_seen = 1;
+     else sceKernelUsleep(1000);
+    }
+    if (*label != 0) r.label_seen = 1;
+   }
+  }
+ }
+ r.elapsed_us = (uint32_t)(pne_now_us() - start_us);
+ const uint32_t blockers = pne_nr_runtime_gpu_probe_report(&r);
+ final_printf("gpu_probe resolved=%u allowed=%d alloc=%d "
+  "map=%d cpu_rw=%d submit=%d done=%d label=%d "
+  "elapsed_us=%u blockers=%u submit_blockers=%u\n",
+  r.resolved_mask, r.submits_allowed, r.alloc_result,
+  r.map_result, r.cpu_rw_ok, r.submit_result,
+  r.submit_done_result, r.label_seen, r.elapsed_us, blockers,
+  pne_nr_runtime_submit_blockers());
+}
+
 int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg) {
@@ -374,6 +481,11 @@ static void *input_thread(void *arg) {
     if (flags & PNE_NR_FLAG_CHANGED)
      NotifyStatic(TEX_ICON_SYSTEM, (flags & PNE_NR_FLAG_OVERLAY_ON)
         ? "PNE: FPS bubble ON" : "PNE: FPS bubble OFF");
+    // One-shot GPU proof on the ON edge, here on the input
+    // thread (never in the flip hook); later toggles no-op.
+    if ((flags & PNE_NR_FLAG_CHANGED) &&
+        (flags & PNE_NR_FLAG_OVERLAY_ON))
+     run_gpu_probe();
    }
    nr_combo_was_down = nr_combo_down;
    const uint32_t quit = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 |
