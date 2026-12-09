@@ -38,6 +38,7 @@ jobs:
           BUILD_BRANCH: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
+          git config --global --add safe.directory ($env:GITHUB_WORKSPACE -replace '\\', '/')
           $env:COLLECTOR_COMMIT = (git rev-parse HEAD).Trim()
           if ($env:COLLECTOR_COMMIT -notmatch '^[a-fA-F0-9]{40}$') {
             throw "Could not resolve collector commit from main checkout."
