@@ -13,9 +13,13 @@
 // raw pixel, no LDS, no local arrays (ACO GFX8 store_deref), no
 // subgroup ops. Thread group 8x8x1 = 64 (wave64), as the stage kernels.
 // Channel loops are rolled with [[dont_unroll]] (stage-kernel technique)
-// so the enhance/vibrance bodies exist once in GCN code, keeping the
-// kernel well under the ~1016 B .sb ceiling (uint8
-// chunkusagebaseoffsetdwords; docs/GCN8_CHUNK_USAGE_OFFSET.md).
+// so the enhance/vibrance bodies exist once in GCN code, and channels
+// travel packed in one uint (extract/insert by shift) instead of r/g/b
+// select chains. Measured 904 B of GCN code, under the ~1016 B .sb
+// ceiling (uint8 chunkusagebaseoffsetdwords;
+// docs/GCN8_CHUNK_USAGE_OFFSET.md). The first version (select chains,
+// per-format constant divisions) measured 1036 B and failed the .sb
+// validator with the slot table resolving to 0x458 instead of 0x58.
 // Dispatch must cover pixel_count threads (grid x*y*64 >= pixel_count);
 // surplus threads return. Params use DisplayEnhanceParams ranges
 // (veil/vibrance/clarity/deep_blacks 0..100, color_temperature -50..50);
@@ -56,11 +60,10 @@ int enhance_channel(int v, int temp_delta, int mx, int factor,
     int c = v + temp_delta - veil_off;
     c = mid + (c - mid) * factor / 1000;
     if (c > 0 && c < mx) {
-        // c * (mx - c) / mx with mx a compile-time constant per arm
-        // (1023 or 255) so the division stays a magic-number sequence
-        // instead of a generic SDiv; value identical to the CPU term.
-        int q = push.ten_bit != 0u ? c * (1023 - c) / 1023
-                                   : c * (255 - c) / 255;
+        // One division by the runtime mx (1023 or 255): identical value
+        // to the CPU term, and smaller than two per-format constant
+        // division sequences selected by ten_bit.
+        int q = c * (mx - c) / mx;
         c -= q * int(push.deep_blacks) / 200;
     }
     return clamp(c, 0, mx);
@@ -75,12 +78,9 @@ void main() {
     bool ten = push.ten_bit != 0u;
     int mx = ten ? 1023 : 255;
     uint px = pixels[gid];
-    uint alpha = px & (ten ? 0xc0000000u : 0xff000000u);
-    uint r_shift = ten ? 20u : 16u;
-    uint g_shift = ten ? 10u : 8u;
-    int r = int((px >> r_shift) & uint(mx));
-    int g = int((px >> g_shift) & uint(mx));
-    int b = int(px & uint(mx));
+    // Channel step: r/g/b sit at shifts 2*step, step, 0 in both
+    // formats (20/10/0 ten-bit, 16/8/0 eight-bit).
+    uint step = ten ? 10u : 8u;
 
     int temp_off = push.color_temperature * mx / 500;
     int factor = 1000 + int(push.veil_reduction) * 4 +
@@ -88,38 +88,47 @@ void main() {
     int veil_off = int(push.veil_reduction) * mx / 1000;
     int mid = mx / 2;
 
+    // Enhance pass, channels packed back into one uint; sum/hi/lo are
+    // accumulated here for the vibrance pass (v is clamped to 0..mx,
+    // so hi/lo seeds 0/mx are exact).
+    uint packed = 0u;
+    int sum = 0;
+    int hi = 0;
+    int lo = mx;
     [[dont_unroll]]
     for (uint i = 0u; i < 3u; ++i) {
-        int v = i == 0u ? r : (i == 1u ? g : b);
-        int td = i == 0u ? temp_off : (i == 1u ? 0 : -temp_off);
-        v = enhance_channel(v, td, mx, factor, veil_off, mid);
-        if (i == 0u) r = v;
-        else if (i == 1u) g = v;
-        else b = v;
+        uint sh = (2u - i) * step;
+        int v = int((px >> sh) & uint(mx));
+        // temp_delta: +temp_off (r), 0 (g), -temp_off (b).
+        v = enhance_channel(v, temp_off * (1 - int(i)), mx, factor,
+                            veil_off, mid);
+        packed |= uint(v) << sh;
+        sum += v;
+        hi = max(hi, v);
+        lo = min(lo, v);
     }
 
     // Vibrance (vibrance_variant + vibrance_excess + apply_vibrance,
     // /1000 reference form). Applied unconditionally: vibrance == 0
     // gives gain 1000 and avg + (c - avg) * 1000 / 1000 == c exactly,
     // matching the CPU skip.
-    int hi = max(r, max(g, b));
-    int lo = min(r, min(g, b));
+    int r = int((packed >> (2u * step)) & uint(mx));
+    int g = int((packed >> step) & uint(mx));
+    int b = int(packed & uint(mx));
     int excess = 6 * int(push.vibrance);
     if (hi - lo > mx / 2) excess /= 2;
     if (r > g && g > b && r - b > mx / 16 && r - b < mx / 2)
         excess = excess * 7 / 10;
     int gain = 1000 + excess;
-    int avg = (r + g + b) / 3;
+    int avg = sum / 3;
 
+    uint out_px = px & (ten ? 0xc0000000u : 0xff000000u);
     [[dont_unroll]]
     for (uint i = 0u; i < 3u; ++i) {
-        int v = i == 0u ? r : (i == 1u ? g : b);
+        uint sh = (2u - i) * step;
+        int v = int((packed >> sh) & uint(mx));
         v = clamp(avg + (v - avg) * gain / 1000, 0, mx);
-        if (i == 0u) r = v;
-        else if (i == 1u) g = v;
-        else b = v;
+        out_px |= uint(v) << sh;
     }
-
-    pixels[gid] = alpha | uint(r) << r_shift | uint(g) << g_shift |
-                  uint(b);
+    pixels[gid] = out_px;
 }
