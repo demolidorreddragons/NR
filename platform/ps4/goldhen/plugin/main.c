@@ -76,6 +76,14 @@ static void remove_display_probe_hook(void) {
  g_display_hook_installed = false;
 }
 
+// Captured display buffers (first visible effect): addresses +
+// attribute from sceVideoOutRegisterBuffers, retained only on
+// success; never logged. Draw happens after the flip submit
+// returns, into the just-submitted buffer, behind Up+X.
+static void *g_disp_buffers[16];
+static PneVideoOutBufferAttribute g_disp_attr;
+static int32_t g_disp_handle = 0, g_disp_start = 0, g_disp_num = 0;
+static uint64_t g_last_flip_counter = 0;
 static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
@@ -145,9 +153,24 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
     (long long)probe.flip_arg_first, (long long)probe.flip_arg_last,
     (unsigned long long)probe.flip_arg_changes);
  }
- return HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
+ int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
+ if (flip_result == 0 && pne_nr_runtime_overlay_on() &&
+     (int32_t)videoOutHandle == g_disp_handle &&
+     displayBufferIndex >= (uint32_t)g_disp_start &&
+     displayBufferIndex < (uint32_t)(g_disp_start + g_disp_num)) {
+  const uint64_t now = sceKernelGetProcessTimeCounter();
+  const uint32_t frame_us = (g_frequency && g_last_flip_counter)
+      ? (uint32_t)((now - g_last_flip_counter) * 1000000ULL / g_frequency) : 0;
+  g_last_flip_counter = now;
+  (void)pne_nr_runtime_draw_bubble(
+   g_disp_buffers[displayBufferIndex - g_disp_start],
+   (uint64_t)g_disp_attr.pitchInPixel * (g_disp_attr.height + 128) * 4,
+   g_disp_attr.pixelFormat, g_disp_attr.tilingMode, g_disp_attr.width,
+   g_disp_attr.height, g_disp_attr.pitchInPixel, frame_us);
+ }
+ return flip_result;
 }
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
@@ -156,7 +179,14 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
  int32_t result = HOOK_CONTINUE(sceVideoOutRegisterBuffers,
   PneVideoOutRegisterBuffersFn,
   handle,startIndex,addresses,bufferNum,attribute);
- // Read-only: count nulls only, never log/dereference addresses.
+ if (result == 0 && addresses && attribute && bufferNum > 0 &&
+     bufferNum <= 16 && startIndex >= 0) {
+  for (int32_t i = 0; i < bufferNum; ++i)
+   g_disp_buffers[i] = addresses[i];
+  g_disp_attr = *attribute; g_disp_handle = handle;
+  g_disp_start = startIndex; g_disp_num = bufferNum;
+ }
+ // Read-only probe: count nulls only, never log addresses.
  uint32_t nulls = 0;
  if (addresses && bufferNum > 0 && bufferNum <= 16)
   for (int32_t i = 0; i < bufferNum; ++i) if (!addresses[i]) ++nulls;
@@ -271,8 +301,8 @@ static void *input_thread(void *arg) {
     const uint32_t flags = pne_nr_runtime_combo_sample(
         nr_combo_down ? 1 : 0, now_us);
     if (flags & 2)
-     NotifyStatic(TEX_ICON_SYSTEM, (flags & 1)
-        ? "PNE: neural ON" : "PNE: neural OFF (observe-only)");
+     NotifyStatic(TEX_ICON_SYSTEM, (flags & 16)
+        ? "PNE: FPS bubble ON" : "PNE: FPS bubble OFF");
    }
    nr_combo_was_down = nr_combo_down;
    const uint32_t quit = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 |

@@ -1,0 +1,539 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 303ed38..97fafa6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -126,12 +126,15 @@ add_test(NAME flip_probe COMMAND test_flip_probe)
+ add_executable(test_display_buffer_probe tests/test_display_buffer_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp)
+ target_include_directories(test_display_buffer_probe PRIVATE platform/ps4/gcn8/host)
+ add_test(NAME display_buffer_probe COMMAND test_display_buffer_probe)
++add_executable(test_display_overlay tests/test_display_overlay.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
++target_include_directories(test_display_overlay PRIVATE platform/ps4/gcn8/host)
++add_test(NAME display_overlay COMMAND test_display_overlay)
+ 
+ add_executable(test_menu_input tests/test_menu_input.cpp)
+ add_test(NAME menu_input COMMAND test_menu_input)
+ 
+ # PRX bridge seam (host contracts behind the plugin C ABI)
+-add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
++add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
+ target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/gcn8/ps4 platform/ps4/goldhen/plugin)
+ add_test(NAME nr_runtime_bridge COMMAND test_nr_runtime_bridge)
+ 
+diff --git a/docs/FIRST_VISIBLE_EFFECT.md b/docs/FIRST_VISIBLE_EFFECT.md
+index 27dd231..70f9637 100644
+--- a/docs/FIRST_VISIBLE_EFFECT.md
++++ b/docs/FIRST_VISIBLE_EFFECT.md
+@@ -48,3 +48,22 @@ range/changes. Invalid samples are counted, qualify nothing.
+ 4. Only then: bubble blit behind toggle (linear) or a proven
+    tiled path; calibration samples; Frame Generator pixel
+    synthesis and neural dispatch after that.
++
++## Update 2026-12-08: buffers captured, bubble draw implemented
++Device klog: 3 buffers 3840x2160 pitch 3840 tiling=0 (tile)
++fmt=0x88000000 (A2R10G10B10) option=8, flips rotate 0-2.
++`display_overlay.{h,cpp}` CPU-writes the bubble staging into
++the captured buffer behind Up+X, replicating the GoldHEN
++overlay plugin (git.lbxmb.fr/Nxczz/zz b2b1c3d): pack
++A2R10G10B10/A8R8G8B8, DISPLAY_2D_THIN offsets for tiling=0
++(specialized from OpenGNM gpuaddr, verified against
++sceGpaComputeSurfaceCoord for base and Neo), linear for
++tiling=1, alpha-blend over the displayed pixel. Base vs Neo
++layout is detected by image smoothness and must win clearly
++(2x) 3 flips in a row before any write; unknown
++format/tiling/geometry draws nothing. Addresses+attribute are
++retained in main.c only on successful registration, never
++logged; draw runs after the flip submit returns into the
++just-submitted buffer. Not yet proven on device: that this
++moment is tear-free (the overlay plugin draws from a flip-event
++thread) and which layout wins on the Pro. Host: 31/31.
+diff --git a/platform/ps4/gcn8/host/display_overlay.cpp b/platform/ps4/gcn8/host/display_overlay.cpp
+new file mode 100644
+index 0000000..b25ffed
+--- /dev/null
++++ b/platform/ps4/gcn8/host/display_overlay.cpp
+@@ -0,0 +1,159 @@
++#include "display_overlay.h"
++namespace pne::gcn8 {
++namespace {
++constexpr std::int32_t kFmtA2R10G10B10 = (std::int32_t)0x88000000u;
++constexpr std::int32_t kFmtA8R8G8B8 = (std::int32_t)0x80000000u;
++std::uint32_t bit(std::uint32_t v, int i) { return (v >> i) & 1u; }
++}  // namespace
++bool display_surface_qualified(const DisplaySurface& s) noexcept {
++  if (s.pixel_format != kFmtA2R10G10B10 &&
++      s.pixel_format != kFmtA8R8G8B8) return false;
++  if (s.tiling_mode != 0 && s.tiling_mode != 1) return false;
++  if (s.width < 64 || s.height < 64 || s.width > 7680 ||
++      s.height > 4320 || s.pitch < s.width || s.pitch > 8192)
++    return false;
++  if (s.tiling_mode == 0 && (s.pitch % 128 != 0)) return false;
++  return true;
++}
++std::uint32_t display_pack_pixel(std::int32_t format,
++                                 std::uint32_t rgba) noexcept {
++  const std::uint32_t r = rgba & 0xff, g = (rgba >> 8) & 0xff,
++                      b = (rgba >> 16) & 0xff;
++  if (format == kFmtA2R10G10B10)
++    return 3u << 30 | ((r << 2 | r >> 6) << 20) |
++           ((g << 2 | g >> 6) << 10) | (b << 2 | b >> 6);
++  if (format == kFmtA8R8G8B8)
++    return 0xff000000u | r << 16 | g << 8 | b;
++  return 0;
++}
++std::uint64_t display_pixel_offset(const DisplaySurface& s,
++                                   DisplayGpuMode gpu,
++                                   std::uint32_t x,
++                                   std::uint32_t y) noexcept {
++  if (!display_surface_qualified(s) || x >= s.width || y >= s.height)
++    return ~0ull;
++  if (s.tiling_mode == 1)
++    return ((std::uint64_t)y * s.pitch + x) * 4;
++  // DISPLAY_2D_THIN, 32bpp. Base: 8 pipes, 16 banks, bank
++  // height 1, macro aspect 2. Neo: 16 pipes, 8 banks, bank
++  // height 2, macro aspect 1. (OpenGNM sceGpaGetTileInfo.)
++  const bool neo = gpu == DisplayGpuMode::neo;
++  const std::uint32_t pipes = neo ? 16 : 8;
++  const std::uint32_t banks = neo ? 8 : 16;
++  const std::uint32_t bank_h = neo ? 2 : 1;
++  const std::uint32_t aspect = neo ? 1 : 2;
++  const std::uint32_t macro_pitch = 8 * pipes * aspect;   // 128
++  const std::uint32_t macro_height = 8 * bank_h * banks / aspect;
++  const std::uint32_t padded_h =
++      (s.height + macro_height - 1) / macro_height * macro_height;
++  (void)padded_h;
++  const std::uint64_t macro_bytes =
++      256ull * (macro_pitch / 8) * (macro_height / 8) / (pipes * banks);
++  const std::uint64_t macro_off =
++      ((std::uint64_t)(y / macro_height) * (s.pitch / macro_pitch) +
++       x / macro_pitch) * macro_bytes;
++  // Display micro-tile pixel index (32bpp).
++  const std::uint32_t idx = bit(x,0) | bit(x,1) << 1 | bit(y,0) << 2 |
++                            bit(x,2) << 3 | bit(y,1) << 4 | bit(y,2) << 5;
++  const std::uint32_t tile_row = (y / 8) % bank_h;
++  const std::uint64_t total = macro_off + idx * 4 + tile_row * 256;
++  // Pipe from coord.
++  const std::uint32_t tx = x / 8, ty = y / 8;
++  std::uint32_t pipe;
++  if (neo)
++    pipe = (bit(tx,1) ^ bit(ty,0)) | (bit(tx,0) ^ bit(ty,1)) << 1 |
++           (bit(tx,2) ^ bit(ty,3)) << 2 | (bit(tx,3) ^ bit(ty,2)) << 3;
++  else
++    pipe = (bit(tx,0) ^ bit(ty,0) ^ bit(tx,1)) |
++           (bit(tx,1) ^ bit(ty,1)) << 1 | (bit(tx,2) ^ bit(ty,2)) << 2;
++  // Bank from coord.
++  const std::uint32_t bx = tx / pipes, by = ty / bank_h;
++  std::uint32_t bank;
++  if (banks == 16)
++    bank = (bit(bx,0) ^ bit(by,3)) | (bit(bx,1) ^ bit(by,2) ^ bit(by,3)) << 1 |
++           (bit(bx,2) ^ bit(by,1)) << 2 | (bit(bx,3) ^ bit(by,0)) << 3;
++  else
++    bank = (bit(bx,0) ^ bit(by,2)) | (bit(bx,1) ^ bit(by,1) ^ bit(by,2)) << 1 |
++           (bit(bx,2) ^ bit(by,0)) << 2;
++  const std::uint32_t pipe_bits = neo ? 4 : 3;
++  const std::uint32_t bank_bits = neo ? 3 : 4;
++  return (total & 255) | (std::uint64_t)pipe << 8 |
++         (std::uint64_t)bank << (8 + pipe_bits) |
++         (total >> 8) << (8 + pipe_bits + bank_bits);
++}
++std::uint64_t display_layout_score(const DisplaySurface& s,
++                                   DisplayGpuMode gpu,
++                                   const std::uint8_t* buffer,
++                                   std::uint64_t buffer_bytes) noexcept {
++  if (!buffer || !display_surface_qualified(s)) return ~0ull;
++  std::uint64_t score = 0;
++  std::uint32_t samples = 0;
++  for (std::uint32_t y = 64; y + 64 < s.height; y += 97)
++    for (std::uint32_t x = 64; x + 64 < s.width; x += 131) {
++      const std::uint64_t o = display_pixel_offset(s, gpu, x, y);
++      const std::uint64_t ox = display_pixel_offset(s, gpu, x + 1, y);
++      const std::uint64_t oy = display_pixel_offset(s, gpu, x, y + 1);
++      if (o + 4 > buffer_bytes || ox + 4 > buffer_bytes ||
++          oy + 4 > buffer_bytes) return ~0ull;
++      auto px = [&](std::uint64_t off) {
++        return (std::uint32_t)buffer[off] | buffer[off+1] << 8 |
++               buffer[off+2] << 16 | (std::uint32_t)buffer[off+3] << 24;
++      };
++      const std::uint32_t a = px(o), b = px(ox), c = px(oy);
++      for (int sh = 0; sh < 30; sh += 10) {
++        int d1 = (int)((a >> sh) & 0x3ff) - (int)((b >> sh) & 0x3ff);
++        int d2 = (int)((a >> sh) & 0x3ff) - (int)((c >> sh) & 0x3ff);
++        score += (std::uint64_t)(d1 < 0 ? -d1 : d1) +
++                 (std::uint64_t)(d2 < 0 ? -d2 : d2);
++      }
++      ++samples;
++    }
++  return samples ? score / samples : ~0ull;
++}
++std::uint32_t display_overlay_draw(const DisplaySurface& s,
++                                   DisplayGpuMode gpu,
++                                   std::uint8_t* buffer,
++                                   std::uint64_t buffer_bytes,
++                                   const Rgba8Staging& staging) noexcept {
++  if (!buffer || !staging.pixels || !display_surface_qualified(s))
++    return 0;
++  std::uint32_t written = 0;
++  const std::uint32_t w = staging.width < s.width ? staging.width : s.width;
++  const std::uint32_t h = staging.height < s.height ? staging.height : s.height;
++  for (std::uint32_t y = 0; y < h; ++y)
++    for (std::uint32_t x = 0; x < w; ++x) {
++      const std::uint8_t* p = staging.pixels + y * staging.stride_bytes + x * 4;
++      if (p[3] == 0) continue;
++      const std::uint64_t off = display_pixel_offset(s, gpu, x, y);
++      if (off == ~0ull || off + 4 > buffer_bytes) return written;
++      const std::uint32_t rgba = p[0] | p[1] << 8 | p[2] << 16 |
++                                 (std::uint32_t)p[3] << 24;
++      volatile std::uint32_t* dst =
++          (volatile std::uint32_t*)(buffer + off);
++      std::uint32_t out_rgba = rgba;
++      if (p[3] != 255) {  // alpha-blend over displayed pixel
++        const std::uint32_t cur = *dst;
++        std::uint32_t cr, cg, cb;
++        if (s.pixel_format == kFmtA2R10G10B10) {
++          cr = ((cur >> 20) & 0x3ff) >> 2;
++          cg = ((cur >> 10) & 0x3ff) >> 2;
++          cb = (cur & 0x3ff) >> 2;
++        } else {
++          cr = (cur >> 16) & 0xff; cg = (cur >> 8) & 0xff;
++          cb = cur & 0xff;
++        }
++        const std::uint32_t a = p[3];
++        out_rgba = (p[0] * a + cr * (255 - a)) / 255 |
++                   ((p[1] * a + cg * (255 - a)) / 255) << 8 |
++                   ((p[2] * a + cb * (255 - a)) / 255) << 16 |
++                   255u << 24;
++      }
++      const std::uint32_t packed =
++          display_pack_pixel(s.pixel_format, out_rgba);
++      if (!packed) return written;
++      *dst = packed;
++      ++written;
++    }
++  return written;
++}
++}  // namespace pne::gcn8
+diff --git a/platform/ps4/gcn8/host/display_overlay.h b/platform/ps4/gcn8/host/display_overlay.h
+new file mode 100644
+index 0000000..851287f
+--- /dev/null
++++ b/platform/ps4/gcn8/host/display_overlay.h
+@@ -0,0 +1,46 @@
++#pragma once
++#include <cstdint>
++#include "fps_bubble_raster.h"
++namespace pne::gcn8 {
++// First visible effect: CPU-write the FPS bubble staging into a
++// captured display buffer. Evidence: GoldHEN overlay plugin
++// (git.lbxmb.fr/Nxczz/zz b2b1c3d) captures
++// sceVideoOutRegisterBuffers, packs A2R10G10B10 (0x88000000) /
++// A8R8G8B8 (0x80000000), and for tilingMode 0 (tile) writes
++// through OpenGNM gpuaddr DISPLAY_2D_THIN offsets, detecting
++// base vs Neo layout; tilingMode 1 is linear. Device evidence
++// 2026-12-08: 3 buffers 3840x2160 pitch 3840 tiling=0
++// fmt=0x88000000. Fail-closed: any other format/tiling/geometry
++// draws nothing. Offset math below is the 32bpp
++// DISPLAY_2D_THIN specialization of OpenGNM gpuaddr
++// (surface.c macro-tiled + display micro-tile), verified
++// against sceGpaComputeSurfaceCoord host-side.
++enum class DisplayGpuMode : std::uint8_t { base, neo };
++struct DisplaySurface {
++  std::int32_t pixel_format = 0, tiling_mode = 0;
++  std::uint32_t width = 0, height = 0, pitch = 0;
++};
++bool display_surface_qualified(const DisplaySurface& s) noexcept;
++std::uint32_t display_pack_pixel(std::int32_t format,
++                                 std::uint32_t rgba) noexcept;
++// Byte offset, or UINT64_MAX when unqualified/out of range.
++std::uint64_t display_pixel_offset(const DisplaySurface& s,
++                                   DisplayGpuMode gpu,
++                                   std::uint32_t x,
++                                   std::uint32_t y) noexcept;
++// Smoothness score of a layout candidate over sampled pixels
++// (lower = smoother); UINT64_MAX when unqualified. Used to
++// detect base vs Neo like the overlay plugin: only a clear,
++// repeated winner may be drawn through.
++std::uint64_t display_layout_score(const DisplaySurface& s,
++                                   DisplayGpuMode gpu,
++                                   const std::uint8_t* buffer,
++                                   std::uint64_t buffer_bytes) noexcept;
++// Alpha-composite staging (RGBA8) at top-left into buffer.
++// Returns pixels written; 0 when unqualified.
++std::uint32_t display_overlay_draw(const DisplaySurface& s,
++                                   DisplayGpuMode gpu,
++                                   std::uint8_t* buffer,
++                                   std::uint64_t buffer_bytes,
++                                   const Rgba8Staging& staging) noexcept;
++}  // namespace pne::gcn8
+diff --git a/platform/ps4/goldhen/plugin/Makefile b/platform/ps4/goldhen/plugin/Makefile
+index fbe923a..8b9a724 100644
+--- a/platform/ps4/goldhen/plugin/Makefile
++++ b/platform/ps4/goldhen/plugin/Makefile
+@@ -22,7 +22,7 @@ endif
+ COMMON_FLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -fno-exceptions -fno-rtti -D__FINAL__=1 -D__USE_PRINTF__ -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include -isystem /usr/include/x86_64-linux-gnu -I$(GH_SDK)/include -I$(ROOT)/include -I.
+ CFLAGS := $(COMMON_FLAGS) -std=c11 -c
+ CXXFLAGS := $(COMMON_FLAGS) -std=c++17 -isystem $(TOOLCHAIN)/include/c++/v1 -c
+-LIBS := -lSceLibcInternal -lSceGnmDriver -lScePad -lGoldHEN_Hook -lkernel -lSceSystemService -lSceUserService -lSceHttp -lSceSsl -lSceNet -lSceSysmodule -lc++
++LIBS := -lSceLibcInternal -lSceGnmDriver -lScePad -lSceVideoOut -lGoldHEN_Hook -lkernel -lSceSystemService -lSceUserService -lSceHttp -lSceSsl -lSceNet -lSceSysmodule -lc++
+ HOSTDIR := $(ROOT)/platform/ps4/gcn8/host
+ # Host contracts linked into the PRX behind nr_runtime_bridge
+ # (preflight/toggle/menu/framebuffer/scheduler/stage sequence,
+@@ -31,7 +31,7 @@ HOSTDIR := $(ROOT)/platform/ps4/gcn8/host
+ # registers parsed and plans built, but no GNM dispatch,
+ # submission, framebuffer access or overlay blit runs until
+ # device evidence qualifies each gate.
+-OBJS := $(OBJDIR)/main.o $(OBJDIR)/plugin_common.o $(OBJDIR)/telemetry.o $(OBJDIR)/telemetry_bridge.o $(OBJDIR)/github_client.o $(OBJDIR)/nr_runtime_bridge.o $(OBJDIR)/plugin_runtime_contract.o $(OBJDIR)/stage_sequence.o $(OBJDIR)/render_config_menu.o $(OBJDIR)/neural_toggle.o $(OBJDIR)/framebuffer_adapter.o $(OBJDIR)/adaptive_sr_scheduler.o $(OBJDIR)/gnm_cs_backend.o $(OBJDIR)/gnm_device_layer.o $(OBJDIR)/gnm_submit_gate.o $(OBJDIR)/flip_pacing_calibration.o $(OBJDIR)/flip_probe.o $(OBJDIR)/display_buffer_probe.o $(OBJDIR)/fps_bubble_raster.o $(OBJDIR)/frame_generator.o $(OBJDIR)/shader_binaries.o
++OBJS := $(OBJDIR)/main.o $(OBJDIR)/plugin_common.o $(OBJDIR)/telemetry.o $(OBJDIR)/telemetry_bridge.o $(OBJDIR)/github_client.o $(OBJDIR)/nr_runtime_bridge.o $(OBJDIR)/plugin_runtime_contract.o $(OBJDIR)/stage_sequence.o $(OBJDIR)/render_config_menu.o $(OBJDIR)/neural_toggle.o $(OBJDIR)/framebuffer_adapter.o $(OBJDIR)/adaptive_sr_scheduler.o $(OBJDIR)/gnm_cs_backend.o $(OBJDIR)/gnm_device_layer.o $(OBJDIR)/gnm_submit_gate.o $(OBJDIR)/flip_pacing_calibration.o $(OBJDIR)/flip_probe.o $(OBJDIR)/display_buffer_probe.o $(OBJDIR)/display_overlay.o $(OBJDIR)/fps_bubble_raster.o $(OBJDIR)/frame_generator.o $(OBJDIR)/shader_binaries.o
+ 
+ .PHONY: all clean
+ all: $(TARGET_PRX)
+diff --git a/platform/ps4/goldhen/plugin/main.c b/platform/ps4/goldhen/plugin/main.c
+index 0c25e42..acce7f5 100644
+--- a/platform/ps4/goldhen/plugin/main.c
++++ b/platform/ps4/goldhen/plugin/main.c
+@@ -76,6 +76,14 @@ static void remove_display_probe_hook(void) {
+  g_display_hook_installed = false;
+ }
+ 
++// Captured display buffers (first visible effect): addresses +
++// attribute from sceVideoOutRegisterBuffers, retained only on
++// success; never logged. Draw happens after the flip submit
++// returns, into the just-submitted buffer, behind Up+X.
++static void *g_disp_buffers[16];
++static PneVideoOutBufferAttribute g_disp_attr;
++static int32_t g_disp_handle = 0, g_disp_start = 0, g_disp_num = 0;
++static uint64_t g_last_flip_counter = 0;
+ static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
+ static atomic_bool g_running = ATOMIC_VAR_INIT(false);
+ static uint64_t g_frequency = 0;
+@@ -145,9 +153,24 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
+     (long long)probe.flip_arg_first, (long long)probe.flip_arg_last,
+     (unsigned long long)probe.flip_arg_changes);
+  }
+- return HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
++ int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
+   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
+   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
++ if (flip_result == 0 && pne_nr_runtime_overlay_on() &&
++     (int32_t)videoOutHandle == g_disp_handle &&
++     displayBufferIndex >= (uint32_t)g_disp_start &&
++     displayBufferIndex < (uint32_t)(g_disp_start + g_disp_num)) {
++  const uint64_t now = sceKernelGetProcessTimeCounter();
++  const uint32_t frame_us = (g_frequency && g_last_flip_counter)
++      ? (uint32_t)((now - g_last_flip_counter) * 1000000ULL / g_frequency) : 0;
++  g_last_flip_counter = now;
++  (void)pne_nr_runtime_draw_bubble(
++   g_disp_buffers[displayBufferIndex - g_disp_start],
++   (uint64_t)g_disp_attr.pitchInPixel * (g_disp_attr.height + 128) * 4,
++   g_disp_attr.pixelFormat, g_disp_attr.tilingMode, g_disp_attr.width,
++   g_disp_attr.height, g_disp_attr.pitchInPixel, frame_us);
++ }
++ return flip_result;
+ }
+ 
+ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
+@@ -156,7 +179,14 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
+  int32_t result = HOOK_CONTINUE(sceVideoOutRegisterBuffers,
+   PneVideoOutRegisterBuffersFn,
+   handle,startIndex,addresses,bufferNum,attribute);
+- // Read-only: count nulls only, never log/dereference addresses.
++ if (result == 0 && addresses && attribute && bufferNum > 0 &&
++     bufferNum <= 16 && startIndex >= 0) {
++  for (int32_t i = 0; i < bufferNum; ++i)
++   g_disp_buffers[i] = addresses[i];
++  g_disp_attr = *attribute; g_disp_handle = handle;
++  g_disp_start = startIndex; g_disp_num = bufferNum;
++ }
++ // Read-only probe: count nulls only, never log addresses.
+  uint32_t nulls = 0;
+  if (addresses && bufferNum > 0 && bufferNum <= 16)
+   for (int32_t i = 0; i < bufferNum; ++i) if (!addresses[i]) ++nulls;
+@@ -271,8 +301,8 @@ static void *input_thread(void *arg) {
+     const uint32_t flags = pne_nr_runtime_combo_sample(
+         nr_combo_down ? 1 : 0, now_us);
+     if (flags & 2)
+-     NotifyStatic(TEX_ICON_SYSTEM, (flags & 1)
+-        ? "PNE: neural ON" : "PNE: neural OFF (observe-only)");
++     NotifyStatic(TEX_ICON_SYSTEM, (flags & 16)
++        ? "PNE: FPS bubble ON" : "PNE: FPS bubble OFF");
+    }
+    nr_combo_was_down = nr_combo_down;
+    const uint32_t quit = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 |
+diff --git a/platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp b/platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp
+index b4b684f..20df0f3 100644
+--- a/platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp
++++ b/platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "flip_pacing_calibration.h"
+ #include "display_buffer_probe.h"
++#include "display_overlay.h"
+ #include "flip_probe.h"
+ #include "fps_bubble_raster.h"
+ #include "framebuffer_adapter.h"
+@@ -56,6 +57,10 @@ struct BridgeState {
+   FlipProbeState flip_probe{};
+   DisplayBufferState display_probe{};
+   std::uint32_t calibration_count = 0;
++  bool overlay_on = false;
++  bool combo_was_held = false;
++  int layout_winner = -1;  // 0 base, 1 neo
++  std::uint32_t layout_streak = 0;
+ };
+ 
+ BridgeState g_state{};
+@@ -125,9 +130,13 @@ uint32_t pne_nr_runtime_combo_sample(int combo_held,
+   const NeuralToggleVerdict v = neural_toggle_update(
+       &g_state.toggle, g_state.toggle_config, combo_held != 0,
+       gates_ok(), timestamp_us);
++  if (combo_held && !g_state.combo_was_held)
++    g_state.overlay_on = !g_state.overlay_on;
++  g_state.combo_was_held = combo_held != 0;
+   uint32_t flags = 0;
+   if (v.enabled) flags |= 1u;
+   if (v.changed) flags |= 2u;
++  if (g_state.overlay_on) flags |= 16u;
+   if (v.flush_temporal_cache) flags |= 4u;
+   if (v.plain_flip) flags |= 8u;
+   return flags;
+@@ -483,4 +492,39 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
+   }
+   return log?1:0;
+ }
++
++int pne_nr_runtime_overlay_on(void) { return g_state.overlay_on ? 1 : 0; }
++uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
++    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
++    uint32_t height, uint32_t pitch, uint32_t frame_time_us) {
++  if (!g_state.overlay_on || !buffer || height > 2160) return 0;
++  DisplaySurface surf{pixel_format, tiling_mode, width, height, pitch};
++  if (!display_surface_qualified(surf)) return 0;
++  DisplayGpuMode gpu = DisplayGpuMode::neo;
++  if (tiling_mode == 0) {
++    const std::uint64_t sb = display_layout_score(
++        surf, DisplayGpuMode::base, (const std::uint8_t*)buffer, buffer_bytes);
++    const std::uint64_t sn = display_layout_score(
++        surf, DisplayGpuMode::neo, (const std::uint8_t*)buffer, buffer_bytes);
++    if (sb == ~0ull || sn == ~0ull) return 0;
++    const int winner = sn < sb ? 1 : 0;
++    const std::uint64_t win = winner ? sn : sb, lose = winner ? sb : sn;
++    if (win * 2 >= lose) { g_state.layout_streak = 0; return 0; }
++    if (winner == g_state.layout_winner) ++g_state.layout_streak;
++    else { g_state.layout_winner = winner; g_state.layout_streak = 1; }
++    if (g_state.layout_streak < 3) return 0;
++    gpu = winner ? DisplayGpuMode::neo : DisplayGpuMode::base;
++  }
++  static std::uint8_t staging_px[512 * 2160 * 4];
++  for (std::uint32_t i = 0; i < 512u * height * 4u; ++i) staging_px[i] = 0;
++  Rgba8Staging staging{staging_px, 512, height, 512 * 4};
++  const TitleRenderConfig title =
++      render_config_for_title(&g_state.configs, 0);
++  TitleRenderConfig cfg = title; cfg.fps_counter = true;
++  const FpsOverlay overlay =
++      fps_counter_update(&g_state.fps, cfg, frame_time_us);
++  if (!fps_bubble_rasterize(overlay, &staging)) return 0;
++  return display_overlay_draw(surf, gpu, (std::uint8_t*)buffer,
++                              buffer_bytes, staging);
++}
+ }  // extern "C"
+diff --git a/platform/ps4/goldhen/plugin/nr_runtime_bridge.h b/platform/ps4/goldhen/plugin/nr_runtime_bridge.h
+index d851d09..6149754 100644
+--- a/platform/ps4/goldhen/plugin/nr_runtime_bridge.h
++++ b/platform/ps4/goldhen/plugin/nr_runtime_bridge.h
+@@ -50,6 +50,8 @@ void pne_nr_runtime_set_calibration(uint32_t cost_per_budget_unit_us,
+ // monotonic timestamp -- no pad ABI crosses this seam).
+ // Returns flag bits: 1=enabled, 2=changed, 4=flush temporal
+ // cache, 8=plain flip.
++// Flag 16 in combo_sample return: FPS bubble overlay on
++// (toggled by the same Up+X press, independent of neural gates).
+ uint32_t pne_nr_runtime_combo_sample(int combo_held,
+                                      uint64_t timestamp_us);
+ 
+@@ -201,6 +203,17 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
+     uint32_t width, uint32_t height, uint32_t pitch_in_pixel,
+     uint32_t option, int32_t result,
+     PneNrDisplayBufferProbe* summary_out);
++
++// Draw FPS bubble into a captured display buffer (first visible
++// effect). Fail-closed on format/tiling/geometry; tiled layout
++// (base vs Neo) must win detection clearly 3 flips in a row
++// before any write. Returns pixels written (0 = nothing drawn,
++// including overlay toggled off).
++uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
++    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
++    uint32_t height, uint32_t pitch, uint32_t frame_time_us);
++int pne_nr_runtime_overlay_on(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tests/test_display_overlay.cpp b/tests/test_display_overlay.cpp
+new file mode 100644
+index 0000000..f16528a
+--- /dev/null
++++ b/tests/test_display_overlay.cpp
+@@ -0,0 +1,66 @@
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include "display_overlay.h"
++using namespace pne::gcn8;
++int main() {
++  // Device evidence 2026-12-08: God of War Ragnarok buffers.
++  DisplaySurface s{(std::int32_t)0x88000000u, 0, 3840, 2160, 3840};
++  assert(display_surface_qualified(s));
++  // Offsets verified against OpenGNM sceGpaComputeSurfaceCoord
++  // (DISPLAY_2D_THIN, 32bpp, 3840x2160) for base and Neo.
++  struct P { std::uint32_t x, y; std::uint64_t base, neo; };
++  const P pts[] = {{0,0,0,0},{8,0,256,512},{16,0,768,256},
++    {128,0,36864,69632},{0,8,16640,33024},{0,64,989184,13312},
++    {100,100,983200,4256},{3839,2159,33395708,33407740}};
++  for (const P& p : pts) {
++    assert(display_pixel_offset(s, DisplayGpuMode::base, p.x, p.y) == p.base);
++    assert(display_pixel_offset(s, DisplayGpuMode::neo, p.x, p.y) == p.neo);
++  }
++  // Pack A2R10G10B10 / A8R8G8B8 (overlay plugin formulas).
++  assert(display_pack_pixel(s.pixel_format, 0xff0000ffu) ==
++         (3u << 30 | 1023u << 20));
++  assert(display_pack_pixel((std::int32_t)0x80000000u, 0xff332211u) ==
++         0xff112233u);
++  // Fail-closed: unknown format/tiling/geometry.
++  DisplaySurface bad = s; bad.pixel_format = 0;
++  assert(!display_surface_qualified(bad));
++  bad = s; bad.tiling_mode = 2; assert(!display_surface_qualified(bad));
++  bad = s; bad.pitch = 100; assert(!display_surface_qualified(bad));
++  assert(display_pixel_offset(s, DisplayGpuMode::neo, 3840, 0) == ~0ull);
++  // Linear tiling offset.
++  DisplaySurface lin = s; lin.tiling_mode = 1;
++  assert(display_pixel_offset(lin, DisplayGpuMode::base, 3, 2) ==
++         (2ull * 3840 + 3) * 4);
++  // Draw staging into a fake tiled buffer; transparent skipped.
++  static std::uint8_t buf[34 * 1024 * 1024];
++  std::uint8_t staging_px[8 * 8 * 4] = {};
++  for (int i = 0; i < 64; ++i) {
++    staging_px[i*4] = 255; staging_px[i*4+3] = 255;
++  }
++  staging_px[3] = 0;  // (0,0) transparent
++  Rgba8Staging staging{staging_px, 8, 8, 32};
++  std::memset(buf, 0, sizeof(buf));
++  assert(display_overlay_draw(s, DisplayGpuMode::neo, buf,
++                              sizeof(buf), staging) == 63);
++  std::uint32_t v; std::memcpy(&v, buf, 4); assert(v == 0);
++  std::memcpy(&v, buf + 4, 4);
++  assert(v == (3u << 30 | 1023u << 20));
++  // Layout detection: smooth image written via Neo offsets must
++  // score far better under Neo than base.
++  std::memset(buf, 0, sizeof(buf));
++  for (std::uint32_t y = 0; y < 2160; y += 1)
++    for (std::uint32_t x = 0; x < 3840; x += 1) {
++      std::uint32_t rgba = (x >> 4) | (y >> 4) << 8 | 128u << 16 |
++                           255u << 24;
++      std::uint32_t packed = display_pack_pixel(s.pixel_format, rgba);
++      std::memcpy(buf + display_pixel_offset(s, DisplayGpuMode::neo, x, y),
++                  &packed, 4);
++    }
++  std::uint64_t neo = display_layout_score(s, DisplayGpuMode::neo, buf, sizeof(buf));
++  std::uint64_t base = display_layout_score(s, DisplayGpuMode::base, buf, sizeof(buf));
++  assert(neo != ~0ull && base != ~0ull && neo * 4 < base);
++  std::printf("display_overlay ok neo=%llu base=%llu\n",
++              (unsigned long long)neo, (unsigned long long)base);
++  return 0;
++}

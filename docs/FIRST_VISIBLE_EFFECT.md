@@ -48,3 +48,22 @@ range/changes. Invalid samples are counted, qualify nothing.
 4. Only then: bubble blit behind toggle (linear) or a proven
    tiled path; calibration samples; Frame Generator pixel
    synthesis and neural dispatch after that.
+
+## Update 2026-12-08: buffers captured, bubble draw implemented
+Device klog: 3 buffers 3840x2160 pitch 3840 tiling=0 (tile)
+fmt=0x88000000 (A2R10G10B10) option=8, flips rotate 0-2.
+`display_overlay.{h,cpp}` CPU-writes the bubble staging into
+the captured buffer behind Up+X, replicating the GoldHEN
+overlay plugin (git.lbxmb.fr/Nxczz/zz b2b1c3d): pack
+A2R10G10B10/A8R8G8B8, DISPLAY_2D_THIN offsets for tiling=0
+(specialized from OpenGNM gpuaddr, verified against
+sceGpaComputeSurfaceCoord for base and Neo), linear for
+tiling=1, alpha-blend over the displayed pixel. Base vs Neo
+layout is detected by image smoothness and must win clearly
+(2x) 3 flips in a row before any write; unknown
+format/tiling/geometry draws nothing. Addresses+attribute are
+retained in main.c only on successful registration, never
+logged; draw runs after the flip submit returns into the
+just-submitted buffer. Not yet proven on device: that this
+moment is tear-free (the overlay plugin draws from a flip-event
+thread) and which layout wins on the Pro. Host: 31/31.

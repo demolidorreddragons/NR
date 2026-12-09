@@ -5,6 +5,7 @@
 
 #include "flip_pacing_calibration.h"
 #include "display_buffer_probe.h"
+#include "display_overlay.h"
 #include "flip_probe.h"
 #include "fps_bubble_raster.h"
 #include "framebuffer_adapter.h"
@@ -56,6 +57,10 @@ struct BridgeState {
   FlipProbeState flip_probe{};
   DisplayBufferState display_probe{};
   std::uint32_t calibration_count = 0;
+  bool overlay_on = false;
+  bool combo_was_held = false;
+  int layout_winner = -1;  // 0 base, 1 neo
+  std::uint32_t layout_streak = 0;
 };
 
 BridgeState g_state{};
@@ -125,9 +130,13 @@ uint32_t pne_nr_runtime_combo_sample(int combo_held,
   const NeuralToggleVerdict v = neural_toggle_update(
       &g_state.toggle, g_state.toggle_config, combo_held != 0,
       gates_ok(), timestamp_us);
+  if (combo_held && !g_state.combo_was_held)
+    g_state.overlay_on = !g_state.overlay_on;
+  g_state.combo_was_held = combo_held != 0;
   uint32_t flags = 0;
   if (v.enabled) flags |= 1u;
   if (v.changed) flags |= 2u;
+  if (g_state.overlay_on) flags |= 16u;
   if (v.flush_temporal_cache) flags |= 4u;
   if (v.plain_flip) flags |= 8u;
   return flags;
@@ -482,5 +491,40 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
     summary_out->attribute_changes=s.attribute_changes;
   }
   return log?1:0;
+}
+
+int pne_nr_runtime_overlay_on(void) { return g_state.overlay_on ? 1 : 0; }
+uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
+    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t frame_time_us) {
+  if (!g_state.overlay_on || !buffer || height > 2160) return 0;
+  DisplaySurface surf{pixel_format, tiling_mode, width, height, pitch};
+  if (!display_surface_qualified(surf)) return 0;
+  DisplayGpuMode gpu = DisplayGpuMode::neo;
+  if (tiling_mode == 0) {
+    const std::uint64_t sb = display_layout_score(
+        surf, DisplayGpuMode::base, (const std::uint8_t*)buffer, buffer_bytes);
+    const std::uint64_t sn = display_layout_score(
+        surf, DisplayGpuMode::neo, (const std::uint8_t*)buffer, buffer_bytes);
+    if (sb == ~0ull || sn == ~0ull) return 0;
+    const int winner = sn < sb ? 1 : 0;
+    const std::uint64_t win = winner ? sn : sb, lose = winner ? sb : sn;
+    if (win * 2 >= lose) { g_state.layout_streak = 0; return 0; }
+    if (winner == g_state.layout_winner) ++g_state.layout_streak;
+    else { g_state.layout_winner = winner; g_state.layout_streak = 1; }
+    if (g_state.layout_streak < 3) return 0;
+    gpu = winner ? DisplayGpuMode::neo : DisplayGpuMode::base;
+  }
+  static std::uint8_t staging_px[512 * 2160 * 4];
+  for (std::uint32_t i = 0; i < 512u * height * 4u; ++i) staging_px[i] = 0;
+  Rgba8Staging staging{staging_px, 512, height, 512 * 4};
+  const TitleRenderConfig title =
+      render_config_for_title(&g_state.configs, 0);
+  TitleRenderConfig cfg = title; cfg.fps_counter = true;
+  const FpsOverlay overlay =
+      fps_counter_update(&g_state.fps, cfg, frame_time_us);
+  if (!fps_bubble_rasterize(overlay, &staging)) return 0;
+  return display_overlay_draw(surf, gpu, (std::uint8_t*)buffer,
+                              buffer_bytes, staging);
 }
 }  // extern "C"
