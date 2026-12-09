@@ -213,6 +213,18 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us);
 int pne_nr_runtime_overlay_on(void);
+// Image-enhance pass run inside draw_bubble before the bubble:
+// menu enhance fields or the menu preset, pointwise CPU scan
+// of the qualified display buffer, pixel budget adapted from
+// frame time (starts quarter surface, halved over 28ms to
+// an eighth floor, regrown under 18ms up to full surface).
+typedef struct PneNrEnhanceStats {
+  uint32_t last_pixels;
+  uint32_t budget_pixels;
+  uint64_t total_pixels;
+  uint32_t frames;
+} PneNrEnhanceStats;
+PneNrEnhanceStats pne_nr_runtime_enhance_stats(void);
 
 #ifdef __cplusplus
 }

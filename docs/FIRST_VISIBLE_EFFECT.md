@@ -67,3 +67,26 @@ logged; draw runs after the flip submit returns into the
 just-submitted buffer. Not yet proven on device: that this
 moment is tear-free (the overlay plugin draws from a flip-event
 thread) and which layout wins on the Pro. Host: 31/31.
+
+## Update 2026-12-08: real image alteration (enhance pass)
+Behind the same Up+X, before the bubble, the bridge now runs
+the menu image-enhance pass (veil/vibrance/clarity/deep
+blacks/temperature; menu preset when the title has none
+saved) pointwise on the CPU over the qualified captured
+buffer. Pointwise math is invariant to the tiling
+permutation, so the pass scans raw surface order sequentially
+(per-channel LUTs + vibrance) with no per-pixel offset math;
+alpha preserved, native 10-bit depth kept. Clarity is
+midtone contrast, not spatial unsharp. Cost is budget-capped
+and adaptive: starts at quarter surface, halves over 28ms
+frame time (eighth floor), regrows under 18ms up to full;
+stats via pne_nr_runtime_enhance_stats. Measured host cost
+of a full 3840x2176 surface scan: ~87ms Release on the build
+machine -- full-frame 4K CPU enhance every flip is NOT
+viable at 60fps and likely not 30fps on Jaguar/WC memory;
+the budget exists precisely so the device proves what fits.
+display_read_tile_rgba8 adds the bounded CPU tile-read path
+(<=256x256) a neural tile pass would feed from; no neural
+dispatch yet. Also fixed: bridge config lookup used
+title_key 0 (invalid/plain, bubble hidden); now universal
+profile key 1. Host: 31/31 Debug (asserts live).

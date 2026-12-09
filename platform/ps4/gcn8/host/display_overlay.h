@@ -36,6 +36,51 @@ std::uint64_t display_layout_score(const DisplaySurface& s,
                                    DisplayGpuMode gpu,
                                    const std::uint8_t* buffer,
                                    std::uint64_t buffer_bytes) noexcept;
+// Real image alteration on the captured buffer: the menu's
+// image-enhance pass (veil/vibrance/clarity/deep blacks/color
+// temperature, each 0..100, temperature -50..50) applied
+// pointwise on the CPU through the same evidenced buffer.
+// Pointwise math is invariant to the tiling permutation, so
+// the pass scans the surface sequentially in raw order (no
+// per-pixel offset math, cache-friendly) and only needs the
+// caller to have qualified format/tiling/layout first.
+// Clarity here is midtone contrast (S-curve), not a spatial
+// unsharp mask; atmosphere is preserved (light veil lift).
+struct DisplayEnhanceParams {
+  std::uint8_t veil_reduction = 0, vibrance = 0, clarity = 0,
+               deep_blacks = 0;
+  std::int8_t color_temperature = 0;
+};
+bool display_enhance_enabled(const DisplayEnhanceParams& p) noexcept;
+// Enhance one packed pixel in its native depth (10-bit for
+// A2R10G10B10, 8-bit for A8R8G8B8); alpha bits preserved.
+// Unknown format returns the pixel unchanged.
+std::uint32_t display_enhance_packed_pixel(
+    std::int32_t format, std::uint32_t packed,
+    const DisplayEnhanceParams& p) noexcept;
+// Bytes spanned by the surface (pitch x padded height x 4).
+std::uint64_t display_surface_bytes(const DisplaySurface& s) noexcept;
+// Enhance up to max_pixels raw surface pixels starting at
+// start_pixel (budget cap; 0 max = nothing). Returns pixels
+// processed; 0 when unqualified/disabled/out of range.
+std::uint32_t display_enhance_buffer(const DisplaySurface& s,
+                                     std::uint8_t* buffer,
+                                     std::uint64_t buffer_bytes,
+                                     const DisplayEnhanceParams& p,
+                                     std::uint64_t start_pixel,
+                                     std::uint64_t max_pixels) noexcept;
+// Read a tile (<=256x256) as RGBA8 through the qualified
+// layout: the CPU read path a future neural tile pass feeds
+// from. Returns pixels read; 0 when unqualified/out of range.
+std::uint32_t display_read_tile_rgba8(const DisplaySurface& s,
+                                      DisplayGpuMode gpu,
+                                      const std::uint8_t* buffer,
+                                      std::uint64_t buffer_bytes,
+                                      std::uint32_t x, std::uint32_t y,
+                                      std::uint32_t width,
+                                      std::uint32_t height,
+                                      std::uint8_t* out_rgba8,
+                                      std::uint32_t out_stride) noexcept;
 // Alpha-composite staging (RGBA8) at top-left into buffer.
 // Returns pixels written; 0 when unqualified.
 std::uint32_t display_overlay_draw(const DisplaySurface& s,

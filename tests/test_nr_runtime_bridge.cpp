@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "nr_runtime_bridge.h"
@@ -137,6 +138,39 @@ int main() {
   assert(packets == 64 && dwords == 64 * 7);
   assert(pne_nr_runtime_blit_plan(64, 64, 256, 1920 * 4, 0,
                                   &packets, &dwords) == 0);
+
+  // Image alteration behind Up+X: linear fake display buffer,
+  // muted color everywhere; enhance must change pixels far
+  // from the bubble and report stats; budget adapts down on
+  // long frame time.
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);  // overlay on
+  pne_nr_runtime_combo_sample(0, 1200000);
+  assert(pne_nr_runtime_overlay_on() == 1);
+  static std::uint8_t frame[1920 * 1080 * 4];
+  for (std::uint32_t i = 0; i < 1920u * 1080u; ++i) {
+    const std::uint32_t v = 0xff6a5a4au;  // A8R8G8B8 muted
+    std::memcpy(frame + i * 4, &v, 4);
+  }
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667) > 0);
+  std::uint32_t center; std::memcpy(&center,
+      frame + (100u * 1920 + 960) * 4, 4);
+  assert(center != 0xff6a5a4au);  // image really altered
+  PneNrEnhanceStats stats = pne_nr_runtime_enhance_stats();
+  assert(stats.frames == 1 &&
+         stats.last_pixels == 1920u * 1080u / 4);
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 40000) > 0);
+  stats = pne_nr_runtime_enhance_stats();
+  assert(stats.budget_pixels == 1920u * 1080u / 8);
+  assert(stats.last_pixels == stats.budget_pixels);
+  // Overlay off: nothing altered.
+  pne_nr_runtime_combo_sample(1, 2000000);
+  pne_nr_runtime_combo_sample(0, 2200000);
+  assert(pne_nr_runtime_overlay_on() == 0);
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667) == 0);
 
   std::printf("nr_runtime_bridge ok\n");
   return 0;
