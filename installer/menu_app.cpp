@@ -169,7 +169,7 @@ extern "C" int pne_menu_app_run(void) {
     OrbisVideoOutBufferAttribute attr{};
     vo.set_attribute(&attr, ORBIS_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB,
                      ORBIS_VIDEO_OUT_TILING_MODE_LINEAR,
-                     ORBIS_VIDEO_OUT_ASPECT_RATIO_NONE, width, height,
+                     ORBIS_VIDEO_OUT_ASPECT_RATIO_16_9, width, height,
                      width);
     if (vo.register_buffers(handle, 0, addresses, kBufferCount,
                             &attr) < 0) {
