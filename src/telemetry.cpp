@@ -5,7 +5,9 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <pthread.h>
-#include <map>
+// No <map>/<mutex>/<thread> here: this file links into the PRX and
+// the OpenOrbis libc++ __threading_support uses nanosleep, which its
+// headers do not declare. pthread only.
 
 namespace pne::telemetry {
 namespace {
@@ -16,17 +18,38 @@ void put32(FILE* f, uint32_t v) { put16(f, static_cast<uint16_t>(v)); put16(f, s
 // buffer, stop() always flushes, and a hard crash can lose that tail.
 constexpr unsigned kFlushEveryLines = 60;
 pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
-std::map<const Writer*, unsigned> pending_lines;
+// Fixed registry instead of std::map (see include note above). If it
+// ever fills, note_appended reports the flush threshold so the caller
+// flushes on every line: slower, never incorrect.
+struct PendingSlot { const Writer* writer; unsigned lines; };
+constexpr unsigned kMaxTrackedWriters = 16;
+PendingSlot pending_slots[kMaxTrackedWriters] = {};
 unsigned note_appended(const Writer* writer) {
     pthread_mutex_lock(&pending_lock);
-    unsigned n = ++pending_lines[writer];
-    if (n >= kFlushEveryLines) pending_lines[writer] = 0;
+    PendingSlot* free_slot = nullptr;
+    for (PendingSlot& slot : pending_slots) {
+        if (slot.writer == writer) {
+            unsigned n = ++slot.lines;
+            if (n >= kFlushEveryLines) slot.lines = 0;
+            pthread_mutex_unlock(&pending_lock);
+            return n;
+        }
+        if (!slot.writer && !free_slot) free_slot = &slot;
+    }
+    if (free_slot) {
+        free_slot->writer = writer;
+        free_slot->lines = 1;
+        pthread_mutex_unlock(&pending_lock);
+        return 1;
+    }
     pthread_mutex_unlock(&pending_lock);
-    return n;
+    return kFlushEveryLines;
 }
 void clear_pending(const Writer* writer) {
     pthread_mutex_lock(&pending_lock);
-    pending_lines.erase(writer);
+    for (PendingSlot& slot : pending_slots) {
+        if (slot.writer == writer) slot = {};
+    }
     pthread_mutex_unlock(&pending_lock);
 }
 }
