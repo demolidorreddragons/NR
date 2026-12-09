@@ -23,6 +23,58 @@ int32_t sceGnmSubmitAndFlipCommandBuffers(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg);
 HOOK_INIT(sceGnmSubmitAndFlipCommandBuffers);
+// Public shadPS4/OpenOrbis-evidenced PS4 signature and attribute
+// layout (pixelFormat, tilingMode 0=tile/1=linear, aspectRatio,
+// width, height, pitchInPixel, option, reserved0, reserved1).
+typedef struct PneVideoOutBufferAttribute {
+ int32_t pixelFormat, tilingMode, aspectRatio;
+ uint32_t width, height, pitchInPixel, option, reserved0;
+ uint64_t reserved1;
+} PneVideoOutBufferAttribute;
+typedef int32_t (*PneVideoOutRegisterBuffersFn)(int32_t handle,
+ int32_t startIndex, void *const *addresses, int32_t bufferNum,
+ const PneVideoOutBufferAttribute *attribute);
+// The OpenOrbis libSceVideoOut stub does not export
+// sceVideoOutRegisterBuffers, so HOOK32(name) -- which expands
+// to (uint64_t)name in the GoldHEN SDK Utilities.h -- fails to
+// link with an undefined symbol. Never reference the symbol:
+// resolve it at runtime with sceKernelDlsym (declared in
+// orbis/libkernel.h, pulled in by Common.h) on the already
+// loaded libSceVideoOut module and detour that address
+// directly. Fail-closed: if resolution fails, no hook is
+// installed and the probe simply never fires.
+HOOK_INIT(sceVideoOutRegisterBuffers);
+static bool g_display_hook_installed = false;
+int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
+ void *const *addresses, int32_t bufferNum,
+ const PneVideoOutBufferAttribute *attribute);
+static void install_display_probe_hook(void) {
+ int32_t module = (int32_t)sceKernelLoadStartModule("libSceVideoOut.sprx",
+  0, NULL, 0, NULL, NULL);
+ if (module < 0)
+  module = (int32_t)sceKernelLoadStartModule(
+   "/system/common/lib/libSceVideoOut.sprx", 0, NULL, 0, NULL, NULL);
+ void *address = NULL;
+ if (module < 0 ||
+     sceKernelDlsym(module, "sceVideoOutRegisterBuffers",
+      &address) != 0 || !address) {
+  final_printf("display_probe hook unresolved (module=%d)\n", module);
+  return;
+ }
+ Detour_Construct(&Detour_sceVideoOutRegisterBuffers, DetourMode_x32);
+ if (!Detour_DetourFunction(&Detour_sceVideoOutRegisterBuffers,
+      (uint64_t)address,
+      (void *)&sceVideoOutRegisterBuffers_hook)) {
+  final_printf("display_probe hook install failed\n");
+  return;
+ }
+ g_display_hook_installed = true;
+}
+static void remove_display_probe_hook(void) {
+ if (!g_display_hook_installed) return;
+ UNHOOK(sceVideoOutRegisterBuffers);
+ g_display_hook_installed = false;
+}
 
 static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
@@ -98,6 +150,43 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
 }
 
+int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
+ void *const *addresses, int32_t bufferNum,
+ const PneVideoOutBufferAttribute *attribute) {
+ int32_t result = HOOK_CONTINUE(sceVideoOutRegisterBuffers,
+  PneVideoOutRegisterBuffersFn,
+  handle,startIndex,addresses,bufferNum,attribute);
+ // Read-only: count nulls only, never log/dereference addresses.
+ uint32_t nulls = 0;
+ if (addresses && bufferNum > 0 && bufferNum <= 16)
+  for (int32_t i = 0; i < bufferNum; ++i) if (!addresses[i]) ++nulls;
+ PneNrDisplayBufferProbe probe;
+ if (pne_nr_runtime_probe_display_buffers(handle,startIndex,bufferNum,
+      nulls, attribute != NULL,
+      attribute ? attribute->pixelFormat : 0,
+      attribute ? attribute->tilingMode : 0,
+      attribute ? attribute->aspectRatio : 0,
+      attribute ? attribute->width : 0,
+      attribute ? attribute->height : 0,
+      attribute ? attribute->pitchInPixel : 0,
+      attribute ? attribute->option : 0, result, &probe))
+  final_printf("display_probe regs=%llu invalid=%llu failed=%llu "
+   "changes=%llu handle=%d start=%d num=%d nulls=%u fmt=%d "
+   "tiling=%d aspect=%d %ux%u pitch=%u option=%u result=%d\n",
+   (unsigned long long)probe.registrations,
+   (unsigned long long)probe.invalid,
+   (unsigned long long)probe.failed,
+   (unsigned long long)probe.attribute_changes,
+   handle,startIndex,bufferNum,nulls,
+   attribute ? attribute->pixelFormat : 0,
+   attribute ? attribute->tilingMode : 0,
+   attribute ? attribute->aspectRatio : 0,
+   attribute ? attribute->width : 0,
+   attribute ? attribute->height : 0,
+   attribute ? attribute->pitchInPixel : 0,
+   attribute ? attribute->option : 0, result);
+ return result;
+}
 static int open_pad(void) {
  int32_t user = 0;
  if (sceUserServiceGetInitialUser(&user) < 0) return 0;
@@ -222,9 +311,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  (void)pne_nr_runtime_prepare();
  atomic_store(&g_running, true);
  HOOK32(sceGnmSubmitAndFlipCommandBuffers);
+ install_display_probe_hook();
  if (scePthreadCreate(&g_input_thread, NULL, input_thread, NULL, "pne_input") != 0) {
   NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (input thread)");
   atomic_store(&g_running, false);
+  remove_display_probe_hook();
   UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
   return -1;
  }
@@ -234,6 +325,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
 
 s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  (void)argc; (void)argv;
+ remove_display_probe_hook();
  UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
  pne_nr_runtime_reset();
  atomic_store(&g_running, false);

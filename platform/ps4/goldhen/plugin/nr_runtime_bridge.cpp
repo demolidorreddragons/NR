@@ -4,6 +4,7 @@
 #include "nr_runtime_bridge.h"
 
 #include "flip_pacing_calibration.h"
+#include "display_buffer_probe.h"
 #include "flip_probe.h"
 #include "fps_bubble_raster.h"
 #include "framebuffer_adapter.h"
@@ -53,6 +54,7 @@ struct BridgeState {
   std::uint32_t flip_count = 0;
   CalibrationSample calibration[kMaxCalibrationSamples]{};
   FlipProbeState flip_probe{};
+  DisplayBufferState display_probe{};
   std::uint32_t calibration_count = 0;
 };
 
@@ -456,5 +458,29 @@ int pne_nr_runtime_probe_flip(uint64_t timestamp_us,
     summary_out->flip_arg_last = s.flip_arg_last;
   }
   return log ? 1 : 0;
+}
+int pne_nr_runtime_probe_display_buffers(int32_t handle,
+    int32_t start_index, int32_t buffer_num,
+    uint32_t null_address_count, int attribute_present,
+    int32_t pixel_format, int32_t tiling_mode, int32_t aspect_ratio,
+    uint32_t width, uint32_t height, uint32_t pitch_in_pixel,
+    uint32_t option, int32_t result,
+    PneNrDisplayBufferProbe* summary_out) {
+  DisplayBufferSample in{};
+  in.handle=handle; in.start_index=start_index; in.buffer_num=buffer_num;
+  in.null_address_count=null_address_count;
+  in.attribute_present=attribute_present!=0;
+  in.pixel_format=pixel_format; in.tiling_mode=tiling_mode;
+  in.aspect_ratio=aspect_ratio; in.width=width; in.height=height;
+  in.pitch_in_pixel=pitch_in_pixel; in.option=option; in.result=result;
+  const bool log=display_buffer_observe(&g_state.display_probe,in);
+  if (log && summary_out) {
+    const DisplayBufferState& s=g_state.display_probe;
+    *summary_out=PneNrDisplayBufferProbe{};
+    summary_out->registrations=s.registrations;
+    summary_out->invalid=s.invalid; summary_out->failed=s.failed;
+    summary_out->attribute_changes=s.attribute_changes;
+  }
+  return log?1:0;
 }
 }  // extern "C"
