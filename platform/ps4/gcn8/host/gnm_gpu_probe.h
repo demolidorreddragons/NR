@@ -127,5 +127,13 @@ struct GpuProbeGate {
 };
 
 bool gpu_probe_gate_try_begin(GpuProbeGate* gate) noexcept;
+// A probe that never submitted because AreSubmitsAllowed != 1
+// at the single sampled instant must not burn the one-shot:
+// that answer is contextual/transient evidence, not proof
+// submits are impossible. Rearm only when no submit was
+// attempted; once a DCB may have reached the GPU the gate
+// stays latched. Returns true when rearmed.
+bool gpu_probe_gate_rearm_if_not_submitted(
+    GpuProbeGate* gate, const GpuProbeSteps& steps) noexcept;
 
 }  // namespace pne::gcn8

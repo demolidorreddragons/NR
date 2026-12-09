@@ -408,6 +408,8 @@ typedef struct PneNrOverlayDiag {
   uint32_t written_last;
   uint64_t attempts;
   uint64_t drawn_frames;
+  uint32_t draw_last_us;
+  uint32_t draw_max_us;
 } PneNrOverlayDiag;
 PneNrOverlayDiag pne_nr_runtime_overlay_diag(void);
 

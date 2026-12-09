@@ -81,4 +81,15 @@ bool gpu_probe_gate_try_begin(GpuProbeGate* gate) noexcept {
     return true;
 }
 
+bool gpu_probe_gate_rearm_if_not_submitted(
+    GpuProbeGate* gate, const GpuProbeSteps& steps) noexcept {
+    if (!gate || !gate->attempted) return false;
+    if (steps.submits_allowed == 1) return false;
+    if (steps.submit_result != kGpuProbeStepNotRun ||
+        steps.submit_done_result != kGpuProbeStepNotRun)
+        return false;
+    gate->attempted = false;
+    return true;
+}
+
 }  // namespace pne::gcn8

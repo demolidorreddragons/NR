@@ -152,6 +152,8 @@ struct BridgeState {
   std::uint32_t diag_written_last = 0;
   std::uint64_t diag_attempts = 0;
   std::uint64_t diag_drawn_frames = 0;
+  std::uint32_t diag_draw_last_us = 0;
+  std::uint32_t diag_draw_max_us = 0;
 };
 
 BridgeState g_state{};
@@ -817,6 +819,11 @@ uint32_t pne_nr_runtime_gpu_probe_report(
   steps.label_seen = from_c_bool(result->label_seen);
   steps.elapsed_us = result->elapsed_us;
   g_state.gpu_probe_verdict = evaluate_gpu_probe(steps);
+  // allowed=0 on device (2026-12-09, input thread, one
+  // sample) left submit NOT_RUN; do not latch that as a
+  // permanent verdict -- next ON edge may retry.
+  (void)gpu_probe_gate_rearm_if_not_submitted(
+      &g_state.gpu_probe_gate, steps);
   if (result->submits_allowed == 1) g_state.submits_allowed = true;
   // Only a fence the GPU actually wrote qualifies the arena;
   // a merely allocated arena stays unqualified.
@@ -1076,8 +1083,23 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
       decide_layout(surf, pixels, buffer_bytes);
   run_enhance_pass(surf, pixels, buffer_bytes, now_us);
   if (layout.blocked) return 0;
-  return draw_bubble_staging(surf, layout.gpu, pixels, buffer_bytes,
-                             height, frame_time_us);
+  // Time the CPU composite: drawn>0 with an invisible bubble
+  // is only diagnosable if klog shows whether the write
+  // finished inside vblank/top-of-scanout or milliseconds
+  // after scanout passed the top-left bubble.
+  const std::uint64_t draw_t0 = now_us ? now_us() : 0;
+  const std::uint32_t written = draw_bubble_staging(
+      surf, layout.gpu, pixels, buffer_bytes, height,
+      frame_time_us);
+  if (now_us && draw_t0) {
+    const std::uint64_t dt = now_us() - draw_t0;
+    g_state.diag_draw_last_us =
+        dt > 0xffffffffull ? 0xffffffffu
+                           : static_cast<std::uint32_t>(dt);
+    if (g_state.diag_draw_last_us > g_state.diag_draw_max_us)
+      g_state.diag_draw_max_us = g_state.diag_draw_last_us;
+  }
+  return written;
 }
 PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   StateLock lock;
@@ -1097,6 +1119,8 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.written_last = g_state.diag_written_last;
   out.attempts = g_state.diag_attempts;
   out.drawn_frames = g_state.diag_drawn_frames;
+  out.draw_last_us = g_state.diag_draw_last_us;
+  out.draw_max_us = g_state.diag_draw_max_us;
   return out;
 }
 const char* pne_nr_runtime_build_id(void) {
