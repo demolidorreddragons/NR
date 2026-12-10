@@ -105,6 +105,15 @@ typedef struct PneFlipIdentity {
   uint32_t submitted_mask;  // indices < 32 seen
   int32_t max_pending;
   int32_t disp_num;  // last sample's registration size
+  // Recent-window ring (last PNE_FLIP_IDENTITY_MIN_SAMPLES):
+  // device 2026-12-10 (1f741ae) matched 19/30 during the
+  // start transition then 60/60 steady-state, so cumulative
+  // 79/90 hid proven steady identity. Verdict uses window.
+  uint32_t window_submitted[PNE_FLIP_IDENTITY_MIN_SAMPLES];
+  uint8_t window_match[PNE_FLIP_IDENTITY_MIN_SAMPLES];
+  uint8_t window_failure[PNE_FLIP_IDENTITY_MIN_SAMPLES];
+  uint32_t window_count;
+  uint32_t window_head;
 } PneFlipIdentity;
 
 static inline void pne_flip_identity_add(PneFlipIdentity* id,
@@ -118,20 +127,46 @@ static inline void pne_flip_identity_add(PneFlipIdentity* id,
   if (s->num_flip_pending > id->max_pending)
     id->max_pending = s->num_flip_pending;
   id->disp_num = s->disp_num;
+  id->window_submitted[id->window_head] = s->submitted_index;
+  id->window_match[id->window_head] =
+      pne_flip_status_current_eq_submitted(s) ? 1 : 0;
+  id->window_failure[id->window_head] =
+      s->status_result != 0 ? 1 : 0;
+  id->window_head =
+      (id->window_head + 1) % PNE_FLIP_IDENTITY_MIN_SAMPLES;
+  if (id->window_count < PNE_FLIP_IDENTITY_MIN_SAMPLES)
+    ++id->window_count;
+}
+
+static inline uint32_t pne_flip_identity_window_matches(
+    const PneFlipIdentity* id) {
+  if (!id) return 0;
+  uint32_t matches = 0;
+  for (uint32_t i = 0; i < id->window_count; ++i)
+    matches += id->window_match[i];
+  return matches;
 }
 
 static inline int pne_flip_identity_index_proven(
     const PneFlipIdentity* id) {
-  if (!id || id->total < PNE_FLIP_IDENTITY_MIN_SAMPLES ||
-      id->failures != 0)
+  if (!id || id->window_count < PNE_FLIP_IDENTITY_MIN_SAMPLES)
     return 0;
-  // >=95% match (29/30 device shape) over >=2 distinct
-  // submitted indices: a constant index proves nothing.
+  // >=95% match over the recent window (29/30 device shape)
+  // over >=2 distinct submitted indices, no status failure
+  // in window: a constant index proves nothing, and early
+  // transition lag neither proves nor permanently blocks.
+  uint32_t distinct_mask = 0, matches = 0;
+  for (uint32_t i = 0; i < id->window_count; ++i) {
+    if (id->window_failure[i]) return 0;
+    matches += id->window_match[i];
+    if (id->window_submitted[i] < 32u)
+      distinct_mask |= 1u << id->window_submitted[i];
+  }
   uint32_t distinct = 0;
-  for (uint32_t m = id->submitted_mask; m; m >>= 1)
+  for (uint32_t m = distinct_mask; m; m >>= 1)
     distinct += m & 1u;
   return distinct >= 2 &&
-         id->matches * 20u >= id->total * 19u;
+         matches * 20u >= id->window_count * 19u;
 }
 
 // Exact bubble blocker name for klog; never "ready" here:

@@ -198,6 +198,26 @@ int main() {
     pne_flip_identity_add(&id, nullptr);
   }
 
+  // Device shape 2026-12-10 (1f741ae): 19/30 transition,
+  // then 60/60 steady; cumulative 79/90, window proven.
+  {
+    PneFlipIdentity id{};
+    for (std::uint32_t i = 0; i < 90; ++i) {
+      s = sample();
+      s.disp_num = 3;
+      s.submitted_index = i % 3;
+      s.current_buffer = static_cast<std::int32_t>(i % 3);
+      if (i < 11) s.current_buffer = static_cast<std::int32_t>((i + 1) % 3);
+      pne_flip_identity_add(&id, &s);
+      if (i == 29) assert(!pne_flip_identity_index_proven(&id));
+    }
+    assert(id.total == 90 && id.matches == 79);
+    assert(pne_flip_identity_window_matches(&id) == 30);
+    assert(pne_flip_identity_index_proven(&id));
+    assert(std::strcmp(pne_flip_identity_bubble_blocker(&id),
+                       "scanout_timing_unproven") == 0);
+  }
+
   // Registration capture: evidenced shape (3 buffers,
   // 3840x2160, pitch 3840) is retained; every incoherence
   // fails closed and is not stored.
