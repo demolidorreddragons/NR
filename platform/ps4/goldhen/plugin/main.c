@@ -15,6 +15,7 @@
 #include <orbis/UserService.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include "flip_status_probe.h"
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -115,6 +116,19 @@ static PneVideoOutAddFlipEventFn g_add_flip_event = NULL;
 // stays on the old registration and the bubble fails closed
 // for the new handle instead.
 static PneVideoOutAddFlipEventFn g_delete_flip_event = NULL;
+// Read-only displayed-buffer identity probe: pinned OpenOrbis
+// v0.5.4 VideoOut.h declares sceVideoOutGetFlipStatus(handle,
+// OrbisVideoOutFlipStatus*) with currentBuffer/num/flipArg/
+// numFlipPending/numGpuFlipPending. The repo never calls it,
+// so currentBuffer semantics are unproven on device; resolved
+// by dlsym like AddFlipEvent (stub export unproven) and
+// sampled only in explicit recording mode to correlate the
+// submitted index/arg against the status sequence. No display
+// write derives from it until that correlation is
+// device-proven; the bubble stays gated either way.
+typedef int32_t (*PneVideoOutGetFlipStatusFn)(
+    int32_t handle, OrbisVideoOutFlipStatus *status);
+static PneVideoOutGetFlipStatusFn g_get_flip_status = NULL;
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
  void *const *addresses, int32_t bufferNum,
  const PneVideoOutBufferAttribute *attribute);
@@ -154,6 +168,13 @@ static void install_display_probe_hook(void) {
  else
   final_printf("flip_event delete unresolved; handle "
    "change fails closed\n");
+ void *flip_status_address = NULL;
+ if (sceKernelDlsym(module, "sceVideoOutGetFlipStatus",
+      &flip_status_address) == 0 && flip_status_address)
+  g_get_flip_status =
+      (PneVideoOutGetFlipStatusFn)flip_status_address;
+ else
+  final_printf("flip_status unresolved; identity probe off\n");
  g_display_hook_installed = true;
 }
 static void remove_display_probe_hook(void) {
@@ -433,8 +454,10 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
 // or mid-row, which is the tearing artifact reported on
 // device 2026-12-09. The event thread below draws into the
 // just-displayed buffer at vblank instead.
+static atomic_uint g_flip_status_counter = ATOMIC_VAR_INIT(0);
 static void record_flip_for_overlay(int32_t flip_result,
- uint32_t videoOutHandle, uint32_t displayBufferIndex) {
+ uint32_t videoOutHandle, uint32_t displayBufferIndex,
+ uint32_t flipMode, int64_t flipArg) {
  const uint64_t now = sceKernelGetProcessTimeCounter();
  pthread_mutex_lock(&g_flip_lock);
  const uint32_t frame_us = (g_frequency && g_last_flip_counter)
@@ -448,6 +471,35 @@ static void record_flip_for_overlay(int32_t flip_result,
  const int index_ok = have_disp &&
      pne_nr_runtime_bubble_target_index(
          disp.start, disp.num, (int32_t)displayBufferIndex) >= 0;
+ // Identity probe, recording-only: the gate (g_recording &&
+ // flip_result == 0 && handle_ok && index_ok && resolved) is
+ // evaluated BEFORE the counter, and && short-circuits, so a
+ // gated or non-recording flip touches neither counter nor
+ // GetFlipStatus nor klog. (Gated + not recording the submit
+ // hook never even reaches here: pure passthrough, PR #103.)
+ // Burst-then-sparse sampling (flip_status_probe.h) after
+ // the game's submit returned; log carries disp
+ // start/num/generation
+ // plus submitted index/arg vs status currentBuffer/flipArg
+ // for offline correlation. Read-only: no display access.
+ if (pne_flip_status_probe_gate(
+      atomic_load_explicit(&g_recording, memory_order_relaxed),
+      flip_result, handle_ok, index_ok,
+      g_get_flip_status != NULL) &&
+     pne_flip_status_probe_due(
+      atomic_fetch_add(&g_flip_status_counter, 1))) {
+  OrbisVideoOutFlipStatus st = {0};
+  const int32_t st_result = g_get_flip_status(disp.handle, &st);
+  const PneFlipStatusSample sample = {
+   st_result,
+   displayBufferIndex, flipMode, flipArg,
+   disp.start, disp.num, disp.generation,
+   st.currentBuffer, st.num, st.flipArg,
+   st.numFlipPending, st.numGpuFlipPending};
+  char line[256];
+  if (pne_flip_status_format(line, sizeof(line), &sample) > 0)
+   final_printf("%s", line);
+ }
  if (flip_result == 0 && handle_ok && index_ok) {
   // Queue even while the overlay is off: pairing is
   // maintained continuously, toggling cannot desync it.
@@ -903,7 +955,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
  record_flip_for_overlay(flip_result, videoOutHandle,
-  displayBufferIndex);
+  displayBufferIndex, flipMode, flipArg);
  return flip_result;
 }
 
@@ -1000,6 +1052,7 @@ static void *input_thread(void *arg) {
     if (!atomic_load(&g_recording)) {
      install_hooks_once("recording");
      if (pne_telemetry_start(CAPTURE_DIR)) {
+      atomic_store(&g_flip_status_counter, 0);
       atomic_store(&g_recording, true);
       NotifyStatic(TEX_ICON_SYSTEM, "PNE: capture started");
      } else NotifyStatic(TEX_ICON_SYSTEM, "PNE: capture start failed");
@@ -1184,6 +1237,7 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  g_last_flip_counter = 0;
  pthread_mutex_unlock(&g_flip_lock);
  atomic_store(&g_overlay_log_counter, 0);
+ atomic_store(&g_flip_status_counter, 0);
  pne_nr_runtime_reset();
  if (atomic_exchange(&g_recording, false)) pne_telemetry_stop();
  pne_github_disconnect();

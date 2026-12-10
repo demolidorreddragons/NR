@@ -1,0 +1,113 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Read-only sceVideoOutGetFlipStatus identity probe: pure
+// gate/correlation/log-format logic shared by plugin main.c
+// (C) and the host test. It proves nothing about which buffer
+// is displayed: currentBuffer/flipArg semantics are a
+// hypothesis until a recording-mode device sequence correlates
+// them against the submitted index/arg. No display-buffer
+// read or write derives from this probe; the bubble stays
+// gated (DISPLAY_IDENTITY_UNPROVEN) regardless of its output.
+
+// Sampling cadence over gate-passing flips: a consecutive
+// burst first (true sequence: submitted index rotation vs
+// currentBuffer, flipArg lag), then sparse. The sparse stride
+// is 61, not 60: with the evidenced 3 rotating buffers a
+// 60-stride aliases (60 % 3 == 0, always the same submitted
+// index), while 61 walks the phase. The counter lives in
+// main.c and must only be touched after the gate below
+// passes, so a gated/non-recording flip does zero probe work
+// (the submit hook is a pure passthrough then).
+#define PNE_FLIP_STATUS_BURST_FLIPS 90u
+#define PNE_FLIP_STATUS_SAMPLE_EVERY 61u
+
+typedef struct PneFlipStatusSample {
+  int32_t status_result;
+  uint32_t submitted_index;
+  uint32_t flip_mode;
+  int64_t flip_arg;
+  int32_t disp_start;
+  int32_t disp_num;
+  uint64_t disp_generation;
+  int32_t current_buffer;
+  uint64_t status_num;
+  int64_t status_flip_arg;
+  int32_t num_flip_pending;
+  int32_t num_gpu_flip_pending;
+} PneFlipStatusSample;
+
+// Explicit probe gate: recording opt-in only, the game's flip
+// succeeded, the handle matches the captured registration and
+// the submitted index is inside it, and GetFlipStatus
+// resolved. Anything else: no counter, no call, no log.
+static inline int pne_flip_status_probe_gate(int recording,
+                                             int32_t flip_result,
+                                             int handle_ok,
+                                             int index_ok,
+                                             int resolved) {
+  return recording && flip_result == 0 && handle_ok && index_ok &&
+         resolved;
+}
+
+static inline int pne_flip_status_probe_due(uint32_t counter) {
+  return counter < PNE_FLIP_STATUS_BURST_FLIPS ||
+         (counter % PNE_FLIP_STATUS_SAMPLE_EVERY) == 0;
+}
+
+// Correlation classifiers for the log line only. A failed
+// status call classifies as no correlation at all, even if
+// the zeroed struct happens to equal the submitted values.
+static inline int pne_flip_status_current_in_range(
+    const PneFlipStatusSample* s) {
+  if (!s || s->status_result != 0 || s->disp_num <= 0) return 0;
+  const int64_t current = s->current_buffer;
+  const int64_t start = s->disp_start;
+  return current >= start && current < start + s->disp_num;
+}
+
+static inline int pne_flip_status_current_eq_submitted(
+    const PneFlipStatusSample* s) {
+  return s && s->status_result == 0 &&
+         (int64_t)s->current_buffer == (int64_t)s->submitted_index;
+}
+
+static inline int pne_flip_status_arg_eq_submitted(
+    const PneFlipStatusSample* s) {
+  return s && s->status_result == 0 &&
+         s->status_flip_arg == s->flip_arg;
+}
+
+// One klog line per sample carrying everything needed to
+// correlate offline: submitted index/mode/arg, the captured
+// registration (disp_start/disp_num/generation) the index was
+// validated against, and the raw status fields. Returns the
+// snprintf result (>= cap means truncated), -1 on bad input.
+static inline int pne_flip_status_format(
+    char* buf, size_t cap, const PneFlipStatusSample* s) {
+  if (!buf || cap == 0 || !s) return -1;
+  return snprintf(
+      buf, cap,
+      "flip_status result=%d submitted=%u mode=%u arg=%lld "
+      "disp_start=%d disp_num=%d gen=%llu current=%d "
+      "current_in_range=%d current_eq_submitted=%d num=%llu "
+      "status_arg=%lld arg_eq_submitted=%d pending=%d "
+      "gpu_pending=%d\n",
+      s->status_result, s->submitted_index, s->flip_mode,
+      (long long)s->flip_arg, s->disp_start, s->disp_num,
+      (unsigned long long)s->disp_generation, s->current_buffer,
+      pne_flip_status_current_in_range(s),
+      pne_flip_status_current_eq_submitted(s),
+      (unsigned long long)s->status_num,
+      (long long)s->status_flip_arg,
+      pne_flip_status_arg_eq_submitted(s), s->num_flip_pending,
+      s->num_gpu_flip_pending);
+}
+#ifdef __cplusplus
+}
+#endif
