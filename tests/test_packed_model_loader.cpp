@@ -520,6 +520,54 @@ void test_reference_sized_export() {
           PackedModelError::reference_layout_mismatch);
 }
 
+void test_audited_profile() {
+    // Pinned identity of the audited export vs the known PC file.
+    CHECK(kAuditedDlssnrBlockCount == 71);
+    CHECK(kAuditedDlssnrTensorCount == 153);
+    CHECK(kAuditedDlssnrStageBytes == 147683778ull);
+    CHECK(std::string(kAuditedDlssnrStageSha256) ==
+          "37a293b5b781b9351a8b4b5fbeb2ff68fbd8a84891378950812ff3b99d161116");
+    CHECK(kKnownWeightsBinBytes == 147695410ull);
+    CHECK(std::string(kKnownWeightsBinSha256) ==
+          "836f445d06ecd2e59bb9f17b84b91c143396fd76ccda1c9dc7fe81d5edd548f4");
+    CHECK(kKnownWeightsBinBytes - kAuditedDlssnrStageBytes ==
+          5512ull + 153ull * 40ull);
+    const PackedModelOptions audited =
+        audited_dlssnr_packed_model_options();
+    CHECK(audited.require_audited_dlssnr_export);
+    CHECK(audited.check_reference_layout && audited.require_full_coverage);
+    CHECK(audited.expected_blocks == 71 && audited.expected_tensors == 153);
+
+    // A self-consistent synthetic export must not pass as audited,
+    // and clearing the implied fields must not weaken the profile.
+    Fixture f("pne-packed-audited");
+    PackedModel model;
+    CHECK(f.load(&model, audited) ==
+          PackedModelError::block_count_mismatch);
+    PackedModelOptions weakened;
+    weakened.require_audited_dlssnr_export = true;
+    weakened.require_full_coverage = false;
+    CHECK(f.load(&model, weakened) ==
+          PackedModelError::block_count_mismatch);
+
+    // weights.bin identity declared as the stage: rejected by pin,
+    // before any file read of that size is attempted.
+    std::string text = f.manifest();
+    const std::string from_blocks = "\"blockCount\":1";
+    text.replace(text.find(from_blocks), from_blocks.size(),
+                 "\"blockCount\":71");
+    const std::string from_size = "\"packedByteLength\":16";
+    text.replace(text.find(from_size), from_size.size(),
+                 "\"packedByteLength\":" +
+                     std::to_string(kKnownWeightsBinBytes));
+    text.replace(text.find(kPayloadSha), std::string(kPayloadSha).size(),
+                 kKnownWeightsBinSha256);
+    f.write_manifest(text);
+    CHECK(f.load(&model, audited) ==
+          PackedModelError::audited_export_mismatch);
+    CHECK(model.stages.empty() && model.tensors.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -532,6 +580,7 @@ int main() {
     test_tensor_rejections();
     test_reference_layout();
     test_reference_sized_export();
+    test_audited_profile();
     std::printf("packed_model_loader: all checks passed\n");
     return 0;
 }

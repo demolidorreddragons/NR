@@ -159,3 +159,24 @@ and the same bubble/enhance artifacts. Code audit findings:
    rejected registration means no bubble -- never a
    fallback to the tearing write. Target-index selection
    is a host-tested bridge contract.
+
+## Update 2026-12-10: flip identity correlated, FG still gated
+Build `8e79b8e` (PR #110: probe on Up+X toggle, sampled after
+the game's flip returns) captured 30 consecutive `flip_status`
+samples in God of War Ragnarok: submitted/current rotated
+0/1/2 with current==submitted in 29/30, one one-step skew, current ahead
+(arg=3058), flipArg monotonic, pending=3, mode=1. That
+correlates currentBuffer semantics; the host validator
+`frame_gen_flip_identity_evaluate` encodes exactly this
+shape and fails closed on gaps, rotation breaks, non-skew
+mismatches or excess skew. Limits, unchanged: the capture had
+`disp_num=0` (registration missed before lazy hook install),
+so registration generation, layout and coherency are not
+proven by it; coherent two-frame capture, an owned generated
+surface, own-flip, midpoint pacing, plain-flip fallback and
+a presentation executor are all still missing, so Frame
+Generator presentation remains fallback-only
+(`may_present_generated=false`) and the bubble stays gated.
+Same test: pre-menu flicker persisted after removing the
+"plugin loading" toast, so the toast was not its cause;
+gpu_probe still reported allowed=0 in that capture.

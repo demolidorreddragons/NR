@@ -280,6 +280,76 @@ int main() {
         }
     }
 
+    // ---- Flip identity correlation (device sequence) ----------
+    {
+        // Real burst, build 8e79b8e, 2026-12-10: submitted
+        // 0/1/2 rotating, arg 3037..3066, pending=3, mode=1,
+        // current==submitted except arg=3058 (one-step skew, current ahead).
+        std::vector<FrameGenFlipStatusSample> seq;
+        for (int i = 0; i < 30; ++i) {
+            FrameGenFlipStatusSample s;
+            s.status_result = 0;
+            s.submitted_index = i % 3;
+            s.current_buffer = s.submitted_index;
+            s.flip_arg = 3037 + i;
+            s.num_flip_pending = 3;
+            s.flip_mode = 1;
+            seq.push_back(s);
+        }
+        seq[21].current_buffer = 1;  // arg=3058, submitted=0
+        const auto id =
+            frame_gen_flip_identity_evaluate(seq.data(), seq.size(), 3);
+        assert(id.correlated && id.samples == 30);
+        assert(id.matches == 29 && id.skew_mismatches == 1);
+        assert(id.invalid_samples == 0);
+
+        // Correlation clears no blocker by itself: plan over
+        // default input still falls back with identity named.
+        const auto plan = frame_generator_presentation_plan(
+            FrameGenPresentationInput{}, seq.data(), seq.size(), 3);
+        assert(plan.identity.correlated);
+        assert(!plan.verdict.may_present_generated);
+        assert(plan.verdict.fallback_plain_flip);
+        assert(plan.verdict.blockers &
+               bit(FrameGenPresentationBlocker::
+                       display_identity_unproven));
+
+        // Fail-closed variants.
+        assert(!frame_gen_flip_identity_evaluate(seq.data(), 29, 3)
+                    .correlated);  // too few
+        assert(!frame_gen_flip_identity_evaluate(nullptr, 30, 3)
+                    .correlated);
+        assert(!frame_gen_flip_identity_evaluate(seq.data(), 30, 1)
+                    .correlated);
+        auto bad = seq;
+        bad[10].flip_arg += 1;  // arg gap
+        assert(!frame_gen_flip_identity_evaluate(bad.data(), 30, 3)
+                    .correlated);
+        bad = seq;
+        bad[10].submitted_index = 0;  // rotation break
+        bad[10].current_buffer = 0;
+        assert(!frame_gen_flip_identity_evaluate(bad.data(), 30, 3)
+                    .correlated);
+        bad = seq;
+        bad[10].current_buffer = 3;  // outside the rotation
+        assert(!frame_gen_flip_identity_evaluate(bad.data(), 30, 3)
+                    .correlated);
+        bad = seq;
+        bad[10].status_result = -1;
+        assert(!frame_gen_flip_identity_evaluate(bad.data(), 30, 3)
+                    .correlated);
+        bad = seq;
+        bad[10].num_flip_pending = 4;  // beyond buffer count
+        assert(!frame_gen_flip_identity_evaluate(bad.data(), 30, 3)
+                    .correlated);
+        bad = seq;
+        for (int i = 0; i < 30; i += 3)
+            bad[i].current_buffer = (bad[i].submitted_index + 2) % 3;
+        // Repeated skew beyond one-in-ten is not correlation.
+        assert(!frame_gen_flip_identity_evaluate(bad.data(), 30, 3)
+                    .correlated);
+    }
+
     // ---- A2R10G10B10 pack/unpack + conversion ------------------
     {
         std::uint32_t packed = 0xdeadbeefu;
