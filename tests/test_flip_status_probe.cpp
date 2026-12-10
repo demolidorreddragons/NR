@@ -1,0 +1,131 @@
+#include "flip_status_probe.h"
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+
+static PneFlipStatusSample sample() {
+  PneFlipStatusSample s{};
+  s.status_result = 0;
+  s.submitted_index = 2;
+  s.flip_mode = 1;
+  s.flip_arg = 123456;
+  s.disp_start = 0;
+  s.disp_num = 3;
+  s.disp_generation = 7;
+  s.current_buffer = 2;
+  s.status_num = 9001;
+  s.status_flip_arg = 123456;
+  s.num_flip_pending = 1;
+  s.num_gpu_flip_pending = 0;
+  return s;
+}
+
+int main() {
+  // Gate: only recording + flip ok + handle ok + index ok +
+  // resolved passes; dropping any one closes it. This is the
+  // condition main.c evaluates before touching the counter.
+  assert(pne_flip_status_probe_gate(1, 0, 1, 1, 1));
+  assert(!pne_flip_status_probe_gate(0, 0, 1, 1, 1));   // no recording
+  assert(!pne_flip_status_probe_gate(1, -1, 1, 1, 1));  // flip failed
+  assert(!pne_flip_status_probe_gate(1, 1, 1, 1, 1));
+  assert(!pne_flip_status_probe_gate(1, 0, 0, 1, 1));   // handle mismatch
+  assert(!pne_flip_status_probe_gate(1, 0, 1, 0, 1));   // index outside
+  assert(!pne_flip_status_probe_gate(1, 0, 1, 1, 0));   // unresolved
+
+  // Cadence: consecutive burst (sequence), then 1/61 sparse
+  // (61 % 3 != 0, so sampling walks the buffer phase instead
+  // of aliasing onto one submitted index).
+  assert(pne_flip_status_probe_due(0));
+  assert(pne_flip_status_probe_due(1));
+  assert(pne_flip_status_probe_due(89));
+  assert(!pne_flip_status_probe_due(90));
+  assert(!pne_flip_status_probe_due(121));
+  assert(pne_flip_status_probe_due(122));
+  assert(pne_flip_status_probe_due(183));
+
+  // Correlation classifiers on the evidenced shape
+  // (3 buffers, start 0): current == submitted, in range.
+  auto s = sample();
+  assert(pne_flip_status_current_in_range(&s));
+  assert(pne_flip_status_current_eq_submitted(&s));
+  assert(pne_flip_status_arg_eq_submitted(&s));
+
+  // Lagging current (previous buffer): in range, not equal.
+  s.current_buffer = 1;
+  s.status_flip_arg = 123455;
+  assert(pne_flip_status_current_in_range(&s));
+  assert(!pne_flip_status_current_eq_submitted(&s));
+  assert(!pne_flip_status_arg_eq_submitted(&s));
+
+  // Out of the registered range on both sides.
+  s.current_buffer = 3;
+  assert(!pne_flip_status_current_in_range(&s));
+  s.current_buffer = -1;
+  assert(!pne_flip_status_current_in_range(&s));
+
+  // Non-zero start: range is [start, start+num).
+  s = sample();
+  s.disp_start = 5;
+  s.submitted_index = 7;
+  s.current_buffer = 7;
+  assert(pne_flip_status_current_in_range(&s));
+  assert(pne_flip_status_current_eq_submitted(&s));
+  s.current_buffer = 4;
+  assert(!pne_flip_status_current_in_range(&s));
+  s.current_buffer = 8;
+  assert(!pne_flip_status_current_in_range(&s));
+
+  // Failed status call: no correlation claimed, even when the
+  // (zeroed/untrusted) fields equal the submitted values.
+  s = sample();
+  s.status_result = -5;
+  assert(!pne_flip_status_current_in_range(&s));
+  assert(!pne_flip_status_current_eq_submitted(&s));
+  assert(!pne_flip_status_arg_eq_submitted(&s));
+  assert(!pne_flip_status_current_in_range(nullptr));
+  assert(!pne_flip_status_current_eq_submitted(nullptr));
+  assert(!pne_flip_status_arg_eq_submitted(nullptr));
+
+  // Degenerate registration and start+num overflow guard.
+  s = sample();
+  s.disp_num = 0;
+  assert(!pne_flip_status_current_in_range(&s));
+  s.disp_start = std::numeric_limits<std::int32_t>::max() - 1;
+  s.disp_num = 3;
+  s.current_buffer = std::numeric_limits<std::int32_t>::max();
+  assert(pne_flip_status_current_in_range(&s));
+
+  // Rotating submitted sequence with current lagging one flip:
+  // classifiers track the lag, they do not prove identity.
+  for (std::uint32_t i = 0; i < 6; ++i) {
+    s = sample();
+    s.submitted_index = i % 3;
+    s.current_buffer = static_cast<std::int32_t>((i + 2) % 3);
+    assert(pne_flip_status_current_in_range(&s));
+    assert(!pne_flip_status_current_eq_submitted(&s));
+  }
+
+  // Log format carries submitted + registration + status.
+  s = sample();
+  char line[256];
+  const int n = pne_flip_status_format(line, sizeof(line), &s);
+  assert(n > 0 && n < static_cast<int>(sizeof(line)));
+  assert(std::strstr(line, "flip_status result=0 submitted=2 mode=1 "
+                           "arg=123456 disp_start=0 disp_num=3 gen=7 "
+                           "current=2 current_in_range=1 "
+                           "current_eq_submitted=1 num=9001 "
+                           "status_arg=123456 arg_eq_submitted=1 "
+                           "pending=1 gpu_pending=0\n") == line);
+
+  // Truncation is reported, bad input rejected.
+  char tiny[16];
+  assert(pne_flip_status_format(tiny, sizeof(tiny), &s) >=
+         static_cast<int>(sizeof(tiny)));
+  assert(pne_flip_status_format(nullptr, 0, &s) == -1);
+  assert(pne_flip_status_format(line, sizeof(line), nullptr) == -1);
+
+  std::printf("flip_status_probe ok\n");
+  return 0;
+}
