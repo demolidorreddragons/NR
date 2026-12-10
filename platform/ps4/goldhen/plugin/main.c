@@ -43,6 +43,14 @@ int32_t sceGnmSubmitAndFlipCommandBuffers(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg);
 HOOK_INIT(sceGnmSubmitAndFlipCommandBuffers);
+// Forward declaration: HOOK32 in install_hooks_once (lazy,
+// below) expands to this symbol, but the hook body is defined
+// further down. Same pattern as sceVideoOutRegisterBuffers.
+int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count,
+ void *dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
+ void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
+ uint32_t videoOutHandle, uint32_t displayBufferIndex,
+ uint32_t flipMode, int64_t flipArg);
 // GPU probe submit symbols as direct imports, same as the
 // flip hook above: the plugin already links -lSceGnmDriver
 // (Makefile) and that import binding is device-proven (the
@@ -152,6 +160,35 @@ static void remove_display_probe_hook(void) {
  if (!g_display_hook_installed) return;
  UNHOOK(sceVideoOutRegisterBuffers);
  g_display_hook_installed = false;
+}
+// Lazy detours: NO hook is installed at plugin_load while
+// display writes are gated and recording is off. Device
+// 2026-12-09: image flickered in the menu even with the
+// passthrough hook + anti-spin, so the detour itself is the
+// remaining suspect. Hooks install only on an explicit user
+// action (recording chord or Up+X ON edge), never at load.
+// Trade-off, named: a display registration that happened
+// before that action is missed until the title re-registers.
+static pthread_mutex_t g_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_submit_hook_installed = false;
+static void install_hooks_once(const char *why) {
+ pthread_mutex_lock(&g_hooks_lock);
+ if (!g_submit_hook_installed) {
+  HOOK32(sceGnmSubmitAndFlipCommandBuffers);
+  g_submit_hook_installed = true;
+  install_display_probe_hook();
+  final_printf("hooks installed lazily (%s)\n", why);
+ }
+ pthread_mutex_unlock(&g_hooks_lock);
+}
+static void remove_hooks(void) {
+ pthread_mutex_lock(&g_hooks_lock);
+ remove_display_probe_hook();
+ if (g_submit_hook_installed) {
+  UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
+  g_submit_hook_installed = false;
+ }
+ pthread_mutex_unlock(&g_hooks_lock);
 }
 
 // Captured display buffers (first visible effect): addresses +
@@ -961,6 +998,7 @@ static void *input_thread(void *arg) {
    const bool down = (data.buttons & toggle) == toggle;
    if (down && !was_down) {
     if (!atomic_load(&g_recording)) {
+     install_hooks_once("recording");
      if (pne_telemetry_start(CAPTURE_DIR)) {
       atomic_store(&g_recording, true);
       NotifyStatic(TEX_ICON_SYSTEM, "PNE: capture started");
@@ -1038,7 +1076,9 @@ static void *input_thread(void *arg) {
     // thread (never in the flip hook); later toggles no-op.
     if ((flags & PNE_NR_FLAG_CHANGED) &&
         (flags & PNE_NR_FLAG_OVERLAY_ON)) {
+     install_hooks_once("toggle-on");
      load_saved_config();
+     (void)pne_nr_runtime_prepare();
      run_gpu_probe();
      run_gpu_enhance_selftest();
      log_gpu_enhance_plan();
@@ -1088,21 +1128,17 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  g_input_thread_started = false;
  g_flip_thread_started = false;
  pne_nr_runtime_reset();
- load_saved_config();
  pne_nr_runtime_set_preflight(1, 0, 0, 0, 0, 0, 0, 0);
- // Observe-only preparation: parse embedded .sb registers,
- // assess scratch, plan arena/submission. No allocation, no
- // dispatch, no submission; gates stay unproven on device.
- (void)pne_nr_runtime_prepare();
+ // Load stays inert while gated: no detour hooks, no config
+ // file IO, no .sb prepare, no telemetry/GitHub thread. Only
+ // the input thread (20 Hz pad poll, needed to see Up+X).
+ // Config + prepare + hooks happen on the toggle ON edge.
  atomic_store(&g_running, true);
- HOOK32(sceGnmSubmitAndFlipCommandBuffers);
- install_display_probe_hook();
+ final_printf("hooks deferred until recording/toggle\n");
  if (scePthreadCreate(&g_input_thread, NULL, input_thread, NULL, "pne_input") != 0) {
   NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (input thread)");
   atomic_store(&g_running, false);
   pne_nr_runtime_force_off();
-  remove_display_probe_hook();
-  UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
   disp_clear();
   return -1;
  }
@@ -1120,7 +1156,6 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   g_flip_thread_started = true;
  else
   final_printf("flip_event thread failed; bubble off\n");
- NotifyStatic(TEX_ICON_SYSTEM, "PNE diagnostics ready: L3+L1+Triangle");
  return 0;
 }
 
@@ -1134,8 +1169,7 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  // unloaded code.
  pne_nr_runtime_force_off();
  atomic_store(&g_running, false);
- remove_display_probe_hook();
- UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
+ remove_hooks();
  disp_clear();
  if (g_flip_thread_started) {
   scePthreadJoin(g_flip_thread, NULL);
