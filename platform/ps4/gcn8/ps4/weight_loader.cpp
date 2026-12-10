@@ -7,8 +7,10 @@
 // not exist). It was linked by no target and did not compile. Per
 // docs/DLSSNR_310_8_3_LAYOUT_AUDIT.md the packed stage is raw payload
 // whose 153 tensor slices exactly cover the file, so there is no
-// in-file header/index to parse: validated loading lives in
-// weight_parser.cpp (manifest + weights.bin). Only the error-string
+// in-file header/index to parse: validated packed-v1 loading lives in
+// platform/ps4/gcn8/host/packed_model_loader.cpp (mirror of
+// tools/validate_model_manifest.py); weight_parser.cpp is the legacy,
+// incompatible manifest + weights.bin path. Only the error-string
 // helper declared in weight_loader.h remains here.
 
 namespace pne::gcn8 {

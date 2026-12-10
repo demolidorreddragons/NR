@@ -81,6 +81,12 @@ struct ParsedManifest {
 // in-file header or index table. The earlier invented container
 // structs/loader were removed rather than validated against a format
 // that does not exist; tensor location comes from the manifest.
+// The fail-closed packed-v1 loader is
+// platform/ps4/gcn8/host/packed_model_loader.h (mirror of
+// tools/validate_model_manifest.py). The ParsedManifest/weights.bin
+// declarations below are the legacy, incompatible format (105 blocks,
+// invented 5,512-byte header) still referenced by neural_inference /
+// block_graph; do not feed either loader the other's files.
 
 // weights.bin header entry (after name) - 24 bytes
 struct WeightsBinEntry {

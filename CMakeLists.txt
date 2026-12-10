@@ -233,3 +233,15 @@ endif()
 add_executable(test_gnm_enhance_dispatch tests/test_gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp)
 target_include_directories(test_gnm_enhance_dispatch PRIVATE platform/ps4/gcn8/host)
 add_test(NAME gnm_enhance_dispatch COMMAND test_gnm_enhance_dispatch)
+
+# Packed-v1 model loader (fail-closed mirror of
+# tools/validate_model_manifest.py; host-side, synthetic fixtures)
+add_executable(test_packed_model_loader tests/test_packed_model_loader.cpp platform/ps4/gcn8/host/packed_model_loader.cpp)
+target_include_directories(test_packed_model_loader PRIVATE platform/ps4/gcn8/host)
+# The reference-sized fixture SHA-256-hashes a 147,683,778-byte stage;
+# at -O0 that alone takes ~12 s. Optimize this target like any
+# production build that hashes the real stage.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_packed_model_loader PRIVATE -O2)
+endif()
+add_test(NAME packed_model_loader COMMAND test_packed_model_loader)
