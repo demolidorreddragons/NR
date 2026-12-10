@@ -204,3 +204,16 @@ registered buffer range (the third game buffer no longer
 counts as owned), the capture interval must equal the FG
 decision interval, and pacing must match frame/presentation
 interval arithmetic. Presentation remains fallback-only.
+
+## Update 2026-12-10 (1f741ae device test)
+No pre-menu flicker with input thread absent 20 s; GPU hook
+fence proven (`allowed=1`, label=1); registration captured
+(`disp_num=3`) but no registration line in capture window;
+flip identity 79/90 cumulative (19/30 transition, 60/60
+steady); enhance self-test gate-skipped (fence arena
+`arena_hi=8`, PSBC table needs VA < 4 GiB). Next build: input
+dormant until registration (+2 s settle, 20 s fallback only),
+registration replay logged on toggle, identity verdict over
+recent 30-sample window, enhance arena mapped with low VA
+hint and verified fail-closed before prepare. None of this
+is device-proven yet; bubble stays gated.
