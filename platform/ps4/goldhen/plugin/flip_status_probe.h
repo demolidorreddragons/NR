@@ -145,6 +145,64 @@ static inline const char* pne_flip_identity_bubble_blocker(
   return "scanout_timing_unproven";
 }
 
+// Display registration capture (sceVideoOutRegisterBuffers
+// hook installed at plugin_load, registration bookkeeping
+// only: no display-buffer read/write, no flip hook). A
+// registration is retained only when it is coherent enough
+// to name a layout: successful result, non-zero handle,
+// bounded count, no null addresses, attribute present with
+// positive width/height and pitch covering the width.
+// Anything else is logged and not stored (fail-closed); the
+// previous registration, if any, is left untouched and the
+// log says stored=0 so stale state is never claimed fresh.
+#define PNE_DISPLAY_REGISTRATION_MAX_BUFFERS 16
+static inline int pne_display_registration_valid(
+    int32_t result, int32_t handle, int32_t start, int32_t num,
+    uint32_t nulls, int attr_present, uint32_t width,
+    uint32_t height, uint32_t pitch) {
+  return result == 0 && handle != 0 && start >= 0 && num > 0 &&
+         num <= PNE_DISPLAY_REGISTRATION_MAX_BUFFERS &&
+         nulls == 0 && attr_present && width > 0 && height > 0 &&
+         pitch >= width;
+}
+
+typedef struct PneDisplayRegistrationLog {
+  int32_t result;
+  int stored;
+  int32_t handle;
+  int32_t start;
+  int32_t num;
+  uint32_t nulls;
+  int32_t pixel_format;
+  int32_t tiling_mode;
+  int32_t aspect_ratio;
+  uint32_t width;
+  uint32_t height;
+  uint32_t pitch;
+  uint32_t option;
+  uint64_t generation;
+} PneDisplayRegistrationLog;
+
+// One klog line per registration attempt. Addresses are
+// never logged. stored=1 moves the bubble blocker only to
+// scanout_timing_unproven -- registration alone never makes
+// the bubble ready.
+static inline int pne_display_registration_format(
+    char* buf, size_t cap, const PneDisplayRegistrationLog* r) {
+  if (!buf || cap == 0 || !r) return -1;
+  return snprintf(
+      buf, cap,
+      "display_registration result=%d stored=%d handle=%d "
+      "start=%d num=%d nulls=%u fmt=%d tiling=%d aspect=%d "
+      "%ux%u pitch=%u option=%u gen=%llu bubble_blocker=%s\n",
+      r->result, r->stored ? 1 : 0, r->handle, r->start, r->num,
+      r->nulls, r->pixel_format, r->tiling_mode, r->aspect_ratio,
+      r->width, r->height, r->pitch, r->option,
+      (unsigned long long)r->generation,
+      r->stored ? "scanout_timing_unproven"
+                : "registration_missing");
+}
+
 // One klog line per sample carrying everything needed to
 // correlate offline: submitted index/mode/arg, the captured
 // registration (disp_start/disp_num/generation) the index was

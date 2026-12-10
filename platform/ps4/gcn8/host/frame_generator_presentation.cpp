@@ -81,6 +81,7 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
 
     if (!id.scanout_identity_proven || !id.layout_proven ||
         generation == 0 || id.registered_buffer_count == 0 ||
+        id.registered_buffer_count > 0x7fffffffu ||
         !index_in_range(id.display_buffer_index,
                         id.registered_buffer_count))
         add(FrameGenPresentationBlocker::display_identity_unproven);
@@ -103,8 +104,12 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
     if (capture_ok) {
         const std::uint64_t interval =
             curr.timestamp_us - prev.timestamp_us;
+        // The capture pair must be the pair the FG decision was
+        // made for: a decision from another interval (stale or
+        // mismatched evidence) cannot combine into a pass.
         capture_ok = interval >= kFrameGenMinIntervalUs &&
-                     interval <= kFrameGenMaxIntervalUs;
+                     interval <= kFrameGenMaxIntervalUs &&
+                     interval == in.decision.frame_interval_us;
     }
     if (!capture_ok)
         add(FrameGenPresentationBlocker::
@@ -113,10 +118,17 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
     // Owned generated surface, distinct from display + capture.
     const FrameGenGeneratedSurfaceEvidence& gen =
         in.generated_surface;
+    // The generated surface must be outside the game's
+    // registered range entirely: merely differing from the
+    // display/capture indices would still allow the third
+    // registered buffer, which the game owns and will flip to.
     if (!gen.owned || generation == 0 ||
         gen.registration_generation != generation ||
         !surface_equal(gen.surface, id.surface) ||
-        gen.buffer_index < 0 ||
+        id.registered_buffer_count == 0 ||
+        id.registered_buffer_count > 0x7fffffffu ||
+        gen.buffer_index <
+            static_cast<std::int32_t>(id.registered_buffer_count) ||
         gen.buffer_index == id.display_buffer_index ||
         gen.buffer_index == prev.buffer_index ||
         gen.buffer_index == curr.buffer_index)
@@ -148,7 +160,11 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
                                        : second_half - first_half;
         pacing_ok =
             diff <= 1 &&
-            first_half == in.decision.presentation_interval_us;
+            first_half == in.decision.presentation_interval_us &&
+            (in.decision.frame_interval_us ==
+                 2u * in.decision.presentation_interval_us ||
+             in.decision.frame_interval_us ==
+                 2u * in.decision.presentation_interval_us + 1u);
     }
     if (!pacing_ok)
         add(FrameGenPresentationBlocker::own_pacing_unproven);
@@ -226,7 +242,9 @@ FrameGenFlipIdentityVerdict frame_gen_flip_identity_evaluate(
     std::uint32_t expected_buffer_count) noexcept {
     FrameGenFlipIdentityVerdict verdict;
     verdict.samples = static_cast<std::uint32_t>(count);
-    if (!samples || count < 30 || expected_buffer_count < 2)
+    if (!samples || count < 30 || expected_buffer_count < 2 ||
+        count > 0xffffffffull ||
+        expected_buffer_count > 0x7fffffffu)
         return verdict;
     const std::int32_t buffers =
         static_cast<std::int32_t>(expected_buffer_count);

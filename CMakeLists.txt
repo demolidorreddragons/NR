@@ -144,6 +144,12 @@ add_test(NAME display_buffer_probe COMMAND test_display_buffer_probe)
 add_executable(test_flip_status_probe tests/test_flip_status_probe.cpp)
 target_include_directories(test_flip_status_probe PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME flip_status_probe COMMAND test_flip_status_probe)
+# Hook-context GPU self-test submit state machine (header
+# shared with plugin main.c; submit post-flip only when the
+# hook sees AreSubmitsAllowed==1, single-flight, bounded)
+add_executable(test_gpu_hook_submit tests/test_gpu_hook_submit.cpp)
+target_include_directories(test_gpu_hook_submit PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME gpu_hook_submit COMMAND test_gpu_hook_submit)
 add_executable(test_display_overlay tests/test_display_overlay.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_display_overlay PRIVATE platform/ps4/gcn8/host)
 add_test(NAME display_overlay COMMAND test_display_overlay)

@@ -35,13 +35,12 @@ namespace pne::gcn8 {
 //   A missing stub export now fails the PRX link in CI,
 //   before deploy -- fail-closed.
 //
-// NOT evidenced, therefore never attempted here and always
-// reported as blockers: an enhance compute shader (none in
-// the embedded .sb set), a GPU descriptor that writes the
-// captured tiled display buffer, and submitting from inside
-// the flip hook (gnm_submit_gate.h). The probe runs once,
-// from the plugin input thread on the toggle edge, never in
-// the hook; its DCB writes only our own label.
+// NOT evidenced, therefore reported as blockers: a GPU
+// descriptor that writes the captured tiled display
+// buffer, and hook submit ordering in general
+// (gnm_submit_gate.h). The probe DCB is pre-staged on the
+// input thread and submitted once, post-flip from the
+// hook (gpu_hook_submit.h); it writes only our own label.
 
 inline constexpr std::uint64_t kGpuProbeArenaBytes =
     2ull * 1024 * 1024;

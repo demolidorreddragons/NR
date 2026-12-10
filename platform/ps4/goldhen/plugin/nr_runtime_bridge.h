@@ -155,8 +155,11 @@ int pne_nr_runtime_submit_guard_acquire(void);
 void pne_nr_runtime_submit_guard_release(void);
 
 // --- Minimal GPU proof probe (gnm_gpu_probe.h) ---
-// One-shot, behind the Up+X toggle, run by the plugin input
-// thread (never the flip hook): direct GNM submit imports
+// One-shot, behind the Up+X toggle: pre-staged by the
+// plugin input thread, submitted post-flip from the submit
+// hook when it sees AreSubmitsAllowed==1 (the input thread
+// only ever sampled 0; gpu_hook_submit.h): direct GNM
+// submit imports
 // (runtime module/dlsym resolved 0/3 on device), allocate/map
 // a garlic arena, submit a fence-only
 // DCB of our own and poll the EOP label. No shader dispatch,

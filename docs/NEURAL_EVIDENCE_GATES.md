@@ -1,6 +1,6 @@
 # Neural evidence gates (exact missing evidence)
 
-Status at main `8e79b8e`. Nothing here is proven by host tests alone.
+Status at main `82acdd0`. Nothing here is proven by host tests alone.
 Neural dispatch stays gated until every item below is evidenced; do
 not relax a gate to make a test or a demo pass.
 
@@ -12,7 +12,10 @@ not relax a gate to make a test or a demo pass.
   reference-layout record sizes 153/153, 145 consumed + 8 unread
   ViT `layer3` records (`docs/DLSSNR_310_8_3_LAYOUT_AUDIT.md`).
 - `load_packed_model` with `audited_dlssnr_packed_model_options()`
-  pins that identity fail-closed. A generic load only proves a
+  pins that identity fail-closed and sets
+  `audited_export_verified`; `packed_model_verify_audited_export()`
+  re-validates counts/layout/full coverage and recomputes the
+  stage SHA-256 at the point of use. A generic load only proves a
   manifest is self-consistent and must not feed dispatch.
 - Known owner-PC files (read-only inventory, 2026-12-09):
   `models/test/weights.bin` 147,695,410 bytes, SHA-256
