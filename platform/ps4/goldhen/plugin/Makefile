@@ -42,7 +42,7 @@ all: $(TARGET_PRX)
 $(OBJDIR) $(OUTDIR):
 	mkdir -p $@
 
-$(OBJDIR)/main.o: main.c plugin_common.h | $(OBJDIR)
+$(OBJDIR)/main.o: main.c plugin_common.h flip_status_probe.h | $(OBJDIR)
 	$(CC) $(CFLAGS) -o $@ $<
 $(OBJDIR)/plugin_common.o: plugin_common.c plugin_common.h | $(OBJDIR)
 	$(CC) $(CFLAGS) -o $@ $<
