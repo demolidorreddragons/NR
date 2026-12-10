@@ -142,6 +142,10 @@ int main() {
     {
         auto in = complete_input();
         in.identity.display_buffer_index = 3;  // out of 0..2
+        // Keep generated distinct from the (invalid) display
+        // index, else generated_surface_missing also fires
+        // (generated == display buffer) and isolation breaks.
+        in.generated_surface.buffer_index = 4;
         expect_only_blocker(
             in, FrameGenPresentationBlocker::display_identity_unproven);
     }
