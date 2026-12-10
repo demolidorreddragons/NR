@@ -23,14 +23,15 @@ static PneFlipStatusSample sample() {
 }
 
 int main() {
-  // Gate: only recording + flip ok + handle ok + index ok +
-  // resolved passes; dropping any one closes it. This is the
+  // Gate: only probe-enabled (toggle or recording) + flip ok
+  // + handle ok + index ok + resolved passes; dropping any
+  // one closes it. This is the
   // condition main.c evaluates before touching the counter.
   assert(pne_flip_status_probe_gate(1, 0, 1, 1, 1));
-  assert(!pne_flip_status_probe_gate(0, 0, 1, 1, 1));   // no recording
+  assert(!pne_flip_status_probe_gate(0, 0, 1, 1, 1));   // probe off
   assert(!pne_flip_status_probe_gate(1, -1, 1, 1, 1));  // flip failed
   assert(!pne_flip_status_probe_gate(1, 1, 1, 1, 1));
-  assert(!pne_flip_status_probe_gate(1, 0, 0, 1, 1));   // handle mismatch
+  assert(!pne_flip_status_probe_gate(1, 0, 0, 1, 1));   // zero handle
   assert(!pne_flip_status_probe_gate(1, 0, 1, 0, 1));   // index outside
   assert(!pne_flip_status_probe_gate(1, 0, 1, 1, 0));   // unresolved
 
@@ -118,6 +119,18 @@ int main() {
                            "current_eq_submitted=1 num=9001 "
                            "status_arg=123456 arg_eq_submitted=1 "
                            "pending=1 gpu_pending=0\n") == line);
+
+  // Registration missed (lazy hooks): disp_num=0 is logged
+  // honestly and claims no in-range correlation, while
+  // submitted/current/arg remain correlatable offline.
+  s = sample();
+  s.disp_start = 0;
+  s.disp_num = 0;
+  s.disp_generation = 0;
+  assert(!pne_flip_status_current_in_range(&s));
+  assert(pne_flip_status_format(line, sizeof(line), &s) > 0);
+  assert(std::strstr(line, "disp_start=0 disp_num=0 gen=0 "
+                           "current=2 current_in_range=0") != nullptr);
 
   // Truncation is reported, bad input rejected.
   char tiny[16];
