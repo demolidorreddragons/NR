@@ -138,6 +138,12 @@ add_test(NAME flip_probe COMMAND test_flip_probe)
 add_executable(test_display_buffer_probe tests/test_display_buffer_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp)
 target_include_directories(test_display_buffer_probe PRIVATE platform/ps4/gcn8/host)
 add_test(NAME display_buffer_probe COMMAND test_display_buffer_probe)
+# Read-only GetFlipStatus identity probe gate/correlation/log
+# format (header shared with plugin main.c; semantics unproven
+# until a recording-mode device sequence correlates them)
+add_executable(test_flip_status_probe tests/test_flip_status_probe.cpp)
+target_include_directories(test_flip_status_probe PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME flip_status_probe COMMAND test_flip_status_probe)
 add_executable(test_display_overlay tests/test_display_overlay.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_display_overlay PRIVATE platform/ps4/gcn8/host)
 add_test(NAME display_overlay COMMAND test_display_overlay)
@@ -239,3 +245,21 @@ endif()
 add_executable(test_gnm_enhance_dispatch tests/test_gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp)
 target_include_directories(test_gnm_enhance_dispatch PRIVATE platform/ps4/gcn8/host)
 add_test(NAME gnm_enhance_dispatch COMMAND test_gnm_enhance_dispatch)
+
+# Packed-v1 model loader (fail-closed mirror of
+# tools/validate_model_manifest.py; host-side, synthetic fixtures)
+add_executable(test_packed_model_loader tests/test_packed_model_loader.cpp platform/ps4/gcn8/host/packed_model_loader.cpp)
+target_include_directories(test_packed_model_loader PRIVATE platform/ps4/gcn8/host)
+# The reference-sized fixture SHA-256-hashes a 147,683,778-byte stage;
+# at -O0 that alone takes ~12 s. Optimize this target like any
+# production build that hashes the real stage.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_packed_model_loader PRIVATE -O2)
+endif()
+add_test(NAME packed_model_loader COMMAND test_packed_model_loader)
+
+# block_upsample CPU reference: evidenced shapes/sizes only,
+# semantics gate stays closed (host QA, no dispatch change)
+add_executable(test_block_upsample_reference tests/test_block_upsample_reference.cpp platform/ps4/gcn8/host/block_upsample_reference.cpp)
+target_include_directories(test_block_upsample_reference PRIVATE platform/ps4/gcn8/host)
+add_test(NAME block_upsample_reference COMMAND test_block_upsample_reference)
