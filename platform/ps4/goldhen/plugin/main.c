@@ -15,6 +15,7 @@
 #include <orbis/UserService.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include "bubble_gate.h"
 #include "flip_status_probe.h"
 #include "gpu_hook_submit.h"
 #include "nr_runtime_bridge.h"
@@ -292,6 +293,7 @@ static void flip_queue_desync(void) {
  pthread_mutex_lock(&g_flip_lock);
  g_flip_desync = true; g_flip_head = 0; g_flip_count = 0;
  pthread_mutex_unlock(&g_flip_lock);
+ pne_nr_runtime_set_bubble_write_authorized(0);
 }
 static void flip_queue_push(const PneFlipRecord *rec) {
  bool overflow = false;
@@ -328,8 +330,10 @@ static bool flip_queue_pop(PneFlipRecord *out, uint64_t now_us) {
   stale = true;
  }
  pthread_mutex_unlock(&g_flip_lock);
- if (stale)
+ if (stale) {
+  pne_nr_runtime_set_bubble_write_authorized(0);
   final_printf("flip_queue stale; bubble desync fail-closed\n");
+ }
  return !stale;
 }
 static uint64_t disp_store(int32_t handle, int32_t start,
@@ -345,6 +349,7 @@ static uint64_t disp_store(int32_t handle, int32_t start,
  g_disp_start = start; g_disp_num = num;
  const uint64_t generation = ++g_disp_generation;
  pthread_mutex_unlock(&g_disp_lock);
+ pne_nr_runtime_set_bubble_write_authorized(0);
  return generation;
 }
 static void disp_clear(void) {
@@ -358,6 +363,7 @@ static void disp_clear(void) {
  g_disp_handle = 0; g_disp_start = 0; g_disp_num = 0;
  ++g_disp_generation;
  pthread_mutex_unlock(&g_disp_lock);
+ pne_nr_runtime_set_bubble_write_authorized(0);
 }
 static bool disp_snapshot(PneDispSnapshot *out) {
  pthread_mutex_lock(&g_disp_lock);
@@ -380,6 +386,7 @@ static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
 // or the full recording path, only post-submit read-only
 // flip_status sampling. Cleared on OFF edge and unload.
 static atomic_bool g_flip_probe = ATOMIC_VAR_INIT(false);
+static atomic_bool g_bubble_gpu_fence_proven = ATOMIC_VAR_INIT(false);
 static uint64_t g_load_us = 0;
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
@@ -548,6 +555,30 @@ static void sample_flip_status_probe(int32_t flip_result,
     pne_flip_identity_bubble_blocker(&id));
  }
 }
+// Queue one submitted flip for flip-event pairing/evidence.
+// No display access. Used by the gated passthrough too, so
+// scanout evidence can accumulate after toggle without the
+// recording/full path.
+static void queue_flip_record(int32_t flip_result,
+ uint32_t videoOutHandle, uint32_t displayBufferIndex) {
+ if (flip_result != 0 || !pne_nr_runtime_overlay_on()) return;
+ const uint64_t now = sceKernelGetProcessTimeCounter();
+ pthread_mutex_lock(&g_flip_lock);
+ const uint32_t frame_us = (g_frequency && g_last_flip_counter)
+     ? (uint32_t)((now - g_last_flip_counter) * 1000000ULL / g_frequency) : 0;
+ g_last_flip_counter = now;
+ pthread_mutex_unlock(&g_flip_lock);
+ PneDispSnapshot disp;
+ (void)disp_snapshot(&disp);
+ if ((int32_t)videoOutHandle != disp.handle ||
+     pne_nr_runtime_bubble_target_index(
+         disp.start, disp.num, (int32_t)displayBufferIndex) < 0)
+  return;
+ const PneFlipRecord rec = {disp.handle,
+     (int32_t)displayBufferIndex, frame_us, disp.generation,
+     pne_now_us()};
+ flip_queue_push(&rec);
+}
 static void record_flip_for_overlay(int32_t flip_result,
  uint32_t videoOutHandle, uint32_t displayBufferIndex,
  uint32_t flipMode, int64_t flipArg) {
@@ -601,6 +632,9 @@ static void *flip_event_thread(void *arg) {
  // Handle we refused to register because the old registration
  // could not be deleted; log once per such handle.
  int32_t blocked_handle = 0;
+ PneBubbleScanoutEvidence scanout = {0, 0, 0};
+ int gate_ready_logged = 0;
+ int bubble_drawn_logged = 0;
  while (atomic_load(&g_running)) {
   PneDispSnapshot disp;
   // No flip-event registration before the user toggles the
@@ -647,6 +681,9 @@ static void *flip_event_thread(void *arg) {
    // Pairing starts at registration: drop records submitted
    // before this event registration existed.
    flip_queue_reset();
+   pne_bubble_scanout_reset(&scanout);
+   gate_ready_logged = 0;
+   pne_nr_runtime_set_bubble_write_authorized(0);
    if (g_add_flip_event(queue, handle, NULL) != 0) {
     final_printf("flip_event add failed handle=%d; "
      "retrying\n", handle);
@@ -682,8 +719,19 @@ static void *flip_event_thread(void *arg) {
   // Consume exactly one submitted-flip record per event,
   // even when the overlay is off, so pairing never drifts.
   PneFlipRecord rec;
-  if (!flip_queue_pop(&rec, pne_now_us())) continue;
-  if (!pne_nr_runtime_overlay_on()) continue;
+  const uint64_t event_us = pne_now_us();
+  if (!flip_queue_pop(&rec, event_us)) {
+   pne_bubble_scanout_reset(&scanout);
+   gate_ready_logged = 0;
+   pne_nr_runtime_set_bubble_write_authorized(0);
+   continue;
+  }
+  if (!pne_nr_runtime_overlay_on()) {
+   pne_bubble_scanout_reset(&scanout);
+   gate_ready_logged = 0;
+   pne_nr_runtime_set_bubble_write_authorized(0);
+   continue;
+  }
   // Fresh snapshot for the draw: the registration may have
   // changed while waiting; never draw from torn globals, and
   // never draw a record from a previous registration.
@@ -697,8 +745,53 @@ static void *flip_event_thread(void *arg) {
   }
   const int32_t rel = pne_nr_runtime_bubble_target_index(
       disp.start, disp.num, rec.index);
-  if (rel < 0 || !disp.buffers[rel]) continue;
-  (void)pne_nr_runtime_draw_bubble(
+  if (rel < 0 || !disp.buffers[rel]) {
+   pne_bubble_scanout_reset(&scanout);
+   pne_nr_runtime_set_bubble_write_authorized(0);
+   continue;
+  }
+  // Scanout evidence: this event must pair with a submitted
+  // record whose index GetFlipStatus still reports current.
+  // No draw until 30 consecutive coherent pairs (bubble_gate.h).
+  OrbisVideoOutFlipStatus st = {0};
+  const int32_t st_result = g_get_flip_status
+      ? g_get_flip_status(registered_handle, &st) : -1;
+  (void)pne_bubble_scanout_add(&scanout, disp.generation,
+   rec.index, st_result, st.currentBuffer,
+   st.numFlipPending, disp.num,
+   event_us >= rec.submit_us ? event_us - rec.submit_us : 0);
+  pthread_mutex_lock(&g_flip_lock);
+  const PneFlipIdentity identity = g_flip_identity;
+  pthread_mutex_unlock(&g_flip_lock);
+  int registration_stored = disp.num >= 2;
+  for (int32_t i = 0; i < disp.num; ++i)
+   if (!disp.buffers[i]) registration_stored = 0;
+  const PneBubbleGateInput gate = {
+   registration_stored,
+   pne_flip_identity_index_proven(&identity) &&
+    identity.disp_generation == disp.generation &&
+    identity.disp_num == disp.num,
+   pne_bubble_layout_qualified(
+    (uint32_t)disp.attr.pixelFormat, disp.attr.tilingMode,
+    disp.attr.width, disp.attr.height, disp.attr.pitchInPixel),
+   pne_bubble_scanout_proven(&scanout, disp.generation),
+   atomic_load(&g_bubble_gpu_fence_proven) ? 1 : 0};
+  const int ready = pne_bubble_gate_ready(&gate);
+  pne_nr_runtime_set_bubble_write_authorized(ready);
+  if (!ready) {
+   if (scanout.consecutive == PNE_BUBBLE_SCANOUT_MIN_EVENTS)
+    final_printf("bubble_gate blocker=%s scanout=%u gen=%llu\n",
+     pne_bubble_gate_blocker(&gate), scanout.consecutive,
+     (unsigned long long)disp.generation);
+   continue;
+  }
+  if (!gate_ready_logged) {
+   gate_ready_logged = 1;
+   final_printf("bubble_gate ready scanout=%u gen=%llu\n",
+    scanout.consecutive,
+    (unsigned long long)disp.generation);
+  }
+  const uint32_t written = pne_nr_runtime_draw_bubble(
    disp.buffers[rel],
    (uint64_t)disp.attr.pitchInPixel *
        (disp.attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
@@ -706,6 +799,12 @@ static void *flip_event_thread(void *arg) {
    disp.attr.width, disp.attr.height,
    disp.attr.pitchInPixel,
    rec.frame_us, pne_now_us);
+  if (written > 0 && !bubble_drawn_logged) {
+   bubble_drawn_logged = 1;
+   final_printf("bubble_drawn written=%u index=%d gen=%llu\n",
+    written, rec.index,
+    (unsigned long long)disp.generation);
+  }
  }
  // Thread owns the equeue/event registration: delete both on
  // exit (unload/quit) so nothing fires into unloaded code.
@@ -722,6 +821,18 @@ static void *flip_event_thread(void *arg) {
   queue = 0;
  }
  return NULL;
+}
+
+// Evidence/draw thread starts only on toggle ON, never at
+// plugin_load (flicker discipline). Input thread is the sole
+// caller; unload joins it when started.
+static void ensure_flip_thread(void) {
+ if (g_flip_thread_started) return;
+ if (scePthreadCreate(&g_flip_thread, NULL,
+      flip_event_thread, NULL, "pne_flip") == 0)
+  g_flip_thread_started = true;
+ else
+  final_printf("flip_event thread failed; bubble off\n");
 }
 
 // Menu app saved profile: read the config store the app
@@ -1098,6 +1209,7 @@ static void gpu_hook_start(void) {
  g_gpu_hook_arms = 0;
  g_gpu_hook_stage_enhance = 0;
  g_gpu_hook_fence_proven = 0;
+ atomic_store(&g_bubble_gpu_fence_proven, false);
  g_gpu_probe_reported = 0;
  g_gpu_hook_failed_logged = 0;
  g_gpu_probe_start_us = pne_now_us();
@@ -1202,6 +1314,7 @@ static void gpu_hook_service(void) {
   gpu_hook_log_submitted();
   if (*gpu_hook_label() != 0) {
    g_gpu_hook_fence_proven = 1;
+   atomic_store(&g_bubble_gpu_fence_proven, true);
    gpu_hook_report_probe(1);
    g_gpu_hook_arms = 0; // enhance gets its own arm budget
    gpu_hook_arm_enhance();
@@ -1334,6 +1447,8 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
   // Hook-context GPU self-test submit: post-flip only,
   // single-flight, pre-staged DCB (gpu_hook_submit.h).
   gpu_hook_submit_after_flip(flip_result);
+  queue_flip_record(flip_result, videoOutHandle,
+   displayBufferIndex);
   if (atomic_load_explicit(&g_flip_probe, memory_order_relaxed)) {
    sample_flip_status_probe(flip_result, videoOutHandle,
     displayBufferIndex, flipMode, flipArg);
@@ -1618,12 +1733,13 @@ static void *input_thread(void *arg) {
      // identity is proven, so ON means probe/diag only --
      // no bubble will appear and the image stays untouched.
      NotifyStatic(TEX_ICON_SYSTEM, (flags & PNE_NR_FLAG_OVERLAY_ON)
-        ? "PNE: probe ON (bubble gated)" : "PNE: probe OFF");
+        ? "PNE: bubble qualifying" : "PNE: probe OFF");
     // One-shot GPU proof on the ON edge, here on the input
     // thread (never in the flip hook); later toggles no-op.
     if ((flags & PNE_NR_FLAG_CHANGED) &&
         !(flags & PNE_NR_FLAG_OVERLAY_ON)) {
      atomic_store(&g_flip_probe, false);
+     pne_nr_runtime_set_bubble_write_authorized(0);
      gpu_hook_disarm();
     }
     if ((flags & PNE_NR_FLAG_CHANGED) &&
@@ -1635,6 +1751,7 @@ static void *input_thread(void *arg) {
      atomic_store(&g_flip_probe, true);
      log_display_registration_replay();
      install_hooks_once("toggle-on");
+     ensure_flip_thread();
      load_saved_config();
      (void)pne_nr_runtime_prepare();
      // Arm the hook-context GPU self-test: pre-staged here,
@@ -1724,19 +1841,12 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   return -1;
  }
  g_input_thread_started = true;
- // No flip-event thread at all while display writes are
- // gated: it would wake on every flip event (and, if
- // WaitEqueue returns early, spin) to draw a bubble that is
- // fail-closed. Zero threads beyond input = zero wakeups.
- if (!PNE_NR_CPU_DISPLAY_WRITE_ENABLED) {
-  g_flip_thread_started = false;
-  final_printf("flip_event thread gated off (display "
-   "identity unproven)\n");
- } else if (scePthreadCreate(&g_flip_thread, NULL,
-      flip_event_thread, NULL, "pne_flip") == 0)
-  g_flip_thread_started = true;
- else
-  final_printf("flip_event thread failed; bubble off\n");
+ // No flip-event thread at load: it starts on toggle ON to
+ // collect scanout evidence, then draws only if the bubble
+ // gate is ready in this load/generation.
+ g_flip_thread_started = false;
+ pne_nr_runtime_set_bubble_write_authorized(0);
+ final_printf("flip_event thread deferred until toggle\n");
  return 0;
 }
 

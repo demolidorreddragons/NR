@@ -222,6 +222,20 @@ int main() {
     assert(v == muted10);  // image untouched while gated
   }
 
+  // Runtime authorization (main.c sets it only after the
+  // bubble gate is ready) enables the existing draw path;
+  // reset/force-off clear it again.
+  pne_nr_runtime_set_bubble_write_authorized(1);
+  assert(pne_nr_runtime_display_write_enabled() == 1);
+  uint32_t authorized_written = 0;
+  for (int i = 0; i < 4 && authorized_written == 0; ++i)
+    authorized_written = pne_nr_runtime_draw_bubble(
+        frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+        1920, 1080, 1920, 16667, fake_now_fast);
+  assert(authorized_written > 0);
+  pne_nr_runtime_reset();
+  assert(pne_nr_runtime_display_write_enabled() == 0);
+
   // Build identity + coherent bubble target (flip-event
   // draw): klog must prove which binary ran, and only a
   // qualified rotation/index may be drawn into.

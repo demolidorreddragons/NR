@@ -105,6 +105,7 @@ typedef struct PneFlipIdentity {
   uint32_t submitted_mask;  // indices < 32 seen
   int32_t max_pending;
   int32_t disp_num;  // last sample's registration size
+  uint64_t disp_generation;
   // Recent-window ring (last PNE_FLIP_IDENTITY_MIN_SAMPLES):
   // device 2026-12-10 (1f741ae) matched 19/30 during the
   // start transition then 60/60 steady-state, so cumulative
@@ -119,6 +120,9 @@ typedef struct PneFlipIdentity {
 static inline void pne_flip_identity_add(PneFlipIdentity* id,
                                          const PneFlipStatusSample* s) {
   if (!id || !s) return;
+  if (id->total > 0 && s->disp_generation != id->disp_generation)
+    *id = (PneFlipIdentity){0};
+  id->disp_generation = s->disp_generation;
   ++id->total;
   if (s->status_result != 0) ++id->failures;
   else if (pne_flip_status_current_eq_submitted(s)) ++id->matches;

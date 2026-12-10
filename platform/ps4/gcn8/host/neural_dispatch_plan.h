@@ -111,6 +111,10 @@ enum class NeuralDispatchBlocker : std::uint32_t {
     // caller evidence: 20 embedded, hash-verified .sb do not
     // clear it.
     shader_semantics_incomplete = 1u << 10,
+    // No coherent registered-frame pixels (frame_capture_evidence).
+    pixels_unproven = 1u << 11,
+    // Packed export not revalidated as audited export.
+    export_unverified = 1u << 12,
 };
 
 // Gate evidence, all defaulting to the safe value. The two
@@ -125,6 +129,8 @@ struct NeuralDispatchEvidence {
     std::uint32_t embedded_shader_count = 0;
     std::uint64_t shader_code_bytes = 0;  // summed .sb code
     bool scratch_clear = false;
+    bool pixels_coherent = false;
+    bool audited_export_verified = false;
     SubmitGateVerdict submit_gate{};
     GpuProbeVerdict probe{};
 };

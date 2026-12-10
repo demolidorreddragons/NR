@@ -64,3 +64,12 @@ not relax a gate to make a test or a demo pass.
 Each blocker closes only with the named evidence, recorded with
 hashes/run IDs. Synthetic fixtures prove loader/gate behaviour,
 never model semantics or hardware execution.
+
+## Pixels/export wiring (host, not device proof)
+`frame_capture_evidence` builds coherent two-frame capture evidence
+only from a qualified registered surface, proven layout flag,
+distinct consecutive buffers/sequences/timestamps and complete
+64x64 RGBA8 tile reads; `pixels_export_gate` additionally requires
+`audited_export_verified`. This closes the host wiring path for
+neural/FG inputs. It does not locate the real packed export, prove
+layout/scanout coherency on device, or authorize dispatch/presentation.

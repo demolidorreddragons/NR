@@ -217,3 +217,17 @@ registration replay logged on toggle, identity verdict over
 recent 30-sample window, enhance arena mapped with low VA
 hint and verified fail-closed before prepare. None of this
 is device-proven yet; bubble stays gated.
+
+## Update 2026-12-10: bubble evidence gate
+Next build: bubble write authorization defaults off and is
+set only after, in one load/registration generation,
+coherent registration, flip-status identity, qualified
+layout, 30 consecutive flip events paired to submitted
+records with GetFlipStatus currentBuffer equal to the record
+index, and hook-context GPU fence label proof
+(`bubble_gate.h`). Flip-event evidence thread starts on
+toggle, never at load; mismatch/desync/toggle-off/new
+registration clears authorization. No draw before the gate
+is ready; layout scoring in the bridge may still defer the
+first pixels. Not device-proven yet: event/status pairing
+shape, pending bound, and visible bubble/tearing.

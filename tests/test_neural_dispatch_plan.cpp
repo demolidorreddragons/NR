@@ -24,6 +24,8 @@ NeuralDispatchEvidence full_evidence() {
     ev.embedded_shader_count = kExpectedEmbeddedShaders;
     ev.shader_code_bytes = 15460;  // embedded .sb code total
     ev.scratch_clear = true;
+    ev.pixels_coherent = true;
+    ev.audited_export_verified = true;
     SubmitGateEvidence gate{};
     gate.preflight_green = true;
     gate.activation_confirmed = true;

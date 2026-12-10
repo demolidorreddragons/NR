@@ -149,6 +149,10 @@ NeuralDispatchError build_neural_dispatch_plan(
                                   request.block_count))
         blockers |=
             bit(NeuralDispatchBlocker::shader_semantics_incomplete);
+    if (!ev.pixels_coherent)
+        blockers |= bit(NeuralDispatchBlocker::pixels_unproven);
+    if (!ev.audited_export_verified)
+        blockers |= bit(NeuralDispatchBlocker::export_unverified);
     if (!ev.scratch_clear)
         blockers |= bit(NeuralDispatchBlocker::scratch_blocked);
     if (!ev.submit_gate.may_submit_own_dcb ||
@@ -253,6 +257,10 @@ const char* neural_dispatch_blocker_string(
             return "submit_gate_blocked";
         case NeuralDispatchBlocker::shader_semantics_incomplete:
             return "shader_semantics_incomplete";
+        case NeuralDispatchBlocker::pixels_unproven:
+            return "pixels_unproven";
+        case NeuralDispatchBlocker::export_unverified:
+            return "export_unverified";
     }
     return "unknown";
 }

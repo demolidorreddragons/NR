@@ -1,0 +1,151 @@
+// FG synthesis executor: fail-closed, never presents.
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "frame_generator_executor.h"
+
+using namespace pne::gcn8;
+
+namespace {
+constexpr std::uint32_t kW = 128, kH = 64;
+
+FrameGenExecutorInput complete_input(
+    std::vector<std::uint32_t>& prev,
+    std::vector<std::uint32_t>& curr,
+    std::vector<std::uint32_t>& gen) {
+    FrameGenExecutorInput in;
+    auto& p = in.presentation;
+    p.decision.generate = true;
+    p.decision.plain_flip = false;
+    p.decision.previous_weight_permille = 500;
+    p.decision.current_weight_permille = 500;
+    p.decision.frame_interval_us = 33332;
+    p.decision.presentation_interval_us = 16666;
+    const DisplaySurface surface{
+        static_cast<std::int32_t>(0x88000000u), 0,
+        static_cast<std::int32_t>(kW),
+        static_cast<std::int32_t>(kH),
+        static_cast<std::int32_t>(kW)};
+    p.identity.scanout_identity_proven = true;
+    p.identity.layout_proven = true;
+    p.identity.layout = DisplayGpuMode::neo;
+    p.identity.registration_generation = 7;
+    p.identity.registered_buffer_count = 3;
+    p.identity.display_buffer_index = 1;
+    p.identity.surface = surface;
+    p.capture.previous = {true, true, 41, 1000000, 0, 7, surface};
+    p.capture.current = {true, true, 42, 1033332, 1, 7, surface};
+    p.generated_surface.owned = true;
+    p.generated_surface.buffer_index = 3;
+    p.generated_surface.registration_generation = 7;
+    p.generated_surface.surface = surface;
+    p.own_flip.flip_proven = true;
+    p.own_flip.pacing_proven = true;
+    p.own_flip.proof_generation = 7;
+    p.own_flip.now_us = 1034000;
+    p.own_flip.previous_present_us = 1033332;
+    p.own_flip.generated_present_us = 1033332 + 16666;
+    p.own_flip.current_present_us = 1033332 + 33332;
+    p.fallback.plain_flip_fallback_proven = true;
+    p.fallback.proof_generation = 7;
+    p.fallback.fallback_decision_by_us =
+        p.own_flip.generated_present_us;
+    in.pixels_coherent = true;
+    in.previous = {prev.data(), kW, kH, kW};
+    in.current = {curr.data(), kW, kH, kW};
+    in.generated = {gen.data(), kW, kH, kW};
+    in.now_us = 1034000;
+    return in;
+}
+}  // namespace
+
+int main() {
+    std::vector<std::uint32_t> prev(kW * kH, 0u);
+    std::vector<std::uint32_t> curr(
+        kW * kH, 3u << 30 | 1023u << 20 | 1023u << 10 | 1023u);
+    std::vector<std::uint32_t> gen(kW * kH, 0xdeadbeefu);
+
+    // Complete evidence: synthesizes, never presents.
+    FrameGenExecutorState state;
+    auto in = complete_input(prev, curr, gen);
+    auto out = frame_generator_executor_execute(&state, in);
+    assert(out.result ==
+           FrameGenExecutorResult::synthesized_not_presented);
+    assert(out.synthesized && !out.may_present_generated);
+    assert(out.fallback_plain_flip);
+    assert(a2r10_unpack(gen[0]).r10 == 512);
+    assert(state.synthesized_count == 1);
+
+    // Replay of the same pair: fallback, surface untouched.
+    gen.assign(kW * kH, 0xdeadbeefu);
+    out = frame_generator_executor_execute(&state, in);
+    assert(out.result == FrameGenExecutorResult::fallback_replay);
+    assert(!out.synthesized && gen[0] == 0xdeadbeefu);
+
+    // Each fail-closed path, fresh state, untouched surface.
+    const auto expect_fallback = [&](FrameGenExecutorInput bad,
+                                     FrameGenExecutorResult want) {
+        gen.assign(kW * kH, 0xdeadbeefu);
+        bad.generated.pixels = gen.data();
+        FrameGenExecutorState fresh;
+        const auto o =
+            frame_generator_executor_execute(&fresh, bad);
+        assert(o.result == want && !o.synthesized);
+        assert(!o.may_present_generated && o.fallback_plain_flip);
+        assert(gen[0] == 0xdeadbeefu);
+        assert(fresh.fallback_count == 1);
+    };
+    {
+        auto bad = complete_input(prev, curr, gen);
+        bad.presentation.identity.scanout_identity_proven = false;
+        expect_fallback(bad,
+                        FrameGenExecutorResult::fallback_blocked);
+    }
+    {
+        auto bad = complete_input(prev, curr, gen);
+        bad.pixels_coherent = false;
+        expect_fallback(
+            bad, FrameGenExecutorResult::fallback_pixels_unproven);
+    }
+    {
+        auto bad = complete_input(prev, curr, gen);
+        bad.now_us = bad.presentation.own_flip.generated_present_us;
+        expect_fallback(bad,
+                        FrameGenExecutorResult::fallback_deadline);
+    }
+    {
+        auto bad = complete_input(prev, curr, gen);
+        bad.now_us = bad.presentation.own_flip.now_us - 1;
+        expect_fallback(bad,
+                        FrameGenExecutorResult::fallback_deadline);
+    }
+    {
+        auto bad = complete_input(prev, curr, gen);
+        bad.generated.width = kW / 2;
+        expect_fallback(
+            bad, FrameGenExecutorResult::fallback_invalid_surface);
+    }
+    {
+        auto bad = complete_input(prev, curr, gen);
+        bad.generated.pixels = curr.data();  // aliases input
+        FrameGenExecutorState fresh;
+        const auto o =
+            frame_generator_executor_execute(&fresh, bad);
+        assert(o.result ==
+               FrameGenExecutorResult::fallback_synthesis_failed);
+        assert(!o.synthesized);
+    }
+    // Null state never synthesizes.
+    out = frame_generator_executor_execute(
+        nullptr, complete_input(prev, curr, gen));
+    assert(!out.synthesized && !out.may_present_generated);
+    assert(std::strcmp(frame_gen_executor_result_string(
+                           FrameGenExecutorResult::
+                               synthesized_not_presented),
+                       "synthesized_not_presented") == 0);
+    std::printf("frame_generator_executor ok\n");
+    return 0;
+}
