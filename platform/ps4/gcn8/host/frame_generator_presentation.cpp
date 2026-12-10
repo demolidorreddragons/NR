@@ -1,0 +1,441 @@
+#include "frame_generator_presentation.h"
+
+namespace pne::gcn8 {
+namespace {
+
+constexpr std::int32_t kFmtA2R10G10B10 =
+    static_cast<std::int32_t>(0x88000000u);
+
+bool surface_equal(const DisplaySurface& a,
+                   const DisplaySurface& b) noexcept {
+    return a.pixel_format == b.pixel_format &&
+           a.tiling_mode == b.tiling_mode && a.width == b.width &&
+           a.height == b.height && a.pitch == b.pitch;
+}
+
+bool index_in_range(std::int32_t index,
+                    std::uint32_t count) noexcept {
+    return index >= 0 &&
+           static_cast<std::uint32_t>(index) < count;
+}
+
+// Byte-range overlap without assuming either buffer is valid
+// beyond its declared extent; sizes are caller-declared.
+bool ranges_overlap(const void* a, std::uint64_t a_bytes,
+                    const void* b, std::uint64_t b_bytes) noexcept {
+    const std::uint64_t a0 =
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(a));
+    const std::uint64_t b0 =
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(b));
+    return a0 < b0 + b_bytes && b0 < a0 + a_bytes;
+}
+
+bool a2r10_view_valid(const A2R10ImageView& v) noexcept {
+    return v.pixels && v.width && v.height &&
+           v.pitch_pixels >= v.width;
+}
+bool a2r10_view_valid(const A2R10ImageMutableView& v) noexcept {
+    return v.pixels && v.width && v.height &&
+           v.pitch_pixels >= v.width;
+}
+std::uint64_t a2r10_bytes(std::uint32_t pitch,
+                          std::uint32_t height) noexcept {
+    return static_cast<std::uint64_t>(pitch) * height * 4u;
+}
+
+std::uint32_t blend10(std::uint32_t prev, std::uint32_t curr,
+                      std::uint32_t prev_w,
+                      std::uint32_t curr_w) noexcept {
+    return (prev * prev_w + curr * curr_w + 500u) / 1000u;
+}
+
+std::uint32_t clamp_coord(std::int64_t v,
+                          std::uint32_t extent) noexcept {
+    if (v < 0) return 0;
+    if (v >= static_cast<std::int64_t>(extent)) return extent - 1;
+    return static_cast<std::uint32_t>(v);
+}
+
+}  // namespace
+
+FrameGenPresentationVerdict frame_generator_presentation_evaluate(
+    const FrameGenPresentationInput& in) noexcept {
+    std::uint32_t blockers = frame_gen_presentation_blocker_bit(
+        FrameGenPresentationBlocker::
+            presentation_executor_unimplemented);
+    const auto add = [&blockers](FrameGenPresentationBlocker b) {
+        blockers |= frame_gen_presentation_blocker_bit(b);
+    };
+
+    const FrameGenDisplayIdentityEvidence& id = in.identity;
+    const std::uint64_t generation = id.registration_generation;
+
+    // Display surface: qualified and specifically A2R10G10B10
+    // (the evidenced real format; A8R8G8B8 is qualified for the
+    // overlay but is not this contract's synthesis format).
+    const bool surface_ok =
+        display_surface_qualified(id.surface) &&
+        id.surface.pixel_format == kFmtA2R10G10B10;
+    if (!surface_ok)
+        add(FrameGenPresentationBlocker::display_surface_unqualified);
+
+    if (!id.scanout_identity_proven || !id.layout_proven ||
+        generation == 0 || id.registered_buffer_count == 0 ||
+        !index_in_range(id.display_buffer_index,
+                        id.registered_buffer_count))
+        add(FrameGenPresentationBlocker::display_identity_unproven);
+
+    // Coherent two-frame capture.
+    const FrameGenCapturedFrameEvidence& prev = in.capture.previous;
+    const FrameGenCapturedFrameEvidence& curr = in.capture.current;
+    bool capture_ok =
+        prev.capture_complete && prev.coherent &&
+        curr.capture_complete && curr.coherent && generation != 0 &&
+        prev.registration_generation == generation &&
+        curr.registration_generation == generation &&
+        surface_equal(prev.surface, id.surface) &&
+        surface_equal(curr.surface, id.surface) &&
+        index_in_range(prev.buffer_index, id.registered_buffer_count) &&
+        index_in_range(curr.buffer_index, id.registered_buffer_count) &&
+        prev.buffer_index != curr.buffer_index &&
+        curr.sequence == prev.sequence + 1 && prev.sequence != 0 &&
+        curr.timestamp_us > prev.timestamp_us;
+    if (capture_ok) {
+        const std::uint64_t interval =
+            curr.timestamp_us - prev.timestamp_us;
+        capture_ok = interval >= kFrameGenMinIntervalUs &&
+                     interval <= kFrameGenMaxIntervalUs;
+    }
+    if (!capture_ok)
+        add(FrameGenPresentationBlocker::
+                coherent_two_frame_capture_missing);
+
+    // Owned generated surface, distinct from display + capture.
+    const FrameGenGeneratedSurfaceEvidence& gen =
+        in.generated_surface;
+    if (!gen.owned || generation == 0 ||
+        gen.registration_generation != generation ||
+        !surface_equal(gen.surface, id.surface) ||
+        gen.buffer_index < 0 ||
+        gen.buffer_index == id.display_buffer_index ||
+        gen.buffer_index == prev.buffer_index ||
+        gen.buffer_index == curr.buffer_index)
+        add(FrameGenPresentationBlocker::generated_surface_missing);
+
+    // Own flip + midpoint pacing arithmetic.
+    const FrameGenOwnFlipEvidence& flip = in.own_flip;
+    if (!flip.flip_proven || generation == 0 ||
+        flip.proof_generation != generation)
+        add(FrameGenPresentationBlocker::own_flip_unproven);
+
+    bool pacing_ok = flip.pacing_proven && generation != 0 &&
+                     flip.proof_generation == generation &&
+                     in.decision.presentation_interval_us != 0 &&
+                     flip.previous_present_us <
+                         flip.generated_present_us &&
+                     flip.generated_present_us <
+                         flip.current_present_us &&
+                     flip.generated_present_us > flip.now_us;
+    if (pacing_ok) {
+        const std::uint64_t first_half =
+            flip.generated_present_us - flip.previous_present_us;
+        const std::uint64_t second_half =
+            flip.current_present_us - flip.generated_present_us;
+        // Equal halves (1 us rounding tolerance) matching the
+        // decision's presentation interval.
+        const std::uint64_t diff = first_half > second_half
+                                       ? first_half - second_half
+                                       : second_half - first_half;
+        pacing_ok =
+            diff <= 1 &&
+            first_half == in.decision.presentation_interval_us;
+    }
+    if (!pacing_ok)
+        add(FrameGenPresentationBlocker::own_pacing_unproven);
+
+    // Fallback must remain decidable before the generated
+    // frame would be presented, and not already be past.
+    const FrameGenFallbackEvidence& fb = in.fallback;
+    if (!fb.plain_flip_fallback_proven || generation == 0 ||
+        fb.proof_generation != generation ||
+        fb.fallback_decision_by_us < flip.now_us ||
+        fb.fallback_decision_by_us > flip.generated_present_us)
+        add(FrameGenPresentationBlocker::fallback_unproven);
+
+    if (!in.decision.generate || in.decision.plain_flip ||
+        in.decision.previous_weight_permille +
+                in.decision.current_weight_permille !=
+            1000u)
+        add(FrameGenPresentationBlocker::fg_decision_blocked);
+
+    FrameGenPresentationVerdict verdict;
+    verdict.blockers = blockers;
+    verdict.evidence_complete =
+        blockers ==
+        frame_gen_presentation_blocker_bit(
+            FrameGenPresentationBlocker::
+                presentation_executor_unimplemented);
+    // Fail-closed by construction: no executor exists in this
+    // revision, so presentation is never authorized and the
+    // plain-flip fallback always applies, evidence or not.
+    verdict.may_present_generated = false;
+    verdict.fallback_plain_flip = true;
+    verdict.action =
+        FrameGenPresentationAction::fallback_plain_flip;
+    for (std::uint32_t bit = 0; bit < 32; ++bit) {
+        if (blockers & (1u << bit)) {
+            verdict.primary_blocker =
+                static_cast<FrameGenPresentationBlocker>(1u << bit);
+            break;
+        }
+    }
+    return verdict;
+}
+
+const char* frame_gen_presentation_blocker_string(
+    FrameGenPresentationBlocker blocker) noexcept {
+    switch (blocker) {
+        case FrameGenPresentationBlocker::none:
+            return "none";
+        case FrameGenPresentationBlocker::display_identity_unproven:
+            return "display_identity_unproven";
+        case FrameGenPresentationBlocker::display_surface_unqualified:
+            return "display_surface_unqualified";
+        case FrameGenPresentationBlocker::
+            coherent_two_frame_capture_missing:
+            return "coherent_two_frame_capture_missing";
+        case FrameGenPresentationBlocker::generated_surface_missing:
+            return "generated_surface_missing";
+        case FrameGenPresentationBlocker::own_flip_unproven:
+            return "own_flip_unproven";
+        case FrameGenPresentationBlocker::own_pacing_unproven:
+            return "own_pacing_unproven";
+        case FrameGenPresentationBlocker::fallback_unproven:
+            return "fallback_unproven";
+        case FrameGenPresentationBlocker::fg_decision_blocked:
+            return "fg_decision_blocked";
+        case FrameGenPresentationBlocker::
+            presentation_executor_unimplemented:
+            return "presentation_executor_unimplemented";
+    }
+    return "unknown";
+}
+
+// ---- A2R10G10B10 reference -------------------------------------
+
+bool a2r10_pack(const A2R10Pixel& pixel,
+                std::uint32_t* out_packed) noexcept {
+    if (!out_packed || pixel.alpha2 > 3 || pixel.r10 > 1023 ||
+        pixel.g10 > 1023 || pixel.b10 > 1023)
+        return false;
+    *out_packed = static_cast<std::uint32_t>(pixel.alpha2) << 30 |
+                  static_cast<std::uint32_t>(pixel.r10) << 20 |
+                  static_cast<std::uint32_t>(pixel.g10) << 10 |
+                  static_cast<std::uint32_t>(pixel.b10);
+    return true;
+}
+
+A2R10Pixel a2r10_unpack(std::uint32_t packed) noexcept {
+    A2R10Pixel pixel;
+    pixel.alpha2 = static_cast<std::uint8_t>(packed >> 30);
+    pixel.r10 = static_cast<std::uint16_t>((packed >> 20) & 0x3ffu);
+    pixel.g10 = static_cast<std::uint16_t>((packed >> 10) & 0x3ffu);
+    pixel.b10 = static_cast<std::uint16_t>(packed & 0x3ffu);
+    return pixel;
+}
+
+namespace {
+std::uint32_t expand8to10(std::uint8_t v) noexcept {
+    // Matches display_pack_pixel's A2R10G10B10 expansion.
+    return (static_cast<std::uint32_t>(v) << 2) | (v >> 6);
+}
+std::uint8_t shrink10to8(std::uint32_t v) noexcept {
+    return static_cast<std::uint8_t>((v * 255u + 511u) / 1023u);
+}
+}  // namespace
+
+std::uint32_t a2r10_from_rgba8(std::uint8_t r, std::uint8_t g,
+                               std::uint8_t b,
+                               std::uint8_t a) noexcept {
+    const std::uint32_t alpha2 = (a * 3u + 127u) / 255u;
+    return alpha2 << 30 | expand8to10(r) << 20 |
+           expand8to10(g) << 10 | expand8to10(b);
+}
+
+void a2r10_to_rgba8(std::uint32_t packed, std::uint8_t* r,
+                    std::uint8_t* g, std::uint8_t* b,
+                    std::uint8_t* a) noexcept {
+    if (!r || !g || !b || !a) return;
+    const A2R10Pixel pixel = a2r10_unpack(packed);
+    *r = shrink10to8(pixel.r10);
+    *g = shrink10to8(pixel.g10);
+    *b = shrink10to8(pixel.b10);
+    *a = static_cast<std::uint8_t>(pixel.alpha2 * 85u);
+}
+
+A2R10Result a2r10_convert_from_rgba8(
+    const FrameImageView& rgba8,
+    const A2R10ImageMutableView& output) noexcept {
+    if (!rgba8.pixels || !rgba8.width || !rgba8.height ||
+        rgba8.stride_bytes < rgba8.width * 4u ||
+        !a2r10_view_valid(output))
+        return A2R10Result::invalid_argument;
+    if (rgba8.format != FramePixelFormat::rgba8)
+        return A2R10Result::invalid_format;
+    if (rgba8.width != output.width || rgba8.height != output.height)
+        return A2R10Result::geometry_mismatch;
+    if (ranges_overlap(rgba8.pixels,
+                       static_cast<std::uint64_t>(rgba8.stride_bytes) *
+                           rgba8.height,
+                       output.pixels,
+                       a2r10_bytes(output.pitch_pixels, output.height)))
+        return A2R10Result::output_aliases_input;
+    for (std::uint32_t y = 0; y < rgba8.height; ++y) {
+        const std::uint8_t* src =
+            rgba8.pixels +
+            static_cast<std::size_t>(y) * rgba8.stride_bytes;
+        std::uint32_t* dst = output.pixels +
+                             static_cast<std::size_t>(y) *
+                                 output.pitch_pixels;
+        for (std::uint32_t x = 0; x < rgba8.width; ++x)
+            dst[x] = a2r10_from_rgba8(src[x * 4], src[x * 4 + 1],
+                                      src[x * 4 + 2], src[x * 4 + 3]);
+    }
+    return A2R10Result::ok;
+}
+
+A2R10Result a2r10_convert_to_rgba8(
+    const A2R10ImageView& input,
+    const FrameImageMutableView& rgba8_output) noexcept {
+    if (!a2r10_view_valid(input) || !rgba8_output.pixels ||
+        !rgba8_output.width || !rgba8_output.height ||
+        rgba8_output.stride_bytes < rgba8_output.width * 4u)
+        return A2R10Result::invalid_argument;
+    if (rgba8_output.format != FramePixelFormat::rgba8)
+        return A2R10Result::invalid_format;
+    if (input.width != rgba8_output.width ||
+        input.height != rgba8_output.height)
+        return A2R10Result::geometry_mismatch;
+    if (ranges_overlap(input.pixels,
+                       a2r10_bytes(input.pitch_pixels, input.height),
+                       rgba8_output.pixels,
+                       static_cast<std::uint64_t>(
+                           rgba8_output.stride_bytes) *
+                           rgba8_output.height))
+        return A2R10Result::output_aliases_input;
+    for (std::uint32_t y = 0; y < input.height; ++y) {
+        const std::uint32_t* src =
+            input.pixels +
+            static_cast<std::size_t>(y) * input.pitch_pixels;
+        std::uint8_t* dst =
+            rgba8_output.pixels +
+            static_cast<std::size_t>(y) * rgba8_output.stride_bytes;
+        for (std::uint32_t x = 0; x < input.width; ++x)
+            a2r10_to_rgba8(src[x], &dst[x * 4], &dst[x * 4 + 1],
+                           &dst[x * 4 + 2], &dst[x * 4 + 3]);
+    }
+    return A2R10Result::ok;
+}
+
+A2R10Result a2r10_synthesize(const A2R10ImageView& previous,
+                             const A2R10ImageView& current,
+                             const A2R10ImageMutableView& output,
+                             std::int32_t offset_x_pixels,
+                             std::int32_t offset_y_pixels,
+                             std::uint32_t previous_weight_permille,
+                             std::uint32_t current_weight_permille) noexcept {
+    if (!a2r10_view_valid(previous) || !a2r10_view_valid(current) ||
+        !a2r10_view_valid(output))
+        return A2R10Result::invalid_argument;
+    if (previous.width != current.width ||
+        previous.height != current.height ||
+        previous.width != output.width ||
+        previous.height != output.height)
+        return A2R10Result::geometry_mismatch;
+    if (previous_weight_permille > 1000u ||
+        current_weight_permille > 1000u ||
+        previous_weight_permille + current_weight_permille != 1000u)
+        return A2R10Result::invalid_weights;
+    const std::int64_t ox = offset_x_pixels;
+    const std::int64_t oy = offset_y_pixels;
+    if (ox > static_cast<std::int64_t>(previous.width) ||
+        ox < -static_cast<std::int64_t>(previous.width) ||
+        oy > static_cast<std::int64_t>(previous.height) ||
+        oy < -static_cast<std::int64_t>(previous.height))
+        return A2R10Result::invalid_offset;
+    const std::uint64_t out_bytes =
+        a2r10_bytes(output.pitch_pixels, output.height);
+    if (ranges_overlap(previous.pixels,
+                       a2r10_bytes(previous.pitch_pixels,
+                                   previous.height),
+                       output.pixels, out_bytes) ||
+        ranges_overlap(current.pixels,
+                       a2r10_bytes(current.pitch_pixels,
+                                   current.height),
+                       output.pixels, out_bytes))
+        return A2R10Result::output_aliases_input;
+
+    for (std::uint32_t y = 0; y < output.height; ++y) {
+        const std::uint32_t prev_y = clamp_coord(
+            static_cast<std::int64_t>(y) + oy, previous.height);
+        const std::uint32_t curr_y = clamp_coord(
+            static_cast<std::int64_t>(y) - oy, current.height);
+        const std::uint32_t* prev_row =
+            previous.pixels +
+            static_cast<std::size_t>(prev_y) * previous.pitch_pixels;
+        const std::uint32_t* curr_row =
+            current.pixels +
+            static_cast<std::size_t>(curr_y) * current.pitch_pixels;
+        std::uint32_t* dst = output.pixels +
+                             static_cast<std::size_t>(y) *
+                                 output.pitch_pixels;
+        for (std::uint32_t x = 0; x < output.width; ++x) {
+            const std::uint32_t prev_x = clamp_coord(
+                static_cast<std::int64_t>(x) + ox, previous.width);
+            const std::uint32_t curr_x = clamp_coord(
+                static_cast<std::int64_t>(x) - ox, current.width);
+            const A2R10Pixel p = a2r10_unpack(prev_row[prev_x]);
+            const A2R10Pixel c = a2r10_unpack(curr_row[curr_x]);
+            A2R10Pixel out;
+            out.alpha2 = static_cast<std::uint8_t>(blend10(
+                p.alpha2, c.alpha2, previous_weight_permille,
+                current_weight_permille));
+            out.r10 = static_cast<std::uint16_t>(blend10(
+                p.r10, c.r10, previous_weight_permille,
+                current_weight_permille));
+            out.g10 = static_cast<std::uint16_t>(blend10(
+                p.g10, c.g10, previous_weight_permille,
+                current_weight_permille));
+            out.b10 = static_cast<std::uint16_t>(blend10(
+                p.b10, c.b10, previous_weight_permille,
+                current_weight_permille));
+            std::uint32_t packed = 0;
+            // Channels are blends of in-range values: cannot fail.
+            a2r10_pack(out, &packed);
+            dst[x] = packed;
+        }
+    }
+    return A2R10Result::ok;
+}
+
+const char* a2r10_result_string(A2R10Result result) noexcept {
+    switch (result) {
+        case A2R10Result::ok:
+            return "ok";
+        case A2R10Result::invalid_argument:
+            return "invalid_argument";
+        case A2R10Result::invalid_format:
+            return "invalid_format";
+        case A2R10Result::geometry_mismatch:
+            return "geometry_mismatch";
+        case A2R10Result::invalid_weights:
+            return "invalid_weights";
+        case A2R10Result::invalid_offset:
+            return "invalid_offset";
+        case A2R10Result::output_aliases_input:
+            return "output_aliases_input";
+    }
+    return "unknown";
+}
+
+}  // namespace pne::gcn8

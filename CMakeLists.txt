@@ -96,6 +96,12 @@ add_executable(test_frame_generator tests/test_frame_generator.cpp platform/ps4/
 target_include_directories(test_frame_generator PRIVATE platform/ps4/gcn8/host)
 add_test(NAME frame_generator COMMAND test_frame_generator)
 
+# Frame Generator presentation gate (fail-closed, named blockers,
+# plain-flip fallback, no flip/submit ABI) + A2R10G10B10 reference
+add_executable(test_frame_generator_presentation tests/test_frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
+target_include_directories(test_frame_generator_presentation PRIVATE platform/ps4/gcn8/host)
+add_test(NAME frame_generator_presentation COMMAND test_frame_generator_presentation)
+
 # FPS bubble rasterizer into CPU staging (host-side draw logic)
 add_executable(test_fps_bubble_raster tests/test_fps_bubble_raster.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_fps_bubble_raster PRIVATE platform/ps4/gcn8/host)
