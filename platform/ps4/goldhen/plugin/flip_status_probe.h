@@ -10,7 +10,7 @@ extern "C" {
 // gate/correlation/log-format logic shared by plugin main.c
 // (C) and the host test. It proves nothing about which buffer
 // is displayed: currentBuffer/flipArg semantics are a
-// hypothesis until a recording-mode device sequence correlates
+// hypothesis until an explicit-probe device sequence correlates
 // them against the submitted index/arg. No display-buffer
 // read or write derives from this probe; the bubble stays
 // gated (DISPLAY_IDENTITY_UNPROVEN) regardless of its output.
@@ -22,7 +22,7 @@ extern "C" {
 // 60-stride aliases (60 % 3 == 0, always the same submitted
 // index), while 61 walks the phase. The counter lives in
 // main.c and must only be touched after the gate below
-// passes, so a gated/non-recording flip does zero probe work
+// passes, so a gated/probe-off flip does zero probe work
 // (the submit hook is a pure passthrough then).
 #define PNE_FLIP_STATUS_BURST_FLIPS 90u
 #define PNE_FLIP_STATUS_SAMPLE_EVERY 61u
@@ -42,16 +42,19 @@ typedef struct PneFlipStatusSample {
   int32_t num_gpu_flip_pending;
 } PneFlipStatusSample;
 
-// Explicit probe gate: recording opt-in only, the game's flip
-// succeeded, the handle matches the captured registration and
-// the submitted index is inside it, and GetFlipStatus
+// Explicit probe gate: probe opt-in only (Up+X toggle or
+// recording chord), the game's flip succeeded, the flip's
+// own videoOutHandle is non-zero, the submitted index is
+// inside the captured registration when one matches that
+// handle (registration missed before lazy hook install is
+// logged as disp_num=0, never invented), and GetFlipStatus
 // resolved. Anything else: no counter, no call, no log.
-static inline int pne_flip_status_probe_gate(int recording,
+static inline int pne_flip_status_probe_gate(int probe_enabled,
                                              int32_t flip_result,
                                              int handle_ok,
                                              int index_ok,
                                              int resolved) {
-  return recording && flip_result == 0 && handle_ok && index_ok &&
+  return probe_enabled && flip_result == 0 && handle_ok && index_ok &&
          resolved;
 }
 

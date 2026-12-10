@@ -122,7 +122,8 @@ static PneVideoOutAddFlipEventFn g_delete_flip_event = NULL;
 // numFlipPending/numGpuFlipPending. The repo never calls it,
 // so currentBuffer semantics are unproven on device; resolved
 // by dlsym like AddFlipEvent (stub export unproven) and
-// sampled only in explicit recording mode to correlate the
+// sampled only with the explicit probe on (Up+X toggle or
+// recording chord) to correlate the
 // submitted index/arg against the status sequence. No display
 // write derives from it until that correlation is
 // device-proven; the bubble stays gated either way.
@@ -356,6 +357,11 @@ static OrbisPthread g_flip_thread;
 static bool g_flip_thread_started = false;
 static atomic_uint g_overlay_log_counter = ATOMIC_VAR_INIT(0);
 static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
+// Flip-status identity probe opt-in from the Up+X ON edge.
+// Separate from g_recording: toggle must not start telemetry
+// or the full recording path, only post-submit read-only
+// flip_status sampling. Cleared on OFF edge and unload.
+static atomic_bool g_flip_probe = ATOMIC_VAR_INIT(false);
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
 static OrbisPthread g_input_thread;
@@ -455,6 +461,54 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
 // device 2026-12-09. The event thread below draws into the
 // just-displayed buffer at vblank instead.
 static atomic_uint g_flip_status_counter = ATOMIC_VAR_INIT(0);
+// Post-submit read-only identity sample. Callers invoke this
+// only AFTER HOOK_CONTINUE returned, so no probe work ever
+// delays the game's submit. Uses the flip's own
+// videoOutHandle: hooks install lazily on the toggle, after
+// the title already registered its buffers, so requiring a
+// captured registration (the old recording-only gate) meant
+// zero samples on device. A matching captured registration
+// is logged and index-validated; a missed/mismatched one is
+// logged as disp_num=0, never invented. No display-buffer
+// read/write, no telemetry.
+static void sample_flip_status_probe(int32_t flip_result,
+ uint32_t videoOutHandle, uint32_t displayBufferIndex,
+ uint32_t flipMode, int64_t flipArg) {
+ const int probe_enabled =
+     atomic_load_explicit(&g_recording, memory_order_relaxed) ||
+     atomic_load_explicit(&g_flip_probe, memory_order_relaxed);
+ if (!probe_enabled) return;
+ PneDispSnapshot disp;
+ const bool have_disp = disp_snapshot(&disp);
+ const int registration_matches = have_disp && disp.num > 0 &&
+     (int32_t)videoOutHandle == disp.handle;
+ const int handle_ok = videoOutHandle != 0;
+ const int index_ok = !registration_matches ||
+     pne_nr_runtime_bubble_target_index(
+         disp.start, disp.num, (int32_t)displayBufferIndex) >= 0;
+ // Gate before counter (&& short-circuits): probe-off,
+ // failed flip, zero handle, out-of-registration index or
+ // unresolved symbol touch neither counter nor klog.
+ if (pne_flip_status_probe_gate(probe_enabled, flip_result,
+      handle_ok, index_ok, g_get_flip_status != NULL) &&
+     pne_flip_status_probe_due(
+      atomic_fetch_add(&g_flip_status_counter, 1))) {
+  OrbisVideoOutFlipStatus st = {0};
+  const int32_t st_result =
+      g_get_flip_status((int32_t)videoOutHandle, &st);
+  const PneFlipStatusSample sample = {
+   st_result,
+   displayBufferIndex, flipMode, flipArg,
+   registration_matches ? disp.start : 0,
+   registration_matches ? disp.num : 0,
+   registration_matches ? disp.generation : 0,
+   st.currentBuffer, st.num, st.flipArg,
+   st.numFlipPending, st.numGpuFlipPending};
+  char line[256];
+  if (pne_flip_status_format(line, sizeof(line), &sample) > 0)
+   final_printf("%s", line);
+ }
+}
 static void record_flip_for_overlay(int32_t flip_result,
  uint32_t videoOutHandle, uint32_t displayBufferIndex,
  uint32_t flipMode, int64_t flipArg) {
@@ -471,35 +525,12 @@ static void record_flip_for_overlay(int32_t flip_result,
  const int index_ok = have_disp &&
      pne_nr_runtime_bubble_target_index(
          disp.start, disp.num, (int32_t)displayBufferIndex) >= 0;
- // Identity probe, recording-only: the gate (g_recording &&
- // flip_result == 0 && handle_ok && index_ok && resolved) is
- // evaluated BEFORE the counter, and && short-circuits, so a
- // gated or non-recording flip touches neither counter nor
- // GetFlipStatus nor klog. (Gated + not recording the submit
- // hook never even reaches here: pure passthrough, PR #103.)
- // Burst-then-sparse sampling (flip_status_probe.h) after
- // the game's submit returned; log carries disp
- // start/num/generation
- // plus submitted index/arg vs status currentBuffer/flipArg
- // for offline correlation. Read-only: no display access.
- if (pne_flip_status_probe_gate(
-      atomic_load_explicit(&g_recording, memory_order_relaxed),
-      flip_result, handle_ok, index_ok,
-      g_get_flip_status != NULL) &&
-     pne_flip_status_probe_due(
-      atomic_fetch_add(&g_flip_status_counter, 1))) {
-  OrbisVideoOutFlipStatus st = {0};
-  const int32_t st_result = g_get_flip_status(disp.handle, &st);
-  const PneFlipStatusSample sample = {
-   st_result,
-   displayBufferIndex, flipMode, flipArg,
-   disp.start, disp.num, disp.generation,
-   st.currentBuffer, st.num, st.flipArg,
-   st.numFlipPending, st.numGpuFlipPending};
-  char line[256];
-  if (pne_flip_status_format(line, sizeof(line), &sample) > 0)
-   final_printf("%s", line);
- }
+ // Identity probe (toggle or recording): shared post-submit
+ // sampler above; this full path is reached only when
+ // recording or display writes are enabled, so no double
+ // sample with the gated hook branch.
+ sample_flip_status_probe(flip_result, videoOutHandle,
+  displayBufferIndex, flipMode, flipArg);
  if (flip_result == 0 && handle_ok && index_ok) {
   // Queue even while the overlay is off: pairing is
   // maintained continuously, toggling cannot desync it.
@@ -927,12 +958,21 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  // for a bubble that cannot draw. The one-shot GPU probe /
  // self-test runs on the input thread at the toggle edge and
  // needs none of this. Recording (explicit user opt-in
- // diagnostics) re-enables the full path below.
+ // diagnostics) re-enables the full path below. The Up+X
+ // flip probe is narrower: submit FIRST via HOOK_CONTINUE,
+ // then one read-only flip_status sample (burst-then-sparse)
+ // with the flip's own handle -- no telemetry, no submit
+ // walk, no display access, nothing before the submit.
  if (!PNE_NR_CPU_DISPLAY_WRITE_ENABLED &&
-     !atomic_load_explicit(&g_recording, memory_order_relaxed))
-  return HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
+     !atomic_load_explicit(&g_recording, memory_order_relaxed)) {
+  int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
    int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
    count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
+  if (atomic_load_explicit(&g_flip_probe, memory_order_relaxed))
+   sample_flip_status_probe(flip_result, videoOutHandle,
+    displayBufferIndex, flipMode, flipArg);
+  return flip_result;
+ }
  if (atomic_load_explicit(&g_recording, memory_order_relaxed))
   pne_telemetry_on_present(sceKernelGetProcessTimeCounter(), g_frequency, 0, displayBufferIndex);
  // Host-contract verdict only; no neural dispatch exists
@@ -1128,7 +1168,14 @@ static void *input_thread(void *arg) {
     // One-shot GPU proof on the ON edge, here on the input
     // thread (never in the flip hook); later toggles no-op.
     if ((flags & PNE_NR_FLAG_CHANGED) &&
+        !(flags & PNE_NR_FLAG_OVERLAY_ON))
+     atomic_store(&g_flip_probe, false);
+    if ((flags & PNE_NR_FLAG_CHANGED) &&
         (flags & PNE_NR_FLAG_OVERLAY_ON)) {
+     // Probe on BEFORE hooks install, counter reset so the
+     // burst sequence starts at the first gated flip.
+     atomic_store(&g_flip_status_counter, 0);
+     atomic_store(&g_flip_probe, true);
      install_hooks_once("toggle-on");
      load_saved_config();
      (void)pne_nr_runtime_prepare();
@@ -1141,6 +1188,7 @@ static void *input_thread(void *arg) {
    const uint32_t quit = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 |
     ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_SQUARE;
    if ((data.buttons & quit) == quit) {
+    atomic_store(&g_flip_probe, false);
     pne_nr_runtime_force_off();
     atomic_store(&g_running, false);
    }
@@ -1158,6 +1206,7 @@ static void *input_thread(void *arg) {
   }
   sceKernelUsleep(50000);
  }
+ atomic_store(&g_flip_probe, false);
  if (atomic_exchange(&g_recording, false)) pne_telemetry_stop();
  return NULL;
 }
@@ -1168,7 +1217,12 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // load the PRX (registration/loader/imports), not a combo bug.
  final_printf("plugin_load entered build=%s\n",
   pne_nr_runtime_build_id());
- NotifyStatic(TEX_ICON_SYSTEM, "PNE: plugin loading");
+ // No visual loading notification: device 2026-12-09 the
+ // screen flickered 10-15 s at plugin loading during the
+ // HDR10 transition, with no hooks/display writes at load.
+ // The toast is the remaining load-time visual suspect;
+ // klog above is the load proof, failure toasts stay.
+ atomic_store(&g_flip_probe, false);
  g_frequency = sceKernelGetProcessTimeCounterFrequency();
  if (!g_frequency) {
   NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (timer)");
@@ -1220,6 +1274,7 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  // thread stops sampling. Previously the flip thread was
  // never stopped/joined and its equeue/event leaked into
  // unloaded code.
+ atomic_store(&g_flip_probe, false);
  pne_nr_runtime_force_off();
  atomic_store(&g_running, false);
  remove_hooks();
