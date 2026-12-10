@@ -102,6 +102,15 @@ add_executable(test_frame_generator_presentation tests/test_frame_generator_pres
 target_include_directories(test_frame_generator_presentation PRIVATE platform/ps4/gcn8/host)
 add_test(NAME frame_generator_presentation COMMAND test_frame_generator_presentation)
 
+add_executable(test_frame_capture_evidence tests/test_frame_capture_evidence.cpp platform/ps4/gcn8/host/frame_capture_evidence.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
+target_include_directories(test_frame_capture_evidence PRIVATE platform/ps4/gcn8/host)
+add_test(NAME frame_capture_evidence COMMAND test_frame_capture_evidence)
+
+# FG synthesis executor (fail-closed, never presents)
+add_executable(test_frame_generator_executor tests/test_frame_generator_executor.cpp platform/ps4/gcn8/host/frame_generator_executor.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
+target_include_directories(test_frame_generator_executor PRIVATE platform/ps4/gcn8/host)
+add_test(NAME frame_generator_executor COMMAND test_frame_generator_executor)
+
 # FPS bubble rasterizer into CPU staging (host-side draw logic)
 add_executable(test_fps_bubble_raster tests/test_fps_bubble_raster.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_fps_bubble_raster PRIVATE platform/ps4/gcn8/host)
@@ -125,6 +134,9 @@ add_test(NAME gnm_submit_gate COMMAND test_gnm_submit_gate)
 add_executable(test_neural_dispatch_plan tests/test_neural_dispatch_plan.cpp platform/ps4/gcn8/host/neural_dispatch_plan.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp)
 target_include_directories(test_neural_dispatch_plan PRIVATE platform/ps4/gcn8/host)
 add_test(NAME neural_dispatch_plan COMMAND test_neural_dispatch_plan)
+add_executable(test_neural_wiring tests/test_neural_wiring.cpp platform/ps4/gcn8/host/neural_wiring.cpp platform/ps4/gcn8/host/neural_dispatch_plan.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp platform/ps4/gcn8/host/frame_capture_evidence.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
+target_include_directories(test_neural_wiring PRIVATE platform/ps4/gcn8/host)
+add_test(NAME neural_wiring COMMAND test_neural_wiring)
 
 # Flip pacing analysis + cost calibration (stages 8/9 host side)
 add_executable(test_flip_pacing_calibration tests/test_flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp)
@@ -150,6 +162,11 @@ add_test(NAME flip_status_probe COMMAND test_flip_status_probe)
 add_executable(test_gpu_hook_submit tests/test_gpu_hook_submit.cpp)
 target_include_directories(test_gpu_hook_submit PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME gpu_hook_submit COMMAND test_gpu_hook_submit)
+# Bubble write gate: registration+identity+layout+scanout
+# event evidence+GPU fence, all in one load/generation
+add_executable(test_bubble_gate tests/test_bubble_gate.cpp)
+target_include_directories(test_bubble_gate PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME bubble_gate COMMAND test_bubble_gate)
 add_executable(test_display_overlay tests/test_display_overlay.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_display_overlay PRIVATE platform/ps4/gcn8/host)
 add_test(NAME display_overlay COMMAND test_display_overlay)

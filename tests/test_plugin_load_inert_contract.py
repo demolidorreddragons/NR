@@ -38,8 +38,12 @@ hook = hook[:hook.index("static int open_pad(void)")]
 assert "pne_display_registration_valid(" in hook
 assert "pne_display_registration_format(" in hook
 assert "disp_store(" in hook
-# Bubble stays gated until registration + scanout proven.
+# Bubble write defaults off; runtime authorization only via
+# bubble gate evidence after toggle (no flip thread at load).
 assert "#define PNE_NR_CPU_DISPLAY_WRITE_ENABLED 0" in bridge
+assert "pne_bubble_gate_ready" in src
+assert "ensure_flip_thread();" in src
+assert "flip_event_thread, NULL" not in load
 unload = src[src.index("plugin_unload("):]
 assert "remove_hooks();" in unload
 assert "scePthreadJoin(g_input_thread" in unload

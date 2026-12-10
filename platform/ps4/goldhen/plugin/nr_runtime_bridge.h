@@ -366,10 +366,10 @@ typedef uint64_t (*PneNrClockUsFn)(void);
 // signature changes or the overlay is toggled back on.
 // Returns bubble pixels written (0 = no bubble, including
 // overlay toggled off; enhance may still have run, see diag).
-// Currently always 0 with reason DISPLAY_IDENTITY_UNPROVEN:
-// the displayed buffer's identity is not proven on device
-// (device flicker/darkening 2026-12-09), so no CPU read or
-// write touches the display buffer at all.
+// Returns 0 with DISPLAY_IDENTITY_UNPROVEN until main.c
+// authorizes the write after registration + identity +
+// layout + scanout-event + GPU-fence evidence in one load
+// (bubble_gate.h); authorization defaults off and resets.
 uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
@@ -382,9 +382,11 @@ int pne_nr_runtime_overlay_on(void);
 // every flip for a bubble that cannot draw). Re-enable only
 // with evidenced displayed-buffer identity in the same change.
 #define PNE_NR_CPU_DISPLAY_WRITE_ENABLED 0
-static inline int pne_nr_runtime_display_write_enabled(void) {
-  return PNE_NR_CPU_DISPLAY_WRITE_ENABLED;
-}
+// Runtime authorization, default off. Only main.c may set it,
+// only after pne_bubble_gate_ready() in the same load and
+// registration generation; toggle-off/desync/unload clear it.
+void pne_nr_runtime_set_bubble_write_authorized(int authorized);
+int pne_nr_runtime_display_write_enabled(void);
 // Build identity logged at plugin_load and on every toggle
 // edge so a klog capture proves WHICH plugin binary is
 // running (2026-12-09: captures kept showing pre-fix values

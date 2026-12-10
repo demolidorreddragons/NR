@@ -52,7 +52,7 @@ constexpr bool kCpuEnhanceWriteEnabled = false;
 // evidenced identity source (event payload / flip status)
 // or an ordered GPU DCB, never by flipping this alone
 // without that proof in the same change.
-constexpr bool kCpuDisplayWriteEnabled =
+constexpr bool kCpuDisplayWriteDefaultEnabled =
     PNE_NR_CPU_DISPLAY_WRITE_ENABLED != 0;
 constexpr std::uint64_t kEnhanceInitialPx = 16384;
 constexpr std::uint64_t kEnhanceMinPx = 1024;
@@ -130,6 +130,7 @@ struct BridgeState {
   // There is no second combo tracker: edge/debounce state
   // lives only in NeuralToggleState (toggle.combo_down).
   bool overlay_on = false;
+  bool bubble_write_authorized = kCpuDisplayWriteDefaultEnabled;
   int layout_winner = PNE_NR_LAYOUT_NONE;
   std::uint32_t layout_streak = 0;
   // Once the winner is consistent the layout locks and scoring
@@ -561,6 +562,7 @@ void pne_nr_runtime_force_off(void) {
   (void)neural_toggle_force_off(&g_state.toggle);
   g_state.toggle.combo_down = false;
   g_state.overlay_on = false;
+  g_state.bubble_write_authorized = false;
   g_state.diag_reason = PNE_NR_REASON_OVERLAY_OFF;
 }
 
@@ -1144,6 +1146,14 @@ int pne_nr_runtime_probe_display_buffers(int32_t handle,
   return to_c_bool(log);
 }
 
+void pne_nr_runtime_set_bubble_write_authorized(int authorized) {
+  StateLock lock;
+  g_state.bubble_write_authorized = authorized != 0;
+}
+int pne_nr_runtime_display_write_enabled(void) {
+  StateLock lock(true);
+  return lock.locked && g_state.bubble_write_authorized ? 1 : 0;
+}
 int pne_nr_runtime_overlay_on(void) {
   StateLock lock(true);
   // Contended (draw/toggle in progress): report off so the
@@ -1165,7 +1175,7 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     g_state.diag_reason = PNE_NR_REASON_BAD_BUFFER;
     return 0;
   }
-  if (!kCpuDisplayWriteEnabled) {
+  if (!g_state.bubble_write_authorized) {
     // Fail-closed before any display read/write: layout
     // scoring reads the surface and the composite writes it;
     // neither may touch a buffer whose displayed identity is
