@@ -997,8 +997,31 @@ PackedModelError load_packed_model(const char* manifest_path,
         }
     }
 
+    model.audited_export_verified =
+        options.require_audited_dlssnr_export;
     *out = std::move(model);
     return PackedModelError::none;
+}
+
+bool packed_model_verify_audited_export(const PackedModel& model) {
+    if (!model.audited_export_verified ||
+        model.block_count != kAuditedDlssnrBlockCount ||
+        model.tensors.size() != kAuditedDlssnrTensorCount ||
+        model.stages.size() != 1 ||
+        model.tensor_payload_bytes != kAuditedDlssnrStageBytes ||
+        !model.reference_layout_checked ||
+        model.reference_consumed_records != 145 ||
+        model.reference_unread_names.size() != 8)
+        return false;
+    const PackedStage& stage = model.stages.front();
+    if (stage.packed_byte_length != kAuditedDlssnrStageBytes ||
+        stage.data.size() != kAuditedDlssnrStageBytes ||
+        stage.unreferenced_bytes != 0 ||
+        stage.sha256 != kAuditedDlssnrStageSha256)
+        return false;
+    return packed_model_sha256_hex(stage.data.data(),
+                                   stage.data.size()) ==
+           kAuditedDlssnrStageSha256;
 }
 
 }  // namespace pne::gcn8

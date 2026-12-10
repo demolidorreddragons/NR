@@ -513,7 +513,15 @@ void test_reference_sized_export() {
     CHECK(model.reference_unread_names.size() == 8);
     CHECK(model.reference_unread_names.front() == "block31.layer3.layer");
     CHECK(model.reference_unread_names.back() == "block38.layer3.layer");
+    // Reference-sized but generic load: not the audited export,
+    // and forging the flag does not help (stage SHA-256 of the
+    // synthetic bytes is not the pinned one).
+    CHECK(!model.audited_export_verified);
+    CHECK(!packed_model_verify_audited_export(model));
+    model.audited_export_verified = true;
+    CHECK(!packed_model_verify_audited_export(model));
     model = PackedModel{};
+    CHECK(!packed_model_verify_audited_export(model));
 
     f.write_manifest(build_manifest(true));
     CHECK(f.load(&model, options) ==

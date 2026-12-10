@@ -180,3 +180,27 @@ Generator presentation remains fallback-only
 Same test: pre-menu flicker persisted after removing the
 "plugin loading" toast, so the toast was not its cause;
 gpu_probe still reported allowed=0 in that capture.
+
+## Update 2026-12-10 (later): registration capture at load
+Next build (not yet device-tested): the
+`sceVideoOutRegisterBuffers` hook installs at plugin_load
+(registration bookkeeping + one klog line only; no display
+read/write, no submit/flip detour at load), so a coherent
+registration is retained with pointers/attr/generation
+instead of `disp_num=0`. The input thread is not created
+for the first 20 s (sleeping delay thread only) as the next
+flicker A/B, since flicker persisted with pad init deferred
+inside an already-created input thread. Bubble stays gated:
+`stored=1` moves the blocker only to
+`scanout_timing_unproven`.
+
+Update, build `82acdd0` test (2026-12-10): flip identity held
+90/90 (`index_proven=1`, `disp_num=0`,
+`bubble_blocker=registration_missing`); pre-menu flicker
+persisted with pad/UserService init deferred 20 s, so that
+suspect is ruled out alongside the toast. Host gate hardening
+after that capture: the generated surface must lie outside the
+registered buffer range (the third game buffer no longer
+counts as owned), the capture interval must equal the FG
+decision interval, and pacing must match frame/presentation
+interval arithmetic. Presentation remains fallback-only.

@@ -198,6 +198,60 @@ int main() {
     pne_flip_identity_add(&id, nullptr);
   }
 
+  // Registration capture: evidenced shape (3 buffers,
+  // 3840x2160, pitch 3840) is retained; every incoherence
+  // fails closed and is not stored.
+  assert(pne_display_registration_valid(0, 7, 0, 3, 0, 1,
+                                        3840, 2160, 3840));
+  assert(!pne_display_registration_valid(-1, 7, 0, 3, 0, 1,
+                                         3840, 2160, 3840));
+  assert(!pne_display_registration_valid(0, 0, 0, 3, 0, 1,
+                                         3840, 2160, 3840));
+  assert(!pne_display_registration_valid(0, 7, -1, 3, 0, 1,
+                                         3840, 2160, 3840));
+  assert(!pne_display_registration_valid(0, 7, 0, 0, 0, 1,
+                                         3840, 2160, 3840));
+  assert(!pne_display_registration_valid(0, 7, 0, 17, 0, 1,
+                                         3840, 2160, 3840));
+  assert(!pne_display_registration_valid(0, 7, 0, 3, 1, 1,
+                                         3840, 2160, 3840));
+  assert(!pne_display_registration_valid(0, 7, 0, 3, 0, 0,
+                                         3840, 2160, 3840));
+  assert(!pne_display_registration_valid(0, 7, 0, 3, 0, 1,
+                                         0, 2160, 3840));
+  assert(!pne_display_registration_valid(0, 7, 0, 3, 0, 1,
+                                         3840, 0, 3840));
+  assert(!pne_display_registration_valid(0, 7, 0, 3, 0, 1,
+                                         3840, 2160, 3839));
+  // Registration log: stored moves blocker only to scanout
+  // timing, never ready; not stored names the missing
+  // registration. No addresses in the line.
+  {
+    PneDisplayRegistrationLog reg{};
+    reg.result = 0; reg.stored = 1; reg.handle = 7;
+    reg.start = 0; reg.num = 3; reg.nulls = 0;
+    reg.pixel_format = -2013265920; reg.tiling_mode = 0;
+    reg.aspect_ratio = 0; reg.width = 3840; reg.height = 2160;
+    reg.pitch = 3840; reg.option = 8; reg.generation = 4;
+    char rline[320];
+    assert(pne_display_registration_format(rline, sizeof(rline),
+                                           &reg) > 0);
+    assert(std::strstr(rline, "display_registration result=0 "
+        "stored=1 handle=7 start=0 num=3 nulls=0") == rline);
+    assert(std::strstr(rline, "3840x2160 pitch=3840 option=8 "
+        "gen=4 bubble_blocker=scanout_timing_unproven\n")
+        != nullptr);
+    reg.stored = 0;
+    assert(pne_display_registration_format(rline, sizeof(rline),
+                                           &reg) > 0);
+    assert(std::strstr(rline, "stored=0") != nullptr);
+    assert(std::strstr(rline, "bubble_blocker="
+        "registration_missing\n") != nullptr);
+    assert(pne_display_registration_format(nullptr, 0, &reg) == -1);
+    assert(pne_display_registration_format(rline, sizeof(rline),
+                                           nullptr) == -1);
+  }
+
   std::printf("flip_status_probe ok\n");
   return 0;
 }

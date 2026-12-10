@@ -16,6 +16,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include "flip_status_probe.h"
+#include "gpu_hook_submit.h"
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -133,7 +134,16 @@ static PneVideoOutGetFlipStatusFn g_get_flip_status = NULL;
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
  void *const *addresses, int32_t bufferNum,
  const PneVideoOutBufferAttribute *attribute);
-static void install_display_probe_hook(void) {
+// Registration-only hook, installed at plugin_load: lazy
+// install missed the title's sceVideoOutRegisterBuffers, so
+// flip identity was proven (90/90, 2026-12-10) with
+// disp_num=0 and no buffer pointers/layout. This detour
+// only records registration metadata on success; it never
+// reads/writes a display buffer and installs no flip/submit
+// hook. Idempotent: the toggle path retries it only if the
+// load-time install failed.
+static bool install_display_probe_hook(void) {
+ if (g_display_hook_installed) return true;
  int32_t module = (int32_t)sceKernelLoadStartModule("libSceVideoOut.sprx",
   0, NULL, 0, NULL, NULL);
  if (module < 0)
@@ -143,15 +153,17 @@ static void install_display_probe_hook(void) {
  if (module < 0 ||
      sceKernelDlsym(module, "sceVideoOutRegisterBuffers",
       &address) != 0 || !address) {
-  final_printf("display_probe hook unresolved (module=%d)\n", module);
-  return;
+  final_printf("display_registration hook unresolved "
+   "(module=%d) registration_missing\n", module);
+  return false;
  }
  Detour_Construct(&Detour_sceVideoOutRegisterBuffers, DetourMode_x32);
  if (!Detour_DetourFunction(&Detour_sceVideoOutRegisterBuffers,
       (uint64_t)address,
       (void *)&sceVideoOutRegisterBuffers_hook)) {
-  final_printf("display_probe hook install failed\n");
-  return;
+  final_printf("display_registration hook install failed "
+   "registration_missing\n");
+  return false;
  }
  void *flip_event_address = NULL;
  if (sceKernelDlsym(module, "sceVideoOutAddFlipEvent",
@@ -177,20 +189,23 @@ static void install_display_probe_hook(void) {
  else
   final_printf("flip_status unresolved; identity probe off\n");
  g_display_hook_installed = true;
+ final_printf("display_registration hook installed "
+  "(registration only, no display write)\n");
+ return true;
 }
 static void remove_display_probe_hook(void) {
  if (!g_display_hook_installed) return;
  UNHOOK(sceVideoOutRegisterBuffers);
  g_display_hook_installed = false;
 }
-// Lazy detours: NO hook is installed at plugin_load while
-// display writes are gated and recording is off. Device
-// 2026-12-09: image flickered in the menu even with the
-// passthrough hook + anti-spin, so the detour itself is the
-// remaining suspect. Hooks install only on an explicit user
-// action (recording chord or Up+X ON edge), never at load.
-// Trade-off, named: a display registration that happened
-// before that action is missed until the title re-registers.
+// Submit detour stays lazy: NO flip/submit hook at
+// plugin_load while display writes are gated and recording
+// is off (flicker suspects, device 2026-12-09/10). It
+// installs only on an explicit user action (recording chord
+// or Up+X ON edge). The registration-only hook above is the
+// single load-time exception, because registration happens
+// before any user action and missing it was the proven
+// bubble blocker (disp_num=0).
 static pthread_mutex_t g_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_submit_hook_installed = false;
 static void install_hooks_once(const char *why) {
@@ -198,8 +213,10 @@ static void install_hooks_once(const char *why) {
  if (!g_submit_hook_installed) {
   HOOK32(sceGnmSubmitAndFlipCommandBuffers);
   g_submit_hook_installed = true;
-  install_display_probe_hook();
-  final_printf("hooks installed lazily (%s)\n", why);
+  // No-op if the load-time registration hook is already in;
+  // retry here only after a load-time resolution failure.
+  (void)install_display_probe_hook();
+  final_printf("submit hook installed lazily (%s)\n", why);
  }
  pthread_mutex_unlock(&g_hooks_lock);
 }
@@ -315,7 +332,7 @@ static bool flip_queue_pop(PneFlipRecord *out, uint64_t now_us) {
   final_printf("flip_queue stale; bubble desync fail-closed\n");
  return !stale;
 }
-static void disp_store(int32_t handle, int32_t start,
+static uint64_t disp_store(int32_t handle, int32_t start,
  void *const *addresses, int32_t num,
  const PneVideoOutBufferAttribute *attr) {
  pthread_mutex_lock(&g_disp_lock);
@@ -326,8 +343,9 @@ static void disp_store(int32_t handle, int32_t start,
   g_disp_buffers[i] = i < num ? addresses[i] : NULL;
  g_disp_attr = *attr; g_disp_handle = handle;
  g_disp_start = start; g_disp_num = num;
- ++g_disp_generation;
+ const uint64_t generation = ++g_disp_generation;
  pthread_mutex_unlock(&g_disp_lock);
+ return generation;
 }
 static void disp_clear(void) {
  pthread_mutex_lock(&g_disp_lock);
@@ -362,17 +380,13 @@ static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
 // or the full recording path, only post-submit read-only
 // flip_status sampling. Cleared on OFF edge and unload.
 static atomic_bool g_flip_probe = ATOMIC_VAR_INIT(false);
-// Set by the submit hook when it observes
-// sceGnmAreSubmitsAllowed()==1 in title context while the
-// input-thread probe saw allowed=0; input thread consumes
-// it and retries the one-shot probe (bounded, see below).
-static atomic_bool g_gpu_probe_retry = ATOMIC_VAR_INIT(false);
-static atomic_uint g_gpu_probe_retries = ATOMIC_VAR_INIT(0);
 static uint64_t g_load_us = 0;
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
 static OrbisPthread g_input_thread;
 static bool g_input_thread_started = false;
+static OrbisPthread g_delay_thread;
+static bool g_delay_thread_started = false;
 
 // Monotonic us clock for the bridge enhance cap/adaptation.
 static uint64_t pne_now_us(void) {
@@ -763,14 +777,23 @@ static void log_gpu_enhance_plan(void) {
   plan.groups_y, (unsigned long long)plan.pixel_count);
 }
 
-// Minimal GPU proof probe (gnm_gpu_probe.h): one-shot from
-// the input thread on the Up+X ON edge, never in the flip
-// hook. Uses the direct GNM submit imports above (runtime
-// module/dlsym resolution resolved 0/3 on device), allocates/maps
-// one garlic arena (hardware_smoke.c pattern), submits a
-// fence-only DCB of our own and polls the EOP label with a
-// bounded wait. No shader dispatch, no title/display buffer
-// access; the DCB writes only our own label. The arena is
+// GPU proof probe + enhance self-test, submitted from the
+// flip hook (gpu_hook_submit.h). Device evidence: the input
+// thread always sampled AreSubmitsAllowed==0 (50-sample
+// polls and bounded retries, builds up to 82acdd0) while
+// the title submit-hook context sampled allowed==1
+// (hook_allowed=2/2). So the input thread only pre-stages
+// (arena alloc/map, DCB build via the driver encoders,
+// surface fill, label zero) and arms a state machine; the
+// hook, AFTER HOOK_CONTINUE returned the game's own flip,
+// rechecks allowed==1 and issues the one evidenced
+// SubmitCommandBuffers+SubmitDone pair for our own arena
+// DCB. No allocation/mutex/bridge/klog/label-poll in the
+// hook. Label polling, probe reporting, enhance arming
+// and surface verification stay on the input thread
+// (gpu_hook_service, 50 ms poll). Stage order is fence
+// first; enhance arms only after the GPU wrote the fence
+// label in this load (bridge prepare gate). The arena is
 // retained for the process lifetime: after a label timeout
 // the GPU write may still land, so freeing it is unsafe.
 // Constants mirror gnm_gpu_probe.h.
@@ -778,197 +801,453 @@ static void log_gpu_enhance_plan(void) {
 #define PNE_GPU_PROBE_ARENA_ALIGN (2u * 1024u * 1024u)
 #define PNE_GPU_PROBE_MEMORY_TYPE 3 /* WC_GARLIC */
 #define PNE_GPU_PROBE_PROTECTION 0x33 /* CPU R/W + GPU R/W */
-#define PNE_GPU_PROBE_POLL_LIMIT_US 200000u
 #define PNE_GPU_PROBE_CPU_PATTERN 0x504e4547u /* "PNEG" */
+// Wall-clock expiry for an arm when flips stop (menu or
+// pause): the flip window alone would never expire then.
+#define PNE_GPU_HOOK_ARM_TIMEOUT_US 10000000u
+// Label deadline after the hook submit; the input thread
+// polls, never the hook.
+#define PNE_GPU_HOOK_LABEL_TIMEOUT_US 2000000u
 static void *g_gpu_probe_arena = NULL;
-// AreSubmitsAllowed sampled in the title submit-hook context
-// (every 60th flip) vs the input thread that runs the probe:
-// device allowed=0 came from the input thread at one instant;
-// these counters prove whether the answer is contextual.
+// AreSubmitsAllowed sampled in the title submit-hook
+// context vs the input thread: proves the answer is
+// contextual in klog alongside each hook submit.
 static atomic_uint g_hook_allowed_samples = ATOMIC_VAR_INIT(0);
 static atomic_uint g_hook_allowed_ones = ATOMIC_VAR_INIT(0);
 static atomic_uint g_hook_allowed_counter = ATOMIC_VAR_INIT(0);
+// Hook-submit state machine (gpu_hook_submit.h). The hook
+// CASes armed->claimed; every other transition is the
+// input thread's. Seq-cst atomics order the pre-staged
+// arena/DCB writes before the arm the hook observes.
+static atomic_uint g_gpu_hook_state =
+ ATOMIC_VAR_INIT(PNE_GPU_HOOK_IDLE);
+static atomic_uint g_gpu_hook_flips_waited = ATOMIC_VAR_INIT(0);
+static atomic_uint g_gpu_hook_dcb_bytes = ATOMIC_VAR_INIT(0);
+static atomic_int g_gpu_hook_submit_result =
+ ATOMIC_VAR_INIT(PNE_NR_GPU_PROBE_STEP_NOT_RUN);
+static atomic_int g_gpu_hook_done_result =
+ ATOMIC_VAR_INIT(PNE_NR_GPU_PROBE_STEP_NOT_RUN);
+static atomic_int g_gpu_hook_allowed = ATOMIC_VAR_INIT(0);
+static atomic_ullong g_gpu_hook_submit_us = ATOMIC_VAR_INIT(0);
+// Input-thread-owned bookkeeping (never touched by hook).
+static uint32_t g_gpu_hook_arms = 0;
+static int g_gpu_hook_stage_enhance = 0;
+static int g_gpu_hook_fence_proven = 0;
+static int g_gpu_probe_reported = 0;
+static int g_gpu_hook_expired_handled = 0;
+static int g_gpu_hook_submitted_logged = 0;
+static int g_gpu_hook_failed_logged = 0;
+static uint64_t g_gpu_hook_armed_us = 0;
+static uint64_t g_gpu_probe_start_us = 0;
+static int32_t g_gpu_probe_alloc_result =
+ PNE_NR_GPU_PROBE_STEP_NOT_RUN;
+static int32_t g_gpu_probe_map_result =
+ PNE_NR_GPU_PROBE_STEP_NOT_RUN;
+static int g_gpu_probe_cpu_rw_ok = 0;
+static PneNrGpuEnhanceSelfTest g_gpu_enhance_t;
+static int g_gpu_enhance_prepared = 0;
 
-static void run_gpu_probe(void) {
- if (!pne_nr_runtime_gpu_probe_begin()) return;
- PneNrGpuProbeResult r = {0};
- r.alloc_result = r.map_result = r.submit_result =
-  r.submit_done_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
- const uint64_t start_us = pne_now_us();
- // Direct imports (see declarations above): reaching here
- // means the loader bound all three, so the mask is full.
- // Log the names so klog proves which path ran; a missing
- // export would have failed the PRX link/load, not here.
- r.resolved_mask = 7u;
- final_printf("gpu_probe symbols=linked "
-  "sceGnmAreSubmitsAllowed sceGnmSubmitCommandBuffers "
-  "sceGnmSubmitDone\n");
- // Poll briefly instead of trusting one instant on the
- // input thread; still submit only on a positive answer,
- // rechecked immediately before the submit below.
- unsigned allowed_samples = 0;
- r.submits_allowed = 0;
- while (allowed_samples < 50) {
-  r.submits_allowed = sceGnmAreSubmitsAllowed();
-  ++allowed_samples;
-  if (r.submits_allowed == 1) break;
-  sceKernelUsleep(5000);
- }
+static volatile uint64_t *gpu_hook_label(void) {
+ return (volatile uint64_t *)((uint8_t *)g_gpu_probe_arena +
+  PNE_GPU_PROBE_ARENA_BYTES - sizeof(uint64_t));
+}
+
+// Allocate/map the garlic arena once (input thread);
+// retries reuse the retained arena instead of leaking a
+// fresh 2 MiB per arm.
+static int gpu_hook_ensure_arena(void) {
  if (g_gpu_probe_arena) {
-  // Retry after allowed!=1 reuses the retained arena;
-  // allocating a fresh 2 MiB per retry would leak it.
-  r.alloc_result = 0;
-  r.map_result = 0;
+  g_gpu_probe_alloc_result = 0;
+  g_gpu_probe_map_result = 0;
  } else {
   off_t direct = -1;
-  r.alloc_result = sceKernelAllocateDirectMemory(0,
+  g_gpu_probe_alloc_result = sceKernelAllocateDirectMemory(0,
    (off_t)sceKernelGetDirectMemorySize(),
    PNE_GPU_PROBE_ARENA_BYTES, PNE_GPU_PROBE_ARENA_ALIGN,
    PNE_GPU_PROBE_MEMORY_TYPE, &direct);
-  if (r.alloc_result == 0)
-   r.map_result = sceKernelMapDirectMemory(&g_gpu_probe_arena,
-    PNE_GPU_PROBE_ARENA_BYTES, PNE_GPU_PROBE_PROTECTION, 0,
-    direct, PNE_GPU_PROBE_ARENA_ALIGN);
+  if (g_gpu_probe_alloc_result == 0)
+   g_gpu_probe_map_result = sceKernelMapDirectMemory(
+    &g_gpu_probe_arena, PNE_GPU_PROBE_ARENA_BYTES,
+    PNE_GPU_PROBE_PROTECTION, 0, direct,
+    PNE_GPU_PROBE_ARENA_ALIGN);
  }
- if (r.map_result == 0 && g_gpu_probe_arena) {
-  uint32_t *pattern = (uint32_t *)((uint8_t *)g_gpu_probe_arena +
-   4096);
-  *pattern = PNE_GPU_PROBE_CPU_PATTERN;
-  r.cpu_rw_ok = *pattern == PNE_GPU_PROBE_CPU_PATTERN;
-  r.arena_base = (uint64_t)(uintptr_t)g_gpu_probe_arena;
-  volatile uint64_t *label = (volatile uint64_t *)
-   ((uint8_t *)g_gpu_probe_arena + PNE_GPU_PROBE_ARENA_BYTES -
-    sizeof(uint64_t));
-  *label = 0;
-  uint32_t *dcb = (uint32_t *)g_gpu_probe_arena;
-  // Submit only on a positive AreSubmitsAllowed answer; any
-  // other value leaves submit/done NOT_RUN and the verdict
-  // names submits_not_allowed instead of risking the queue.
-  if (r.cpu_rw_ok && r.submits_allowed == 1 &&
-      (r.submits_allowed = sceGnmAreSubmitsAllowed()) == 1 &&
-      pne_nr_runtime_gpu_probe_build_dcb(
-       (uint64_t)(uintptr_t)label, dcb)) {
-   void *dcb_addrs[1] = {g_gpu_probe_arena};
-   uint32_t dcb_sizes[1] = {6u * sizeof(uint32_t)};
-   r.submit_result =
-    sceGnmSubmitCommandBuffers(1, dcb_addrs, dcb_sizes,
-     NULL, NULL);
-   if (r.submit_result == 0) {
-    r.submit_done_result = sceGnmSubmitDone();
-    // Poll deadline from the submit, not from start_us: the
-    // AreSubmitsAllowed poll above can run 50x5 ms = 250 ms,
-    // longer than the 200 ms label limit, which would exit
-    // this loop before the fence could land.
-    const uint64_t submit_us = pne_now_us();
-    while (!r.label_seen &&
-           pne_now_us() - submit_us < PNE_GPU_PROBE_POLL_LIMIT_US) {
-     if (*label != 0) r.label_seen = 1;
-     else sceKernelUsleep(1000);
-    }
-    if (*label != 0) r.label_seen = 1;
-   }
-  }
- }
- r.elapsed_us = (uint32_t)(pne_now_us() - start_us);
+ if (g_gpu_probe_map_result != 0 || !g_gpu_probe_arena)
+  return 0;
+ uint32_t *pattern = (uint32_t *)((uint8_t *)g_gpu_probe_arena +
+  4096);
+ *pattern = PNE_GPU_PROBE_CPU_PATTERN;
+ g_gpu_probe_cpu_rw_ok = *pattern == PNE_GPU_PROBE_CPU_PATTERN;
+ return g_gpu_probe_cpu_rw_ok;
+}
+
+// Report the fence probe outcome to the bridge exactly
+// once and log it in the established gpu_probe format
+// plus ctx=hook. submit/done/allowed are the hook's
+// recorded values (NOT_RUN/0 when never submitted).
+static void gpu_hook_report_probe(int label_seen) {
+ if (g_gpu_probe_reported) return;
+ g_gpu_probe_reported = 1;
+ PneNrGpuProbeResult r = {0};
+ r.resolved_mask = 7u; // direct imports; see declarations
+ r.submits_allowed = atomic_load(&g_gpu_hook_allowed);
+ r.alloc_result = g_gpu_probe_alloc_result;
+ r.map_result = g_gpu_probe_map_result;
+ r.cpu_rw_ok = g_gpu_probe_cpu_rw_ok;
+ r.submit_result = atomic_load(&g_gpu_hook_submit_result);
+ r.submit_done_result = atomic_load(&g_gpu_hook_done_result);
+ r.label_seen = label_seen;
+ r.elapsed_us = (uint32_t)(pne_now_us() - g_gpu_probe_start_us);
+ r.arena_base = (uint64_t)(uintptr_t)g_gpu_probe_arena;
  const uint32_t blockers = pne_nr_runtime_gpu_probe_report(&r);
- final_printf("gpu_probe resolved=%u allowed=%d alloc=%d "
-  "map=%d cpu_rw=%d submit=%d done=%d label=%d "
+ final_printf("gpu_probe ctx=hook resolved=%u allowed=%d "
+  "alloc=%d map=%d cpu_rw=%d submit=%d done=%d label=%d "
   "elapsed_us=%u blockers=%u submit_blockers=%u "
-  "allowed_samples=%u hook_allowed=%u/%u\n",
+  "flips_waited=%u hook_allowed=%u/%u\n",
   r.resolved_mask, r.submits_allowed, r.alloc_result,
   r.map_result, r.cpu_rw_ok, r.submit_result,
   r.submit_done_result, r.label_seen, r.elapsed_us, blockers,
-  pne_nr_runtime_submit_blockers(), allowed_samples,
+  pne_nr_runtime_submit_blockers(),
+  atomic_load(&g_gpu_hook_flips_waited),
   atomic_load(&g_hook_allowed_ones),
   atomic_load(&g_hook_allowed_samples));
 }
 
-// First real compute dispatch: image_enhance on a 64x64
-// surface in our own arena (gnm_enhance_dispatch.h), never
-// the display buffer. One-shot, only after the fence probe
-// proved arena+submit+fence in this load; CPU-verified
-// against the reference and logged. DCB layout: driver
-// SetCsShader (25) + user-data SET_SH_REG (10) + driver
-// DispatchDirect (12) + proven EOP fence (6) = 53 dwords.
-static void run_gpu_enhance_selftest(void) {
- if (!g_gpu_probe_arena) return;
- // Check submits-allowed BEFORE prepare: prepare latches
- // the one-shot attempted flag, so discovering allowed!=1
- // afterwards would burn the only self-test for this load.
- // Unlatched here, the next ON edge retries.
- if (sceGnmAreSubmitsAllowed() != 1) {
-  final_printf("gpu_enhance_selftest skipped=not_allowed\n");
+static void gpu_hook_arm_common(uint32_t next_state,
+                                uint32_t dcb_bytes) {
+ atomic_store(&g_gpu_hook_flips_waited, 0);
+ atomic_store(&g_gpu_hook_dcb_bytes, dcb_bytes);
+ atomic_store(&g_gpu_hook_submit_result,
+  PNE_NR_GPU_PROBE_STEP_NOT_RUN);
+ atomic_store(&g_gpu_hook_done_result,
+  PNE_NR_GPU_PROBE_STEP_NOT_RUN);
+ atomic_store(&g_gpu_hook_allowed, 0);
+ atomic_store(&g_gpu_hook_submit_us, 0);
+ g_gpu_hook_submitted_logged = 0;
+ g_gpu_hook_expired_handled = 0;
+ g_gpu_hook_armed_us = pne_now_us();
+ ++g_gpu_hook_arms;
+ // Publish last: the hook submits only what it sees armed.
+ atomic_store(&g_gpu_hook_state, next_state);
+ final_printf("gpu_hook_submit armed stage=%s arm=%u/%u "
+  "dcb_bytes=%u max_flips=%u\n",
+  g_gpu_hook_stage_enhance ? "enhance" : "fence",
+  g_gpu_hook_arms, PNE_GPU_HOOK_MAX_ARMS, dcb_bytes,
+  PNE_GPU_HOOK_MAX_FLIPS);
+}
+
+// Pre-stage + arm the fence-only DCB (input thread).
+static void gpu_hook_arm_fence(void) {
+ uint32_t next;
+ if (!pne_gpu_hook_arm_fence(atomic_load(&g_gpu_hook_state),
+      !g_gpu_hook_stage_enhance, &next))
+  return;
+ g_gpu_hook_stage_enhance = 0;
+ if (!gpu_hook_ensure_arena()) {
+  final_printf("gpu_hook_submit arm_failed stage=fence "
+   "alloc=%d map=%d cpu_rw=%d\n", g_gpu_probe_alloc_result,
+   g_gpu_probe_map_result, g_gpu_probe_cpu_rw_ok);
+  atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
+  gpu_hook_report_probe(0);
   return;
  }
- PneNrGpuEnhanceSelfTest t;
- if (!pne_nr_runtime_gpu_enhance_selftest_prepare(
-      (uint64_t)(uintptr_t)g_gpu_probe_arena, &t)) {
-  // arena_hi != 0 names the >=4 GiB table-address failure
-  // (32-bit user SGPR) instead of hiding it behind "gate".
-  final_printf("gpu_enhance_selftest skipped=gate arena_hi=%u\n",
-   (uint32_t)((uint64_t)(uintptr_t)g_gpu_probe_arena >> 32));
+ *gpu_hook_label() = 0;
+ if (!pne_nr_runtime_gpu_probe_build_dcb(
+      (uint64_t)(uintptr_t)gpu_hook_label(),
+      (uint32_t *)g_gpu_probe_arena)) {
+  final_printf("gpu_hook_submit arm_failed stage=fence "
+   "reason=dcb_build\n");
+  atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
+  gpu_hook_report_probe(0);
   return;
+ }
+ gpu_hook_arm_common(next, 6u * sizeof(uint32_t));
+}
+
+// Pre-stage + arm the enhance dispatch DCB (input thread).
+// DCB layout: driver SetCsShader (25) + user-data
+// SET_SH_REG (10) + driver DispatchDirect (12) + proven
+// EOP fence (6) = 53 dwords, surface in our own arena.
+static void gpu_hook_arm_enhance(void) {
+ uint32_t next;
+ if (!pne_gpu_hook_arm_enhance(atomic_load(&g_gpu_hook_state),
+      g_gpu_hook_fence_proven, g_gpu_hook_stage_enhance,
+      &next))
+  return;
+ g_gpu_hook_stage_enhance = 1;
+ if (!g_gpu_enhance_prepared) {
+  // Prepare latches the bridge one-shot; it runs only
+  // behind the fence label proven above, and the built
+  // DCB below is reused verbatim on an expiry re-arm.
+  if (!pne_nr_runtime_gpu_enhance_selftest_prepare(
+       (uint64_t)(uintptr_t)g_gpu_probe_arena,
+       &g_gpu_enhance_t)) {
+   final_printf("gpu_enhance_selftest skipped=gate "
+    "arena_hi=%u\n",
+    (uint32_t)((uint64_t)(uintptr_t)g_gpu_probe_arena >> 32));
+   atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
+   return;
+  }
+  g_gpu_enhance_prepared = 1;
  }
  uint8_t *arena = (uint8_t *)g_gpu_probe_arena;
- memcpy(arena + t.code_offset, t.code_data, t.code_bytes);
- memcpy(arena + t.table_offset, t.descriptor,
-  sizeof(t.descriptor));
- uint32_t *surface =
-  (uint32_t *)(arena + t.surface_offset);
- pne_nr_runtime_gpu_enhance_selftest_fill(surface);
- volatile uint64_t *label = (volatile uint64_t *)
-  (arena + PNE_GPU_PROBE_ARENA_BYTES - sizeof(uint64_t));
- *label = 0;
+ memcpy(arena + g_gpu_enhance_t.code_offset,
+  g_gpu_enhance_t.code_data, g_gpu_enhance_t.code_bytes);
+ memcpy(arena + g_gpu_enhance_t.table_offset,
+  g_gpu_enhance_t.descriptor,
+  sizeof(g_gpu_enhance_t.descriptor));
+ pne_nr_runtime_gpu_enhance_selftest_fill(
+  (uint32_t *)(arena + g_gpu_enhance_t.surface_offset));
+ *gpu_hook_label() = 0;
  uint32_t *dcb = (uint32_t *)arena;
- int32_t set_result = sceGnmSetCsShader(dcb, 25,
-  t.stage_registers);
- memcpy(dcb + 25, t.user_data_dcb, sizeof(t.user_data_dcb));
- int32_t dispatch_result = sceGnmDispatchDirect(dcb + 35, 12,
-  t.groups_x, t.groups_y, 1, 0);
+ const int32_t set_result = sceGnmSetCsShader(dcb, 25,
+  g_gpu_enhance_t.stage_registers);
+ memcpy(dcb + 25, g_gpu_enhance_t.user_data_dcb,
+  sizeof(g_gpu_enhance_t.user_data_dcb));
+ const int32_t dispatch_result = sceGnmDispatchDirect(
+  dcb + 35, 12, g_gpu_enhance_t.groups_x,
+  g_gpu_enhance_t.groups_y, 1, 0);
  const int fence_ok = pne_nr_runtime_gpu_probe_build_dcb(
-  (uint64_t)(uintptr_t)label, dcb + 47);
- // Diagnostic only (submitted bytes unchanged): dump the
- // driver-encoded SetCsShader head/tail and the full
- // DispatchDirect packet, so klog proves the real packet
- // sizes/dims (groups vs total threads, NUM_THREAD rewrite)
- // even when the surface verify only reports mismatches.
+  (uint64_t)(uintptr_t)gpu_hook_label(), dcb + 47);
+ // Diagnostic only (submitted bytes unchanged): prove the
+ // driver-encoded packet head/tail in klog.
  final_printf("gpu_enhance_encode set0=%08x set24=%08x "
   "disp=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
   "%08x %08x\n", dcb[0], dcb[24], dcb[35], dcb[36], dcb[37],
   dcb[38], dcb[39], dcb[40], dcb[41], dcb[42], dcb[43],
   dcb[44], dcb[45], dcb[46]);
- int32_t submit_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
+ if (set_result != 0 || dispatch_result != 0 || !fence_ok) {
+  final_printf("gpu_hook_submit arm_failed stage=enhance "
+   "set=%d dispatch=%d fence_ok=%d\n", set_result,
+   dispatch_result, fence_ok);
+  atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
+  return;
+ }
+ gpu_hook_arm_common(next, 53u * sizeof(uint32_t));
+}
+
+// Toggle ON edge (input thread): start the one-shot
+// sequence. Terminal states stay terminal for this load.
+static void gpu_hook_start(void) {
+ const uint32_t state = atomic_load(&g_gpu_hook_state);
+ if (pne_gpu_hook_is_terminal(state) ||
+     pne_gpu_hook_is_armed(state) ||
+     pne_gpu_hook_is_claimed(state) ||
+     state == PNE_GPU_HOOK_FENCE_SUBMITTED ||
+     state == PNE_GPU_HOOK_ENHANCE_SUBMITTED) {
+  final_printf("gpu_hook_submit start_skipped state=%s\n",
+   pne_gpu_hook_state_name(state));
+  return;
+ }
+ g_gpu_hook_arms = 0;
+ g_gpu_hook_stage_enhance = 0;
+ g_gpu_hook_fence_proven = 0;
+ g_gpu_probe_reported = 0;
+ g_gpu_hook_failed_logged = 0;
+ g_gpu_probe_start_us = pne_now_us();
+ if (!pne_nr_runtime_gpu_probe_begin()) {
+  final_printf("gpu_hook_submit start_skipped "
+   "reason=probe_gate\n");
+  return;
+ }
+ final_printf("gpu_probe symbols=linked "
+  "sceGnmAreSubmitsAllowed sceGnmSubmitCommandBuffers "
+  "sceGnmSubmitDone\n");
+ gpu_hook_arm_fence();
+}
+
+// Toggle OFF: disarm a never-submitted stage so no submit
+// lands after the user turned the probe off. A claimed or
+// submitted DCB is already the GPU's; service finishes
+// reporting it.
+static void gpu_hook_disarm(void) {
+ uint32_t state = atomic_load(&g_gpu_hook_state);
+ uint32_t next;
+ if (pne_gpu_hook_on_expire(state, &next) &&
+     atomic_compare_exchange_strong(&g_gpu_hook_state, &state,
+      next))
+  final_printf("gpu_hook_submit disarmed stage=%s\n",
+   g_gpu_hook_stage_enhance ? "enhance" : "fence");
+}
+
+static void gpu_hook_log_submitted(void) {
+ if (g_gpu_hook_submitted_logged) return;
+ g_gpu_hook_submitted_logged = 1;
+ final_printf("gpu_hook_submit submitted stage=%s "
+  "allowed=%d submit=%d done=%d flips_waited=%u "
+  "hook_allowed=%u/%u\n",
+  g_gpu_hook_stage_enhance ? "enhance" : "fence",
+  atomic_load(&g_gpu_hook_allowed),
+  atomic_load(&g_gpu_hook_submit_result),
+  atomic_load(&g_gpu_hook_done_result),
+  atomic_load(&g_gpu_hook_flips_waited),
+  atomic_load(&g_hook_allowed_ones),
+  atomic_load(&g_hook_allowed_samples));
+}
+
+// Input-thread service (50 ms poll): expiry, label
+// verdicts, stage advance, verification. Never blocks
+// longer than one bridge report/verify.
+static void gpu_hook_service(void) {
+ uint32_t state = atomic_load(&g_gpu_hook_state);
+ if (state == PNE_GPU_HOOK_IDLE ||
+     state == PNE_GPU_HOOK_DONE)
+  return;
+ const uint64_t now = pne_now_us();
+ if (pne_gpu_hook_is_armed(state) &&
+     now - g_gpu_hook_armed_us > PNE_GPU_HOOK_ARM_TIMEOUT_US) {
+  uint32_t next;
+  if (pne_gpu_hook_on_expire(state, &next) &&
+      atomic_compare_exchange_strong(&g_gpu_hook_state,
+       &state, next))
+   state = next;
+  else
+   state = atomic_load(&g_gpu_hook_state);
+ }
+ if (state == PNE_GPU_HOOK_EXPIRED) {
+  if (g_gpu_hook_expired_handled) return;
+  g_gpu_hook_expired_handled = 1;
+  final_printf("gpu_hook_submit expired stage=%s arm=%u/%u "
+   "flips_waited=%u hook_allowed=%u/%u\n",
+   g_gpu_hook_stage_enhance ? "enhance" : "fence",
+   g_gpu_hook_arms, PNE_GPU_HOOK_MAX_ARMS,
+   atomic_load(&g_gpu_hook_flips_waited),
+   atomic_load(&g_hook_allowed_ones),
+   atomic_load(&g_hook_allowed_samples));
+  if (g_gpu_hook_arms < PNE_GPU_HOOK_MAX_ARMS &&
+      pne_nr_runtime_overlay_on()) {
+   if (g_gpu_hook_stage_enhance) gpu_hook_arm_enhance();
+   else gpu_hook_arm_fence();
+  } else if (!g_gpu_hook_stage_enhance) {
+   // Nothing ever submitted: report NOT_RUN so the bridge
+   // gate rearms for a later toggle.
+   gpu_hook_report_probe(0);
+  } else {
+   final_printf("gpu_enhance_selftest "
+    "skipped=hook_expired\n");
+  }
+  return;
+ }
+ if (state == PNE_GPU_HOOK_FAILED) {
+  if (!g_gpu_hook_failed_logged) {
+   g_gpu_hook_failed_logged = 1;
+   final_printf("gpu_hook_submit failed stage=%s "
+    "allowed=%d submit=%d done=%d flips_waited=%u\n",
+    g_gpu_hook_stage_enhance ? "enhance" : "fence",
+    atomic_load(&g_gpu_hook_allowed),
+    atomic_load(&g_gpu_hook_submit_result),
+    atomic_load(&g_gpu_hook_done_result),
+    atomic_load(&g_gpu_hook_flips_waited));
+   if (!g_gpu_hook_stage_enhance) gpu_hook_report_probe(0);
+  }
+  return;
+ }
+ if (state == PNE_GPU_HOOK_FENCE_SUBMITTED) {
+  gpu_hook_log_submitted();
+  if (*gpu_hook_label() != 0) {
+   g_gpu_hook_fence_proven = 1;
+   gpu_hook_report_probe(1);
+   g_gpu_hook_arms = 0; // enhance gets its own arm budget
+   gpu_hook_arm_enhance();
+  } else if (now - atomic_load(&g_gpu_hook_submit_us) >
+             PNE_GPU_HOOK_LABEL_TIMEOUT_US) {
+   uint32_t next;
+   if (pne_gpu_hook_complete(state, 0, &next))
+    atomic_store(&g_gpu_hook_state, next);
+   final_printf("gpu_hook_submit label_timeout "
+    "stage=fence\n");
+   gpu_hook_report_probe(0);
+  }
+  return;
+ }
+ if (state == PNE_GPU_HOOK_ENHANCE_SUBMITTED) {
+  gpu_hook_log_submitted();
+  const int label_seen = *gpu_hook_label() != 0;
+  if (!label_seen &&
+      now - atomic_load(&g_gpu_hook_submit_us) <=
+       PNE_GPU_HOOK_LABEL_TIMEOUT_US)
+   return;
+  uint32_t first_index = 0, first_expected = 0, first_got = 0;
+  const uint32_t mismatches = label_seen
+   ? pne_nr_runtime_gpu_enhance_selftest_verify(
+      (uint32_t *)((uint8_t *)g_gpu_probe_arena +
+       g_gpu_enhance_t.surface_offset),
+      &first_index, &first_expected, &first_got)
+   : g_gpu_enhance_t.pixel_count;
+  final_printf("gpu_enhance_selftest ctx=hook submit=%d "
+   "done=%d label=%d pixels=%u mismatches=%u first=%u "
+   "expected=%08x got=%08x flips_waited=%u\n",
+   atomic_load(&g_gpu_hook_submit_result),
+   atomic_load(&g_gpu_hook_done_result), label_seen,
+   g_gpu_enhance_t.pixel_count, mismatches, first_index,
+   first_expected, first_got,
+   atomic_load(&g_gpu_hook_flips_waited));
+  uint32_t next;
+  if (pne_gpu_hook_complete(state,
+       label_seen && mismatches == 0, &next))
+   atomic_store(&g_gpu_hook_state, next);
+  log_gpu_enhance_plan();
+ }
+}
+
+// Hook side: called only AFTER HOOK_CONTINUE returned, so
+// the game's flip is already submitted and untouched.
+// Bounded work: atomic loads, one allowed query, and on
+// the single winning flip the submit pair. No locks, no
+// allocation, no klog, no polling -- cannot stall a flip
+// beyond the driver submit call itself.
+static void gpu_hook_submit_after_flip(int32_t flip_result) {
+ uint32_t state = atomic_load(&g_gpu_hook_state);
+ if (!pne_gpu_hook_is_armed(state)) return;
+ const uint32_t flips =
+  atomic_fetch_add(&g_gpu_hook_flips_waited, 1) + 1;
+ const int enabled =
+  atomic_load_explicit(&g_flip_probe, memory_order_relaxed) ||
+  atomic_load_explicit(&g_recording, memory_order_relaxed);
+ int32_t allowed = 0;
+ if (enabled && flip_result == 0) {
+  allowed = sceGnmAreSubmitsAllowed();
+  atomic_fetch_add(&g_hook_allowed_samples, 1);
+  if (allowed == 1)
+   atomic_fetch_add(&g_hook_allowed_ones, 1);
+ }
+ const uint32_t action = pne_gpu_hook_decide(state, enabled,
+  flip_result, allowed, flips, PNE_GPU_HOOK_MAX_FLIPS);
+ if (action == PNE_GPU_HOOK_EXPIRE) {
+  uint32_t next;
+  if (pne_gpu_hook_on_expire(state, &next))
+   atomic_compare_exchange_strong(&g_gpu_hook_state, &state,
+    next);
+  return;
+ }
+ if (action != PNE_GPU_HOOK_SUBMIT) return;
+ uint32_t claimed;
+ if (!pne_gpu_hook_claim(state, &claimed)) return;
+ // Single-flight: only the CAS winner submits, exactly
+ // once per arm, however many threads enter the hook.
+ if (!atomic_compare_exchange_strong(&g_gpu_hook_state,
+      &state, claimed))
+  return;
+ const uint32_t dcb_bytes =
+  atomic_load(&g_gpu_hook_dcb_bytes);
+ int32_t submit_result = -1;
  int32_t done_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
- int label_seen = 0;
- const uint64_t start_us = pne_now_us();
- if (set_result == 0 && dispatch_result == 0 && fence_ok &&
-     sceGnmAreSubmitsAllowed() == 1) {
+ if (g_gpu_probe_arena && dcb_bytes != 0 &&
+     dcb_bytes <= PNE_GPU_PROBE_ARENA_BYTES) {
   void *dcb_addrs[1] = {g_gpu_probe_arena};
-  uint32_t dcb_sizes[1] = {53u * sizeof(uint32_t)};
+  uint32_t dcb_sizes[1] = {dcb_bytes};
   submit_result = sceGnmSubmitCommandBuffers(1, dcb_addrs,
    dcb_sizes, NULL, NULL);
-  if (submit_result == 0) {
+  if (submit_result == 0)
    done_result = sceGnmSubmitDone();
-   while (!label_seen &&
-          pne_now_us() - start_us < PNE_GPU_PROBE_POLL_LIMIT_US) {
-    if (*label != 0) label_seen = 1;
-    else sceKernelUsleep(1000);
-   }
-   if (*label != 0) label_seen = 1;
-  }
  }
- uint32_t first_index = 0, first_expected = 0, first_got = 0;
- const uint32_t mismatches = label_seen
-  ? pne_nr_runtime_gpu_enhance_selftest_verify(surface,
-     &first_index, &first_expected, &first_got)
-  : t.pixel_count;
- final_printf("gpu_enhance_selftest set=%d dispatch=%d "
-  "submit=%d done=%d label=%d pixels=%u mismatches=%u "
-  "first=%u expected=%08x got=%08x elapsed_us=%u\n",
-  set_result, dispatch_result, submit_result, done_result,
-  label_seen, t.pixel_count, mismatches, first_index,
-  first_expected, first_got,
-  (uint32_t)(pne_now_us() - start_us));
+ atomic_store(&g_gpu_hook_allowed, allowed);
+ atomic_store(&g_gpu_hook_submit_result, submit_result);
+ atomic_store(&g_gpu_hook_done_result, done_result);
+ atomic_store(&g_gpu_hook_submit_us,
+   (unsigned long long)pne_now_us());
+ uint32_t next;
+ if (pne_gpu_hook_on_submit(claimed, submit_result, &next))
+  atomic_store(&g_gpu_hook_state, next);
 }
 
 int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs[],
@@ -981,8 +1260,8 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  // Device 2026-12-09: that work ran on every flip ahead of
  // HOOK_CONTINUE and the image flickered with the fan up,
  // for a bubble that cannot draw. The one-shot GPU probe /
- // self-test runs on the input thread at the toggle edge and
- // needs none of this. Recording (explicit user opt-in
+ // self-test is pre-staged on the input thread and submits
+ // post-flip below (gpu_hook_submit.h). Recording (explicit user opt-in
  // diagnostics) re-enables the full path below. The Up+X
  // flip probe is narrower: submit FIRST via HOOK_CONTINUE,
  // then one read-only flip_status sample (burst-then-sparse)
@@ -993,23 +1272,20 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
   int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
    int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
    count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
+  // Hook-context GPU self-test submit: post-flip only,
+  // single-flight, pre-staged DCB (gpu_hook_submit.h).
+  gpu_hook_submit_after_flip(flip_result);
   if (atomic_load_explicit(&g_flip_probe, memory_order_relaxed)) {
    sample_flip_status_probe(flip_result, videoOutHandle,
     displayBufferIndex, flipMode, flipArg);
-   // allowed=0 diagnosis: hook_allowed counters previously
-   // sampled only in the recording full path, so gated
-   // toggles always logged hook_allowed=0/0 and proved
-   // nothing about context. Sample post-submit, sparse
-   // (1/16 flips, after HOOK_CONTINUE): if title context
-   // sees allowed==1, ask the input thread to retry the
-   // probe then; never submit from this hook.
+   // allowed context counters, sparse post-submit (1/16
+   // flips): the armed self-test above samples every flip
+   // inside its bounded window; this keeps the contextual
+   // evidence flowing outside that window.
    if ((atomic_fetch_add(&g_hook_allowed_counter, 1) % 16u) == 0) {
     atomic_fetch_add(&g_hook_allowed_samples, 1);
-    if (sceGnmAreSubmitsAllowed() == 1) {
+    if (sceGnmAreSubmitsAllowed() == 1)
      atomic_fetch_add(&g_hook_allowed_ones, 1);
-     atomic_store_explicit(&g_gpu_probe_retry, true,
-      memory_order_relaxed);
-    }
    }
   }
   return flip_result;
@@ -1035,6 +1311,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
+ gpu_hook_submit_after_flip(flip_result);
  record_flip_for_overlay(flip_result, videoOutHandle,
   displayBufferIndex, flipMode, flipArg);
  return flip_result;
@@ -1043,24 +1320,54 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
  void *const *addresses, int32_t bufferNum,
  const PneVideoOutBufferAttribute *attribute) {
+ // Registration bookkeeping only, callable from load: call
+ // the game first, then retain pointers/attr on a coherent
+ // success. Never dereference a display buffer here.
  int32_t result = HOOK_CONTINUE(sceVideoOutRegisterBuffers,
   PneVideoOutRegisterBuffersFn,
   handle,startIndex,addresses,bufferNum,attribute);
- if (result == 0 && addresses && attribute && bufferNum > 0 &&
-     bufferNum <= PNE_MAX_DISPLAY_BUFFERS && startIndex >= 0) {
-  disp_store(handle, startIndex, addresses, bufferNum,
-   attribute);
- }
- // Gated + not recording: registration bookkeeping above is
- // rare and cheap; skip the probe/log entirely.
- if (!PNE_NR_CPU_DISPLAY_WRITE_ENABLED &&
-     !atomic_load_explicit(&g_recording, memory_order_relaxed))
-  return result;
- // Read-only probe: count nulls only, never log addresses.
  uint32_t nulls = 0;
  if (addresses && bufferNum > 0 &&
      bufferNum <= PNE_MAX_DISPLAY_BUFFERS)
-  for (int32_t i = 0; i < bufferNum; ++i) if (!addresses[i]) ++nulls;
+  for (int32_t i = 0; i < bufferNum; ++i)
+   if (!addresses[i]) ++nulls;
+ const int valid = addresses != NULL &&
+  pne_display_registration_valid(result, handle, startIndex,
+   bufferNum, nulls, attribute != NULL,
+   attribute ? attribute->width : 0,
+   attribute ? attribute->height : 0,
+   attribute ? attribute->pitchInPixel : 0);
+ uint64_t generation = 0;
+ if (valid)
+  generation = disp_store(handle, startIndex, addresses,
+   bufferNum, attribute);
+ else {
+  PneDispSnapshot disp;
+  (void)disp_snapshot(&disp);
+  generation = disp.generation;
+ }
+ // Rare event: always one clear klog line, addresses never
+ // logged. stored=0 keeps any previous registration and
+ // says so; stored=1 still leaves the bubble gated on
+ // scanout timing.
+ const PneDisplayRegistrationLog reg = {
+  result, valid, handle, startIndex, bufferNum, nulls,
+  attribute ? attribute->pixelFormat : 0,
+  attribute ? attribute->tilingMode : 0,
+  attribute ? attribute->aspectRatio : 0,
+  attribute ? attribute->width : 0,
+  attribute ? attribute->height : 0,
+  attribute ? attribute->pitchInPixel : 0,
+  attribute ? attribute->option : 0, generation};
+ char line[320];
+ if (pne_display_registration_format(line, sizeof(line),
+      &reg) > 0)
+  final_printf("%s", line);
+ // Gated + not recording: registration log above is the
+ // whole job; skip the recording probe entirely.
+ if (!PNE_NR_CPU_DISPLAY_WRITE_ENABLED &&
+     !atomic_load_explicit(&g_recording, memory_order_relaxed))
+  return result;
  PneNrDisplayBufferProbe probe;
  if (pne_nr_runtime_probe_display_buffers(handle,startIndex,bufferNum,
       nulls, attribute != NULL,
@@ -1098,18 +1405,9 @@ static int open_pad(void) {
 
 static void *input_thread(void *arg) {
  (void)arg;
- // Interruptible startup delay: unload joins this thread and
- // must not wait out a blind sleep. 20 s (was 5 s) is a
- // flicker A/B diagnostic, not a proven fix: device
- // 2026-12-10 flicker before the game menu persisted after
- // the loading toast was removed, with no hooks/display
- // writes at load. Remaining load-time suspects are this
- // thread's UserService/Pad init landing inside the HDR10
- // transition. Deferring past it + timestamped klog below
- // separates "pad init during HDR switch" from "plugin load
- // itself"; toggle is unavailable for the first 20 s.
- for (int i = 0; i < 400 && atomic_load(&g_running); ++i)
-  sceKernelUsleep(50000);
+ // Creation of this thread is deferred 20 s by the delay
+ // thread (flicker A/B, see plugin_load); no startup sleep
+ // here, so input_init timestamps prove when pad init ran.
  if (!atomic_load(&g_running)) return NULL;
  final_printf("input_init begin load_offset_us=%llu\n",
   (unsigned long long)(pne_now_us() - g_load_us));
@@ -1223,22 +1521,24 @@ static void *input_thread(void *arg) {
     // One-shot GPU proof on the ON edge, here on the input
     // thread (never in the flip hook); later toggles no-op.
     if ((flags & PNE_NR_FLAG_CHANGED) &&
-        !(flags & PNE_NR_FLAG_OVERLAY_ON))
+        !(flags & PNE_NR_FLAG_OVERLAY_ON)) {
      atomic_store(&g_flip_probe, false);
+     gpu_hook_disarm();
+    }
     if ((flags & PNE_NR_FLAG_CHANGED) &&
         (flags & PNE_NR_FLAG_OVERLAY_ON)) {
      // Probe on BEFORE hooks install, counter reset so the
      // burst sequence starts at the first gated flip.
      atomic_store(&g_flip_status_counter, 0);
      flip_identity_reset();
-     atomic_store(&g_gpu_probe_retry, false);
-     atomic_store(&g_gpu_probe_retries, 0);
      atomic_store(&g_flip_probe, true);
      install_hooks_once("toggle-on");
      load_saved_config();
      (void)pne_nr_runtime_prepare();
-     run_gpu_probe();
-     run_gpu_enhance_selftest();
+     // Arm the hook-context GPU self-test: pre-staged here,
+     // submitted post-flip by the hook when it sees
+     // allowed==1, serviced below on this thread.
+     gpu_hook_start();
      log_gpu_enhance_plan();
     }
    }
@@ -1247,6 +1547,7 @@ static void *input_thread(void *arg) {
     ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_SQUARE;
    if ((data.buttons & quit) == quit) {
     atomic_store(&g_flip_probe, false);
+    gpu_hook_disarm();
     pne_nr_runtime_force_off();
     atomic_store(&g_running, false);
    }
@@ -1262,23 +1563,48 @@ static void *input_thread(void *arg) {
    nr_combo_was_down = false;
    if (handle > 0) handle = 0;
   }
-  // Bounded GPU probe retry requested by the submit hook
-  // observing allowed==1 in title context. Runs here, never
-  // in the hook; gate rearms only when nothing submitted.
-  if (atomic_exchange(&g_gpu_probe_retry, false) &&
-      pne_nr_runtime_overlay_on() &&
-      atomic_fetch_add(&g_gpu_probe_retries, 1) < 3u) {
-   final_printf("gpu_probe retry hook_allowed=%u/%u\n",
-    atomic_load(&g_hook_allowed_ones),
-    atomic_load(&g_hook_allowed_samples));
-   run_gpu_probe();
-   run_gpu_enhance_selftest();
-   log_gpu_enhance_plan();
-  }
+  // Hook-context GPU self-test service: expiry, label
+  // verdicts, enhance arming, surface verification.
+  gpu_hook_service();
   sceKernelUsleep(50000);
  }
  atomic_store(&g_flip_probe, false);
  if (atomic_exchange(&g_recording, false)) pne_telemetry_stop();
+ return NULL;
+}
+
+// Flicker A/B: the input thread is not even created for
+// the first 20 s after load. Device 2026-12-10: pre-menu
+// flicker persisted with no toast, no submit hooks, no
+// display writes and pad init already deferred inside the
+// input thread -- so this build also removes input-thread
+// creation/polling from the HDR transition window. This
+// delay thread only sleeps (interruptible for unload join);
+// no UserService/Pad, no polling. Toggle is unavailable
+// until it creates the input thread; klog timestamps prove
+// the separation. Not a proven fix.
+#define PNE_INPUT_THREAD_DELAY_SLICES 400  // 400 x 50 ms
+static void *input_delay_thread(void *arg) {
+ (void)arg;
+ for (int i = 0; i < PNE_INPUT_THREAD_DELAY_SLICES &&
+      atomic_load(&g_running); ++i)
+  sceKernelUsleep(50000);
+ if (!atomic_load(&g_running)) return NULL;
+ const int rc = scePthreadCreate(&g_input_thread, NULL,
+  input_thread, NULL, "pne_input");
+ final_printf("input_thread create load_offset_us=%llu "
+  "result=%d\n",
+  (unsigned long long)(pne_now_us() - g_load_us), rc);
+ if (rc != 0) {
+  NotifyStatic(TEX_ICON_SYSTEM,
+   "PNE: load failed (input thread)");
+  atomic_store(&g_flip_probe, false);
+  return NULL;
+ }
+ // Set before this thread exits; plugin_unload joins the
+ // delay thread before reading this flag, so the write is
+ // visible there without a data race.
+ g_input_thread_started = true;
  return NULL;
 }
 
@@ -1294,7 +1620,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // The toast is the remaining load-time visual suspect;
  // klog above is the load proof, failure toasts stay.
  atomic_store(&g_flip_probe, false);
- atomic_store(&g_gpu_probe_retry, false);
+ atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_IDLE);
  g_frequency = sceKernelGetProcessTimeCounterFrequency();
  g_load_us = pne_now_us();
  if (!g_frequency) {
@@ -1306,23 +1632,31 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // stay unproven until device evidence sets them.
  disp_clear();
  g_input_thread_started = false;
+ g_delay_thread_started = false;
  g_flip_thread_started = false;
  pne_nr_runtime_reset();
  pne_nr_runtime_set_preflight(1, 0, 0, 0, 0, 0, 0, 0);
- // Load stays inert while gated: no detour hooks, no config
- // file IO, no .sb prepare, no telemetry/GitHub thread. Only
- // the input thread (20 Hz pad poll, needed to see Up+X).
- // Config + prepare + hooks happen on the toggle ON edge.
+ // Load while gated: no submit/flip detour, no config file
+ // IO, no .sb prepare, no telemetry/GitHub thread, and the
+ // input thread is not created for 20 s (flicker A/B). The
+ // one load-time hook is registration-only, so the title's
+ // sceVideoOutRegisterBuffers is captured instead of missed
+ // (disp_num=0 blocker). Failure to install it is logged
+ // and retried on the toggle; it does not fail the load.
  atomic_store(&g_running, true);
- final_printf("hooks deferred until recording/toggle\n");
- if (scePthreadCreate(&g_input_thread, NULL, input_thread, NULL, "pne_input") != 0) {
-  NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (input thread)");
+ (void)install_display_probe_hook();
+ final_printf("submit hook deferred until recording/toggle; "
+  "input thread deferred 20s (flicker A/B)\n");
+ if (scePthreadCreate(&g_delay_thread, NULL,
+      input_delay_thread, NULL, "pne_delay") != 0) {
+  NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (delay thread)");
   atomic_store(&g_running, false);
+  remove_hooks();
   pne_nr_runtime_force_off();
   disp_clear();
   return -1;
  }
- g_input_thread_started = true;
+ g_delay_thread_started = true;
  // No flip-event thread at all while display writes are
  // gated: it would wake on every flip event (and, if
  // WaitEqueue returns early, spin) to draw a bubble that is
@@ -1352,6 +1686,14 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  atomic_store(&g_running, false);
  remove_hooks();
  disp_clear();
+ // Join the delay thread first: it either exits without
+ // creating the input thread (running already false) or
+ // finishes creation and sets g_input_thread_started before
+ // exiting, so the flag read below is race-free.
+ if (g_delay_thread_started) {
+  scePthreadJoin(g_delay_thread, NULL);
+  g_delay_thread_started = false;
+ }
  if (g_flip_thread_started) {
   scePthreadJoin(g_flip_thread, NULL);
   g_flip_thread_started = false;
@@ -1361,6 +1703,10 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
   g_input_thread_started = false;
  }
  disp_clear();
+ // Hooks removed and threads joined above: no hook can
+ // claim a submit now. Arena stays mapped (a submitted
+ // DCB's label write may still land into it).
+ atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_IDLE);
  pthread_mutex_lock(&g_flip_lock);
  g_last_flip_counter = 0;
  pthread_mutex_unlock(&g_flip_lock);

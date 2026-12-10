@@ -125,6 +125,10 @@ struct PackedModel {
     std::uint64_t tensor_payload_bytes = 0;
     bool inventory_compared = false;
     bool reference_layout_checked = false;
+    // Set only by a successful load under the audited profile.
+    // A generic self-consistent load leaves this false; see
+    // packed_model_verify_audited_export() for re-validation.
+    bool audited_export_verified = false;
     std::uint64_t reference_consumed_records = 0;
     std::vector<std::string> reference_unread_names;
 
@@ -156,6 +160,15 @@ struct PackedModelOptions {
 // dispatch may be built on. Still container identity only: it does
 // not prove tensor semantics, upsample math, or PS4 execution.
 PackedModelOptions audited_dlssnr_packed_model_options();
+
+// Re-validate, at the point of use, that a loaded model is the
+// audited export: audited-profile flag, 71/153 counts, reference
+// layout (145 consumed + 8 unread), full coverage, and the one
+// stage's size/SHA-256 recomputed from the in-memory bytes (so a
+// generic load, a forged flag, or post-load mutation fails).
+// Container identity only: still no tensor semantics, upsample
+// math, PS4 loading path, or GPU execution is proven by this.
+bool packed_model_verify_audited_export(const PackedModel& model);
 
 // Load and fully validate a packed-v1 manifest and its stage files.
 // On any failure *out is cleared (no partial model) and, when

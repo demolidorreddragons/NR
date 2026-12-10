@@ -207,6 +207,23 @@ int main() {
             in, FrameGenPresentationBlocker::generated_surface_missing);
     }
     {
+        // Third registered buffer (index 2 of 0..2): distinct
+        // from display/capture, but game-owned -- not an owned
+        // generated surface.
+        auto in = complete_input();
+        in.generated_surface.buffer_index = 2;
+        expect_only_blocker(
+            in, FrameGenPresentationBlocker::generated_surface_missing);
+    }
+    {
+        // Capture interval != decision interval: stale pair.
+        auto in = complete_input();
+        in.capture.current.timestamp_us += 1000;
+        expect_only_blocker(
+            in, FrameGenPresentationBlocker::
+                    coherent_two_frame_capture_missing);
+    }
+    {
         auto in = complete_input();
         in.generated_surface.owned = false;
         expect_only_blocker(
@@ -321,6 +338,9 @@ int main() {
                     .correlated);
         assert(!frame_gen_flip_identity_evaluate(seq.data(), 30, 1)
                     .correlated);
+        assert(!frame_gen_flip_identity_evaluate(
+                    seq.data(), 30, 0x80000000u)
+                    .correlated);  // count overflow fails closed
         auto bad = seq;
         bad[10].flip_arg += 1;  // arg gap
         assert(!frame_gen_flip_identity_evaluate(bad.data(), 30, 3)
