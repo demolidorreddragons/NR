@@ -539,6 +539,8 @@ const char* packed_model_error_string(PackedModelError error) noexcept {
             return "inventory mismatch";
         case PackedModelError::reference_layout_mismatch:
             return "reference layout mismatch";
+        case PackedModelError::audited_export_mismatch:
+            return "not the audited DLSS-NR export";
         case PackedModelError::io_error: return "I/O error";
     }
     return "unknown";
@@ -671,10 +673,30 @@ packed_reference_layout_sizes() {
     return {sizes.begin(), sizes.end()};
 }
 
+PackedModelOptions audited_dlssnr_packed_model_options() {
+    PackedModelOptions options;
+    options.has_expected_blocks = true;
+    options.expected_blocks = kAuditedDlssnrBlockCount;
+    options.has_expected_tensors = true;
+    options.expected_tensors = kAuditedDlssnrTensorCount;
+    options.require_full_coverage = true;
+    options.check_reference_layout = true;
+    options.require_audited_dlssnr_export = true;
+    return options;
+}
+
 PackedModelError load_packed_model(const char* manifest_path,
-                                   const PackedModelOptions& options,
+                                   const PackedModelOptions& requested,
                                    PackedModel* out,
                                    std::string* error_detail) {
+    // The audited profile implies every stricter check; a caller
+    // cannot weaken it by clearing the other fields.
+    PackedModelOptions options = requested;
+    if (options.require_audited_dlssnr_export) {
+        const char* inventory_path = options.inventory_path;
+        options = audited_dlssnr_packed_model_options();
+        options.inventory_path = inventory_path;
+    }
     if (!manifest_path || !*manifest_path || !out)
         return fail(PackedModelError::null_argument, error_detail,
                     "manifest_path/out must be non-null");
@@ -791,6 +813,19 @@ PackedModelError load_packed_model(const char* manifest_path,
             !is_sha256_hex(stage.sha256))
             return fail(PackedModelError::invalid_sha256, error_detail,
                         stage.id + ": invalid SHA-256");
+        if (options.require_audited_dlssnr_export &&
+            (stages->array.size() != 1 ||
+             stage.packed_byte_length != kAuditedDlssnrStageBytes ||
+             stage.sha256 != kAuditedDlssnrStageSha256))
+            return fail(
+                PackedModelError::audited_export_mismatch, error_detail,
+                stage.id +
+                    ": audited export is one stage of " +
+                    std::to_string(kAuditedDlssnrStageBytes) +
+                    " bytes with SHA-256 " + kAuditedDlssnrStageSha256 +
+                    " (models/test/weights.bin, " +
+                    std::to_string(kKnownWeightsBinBytes) +
+                    " bytes, is the source resource, not this stage)");
         const auto file_size = fs::file_size(stage_path, ec);
         if (ec || file_size != stage.packed_byte_length)
             return fail(PackedModelError::stage_size_mismatch, error_detail,

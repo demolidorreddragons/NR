@@ -221,6 +221,68 @@ const char* frame_gen_presentation_blocker_string(
     return "unknown";
 }
 
+FrameGenFlipIdentityVerdict frame_gen_flip_identity_evaluate(
+    const FrameGenFlipStatusSample* samples, std::size_t count,
+    std::uint32_t expected_buffer_count) noexcept {
+    FrameGenFlipIdentityVerdict verdict;
+    verdict.samples = static_cast<std::uint32_t>(count);
+    if (!samples || count < 30 || expected_buffer_count < 2)
+        return verdict;
+    const std::int32_t buffers =
+        static_cast<std::int32_t>(expected_buffer_count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const FrameGenFlipStatusSample& s = samples[i];
+        bool valid = s.status_result == 0 &&
+                     s.submitted_index >= 0 &&
+                     s.submitted_index < buffers &&
+                     s.current_buffer >= 0 &&
+                     s.current_buffer < buffers &&
+                     s.num_flip_pending >= 0 &&
+                     s.num_flip_pending <= buffers &&
+                     s.flip_mode == samples[0].flip_mode;
+        if (valid && i > 0) {
+            const FrameGenFlipStatusSample& prev = samples[i - 1];
+            valid = s.flip_arg == prev.flip_arg + 1 &&
+                    s.submitted_index ==
+                        (prev.submitted_index + 1) % buffers;
+        }
+        if (!valid) {
+            ++verdict.invalid_samples;
+            continue;
+        }
+        if (s.current_buffer == s.submitted_index) {
+            ++verdict.matches;
+        } else if ((i > 0 &&
+                    s.current_buffer ==
+                        samples[i - 1].submitted_index) ||
+                   s.current_buffer ==
+                       (s.submitted_index + 1) % buffers) {
+            ++verdict.skew_mismatches;
+        } else {
+            ++verdict.invalid_samples;
+        }
+    }
+    verdict.correlated =
+        verdict.invalid_samples == 0 &&
+        verdict.matches + verdict.skew_mismatches == count &&
+        verdict.skew_mismatches * 10 <= count;
+    return verdict;
+}
+
+FrameGenPresentationPlan frame_generator_presentation_plan(
+    const FrameGenPresentationInput& input,
+    const FrameGenFlipStatusSample* samples, std::size_t count,
+    std::uint32_t expected_buffer_count) noexcept {
+    FrameGenPresentationPlan plan;
+    plan.verdict = frame_generator_presentation_evaluate(input);
+    plan.identity = frame_gen_flip_identity_evaluate(
+        samples, count, expected_buffer_count);
+    // Correlation alone clears no blocker (see header): the
+    // verdict, fallback action and may_present_generated=false
+    // are exactly the gate's, identity or not.
+    return plan;
+}
+
 // ---- A2R10G10B10 reference -------------------------------------
 
 bool a2r10_pack(const A2R10Pixel& pixel,

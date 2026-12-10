@@ -139,6 +139,65 @@ int main() {
   assert(pne_flip_status_format(nullptr, 0, &s) == -1);
   assert(pne_flip_status_format(line, sizeof(line), nullptr) == -1);
 
+  // Device shape 2026-12-10: 29/30 current==submitted,
+  // rotating 0/1/2, pending=3, disp_num=0. Index identity
+  // proven; bubble blocker is the missing registration.
+  {
+    PneFlipIdentity id{};
+    for (std::uint32_t i = 0; i < 30; ++i) {
+      s = sample();
+      s.disp_num = 0;
+      s.submitted_index = i % 3;
+      s.current_buffer = static_cast<std::int32_t>(i % 3);
+      s.num_flip_pending = 3;
+      if (i == 21) s.current_buffer = 1;  // the one mismatch
+      pne_flip_identity_add(&id, &s);
+    }
+    assert(id.total == 30 && id.matches == 29 && id.failures == 0);
+    assert(id.max_pending == 3 && id.disp_num == 0);
+    assert(pne_flip_identity_index_proven(&id));
+    assert(std::strcmp(pne_flip_identity_bubble_blocker(&id),
+                       "registration_missing") == 0);
+    // Same sequence with registration captured: blocker moves
+    // to scanout timing, never to ready.
+    id.disp_num = 3;
+    assert(std::strcmp(pne_flip_identity_bubble_blocker(&id),
+                       "scanout_timing_unproven") == 0);
+  }
+  // Too few, constant index, failures, or lagging current:
+  // identity unproven.
+  {
+    PneFlipIdentity id{};
+    for (std::uint32_t i = 0; i < 29; ++i) {
+      s = sample();
+      s.submitted_index = i % 3;
+      s.current_buffer = static_cast<std::int32_t>(i % 3);
+      pne_flip_identity_add(&id, &s);
+    }
+    assert(!pne_flip_identity_index_proven(&id));
+    PneFlipIdentity constant{};
+    for (std::uint32_t i = 0; i < 30; ++i) {
+      s = sample();
+      s.submitted_index = 0;
+      s.current_buffer = 0;
+      pne_flip_identity_add(&constant, &s);
+    }
+    assert(!pne_flip_identity_index_proven(&constant));
+    PneFlipIdentity lagging{};
+    for (std::uint32_t i = 0; i < 30; ++i) {
+      s = sample();
+      s.submitted_index = i % 3;
+      s.current_buffer = static_cast<std::int32_t>((i + 2) % 3);
+      pne_flip_identity_add(&lagging, &s);
+    }
+    assert(!pne_flip_identity_index_proven(&lagging));
+    assert(std::strcmp(pne_flip_identity_bubble_blocker(&lagging),
+                       "index_identity_unproven") == 0);
+    assert(!pne_flip_identity_index_proven(nullptr));
+    pne_flip_identity_add(nullptr, &s);
+    pne_flip_identity_add(&id, nullptr);
+  }
+
   std::printf("flip_status_probe ok\n");
   return 0;
 }

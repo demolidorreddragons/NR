@@ -38,6 +38,26 @@ namespace pne::gcn8 {
 inline constexpr const char* kPackedModelFormat =
     "PNE-exported-DLSSNR-packed-v1";
 
+// Audited DLSS-NR 310.8.3 export identity
+// (docs/DLSSNR_310_8_3_LAYOUT_AUDIT.md). A generic packed-v1 load only
+// proves a manifest is self-consistent; production neural work must
+// use audited_dlssnr_packed_model_options() so a different (or
+// synthetic) export cannot pass by declaring its own size/SHA-256.
+inline constexpr std::uint64_t kAuditedDlssnrBlockCount = 71;
+inline constexpr std::uint64_t kAuditedDlssnrTensorCount = 153;
+inline constexpr std::uint64_t kAuditedDlssnrStageBytes = 147683778ull;
+inline constexpr const char* kAuditedDlssnrStageSha256 =
+    "37a293b5b781b9351a8b4b5fbeb2ff68fbd8a84891378950812ff3b99d161116";
+// Known file on the owner's PC (models/test/weights.bin, inventoried
+// 2026-12-09): this is the source resource, NOT the packed stage.
+// Its size/SHA-256 must never satisfy the audited profile:
+// 147695410 - 147683778 = 11632 = 5512 (legacy header) + 153*40
+// (hypothesised per-record metadata; unproven, see
+// docs/NEURAL_EVIDENCE_GATES.md).
+inline constexpr std::uint64_t kKnownWeightsBinBytes = 147695410ull;
+inline constexpr const char* kKnownWeightsBinSha256 =
+    "836f445d06ecd2e59bb9f17b84b91c143396fd76ccda1c9dc7fe81d5edd548f4";
+
 enum class PackedModelError : std::uint8_t {
     none,
     null_argument,
@@ -68,6 +88,7 @@ enum class PackedModelError : std::uint8_t {
     inventory_parse,
     inventory_mismatch,
     reference_layout_mismatch,
+    audited_export_mismatch,
     io_error,
 };
 
@@ -121,10 +142,20 @@ struct PackedModelOptions {
     std::uint64_t expected_tensors = 0;
     bool require_full_coverage = true;
     bool check_reference_layout = false;
+    // Pin to the audited 310.8.3 export: 71 blocks, 153 tensors,
+    // reference layout, full coverage, exactly one stage of
+    // kAuditedDlssnrStageBytes with kAuditedDlssnrStageSha256.
+    // Implies the checks above regardless of the other fields.
+    bool require_audited_dlssnr_export = false;
     // Optional source-inventory JSON (records[] name/payload_bytes),
     // compared exactly against the manifest tensors, as in Python.
     const char* inventory_path = nullptr;
 };
+
+// Strict options for the audited export; the only profile neural
+// dispatch may be built on. Still container identity only: it does
+// not prove tensor semantics, upsample math, or PS4 execution.
+PackedModelOptions audited_dlssnr_packed_model_options();
 
 // Load and fully validate a packed-v1 manifest and its stage files.
 // On any failure *out is cleared (no partial model) and, when

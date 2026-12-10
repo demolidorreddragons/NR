@@ -8,12 +8,13 @@ extern "C" {
 
 // Read-only sceVideoOutGetFlipStatus identity probe: pure
 // gate/correlation/log-format logic shared by plugin main.c
-// (C) and the host test. It proves nothing about which buffer
-// is displayed: currentBuffer/flipArg semantics are a
-// hypothesis until an explicit-probe device sequence correlates
-// them against the submitted index/arg. No display-buffer
-// read or write derives from this probe; the bubble stays
-// gated (DISPLAY_IDENTITY_UNPROVEN) regardless of its output.
+// (C) and the host test. Device sequence 2026-12-10 (build
+// 8e79b8e) correlated currentBuffer with the submitted index
+// in 29/30 consecutive samples (0/1/2 rotation, pending=3,
+// one one-step lag); that capture had disp_num=0, so
+// registration/layout/coherency remain unproven. No
+// display-buffer read or write derives from this probe; the
+// bubble stays gated (DISPLAY_IDENTITY_UNPROVEN).
 
 // Sampling cadence over gate-passing flips: a consecutive
 // burst first (true sequence: submitted index rotation vs
@@ -84,6 +85,64 @@ static inline int pne_flip_status_arg_eq_submitted(
     const PneFlipStatusSample* s) {
   return s && s->status_result == 0 &&
          s->status_flip_arg == s->flip_arg;
+}
+
+// Identity verdict over a sample sequence. Device
+// 2026-12-10 (8e79b8e): current==submitted in 29/30 samples,
+// indices rotating 0/1/2, pending=3, disp_num=0. That proves
+// index identity at submit time only. It does NOT prove a
+// writable bubble target: lazy hooks missed
+// sceVideoOutRegisterBuffers, so no buffer pointers/attr are
+// captured (disp_num=0), and pending=3 means the submitted
+// buffer is queued, not necessarily on scanout when a CPU
+// write would land. Bubble stays gated until registration
+// pointers AND scanout timing are both evidenced.
+#define PNE_FLIP_IDENTITY_MIN_SAMPLES 30u
+typedef struct PneFlipIdentity {
+  uint32_t total;
+  uint32_t matches;
+  uint32_t failures;
+  uint32_t submitted_mask;  // indices < 32 seen
+  int32_t max_pending;
+  int32_t disp_num;  // last sample's registration size
+} PneFlipIdentity;
+
+static inline void pne_flip_identity_add(PneFlipIdentity* id,
+                                         const PneFlipStatusSample* s) {
+  if (!id || !s) return;
+  ++id->total;
+  if (s->status_result != 0) ++id->failures;
+  else if (pne_flip_status_current_eq_submitted(s)) ++id->matches;
+  if (s->submitted_index < 32u)
+    id->submitted_mask |= 1u << s->submitted_index;
+  if (s->num_flip_pending > id->max_pending)
+    id->max_pending = s->num_flip_pending;
+  id->disp_num = s->disp_num;
+}
+
+static inline int pne_flip_identity_index_proven(
+    const PneFlipIdentity* id) {
+  if (!id || id->total < PNE_FLIP_IDENTITY_MIN_SAMPLES ||
+      id->failures != 0)
+    return 0;
+  // >=95% match (29/30 device shape) over >=2 distinct
+  // submitted indices: a constant index proves nothing.
+  uint32_t distinct = 0;
+  for (uint32_t m = id->submitted_mask; m; m >>= 1)
+    distinct += m & 1u;
+  return distinct >= 2 &&
+         id->matches * 20u >= id->total * 19u;
+}
+
+// Exact bubble blocker name for klog; never "ready" here:
+// registration pointers and scanout timing are separate
+// evidence this probe cannot supply.
+static inline const char* pne_flip_identity_bubble_blocker(
+    const PneFlipIdentity* id) {
+  if (!pne_flip_identity_index_proven(id))
+    return "index_identity_unproven";
+  if (!id || id->disp_num <= 0) return "registration_missing";
+  return "scanout_timing_unproven";
 }
 
 // One klog line per sample carrying everything needed to

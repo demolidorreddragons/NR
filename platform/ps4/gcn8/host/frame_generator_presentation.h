@@ -24,11 +24,14 @@ namespace pne::gcn8 {
 //
 // Named blockers (bitmask: all that apply are reported, so a
 // log line shows every missing proof at once):
-// - display_identity_unproven: which registered buffer is
-//   actually scanned out is not proven (the known open gap:
-//   3 buffers 3840x2160 pitch 3840 tiling=0 A2R10G10B10 were
-//   registered, but displayed-buffer identity/coherency is
-//   not established, which is also why the bubble is gated).
+// - display_identity_unproven: full identity evidence is
+//   incomplete. On device (2026-12-10, build 8e79b8e)
+//   flip_status correlated currentBuffer with the submitted
+//   index in 29/30 consecutive samples (indices 0/1/2,
+//   pending=3; see frame_gen_flip_identity_evaluate), but
+//   that capture had disp_num=0 (registration missed before
+//   lazy hook install), so registration generation/layout/
+//   coherency are still unproven and the bubble stays gated.
 // - display_surface_unqualified: surface is not the qualified
 //   A2R10G10B10 display surface (format/tiling/geometry/pitch).
 // - coherent_two_frame_capture_missing: no proven coherent
@@ -172,6 +175,63 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
 
 const char* frame_gen_presentation_blocker_string(
     FrameGenPresentationBlocker blocker) noexcept;
+
+// ---- Flip-status identity correlation -------------------------
+//
+// Pure validator for a consecutive flip_status sample burst
+// (the shape logged by flip_status_probe.h). "Correlated"
+// means currentBuffer tracked the submitted index through a
+// full rotation with monotonic flipArg -- the device result
+// above. It does NOT prove layout, coherency, capture, an
+// owned generated surface, own-flip/pacing/fallback, or an
+// executor, and it never clears display_identity_unproven by
+// itself: that blocker also requires registration generation
+// and layout evidence this sequence does not carry.
+//
+// A mismatch is tolerated only as one-step skew (current ==
+// previous or next submitted; the single 29/30 device case
+// was current one ahead) and only
+// for at most one sample in ten; anything else fails closed.
+
+struct FrameGenFlipStatusSample {
+    std::int32_t status_result = -1;
+    std::int32_t submitted_index = -1;
+    std::int32_t current_buffer = -1;
+    std::int64_t flip_arg = 0;
+    std::int32_t num_flip_pending = -1;
+    std::uint32_t flip_mode = 0;
+};
+
+struct FrameGenFlipIdentityVerdict {
+    bool correlated = false;
+    std::uint32_t samples = 0;
+    std::uint32_t matches = 0;
+    std::uint32_t skew_mismatches = 0;
+    std::uint32_t invalid_samples = 0;
+};
+
+// Requires >= 30 consecutive samples over expected_buffer_count
+// (>= 2) rotating buffers: every status call succeeded, mode
+// stable, indices in range, submitted advances by one modulo
+// the count each step, flipArg increases by exactly one, and
+// pending stays within [0, expected_buffer_count].
+FrameGenFlipIdentityVerdict frame_gen_flip_identity_evaluate(
+    const FrameGenFlipStatusSample* samples, std::size_t count,
+    std::uint32_t expected_buffer_count) noexcept;
+
+// Executor-facing plan: presentation verdict plus identity
+// correlation, in one fail-closed value. Building a plan is
+// not executing it -- action stays fallback_plain_flip and
+// may_present_generated stays false in this revision.
+struct FrameGenPresentationPlan {
+    FrameGenPresentationVerdict verdict;
+    FrameGenFlipIdentityVerdict identity;
+};
+
+FrameGenPresentationPlan frame_generator_presentation_plan(
+    const FrameGenPresentationInput& input,
+    const FrameGenFlipStatusSample* samples, std::size_t count,
+    std::uint32_t expected_buffer_count) noexcept;
 
 // ---- A2R10G10B10 reference conversion / synthesis --------------
 //

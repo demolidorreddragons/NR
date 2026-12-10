@@ -362,6 +362,13 @@ static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
 // or the full recording path, only post-submit read-only
 // flip_status sampling. Cleared on OFF edge and unload.
 static atomic_bool g_flip_probe = ATOMIC_VAR_INIT(false);
+// Set by the submit hook when it observes
+// sceGnmAreSubmitsAllowed()==1 in title context while the
+// input-thread probe saw allowed=0; input thread consumes
+// it and retries the one-shot probe (bounded, see below).
+static atomic_bool g_gpu_probe_retry = ATOMIC_VAR_INIT(false);
+static atomic_uint g_gpu_probe_retries = ATOMIC_VAR_INIT(0);
+static uint64_t g_load_us = 0;
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
 static OrbisPthread g_input_thread;
@@ -461,6 +468,12 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
 // device 2026-12-09. The event thread below draws into the
 // just-displayed buffer at vblank instead.
 static atomic_uint g_flip_status_counter = ATOMIC_VAR_INIT(0);
+static PneFlipIdentity g_flip_identity;  // under g_flip_lock
+static void flip_identity_reset(void) {
+ pthread_mutex_lock(&g_flip_lock);
+ g_flip_identity = (PneFlipIdentity){0};
+ pthread_mutex_unlock(&g_flip_lock);
+}
 // Post-submit read-only identity sample. Callers invoke this
 // only AFTER HOOK_CONTINUE returned, so no probe work ever
 // delays the game's submit. Uses the flip's own
@@ -507,6 +520,18 @@ static void sample_flip_status_probe(int32_t flip_result,
   char line[256];
   if (pne_flip_status_format(line, sizeof(line), &sample) > 0)
    final_printf("%s", line);
+  pthread_mutex_lock(&g_flip_lock);
+  pne_flip_identity_add(&g_flip_identity, &sample);
+  const PneFlipIdentity id = g_flip_identity;
+  pthread_mutex_unlock(&g_flip_lock);
+  if (id.total == PNE_FLIP_IDENTITY_MIN_SAMPLES ||
+      id.total == PNE_FLIP_STATUS_BURST_FLIPS)
+   final_printf("flip_identity total=%u matches=%u failures=%u "
+    "mask=%u max_pending=%d disp_num=%d index_proven=%d "
+    "bubble_blocker=%s\n", id.total, id.matches, id.failures,
+    id.submitted_mask, id.max_pending, id.disp_num,
+    pne_flip_identity_index_proven(&id),
+    pne_flip_identity_bubble_blocker(&id));
  }
 }
 static void record_flip_for_overlay(int32_t flip_result,
@@ -968,9 +993,25 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
   int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
    int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
    count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
-  if (atomic_load_explicit(&g_flip_probe, memory_order_relaxed))
+  if (atomic_load_explicit(&g_flip_probe, memory_order_relaxed)) {
    sample_flip_status_probe(flip_result, videoOutHandle,
     displayBufferIndex, flipMode, flipArg);
+   // allowed=0 diagnosis: hook_allowed counters previously
+   // sampled only in the recording full path, so gated
+   // toggles always logged hook_allowed=0/0 and proved
+   // nothing about context. Sample post-submit, sparse
+   // (1/16 flips, after HOOK_CONTINUE): if title context
+   // sees allowed==1, ask the input thread to retry the
+   // probe then; never submit from this hook.
+   if ((atomic_fetch_add(&g_hook_allowed_counter, 1) % 16u) == 0) {
+    atomic_fetch_add(&g_hook_allowed_samples, 1);
+    if (sceGnmAreSubmitsAllowed() == 1) {
+     atomic_fetch_add(&g_hook_allowed_ones, 1);
+     atomic_store_explicit(&g_gpu_probe_retry, true,
+      memory_order_relaxed);
+    }
+   }
+  }
   return flip_result;
  }
  if (atomic_load_explicit(&g_recording, memory_order_relaxed))
@@ -1058,18 +1099,32 @@ static int open_pad(void) {
 static void *input_thread(void *arg) {
  (void)arg;
  // Interruptible startup delay: unload joins this thread and
- // must not wait out a blind sleep(5).
- for (int i = 0; i < 100 && atomic_load(&g_running); ++i)
+ // must not wait out a blind sleep. 20 s (was 5 s) is a
+ // flicker A/B diagnostic, not a proven fix: device
+ // 2026-12-10 flicker before the game menu persisted after
+ // the loading toast was removed, with no hooks/display
+ // writes at load. Remaining load-time suspects are this
+ // thread's UserService/Pad init landing inside the HDR10
+ // transition. Deferring past it + timestamped klog below
+ // separates "pad init during HDR switch" from "plugin load
+ // itself"; toggle is unavailable for the first 20 s.
+ for (int i = 0; i < 400 && atomic_load(&g_running); ++i)
   sceKernelUsleep(50000);
  if (!atomic_load(&g_running)) return NULL;
+ final_printf("input_init begin load_offset_us=%llu\n",
+  (unsigned long long)(pne_now_us() - g_load_us));
  OrbisUserServiceInitializeParams params = {0};
  params.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
  (void)sceUserServiceInitialize(&params);
+ final_printf("input_init user_service load_offset_us=%llu\n",
+  (unsigned long long)(pne_now_us() - g_load_us));
  if (scePadInit() < 0) {
   NotifyStatic(TEX_ICON_SYSTEM, "PNE: controller initialization failed");
   atomic_store(&g_running, false);
   return NULL;
  }
+ final_printf("input_init pad load_offset_us=%llu\n",
+  (unsigned long long)(pne_now_us() - g_load_us));
  bool was_down = false, auth_was_down = false, upload_was_down = false, disconnect_was_down = false;
  bool nr_combo_was_down = false;
  bool pad_was_connected = false;
@@ -1175,6 +1230,9 @@ static void *input_thread(void *arg) {
      // Probe on BEFORE hooks install, counter reset so the
      // burst sequence starts at the first gated flip.
      atomic_store(&g_flip_status_counter, 0);
+     flip_identity_reset();
+     atomic_store(&g_gpu_probe_retry, false);
+     atomic_store(&g_gpu_probe_retries, 0);
      atomic_store(&g_flip_probe, true);
      install_hooks_once("toggle-on");
      load_saved_config();
@@ -1204,6 +1262,19 @@ static void *input_thread(void *arg) {
    nr_combo_was_down = false;
    if (handle > 0) handle = 0;
   }
+  // Bounded GPU probe retry requested by the submit hook
+  // observing allowed==1 in title context. Runs here, never
+  // in the hook; gate rearms only when nothing submitted.
+  if (atomic_exchange(&g_gpu_probe_retry, false) &&
+      pne_nr_runtime_overlay_on() &&
+      atomic_fetch_add(&g_gpu_probe_retries, 1) < 3u) {
+   final_printf("gpu_probe retry hook_allowed=%u/%u\n",
+    atomic_load(&g_hook_allowed_ones),
+    atomic_load(&g_hook_allowed_samples));
+   run_gpu_probe();
+   run_gpu_enhance_selftest();
+   log_gpu_enhance_plan();
+  }
   sceKernelUsleep(50000);
  }
  atomic_store(&g_flip_probe, false);
@@ -1223,7 +1294,9 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // The toast is the remaining load-time visual suspect;
  // klog above is the load proof, failure toasts stay.
  atomic_store(&g_flip_probe, false);
+ atomic_store(&g_gpu_probe_retry, false);
  g_frequency = sceKernelGetProcessTimeCounterFrequency();
+ g_load_us = pne_now_us();
  if (!g_frequency) {
   NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (timer)");
   return -1;
