@@ -43,6 +43,14 @@ int32_t sceGnmSubmitAndFlipCommandBuffers(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg);
 HOOK_INIT(sceGnmSubmitAndFlipCommandBuffers);
+// Forward declaration: HOOK32 in install_hooks_once (lazy,
+// below) expands to this symbol, but the hook body is defined
+// further down. Same pattern as sceVideoOutRegisterBuffers.
+int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count,
+ void *dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
+ void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
+ uint32_t videoOutHandle, uint32_t displayBufferIndex,
+ uint32_t flipMode, int64_t flipArg);
 // GPU probe submit symbols as direct imports, same as the
 // flip hook above: the plugin already links -lSceGnmDriver
 // (Makefile) and that import binding is device-proven (the
