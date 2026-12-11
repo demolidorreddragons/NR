@@ -317,6 +317,75 @@ A2R10Result a2r10_synthesize(const A2R10ImageView& previous,
                              std::uint32_t previous_weight_permille,
                              std::uint32_t current_weight_permille) noexcept;
 
+// ---- Block-motion synthesis (v15) ---------------------------
+//
+// Same midway frame as a2r10_synthesize, but motion is
+// estimated per block instead of one global translation: the
+// RGBA8 frame_generator_synthesize block-matching contract,
+// ported to native 10-bit depth so the executor path (the
+// only synthesis that can reach the A2R10 generated surface)
+// stops ignoring local motion. For each block an integer
+// content-displacement vector v (previous -> current, pixels)
+// is searched around the global predictor v = -2 * offset
+// within +-search_radius, minimizing the symmetric SAD
+// between previous sampled at (x - v/2) and current at
+// (x + v/2) on a subsampled grid, plus a deviation penalty
+// (0.8 mean-SAD units per pixel, the 10-bit scaling of the
+// RGBA 0.2) so flat/ambiguous blocks keep the global motion.
+// A block whose best mean SAD exceeds
+// kA2R10BlockMatchMaxMeanSad (80.0: the RGBA 20.0 gate scaled
+// x4 for 10-bit channels) falls back to the plain global
+// blend for that block; no pixel is invented beyond the two
+// source frames. Single-level blocks only in this revision:
+// a block straddling a motion boundary fails the SAD gate
+// and takes the global fallback instead of subdividing (the
+// RGBA quadtree port is a follow-up once block-level is
+// proven on device). Frames too small for at least 2x2
+// blocks, or global_translation mode, run the exact
+// a2r10_synthesize global path (stats.blocks_total == 0).
+// Validation is identical to a2r10_synthesize, plus block
+// params: block_size 0 = default 16, otherwise 8..32;
+// search_radius 0 = default 16, otherwise <= 32; an
+// out-of-range value is invalid_argument and the output is
+// not written at all. stats is optional; when non-null it
+// must not alias any frame buffer.
+
+enum class A2R10MotionEstimation : std::uint8_t {
+    block_matching = 0,
+    global_translation,
+};
+
+inline constexpr std::uint32_t kA2R10DefaultBlockSizePixels = 16;
+inline constexpr std::uint32_t kA2R10MinBlockSizePixels = 8;
+inline constexpr std::uint32_t kA2R10MaxBlockSizePixels = 32;
+inline constexpr std::uint32_t kA2R10DefaultSearchRadiusPixels = 16;
+inline constexpr std::uint32_t kA2R10MaxSearchRadiusPixels = 32;
+inline constexpr float kA2R10BlockMatchMaxMeanSad = 80.0f;
+
+struct A2R10BlockStats {
+    std::uint32_t blocks_total = 0;
+    std::uint32_t blocks_matched = 0;   // warped by block vector
+    std::uint32_t blocks_fallback = 0;  // global blend (bad match)
+};
+
+struct A2R10BlockSynthesisRequest {
+    A2R10ImageView previous;
+    A2R10ImageView current;
+    A2R10ImageMutableView output;
+    std::int32_t offset_x_pixels = 0;
+    std::int32_t offset_y_pixels = 0;
+    std::uint32_t previous_weight_permille = 0;
+    std::uint32_t current_weight_permille = 0;
+    A2R10MotionEstimation motion_estimation =
+        A2R10MotionEstimation::block_matching;
+    std::uint32_t block_size_pixels = 0;     // 0 = default 16
+    std::uint32_t search_radius_pixels = 0;  // 0 = default 16
+    A2R10BlockStats* stats = nullptr;
+};
+
+A2R10Result a2r10_synthesize_blocks(
+    const A2R10BlockSynthesisRequest& request) noexcept;
+
 const char* a2r10_result_string(A2R10Result result) noexcept;
 
 }  // namespace pne::gcn8
