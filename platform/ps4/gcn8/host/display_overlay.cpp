@@ -469,4 +469,64 @@ std::uint32_t display_overlay_draw(const DisplaySurface& s,
     }
   return written;
 }
+bool display_overlay_build_offsets(const DisplaySurface& s,
+                                   DisplayGpuMode gpu,
+                                   std::uint32_t x0, std::uint32_t y0,
+                                   std::uint32_t w, std::uint32_t h,
+                                   std::uint32_t* out_offsets) noexcept {
+  if (!out_offsets || w == 0 || h == 0 ||
+      !display_surface_qualified(s) || x0 + w > s.width ||
+      y0 + h > s.height)
+    return false;
+  for (std::uint32_t row = 0; row < h; ++row)
+    for (std::uint32_t col = 0; col < w; ++col) {
+      const std::uint64_t off =
+          display_pixel_offset(s, gpu, x0 + col, y0 + row);
+      if (off == kInvalidOffset || off > 0xffffffffull)
+        return false;
+      out_offsets[row * w + col] = static_cast<std::uint32_t>(off);
+    }
+  return true;
+}
+std::uint32_t display_overlay_draw_offsets(
+    const DisplaySurface& s, std::uint8_t* buffer,
+    std::uint64_t buffer_bytes, const Rgba8Staging& staging,
+    std::uint32_t x0, std::uint32_t y0, std::uint32_t w,
+    std::uint32_t h, const std::uint32_t* offsets) noexcept {
+  if (!buffer || !staging.pixels || !offsets ||
+      !display_surface_qualified(s) || x0 + w > s.width ||
+      y0 + h > s.height || x0 + w > staging.width ||
+      y0 + h > staging.height)
+    return 0;
+  std::uint32_t written = 0;
+  for (std::uint32_t row = 0; row < h; ++row)
+    for (std::uint32_t col = 0; col < w; ++col) {
+      const std::uint32_t x = x0 + col, y = y0 + row;
+      const std::uint8_t* p =
+          staging.pixels + y * staging.stride_bytes + x * 4;
+      if (p[3] == 0) continue;
+      const std::uint64_t off = offsets[row * w + col];
+      if (off + kBytesPerPixel > buffer_bytes) return written;
+      const std::uint32_t rgba = p[0] | p[1] << 8 | p[2] << 16 |
+                                 (std::uint32_t)p[3] << 24;
+      volatile std::uint32_t* dst =
+          reinterpret_cast<volatile std::uint32_t*>(buffer + off);
+      std::uint32_t out_rgba = rgba;
+      if (p[3] != 255) {  // alpha-blend over displayed pixel
+        std::uint32_t cr = 0, cg = 0, cb = 0;
+        unpack_rgb8(s.pixel_format, *dst, &cr, &cg, &cb);
+        const std::uint32_t a = p[3];
+        out_rgba = (p[0] * a + cr * (255 - a)) / 255 |
+                   ((p[1] * a + cg * (255 - a)) / 255) << 8 |
+                   ((p[2] * a + cb * (255 - a)) / 255) << 16 |
+                   255u << 24;
+      }
+      const std::uint32_t packed =
+          display_pack_pixel(s.pixel_format, out_rgba);
+      if (!packed) return written;
+      *dst = packed;
+      ++written;
+    }
+  return written;
+}
 }  // namespace pne::gcn8

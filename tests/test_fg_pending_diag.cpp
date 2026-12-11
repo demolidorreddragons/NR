@@ -52,8 +52,14 @@ int main() {
   assert(pne_fg_phase_bucket(0, kInterval, 1000) == -1);
   assert(pne_fg_phase_bucket(1000, 0, 1000) == -1);
 
-  // v12 evidence shape: pending=3 at flip instants only. That
-  // is coverage-unproven, NOT proof the queue never drains.
+  // v12 evidence shape: pending=3 at flip instants only.
+  // Under the v15 rule this is no_inter_event_samples, NOT
+  // coverage_unproven: bucket 0 alone has >= 10 samples and
+  // buckets 1-3 have none, which proves the inter-event
+  // (timeout-wakeup) path never fired -- the same shape the
+  // v15 scenario below pins with pending=1. Sparse
+  // inter-event samples (next scenario) stay
+  // coverage_unproven.
   PneFgPendingPhase event_only{};
   pne_fg_pending_phase_reset(&event_only, 2);
   for (uint32_t i = 0; i < 30; ++i) {
@@ -61,8 +67,36 @@ int main() {
     feed(&event_only, 2, 3, 1, last, last);
   }
   assert(eq(pne_fg_pending_phase_verdict(&event_only),
-            "fg_pending_phase_coverage_unproven"));
+            "fg_pending_phase_no_inter_event_samples"));
   assert(event_only.constant_pending == 3);
+
+  // v15: bucket 0 alone has >= 10 samples but buckets 1-3
+  // have none: the inter-event (timeout-wakeup) path never
+  // fired. That is a distinct verdict from sparse coverage --
+  // it proves the sampling path itself is dead on device,
+  // not that the queue merely drains slowly.
+  PneFgPendingPhase event_only_v15{};
+  pne_fg_pending_phase_reset(&event_only_v15, 2);
+  for (uint32_t i = 0; i < 30; ++i) {
+    const uint64_t last = 1000000 + i * kInterval;
+    feed(&event_only_v15, 2, 1, 1, last, last);
+  }
+  assert(eq(pne_fg_pending_phase_verdict(&event_only_v15),
+            "fg_pending_phase_no_inter_event_samples"));
+  assert(event_only_v15.min_pending[0] == 1);
+
+  // Sparse inter-event samples (some, but < 10 per bucket)
+  // stay coverage-unproven, not no-inter-event-samples.
+  PneFgPendingPhase sparse{};
+  pne_fg_pending_phase_reset(&sparse, 2);
+  for (uint32_t i = 0; i < 30; ++i) {
+    const uint64_t last = 1000000 + i * kInterval;
+    feed(&sparse, 2, 3, 1, last, last);
+    if (i < 3)
+      feed(&sparse, 2, 1, 1, last, last + (kInterval + 3) / 4);
+  }
+  assert(eq(pne_fg_pending_phase_verdict(&sparse),
+            "fg_pending_phase_coverage_unproven"));
 
   // pending=3 at every phase: exact blocker, queue never
   // drains, midpoint insertion queues behind game flips.

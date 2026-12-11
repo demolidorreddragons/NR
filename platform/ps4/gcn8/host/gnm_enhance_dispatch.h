@@ -29,9 +29,22 @@ namespace pne::gcn8 {
 //   constants. image_enhance uses push dwords 2..8 (ten_bit,
 //   pixel_count, veil, vibrance, clarity, deep_blacks,
 //   color_temperature); RSRC2 user-SGPR count 12 =
-//   2 ring + 1 table + 7 inline push + 2 workgroup ids,
-//   which corroborates the layout. The first two push
-//   dwords in the .comp are dummies and are never loaded.
+//   2 ring + 1 table + 7 inline push + 2 grid-size pointer
+//   (s0-s1 ring offsets, s2 descriptor-table pointer,
+//   s3-s9 the 7 inline push constants in .comp order,
+//   s10-s11 the num_workgroups pointer the driver supplies
+//   at dispatch). Workgroup ids (s12-s13, TGID_X/Y_EN) and
+//   the scratch offset are ACO system SGPRs after the user
+//   range and are NOT counted in USER_SGPR: the count is
+//   the radv num_user_sgprs (add_ud_arg / descriptor-set
+//   args only; workgroup ids and scratch use ac_add_arg
+//   directly). Corroborated by the sibling shaders: gemm
+//   (USER_SGPR 3 = 2 ring + 1 table, no push, no grid
+//   use) reads its workgroup ids from s3-s4, past the user
+//   range, and block_input_s1 (USER_SGPR 6 = 2 + 1 + 3
+//   inline push) reads its workgroup ids from s6-s7. The
+//   first two push dwords in the .comp are dummies and are
+//   never loaded.
 // - User-data packet: SET_SH_REG to COMPUTE_USER_DATA_2
 //   (0x00B908), encoding mirrors OpenGNM
 //   setpersistentregisterrange (drawcommandbuffer.c /

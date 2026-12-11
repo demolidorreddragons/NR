@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #ifdef __cplusplus
 extern "C" {
@@ -8,12 +9,17 @@ extern "C" {
 // Device-side verification of the audited packed export stage,
 // pure C shared by main.c and host tests. The host packed loader
 // (std::filesystem/STL, 147 MB in RAM) cannot run in the PRX, so
-// the plugin streams the stage file in bounded chunks across
-// flip events and verifies exact size + SHA-256 against the
-// audited pin (docs/DLSSNR_310_8_3_LAYOUT_AUDIT.md, mirrored in
-// packed_model_loader.h). Container identity only: this does
-// not prove tensor semantics or authorize dispatch by itself;
-// the neural/FG gate still needs every other input evidenced.
+// the plugin streams the stage file in bounded 64 KiB chunks
+// from its own thread started at plugin_load
+// (pne_export_verify_stream) and verifies exact size + SHA-256
+// against the audited pin (docs/DLSSNR_310_8_3_LAYOUT_AUDIT.md,
+// mirrored in packed_model_loader.h). It is deliberately NOT
+// driven by flip events: the v7-v13 placement streamed 1 MiB
+// per flip only after the bubble gate was ready, so a title
+// that never proves the bubble produced no export_verify klog
+// line at all. Container identity only: this does not prove
+// tensor semantics or authorize dispatch by itself; the
+// neural/FG gate still needs every other input evidenced.
 // The known models/test/weights.bin (147,695,410 bytes, resource
 // hash) fails the exact-size check, as it must.
 #define PNE_AUDITED_STAGE_BYTES 147683778ull
@@ -195,6 +201,118 @@ static inline int pne_export_verifier_finish(PneExportVerifier* v) {
   uint8_t diff = 0;
   for (int i = 0; i < 32; ++i) diff |= digest[i] ^ v->expected_digest[i];
   return diff == 0;
+}
+
+// Terminal verdict reason for one load. The export thread is
+// the writer; the flip thread re-logs the stored reason (see
+// main.c) because the thread's own once-per-load line is emitted
+// before any klog capture starts -- the klog reader captures a
+// live stream, not a replay, so a load-time line is never in a
+// capture taken after load. Storing fed+reason in shared state
+// is what makes the verdict observable at all.
+typedef enum PneExportReason {
+  PNE_EXPORT_REASON_NONE = 0,
+  PNE_EXPORT_REASON_MISSING = 1,        // fopen failed: stage absent
+  PNE_EXPORT_REASON_INIT_FAILED = 2,    // verifier init failed (pin)
+  PNE_EXPORT_REASON_THREAD_FAILED = 3,  // scePthreadCreate failed
+  PNE_EXPORT_REASON_ABORTED = 4,        // unload during streaming
+  PNE_EXPORT_REASON_OVERLONG = 5,       // file longer than the pin
+  PNE_EXPORT_REASON_READ_ERROR = 6,     // fread error / bad stream
+  PNE_EXPORT_REASON_SHORT = 7,          // clean EOF before pin size
+  PNE_EXPORT_REASON_DIGEST_MISMATCH = 8,  // exact size, wrong SHA-256
+  PNE_EXPORT_REASON_VERIFIED = 9
+} PneExportReason;
+
+static inline const char* pne_export_reason_name(int reason) {
+  switch (reason) {
+    case PNE_EXPORT_REASON_NONE: return "none";
+    case PNE_EXPORT_REASON_MISSING: return "missing";
+    case PNE_EXPORT_REASON_INIT_FAILED: return "init_failed";
+    case PNE_EXPORT_REASON_THREAD_FAILED: return "thread_failed";
+    case PNE_EXPORT_REASON_ABORTED: return "aborted";
+    case PNE_EXPORT_REASON_OVERLONG: return "overlong";
+    case PNE_EXPORT_REASON_READ_ERROR: return "read_error";
+    case PNE_EXPORT_REASON_SHORT: return "short";
+    case PNE_EXPORT_REASON_DIGEST_MISMATCH: return "digest_mismatch";
+    case PNE_EXPORT_REASON_VERIFIED: return "verified";
+    default: return "unknown";
+  }
+}
+
+// Bounded-chunk streaming driver shared by the device thread
+// (main.c) and host tests: reads an open stage file in
+// PNE_EXPORT_VERIFY_CHUNK_BYTES pieces and feeds the verifier.
+// Peak RAM is one chunk plus the verifier state, independent
+// of stage size -- the 147,683,778-byte stage is never held
+// in memory. yield_fn (may be NULL) runs after each 1 MiB fed;
+// returning 0 aborts the stream early (device unload path).
+// verified is 1 only on clean EOF with exact size + digest
+// match; overlong input, a read error, a short read that is
+// neither EOF nor error, or an early abort all fail closed.
+#define PNE_EXPORT_VERIFY_CHUNK_BYTES 65536u
+
+typedef struct PneExportVerifyResult {
+  int verified;
+  uint64_t fed;
+  int read_error;
+  int overlong;
+} PneExportVerifyResult;
+
+static inline void pne_export_verify_stream(
+    FILE* f, PneExportVerifier* v, uint8_t* chunk,
+    uint64_t chunk_bytes, int (*yield_fn)(void*),
+    void* yield_arg, PneExportVerifyResult* out) {
+  out->verified = 0;
+  out->fed = 0;
+  out->read_error = 0;
+  out->overlong = 0;
+  if (!f || !v || !chunk || chunk_bytes == 0) {
+    out->read_error = 1;
+    return;
+  }
+  uint64_t since_yield = 0;
+  for (;;) {
+    const size_t got = fread(chunk, 1, (size_t)chunk_bytes, f);
+    if (got > 0) {
+      if (!pne_export_verifier_feed(v, chunk, (uint64_t)got)) {
+        out->overlong = 1;
+        out->fed = v->fed;
+        return;
+      }
+      out->fed = v->fed;
+      since_yield += (uint64_t)got;
+      if (yield_fn && since_yield >= 1024u * 1024u) {
+        since_yield = 0;
+        if (!yield_fn(yield_arg)) return;
+      }
+    }
+    if (got < (size_t)chunk_bytes) {
+      if (ferror(f) != 0)
+        out->read_error = 1;
+      else if (feof(f) != 0)
+        out->verified = pne_export_verifier_finish(v);
+      else
+        out->read_error = 1;
+      return;
+    }
+  }
+}
+
+// Classify a finished stream result into a terminal reason.
+// Single source of truth shared by main.c and host tests: a
+// truncated file is SHORT (clean EOF, fed < expected), an
+// exact-size file with the wrong digest is DIGEST_MISMATCH
+// (never "done" with verified=0 and no reason), and a null
+// result is a read error. The abort-on-unload case is decided
+// by the thread (g_running), not here.
+static inline int pne_export_stream_reason(
+    const PneExportVerifyResult* r, uint64_t expected_bytes) {
+  if (!r) return PNE_EXPORT_REASON_READ_ERROR;
+  if (r->overlong) return PNE_EXPORT_REASON_OVERLONG;
+  if (r->read_error) return PNE_EXPORT_REASON_READ_ERROR;
+  if (r->verified) return PNE_EXPORT_REASON_VERIFIED;
+  if (r->fed < expected_bytes) return PNE_EXPORT_REASON_SHORT;
+  return PNE_EXPORT_REASON_DIGEST_MISMATCH;
 }
 
 #ifdef __cplusplus

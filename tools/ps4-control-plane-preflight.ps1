@@ -55,36 +55,100 @@ $directories=@("/data/","/data/pkg/","/data/pkg/old/","/data/pkg/old_versions/",
 foreach($remotePath in $directories){Save-Listing $remotePath}
 
 # Only NR-owned registration/PRX, app metadata and loader log are downloaded.
+# A failed size probe must not discard a downloadable file: the GoldHEN FTP
+# server intermittently refuses SIZE on /user/app paths (the same 550/78
+# unavailability already documented for direct paths under /user/app), and a
+# single transient failure on the required installed app.pkg used to end the
+# whole offline inspection with no usable evidence. Snapshots are retried a
+# bounded number of times; when the size probe stays unavailable the bytes
+# are still read only from this exact remote path, under the same byte cap,
+# and stability is proven by two consecutive GETs with equal SHA-256 instead
+# of by size probes. Nothing is ever substituted from a staged or source PKG.
+$script:MaxFtpSnapshotAttempts = 3
+$script:MaxRemoteFileBytes = 16777216
+function Save-BoundedDownload([string]$remotePath, [string]$destination) {
+  $response=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::DownloadFile)).GetResponse()
+  try {
+    $sourceStream=$response.GetResponseStream()
+    $output=[IO.File]::Open($destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try {
+      $buffer=New-Object byte[] 262144
+      $total=[int64]0
+      while(($read=$sourceStream.Read($buffer,0,$buffer.Length)) -gt 0) {
+        $total+=$read
+        if($total -gt $script:MaxRemoteFileBytes){throw "Remote file exceeds the 16777216-byte evidence cap."}
+        $output.Write($buffer,0,$read)
+      }
+      $output.Flush($true)
+    } finally {$output.Dispose();$sourceStream.Dispose()}
+  } finally {$response.Dispose()}
+  $item=Get-Item -LiteralPath $destination
+  $hash=(Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+  return [pscustomobject]@{bytes=$item.Length;sha256=$hash}
+}
 function Save-RemoteFile([string]$remotePath) {
   $key=Get-LocalKey $remotePath
   $destination=Join-Path $root ("file-"+$key+".raw.bin")
   $started=[DateTime]::UtcNow.ToString("o")
-  $remoteBefore=$null
-  try {
-    $sizeResponse=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::GetFileSize)).GetResponse()
-    try {$remoteBefore=[int64]$sizeResponse.ContentLength} finally {$sizeResponse.Dispose()}
-    if($remoteBefore -gt 16777216){$evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="skipped_size_limit";remote_bytes_before=$remoteBefore;started_utc=$started});return}
-    $response=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::DownloadFile)).GetResponse()
-    try {
-      $sourceStream=$response.GetResponseStream()
-      $output=[IO.File]::Open($destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-      try {$sourceStream.CopyTo($output);$output.Flush($true)}
-      finally {$output.Dispose();$sourceStream.Dispose()}
-    } finally {$response.Dispose()}
+  $attempt=0
+  while($attempt -lt $script:MaxFtpSnapshotAttempts) {
+    $attempt++
+    $remoteBefore=$null
     $remoteAfter=$null
-    $sizeResponse=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::GetFileSize)).GetResponse()
-    try {$remoteAfter=[int64]$sizeResponse.ContentLength} finally {$sizeResponse.Dispose()}
-    $item=Get-Item -LiteralPath $destination
-    $hash=(Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
-    $stable=($remoteBefore -eq $remoteAfter -and $remoteAfter -eq $item.Length)
-    $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$item.Length;size_stable=$stable;sha256=$hash;local_file=[IO.Path]::GetFileName($destination)})
-  } catch {
-    $detail=$_.Exception.GetBaseException().Message
-    if(Test-Path -LiteralPath $destination) {
-      $partial=$destination+".partial"; Move-Item -LiteralPath $destination -Destination $partial
-      $item=Get-Item -LiteralPath $partial; $hash=(Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
-      $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="partial";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;error=$detail;local_bytes=$item.Length;sha256=$hash;local_file=[IO.Path]::GetFileName($partial)})
-    } else {$evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="unavailable";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;error=$detail})}
+    $sizeProbe="getsize"
+    if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+    if(Test-Path -LiteralPath ($destination+".partial")){Remove-Item -LiteralPath ($destination+".partial") -Force}
+    if(Test-Path -LiteralPath ($destination+".second")){Remove-Item -LiteralPath ($destination+".second") -Force}
+    try {
+      try {
+        $sizeResponse=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::GetFileSize)).GetResponse()
+        try {$remoteBefore=[int64]$sizeResponse.ContentLength} finally {$sizeResponse.Dispose()}
+      } catch {
+        $sizeProbe="getsize_unavailable"
+        $remoteBefore=$null
+      }
+      if($null -ne $remoteBefore -and $remoteBefore -gt $script:MaxRemoteFileBytes){$evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="skipped_size_limit";remote_bytes_before=$remoteBefore;started_utc=$started});return}
+      if($sizeProbe -eq "getsize_unavailable") {
+        $first=Save-BoundedDownload $remotePath $destination
+        $secondDestination=$destination+".second"
+        try {
+          $second=Save-BoundedDownload $remotePath $secondDestination
+        } finally {if(Test-Path -LiteralPath $secondDestination){Remove-Item -LiteralPath $secondDestination -Force}}
+        $stable=($first.sha256 -eq $second.sha256 -and $first.bytes -eq $second.bytes)
+        $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$first.bytes;size_stable=$stable;size_probe=$sizeProbe;stability_proof="double_get_sha256_match";second_sha256=$second.sha256;sha256=$first.sha256;local_file=[IO.Path]::GetFileName($destination)})
+        return
+      }
+      $response=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::DownloadFile)).GetResponse()
+      try {
+        $sourceStream=$response.GetResponseStream()
+        $output=[IO.File]::Open($destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try {$sourceStream.CopyTo($output);$output.Flush($true)}
+        finally {$output.Dispose();$sourceStream.Dispose()}
+      } finally {$response.Dispose()}
+      $sizeResponse=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::GetFileSize)).GetResponse()
+      try {$remoteAfter=[int64]$sizeResponse.ContentLength} finally {$sizeResponse.Dispose()}
+      $item=Get-Item -LiteralPath $destination
+      $hash=(Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+      $stable=($remoteBefore -eq $remoteAfter -and $remoteAfter -eq $item.Length)
+      $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$item.Length;size_stable=$stable;sha256=$hash;local_file=[IO.Path]::GetFileName($destination)})
+      return
+    } catch {
+      $detail=$_.Exception.GetBaseException().Message
+      if($detail -match "exceeds the 16777216-byte evidence cap") {
+        if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+        $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="skipped_size_limit";remote_bytes_before=$remoteBefore;started_utc=$started;error=$detail})
+        return
+      }
+      if($attempt -ge $script:MaxFtpSnapshotAttempts) {
+        if(Test-Path -LiteralPath $destination) {
+          $partial=$destination+".partial"; Move-Item -LiteralPath $destination -Destination $partial
+          $item=Get-Item -LiteralPath $partial; $hash=(Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
+          $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="partial";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;error=$detail;local_bytes=$item.Length;sha256=$hash;local_file=[IO.Path]::GetFileName($partial)})
+        } else {$evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="unavailable";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;error=$detail})}
+        return
+      }
+      if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+    }
   }
 }
 $files=@("/data/GoldHEN/plugins.ini","/data/GoldHEN/plugins.ini.pne-tmp","/data/GoldHEN/plugins.ini.pne-backup","/data/GoldHEN/ps4_neural_engine_install.log","/data/GoldHEN/plugins/ps4_neural_engine.prx","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-release.ini","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-tmp","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-backup","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-backup.001","/user/app/PNEU00004/app.json","/user/app/PNEU00004/app.xml","/user/app/PNEU00004/app.pkg","/user/app/PNEU00001/app.json","/user/app/PNEU00001/app.xml","/user/app/PNEU00001/app.pkg","/user/data/pkg/PS4-Neural-Engine-015.pkg","/data/pkg/PS4-Neural-Engine-015.pkg","/data/pkg/PS4-Neural-Engine-015-7609b5d2b536.pkg","/data/pkg/PS4-Neural-Engine-015-089684400316.pkg","/data/pkg/PS4-Neural-Engine-006-dfda3a974df8.pkg","/data/pkg/PS4-Neural-Engine-006-eb68c632848b.pkg","/data/pkg/PS4-Neural-Engine-006-a3c9eb2b185e.pkg","/data/pkg/PS4-Neural-Engine-006-0f0e7060fc3d.pkg","/data/pkg/PS4-Neural-Engine-006-8d95e10d45e9.pkg","/data/Loader_Logs.txt")

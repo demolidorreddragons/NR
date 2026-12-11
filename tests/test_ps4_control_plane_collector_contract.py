@@ -73,6 +73,27 @@ assert "16777216" in script, "large files must be bounded before GET"
 assert "Get-FileHash" in script
 assert "started_utc=$started" in script and "completed_utc=" in script
 
+# Failure #139: a single transient FTP failure (or a refused SIZE probe) on
+# the required installed app.pkg used to end the offline inspection with no
+# usable evidence. The collector must retry a bounded number of times and
+# must not let a failed size probe discard a downloadable file.
+assert "MaxFtpSnapshotAttempts" in script
+assert "while($attempt -lt $script:MaxFtpSnapshotAttempts)" in script
+assert "Save-BoundedDownload" in script
+assert '$sizeProbe="getsize_unavailable"' in script
+assert 'stability_proof="double_get_sha256_match"' in script
+assert "exceeds the 16777216-byte evidence cap" in script
+assert 'result="skipped_size_limit"' in script
+# The fallback still reads only the exact remote path, under the same cap,
+# and proves stability with two consecutive GETs of that same path.
+assert "Save-BoundedDownload $remotePath $destination" in script
+assert "$first.sha256 -eq $second.sha256" in script
+assert 'size_probe=$sizeProbe' in script
+# No substitution: the required installed entry is never satisfied from the
+# staged or app.json source PKG; its bytes still come from its own path.
+assert '"/user/app/PNEU00001/app.pkg"' in script
+assert "Save-RemoteFile" in script
+
 # RPI fingerprint remains GET-only; no BinLoader payload or mutating HTTP request.
 assert '$request.Method="GET"' in script
 assert "POST" not in script.upper()

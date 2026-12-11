@@ -61,6 +61,36 @@ FrameGenExecutorOutcome frame_generator_executor_execute(
         return fallback(state,
                         FrameGenExecutorResult::fallback_deadline,
                         verdict.blockers);
+    // Deadline with cost: an uncalibrated cost never
+    // authorizes synthesis, and a calibrated cost that does
+    // not fit before the midpoint presentation instant is a
+    // deadline miss (plain flip stays possible instead).
+    if (input.synthesis_cost_us == 0)
+        return fallback(
+            state,
+            FrameGenExecutorResult::fallback_cost_unproven,
+            verdict.blockers);
+    if (input.now_us + input.synthesis_cost_us >
+        in.own_flip.generated_present_us)
+        return fallback(state,
+                        FrameGenExecutorResult::fallback_deadline,
+                        verdict.blockers);
+    // Stable cadence: the presentation gate's equal-halves
+    // pacing proves one pair, not the flip stream. Same
+    // bounds as the own-flip planner; no evidence (0
+    // intervals) fails closed.
+    const std::uint64_t frame_interval_us =
+        in.decision.frame_interval_us;
+    if (input.cadence_intervals <
+            kFrameGenExecutorMinCadenceIntervals ||
+        frame_interval_us == 0 ||
+        input.cadence_jitter_us > frame_interval_us / 8 ||
+        input.cadence_jitter_us >
+            kFrameGenExecutorMaxCadenceJitterUs)
+        return fallback(
+            state,
+            FrameGenExecutorResult::fallback_cadence_unstable,
+            verdict.blockers);
     const std::uint64_t generation =
         in.identity.registration_generation;
     if (generation == state->last_generation &&
@@ -75,11 +105,30 @@ FrameGenExecutorOutcome frame_generator_executor_execute(
             FrameGenExecutorResult::fallback_invalid_surface,
             verdict.blockers);
 
-    const A2R10Result synth = a2r10_synthesize(
-        input.previous, input.current, input.generated,
-        input.offset_x_pixels, input.offset_y_pixels,
-        in.decision.previous_weight_permille,
-        in.decision.current_weight_permille);
+    A2R10BlockStats stats;
+    A2R10Result synth;
+    if (input.motion_estimation ==
+        A2R10MotionEstimation::global_translation) {
+        synth = a2r10_synthesize(
+            input.previous, input.current, input.generated,
+            input.offset_x_pixels, input.offset_y_pixels,
+            in.decision.previous_weight_permille,
+            in.decision.current_weight_permille);
+    } else {
+        const A2R10BlockSynthesisRequest block_request{
+            input.previous,
+            input.current,
+            input.generated,
+            input.offset_x_pixels,
+            input.offset_y_pixels,
+            in.decision.previous_weight_permille,
+            in.decision.current_weight_permille,
+            input.motion_estimation,
+            input.block_size_pixels,
+            input.search_radius_pixels,
+            &stats};
+        synth = a2r10_synthesize_blocks(block_request);
+    }
     if (synth != A2R10Result::ok)
         return fallback(
             state,
@@ -94,6 +143,7 @@ FrameGenExecutorOutcome frame_generator_executor_execute(
         FrameGenExecutorResult::synthesized_not_presented;
     outcome.blockers = verdict.blockers;
     outcome.synthesized = true;
+    outcome.stats = stats;
     // Presentation is still not authorized: no own-flip
     // executor/ABI exists in this revision.
     outcome.may_present_generated = false;
@@ -118,6 +168,10 @@ const char* frame_gen_executor_result_string(
             return "fallback_invalid_surface";
         case FrameGenExecutorResult::fallback_synthesis_failed:
             return "fallback_synthesis_failed";
+        case FrameGenExecutorResult::fallback_cost_unproven:
+            return "fallback_cost_unproven";
+        case FrameGenExecutorResult::fallback_cadence_unstable:
+            return "fallback_cadence_unstable";
     }
     return "unknown";
 }

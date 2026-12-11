@@ -104,4 +104,36 @@ std::uint32_t display_overlay_draw(const DisplaySurface& s,
                                    std::uint8_t* buffer,
                                    std::uint64_t buffer_bytes,
                                    const Rgba8Staging& staging) noexcept;
+// Precomputed display offsets for a rectangular region of
+// the surface (x0,y0,w,h), row-major, one u32 per pixel.
+// True when every offset was filled; false (fail-closed)
+// when the surface is unqualified or any pixel is out of
+// range. The bubble blit caches these once per locked
+// layout: display_overlay_draw recomputes display_pixel_offset
+// per pixel (~7 integer divisions each), so a 19k-pixel
+// bubble costs ~1ms even on fast host hardware and several
+// ms on the PS4 CPU -- scanout reaches the bubble's top row
+// ~260us after the flip event and its bottom row ~1.5ms
+// after, so the write loses the race mid-circle and the
+// bubble shows torn/sheared ("toda deformada") on device.
+// Offsets depend only on surface+layout, not on the frame
+// content, so caching them is exact, not an approximation.
+bool display_overlay_build_offsets(const DisplaySurface& s,
+                                   DisplayGpuMode gpu,
+                                   std::uint32_t x0, std::uint32_t y0,
+                                   std::uint32_t w, std::uint32_t h,
+                                   std::uint32_t* out_offsets) noexcept;
+// Alpha-composite staging through precomputed offsets:
+// staging pixel (x,y) in [x0,x0+w) x [y0,y0+h) uses
+// offsets[(y-y0)*w+(x-x0)]. Same blend/pack semantics as
+// display_overlay_draw, but no per-pixel offset math, so
+// the per-flip blit finishes inside vblank. Returns pixels
+// written; 0 when unqualified or offsets null. An
+// out-of-range offset stops the blit (fail-closed, keeps
+// what was already written).
+std::uint32_t display_overlay_draw_offsets(
+    const DisplaySurface& s, std::uint8_t* buffer,
+    std::uint64_t buffer_bytes, const Rgba8Staging& staging,
+    std::uint32_t x0, std::uint32_t y0, std::uint32_t w,
+    std::uint32_t h, const std::uint32_t* offsets) noexcept;
 }  // namespace pne::gcn8

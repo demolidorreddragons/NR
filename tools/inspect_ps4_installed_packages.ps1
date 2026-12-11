@@ -38,8 +38,27 @@ $targets = @(
 foreach ($target in $targets) {
   $entry = Get-EvidenceEntry $target.path
   if (-not $entry -or -not $entry.local_file -or $entry.result -notin @("ok","size_or_mutability_mismatch","partial")) {
-    $results.Add([pscustomobject]@{remote_path=$target.path;role=$target.role;status="not_collected";required=$target.required})
-    if ($target.required) { throw "Required installed package evidence is unavailable: $($target.path)" }
+    $collectorResult = if ($entry) { [string]$entry.result } else { "no_entry" }
+    $collectorError = if ($entry -and $entry.error) { [string]$entry.error } else { "" }
+    $results.Add([pscustomobject]@{remote_path=$target.path;role=$target.role;status="not_collected";required=$target.required;collector_result=$collectorResult;collector_error=$collectorError})
+    if ($target.required) {
+      # Diagnose, do not guess: report the collector verdict and whether the
+      # file name appears in the preserved /user/app/PNEU00001/ listing, so
+      # "absent on the console" is distinguishable from "GET failed". The
+      # gate still fails closed; only the message gains evidence.
+      $listed = "unknown"
+      $appListing = Get-ListingEntry "/user/app/PNEU00001/"
+      if ($appListing -and $appListing.local_file) {
+        $listingPath = Join-Path $env:EVIDENCE_DIR $appListing.local_file
+        if (Test-Path -LiteralPath $listingPath -PathType Leaf) {
+          $listingText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($listingPath))
+          $listed = if ($listingText -match "app\.pkg") { "true" } else { "false" }
+        }
+      }
+      $detail = "collector_result=$collectorResult; listed_in_app_directory=$listed"
+      if ($collectorError) { $detail += "; collector_error=$collectorError" }
+      throw "Required installed package evidence is unavailable: $($target.path) ($detail)"
+    }
     continue
   }
   $pkg = Join-Path $env:EVIDENCE_DIR $entry.local_file

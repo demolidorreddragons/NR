@@ -58,6 +58,13 @@ FrameGenExecutorInput complete_input(
     in.current = {curr.data(), kW, kH, kW};
     in.generated = {gen.data(), kW, kH, kW};
     in.now_us = 1034000;
+    // v15 gates: calibrated synthesis cost that fits before
+    // the midpoint instant, and stable cadence evidence
+    // (>= 30 intervals, jitter within 1/8 of the interval
+    // and <= 2000 us, mirroring the own-flip planner).
+    in.synthesis_cost_us = 1000;
+    in.cadence_intervals = 40;
+    in.cadence_jitter_us = 100;
     return in;
 }
 }  // namespace
@@ -68,7 +75,15 @@ int main() {
         kW * kH, 3u << 30 | 1023u << 20 | 1023u << 10 | 1023u);
     std::vector<std::uint32_t> gen(kW * kH, 0xdeadbeefu);
 
-    // Complete evidence: synthesizes, never presents.
+    // Complete evidence: synthesizes (block-motion path runs:
+    // 32 blocks), never presents. The fixture is a fade --
+    // uniform black prev, uniform white curr -- so no motion
+    // vector can explain any block (symmetric SAD ~1023 per
+    // channel, far over the 80 gate) and every block honestly
+    // takes the global-blend fallback; synthesis still
+    // succeeds and the output is the exact 50/50 blend
+    // (r10 == 512). A translating pattern that matches is
+    // covered by test_fg_block_synthesis.
     FrameGenExecutorState state;
     auto in = complete_input(prev, curr, gen);
     auto out = frame_generator_executor_execute(&state, in);
@@ -78,6 +93,10 @@ int main() {
     assert(out.fallback_plain_flip);
     assert(a2r10_unpack(gen[0]).r10 == 512);
     assert(state.synthesized_count == 1);
+    // 128x64 at 16px blocks: 8x4 blocks, all via fallback.
+    assert(out.stats.blocks_total == 32 &&
+           out.stats.blocks_matched == 0 &&
+           out.stats.blocks_fallback == 32);
 
     // Replay of the same pair: fallback, surface untouched.
     gen.assign(kW * kH, 0xdeadbeefu);
@@ -137,6 +156,62 @@ int main() {
         assert(o.result ==
                FrameGenExecutorResult::fallback_synthesis_failed);
         assert(!o.synthesized);
+    }
+    // v15 gates: uncalibrated cost, cost that does not fit
+    // before the midpoint instant, and missing/unstable
+    // cadence all fall back with the surface untouched.
+    {
+        auto bad = complete_input(prev, curr, gen);
+        bad.synthesis_cost_us = 0;
+        expect_fallback(bad,
+                        FrameGenExecutorResult::fallback_cost_unproven);
+    }
+    {
+        auto bad = complete_input(prev, curr, gen);
+        // now + cost passes generated_present_us (1033332 +
+        // 16666 = 1049998): 1034000 + 20000 > 1049998.
+        bad.synthesis_cost_us = 20000;
+        expect_fallback(bad,
+                        FrameGenExecutorResult::fallback_deadline);
+    }
+    {
+        auto bad = complete_input(prev, curr, gen);
+        bad.cadence_intervals = 5;  // below the 30 minimum
+        expect_fallback(
+            bad, FrameGenExecutorResult::fallback_cadence_unstable);
+    }
+    {
+        auto bad = complete_input(prev, curr, gen);
+        bad.cadence_jitter_us = 5000;  // above 2000 us and
+        // above interval/8 (33332/8 = 4166)
+        expect_fallback(
+            bad, FrameGenExecutorResult::fallback_cadence_unstable);
+    }
+    {
+        auto bad = complete_input(prev, curr, gen);
+        bad.cadence_jitter_us = 2000;  // exactly the 2000 us
+        // cap (and within interval/8 = 4166): still synthesizes.
+        FrameGenExecutorState fresh;
+        const auto o =
+            frame_generator_executor_execute(&fresh, bad);
+        assert(o.result == FrameGenExecutorResult::
+                               synthesized_not_presented);
+        assert(o.synthesized);
+    }
+    {
+        // Global-translation mode keeps the legacy path:
+        // same output, zero block stats.
+        auto global_in = complete_input(prev, curr, gen);
+        global_in.motion_estimation =
+            A2R10MotionEstimation::global_translation;
+        gen.assign(kW * kH, 0xdeadbeefu);
+        FrameGenExecutorState fresh;
+        const auto o =
+            frame_generator_executor_execute(&fresh, global_in);
+        assert(o.result == FrameGenExecutorResult::
+                               synthesized_not_presented);
+        assert(o.stats.blocks_total == 0);
+        assert(a2r10_unpack(gen[0]).r10 == 512);
     }
     // Null state never synthesizes.
     out = frame_generator_executor_execute(

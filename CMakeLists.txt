@@ -110,6 +110,9 @@ add_test(NAME frame_capture_evidence COMMAND test_frame_capture_evidence)
 add_executable(test_frame_generator_executor tests/test_frame_generator_executor.cpp platform/ps4/gcn8/host/frame_generator_executor.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
 target_include_directories(test_frame_generator_executor PRIVATE platform/ps4/gcn8/host)
 add_test(NAME frame_generator_executor COMMAND test_frame_generator_executor)
+add_executable(test_fg_block_synthesis tests/test_fg_block_synthesis.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
+target_include_directories(test_fg_block_synthesis PRIVATE platform/ps4/gcn8/host)
+add_test(NAME fg_block_synthesis COMMAND test_fg_block_synthesis)
 
 # FPS bubble rasterizer into CPU staging (host-side draw logic)
 add_executable(test_fps_bubble_raster tests/test_fps_bubble_raster.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
@@ -170,6 +173,9 @@ add_test(NAME bubble_gate COMMAND test_bubble_gate)
 add_executable(test_neural_fg_device_gate tests/test_neural_fg_device_gate.cpp)
 target_include_directories(test_neural_fg_device_gate PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME neural_fg_device_gate COMMAND test_neural_fg_device_gate)
+add_executable(test_pixels_probe tests/test_pixels_probe.cpp)
+target_include_directories(test_pixels_probe PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME pixels_probe COMMAND test_pixels_probe)
 add_executable(test_audited_export_verify tests/test_audited_export_verify.cpp)
 target_include_directories(test_audited_export_verify PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME audited_export_verify COMMAND test_audited_export_verify)
@@ -188,6 +194,9 @@ add_test(NAME own_flip_exec COMMAND test_own_flip_exec)
 add_executable(test_fg_pending_diag tests/test_fg_pending_diag.cpp)
 target_include_directories(test_fg_pending_diag PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME fg_pending_diag COMMAND test_fg_pending_diag)
+add_executable(test_own_flip_proof_chain tests/test_own_flip_proof_chain.cpp)
+target_include_directories(test_own_flip_proof_chain PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME own_flip_proof_chain COMMAND test_own_flip_proof_chain)
 add_executable(test_display_overlay tests/test_display_overlay.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_display_overlay PRIVATE platform/ps4/gcn8/host)
 add_test(NAME display_overlay COMMAND test_display_overlay)
@@ -289,6 +298,17 @@ endif()
 add_executable(test_gnm_enhance_dispatch tests/test_gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp)
 target_include_directories(test_gnm_enhance_dispatch PRIVATE platform/ps4/gcn8/host)
 add_test(NAME gnm_enhance_dispatch COMMAND test_gnm_enhance_dispatch)
+
+# GPU image_enhance self-test, host proof (NR v15 frente 2):
+# the .comp transliterated in gpu_enhance_simulator.cpp runs
+# the bridge-prepared dispatch over the pattern surface and
+# must verify 4096/4096 bit-exact vs the CPU reference
+# (mismatches=0), plus a differential sweep over both
+# formats, edge pixels and the param grid. Same bridge
+# sources as test_nr_runtime_bridge, plus the simulator.
+add_executable(test_gpu_enhance_selftest tests/test_gpu_enhance_selftest.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/gpu_enhance_simulator.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
+target_include_directories(test_gpu_enhance_selftest PRIVATE platform/ps4/gcn8/host platform/ps4/gcn8/ps4 platform/ps4/goldhen/plugin)
+add_test(NAME gpu_enhance_selftest COMMAND test_gpu_enhance_selftest)
 
 # Packed-v1 model loader (fail-closed mirror of
 # tools/validate_model_manifest.py; host-side, synthetic fixtures)
