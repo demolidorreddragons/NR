@@ -1068,12 +1068,6 @@ static void *flip_event_thread(void *arg) {
   // (scanout_timing_unproven). Evidence/target below use
   // GetFlipStatus.currentBuffer at the flip event itself.
   (void)flip_queue_pop(&rec, event_us);
-  if (!pne_nr_runtime_overlay_on()) {
-   pne_bubble_scanout_reset(&scanout);
-   gate_ready_logged = 0;
-   pne_nr_runtime_set_bubble_write_authorized(0);
-   continue;
-  }
   // Fresh snapshot for the draw: the registration may have
   // changed while waiting; never draw from torn globals, and
   // never draw a record from a previous registration.
@@ -1119,6 +1113,19 @@ static void *flip_event_thread(void *arg) {
     "current=%d gen=%llu\n", (int)own_flip_exec.state,
     pne_own_flip_exec_blocker(&own_flip_exec),
     st.currentBuffer, (unsigned long long)disp.generation);
+  // Overlay off must not drop the one-shot observation: a
+  // toggle-off between submit and present would otherwise
+  // consume the generated-present/fallback events without
+  // feeding observe, stranding the executor in SUBMITTED and
+  // losing the only proof attempt. Snapshot/status/pending/
+  // observe above are read-only, so they still run while off;
+  // only drawing/gating stop here (v15).
+  if (!pne_nr_runtime_overlay_on()) {
+   pne_bubble_scanout_reset(&scanout);
+   gate_ready_logged = 0;
+   pne_nr_runtime_set_bubble_write_authorized(0);
+   continue;
+  }
   if (own_surface.prepared &&
       st_result == 0 &&
       st.currentBuffer == own_surface.index &&

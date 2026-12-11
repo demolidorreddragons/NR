@@ -145,3 +145,55 @@ unevidenced and not implemented). Midpoint presentation also
 needs `interval/2` on the vsync grid; the grid period is not
 evidenced in this repo, so the log reports
 `fg_midpoint_vsync_period_unproven` instead of assuming 60 Hz.
+
+## Own-flip proof chain (v15, host-proven, device proof still open)
+
+`tests/test_own_flip_proof_chain.cpp` drives the whole chain end
+to end through the same functions `main.c` calls, in the same
+order, with a 30 fps title shape (33,332 us interval): exact-token
+opt-in -> 40 stable cadence intervals -> pending evidence
+(`min_pending=0`, `max_zero_streak=1`) -> phase verdict
+`fg_pending_zero_window_observed` (event samples still pending=3,
+queue drains at the quarter phase) -> planner `none` from the real
+cadence (midpoint/submit_by checked) -> quarter-phase midpoint
+decide `none` (the flip-event decide with pending=3 stays
+`own_flip_pending_flips`) -> exactly one submit, recorded only
+because decide closed with `none` (a second decide is
+`own_flip_already_attempted`) -> generated present observed exactly
+at the midpoint -> game fallback observed one interval later ->
+assembled v9 proof `none`, `pne_own_flip_proven==1`. The negative
+controls prove the fail-closed side: gpu pending, missing opt-in /
+surface, advanced current, unmeasured copy, missed deadline and
+failed status each block the decide and record no submit; a
+VSYNC-paced present (next vblank) fails `own_flip_pacing_invalid`
+honestly; generation change, present timeout (>3 intervals) and a
+failed flip result latch with no proof. No gate is relaxed:
+submission still needs pending==0 AND gpu_pending==0 at the submit
+instant, stable cadence, qualified distinct surface, opt-in, copy
+budget and deadline.
+
+Device status (klog v13): `own_flip_pending min_pending=1-2`,
+`max_zero_streak=0` at every sampled phase, i.e. the queue has
+never been observed drained on the console, so the v15 chain has
+not executed there and `own_flip_not_executed` is still the honest
+device verdict. The chain closes on device the first time a
+quarter-phase sample reports pending==0/gpu_pending==0 with the
+opt-in file present; the log lines that prove it are, in order,
+`fg_pending_phase verdict=fg_pending_zero_window_observed`,
+`fg_midpoint decide blocker=none` (or `own_flip decide
+blocker=none`), `own_flip_submit result=0`, `own_flip_observe
+state=2 blocker=own_flip_awaiting_fallback`, then `own_flip_observe
+state=3 blocker=none`. If the phase verdict instead stays
+`fg_pending_never_zero_queue_blocks_midpoint`, the exact blocker
+is the queue, not the planner, and no flip is attempted.
+
+Wiring change in this version (`main.c`, flip-event thread): the
+overlay-off early `continue` moved to after
+`pne_own_flip_exec_observe`, so a toggle-off between submit and
+present can no longer consume the generated-present/fallback
+events without feeding observe and strand the one-shot executor
+in SUBMITTED. Snapshot/status/pending/observe above it are
+read-only and still run while off; only drawing/gating stop. This
+is a host-unverifiable thread-ordering change (PS4-only file):
+it needs the PRX build + a device run, and no deploy is part of
+this front.
