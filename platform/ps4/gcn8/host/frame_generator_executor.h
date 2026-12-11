@@ -101,7 +101,10 @@ struct FrameGenExecutorInput {
 
 enum class FrameGenExecutorResult : std::uint8_t {
     // Generated frame synthesized into the owned surface.
-    // NOT presented: no own-flip executor exists yet.
+    // NOT presented: this executor never submits a flip;
+    // presentation is the plugin own-flip executor's job
+    // (own_flip_exec.h, wired in main.c) and only after its
+    // executed-flip proof closes on device.
     synthesized_not_presented,
     fallback_blocked,           // gate evidence incomplete
     fallback_pixels_unproven,   // no coherent pixel capture
