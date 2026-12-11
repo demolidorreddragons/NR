@@ -25,6 +25,7 @@
 #include "boundary_vectors.h"
 #include "own_flip_probe.h"
 #include "own_flip_exec.h"
+#include "fg_pending_diag.h"
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -760,6 +761,49 @@ static const char *own_flip_prepare_surface(
  return blocker;
 }
 
+// One-shot own-flip submission attempt, shared by the flip
+// event and the pre-midpoint phase sample (fg_pending_diag.h).
+// Caller already closed planner+executor decide (pending==0
+// and gpu_pending==0 at this instant, qualified surface,
+// opt-in, copy budget). Refresh content from the displayed
+// buffer, then submit only if still inside the planner
+// deadline; aborting (no flip) beats stale/off-pace content.
+static void own_flip_attempt_submit(
+ PneOwnFlipExec *exec, PneOwnFlipSurface *surface,
+ const PneDispSnapshot *disp, int32_t rel, int32_t current,
+ const PneOwnFlipPlan *plan, int32_t handle, int *aborts,
+ uint64_t previous_present_us) {
+ const uint64_t need = pne_own_flip_surface_bytes(
+  disp->attr.pitchInPixel, disp->attr.height);
+ const uint64_t copy_begin = pne_now_us();
+ memcpy(surface->address, disp->buffers[rel], (size_t)need);
+ surface->measured_copy_us = pne_now_us() - copy_begin;
+ const uint64_t submit_us = pne_now_us();
+ if (!need || submit_us > plan->submit_by_us) {
+  ++*aborts;
+  final_printf("own_flip abort reason=midpoint_missed "
+   "aborts=%d copy_us=%llu gen=%llu\n", *aborts,
+   (unsigned long long)surface->measured_copy_us,
+   (unsigned long long)disp->generation);
+  if (*aborts >= 3)
+   pne_own_flip_exec_latch(exec, "own_flip_midpoint_missed");
+  return;
+ }
+ const int32_t flip_result = g_submit_flip(
+  handle, surface->index, ORBIS_VIDEO_OUT_FLIP_VSYNC,
+  PNE_OWN_FLIP_ARG);
+ pne_own_flip_exec_record_submit(exec, disp->generation,
+  surface->index, current, (uint32_t)(disp->num + 1),
+  plan->interval_us, previous_present_us, submit_us,
+  flip_result);
+ final_printf("own_flip_submit result=%d index=%d "
+  "previous=%d interval_us=%llu blocker=%s gen=%llu\n",
+  flip_result, surface->index, current,
+  (unsigned long long)plan->interval_us,
+  pne_own_flip_exec_blocker(exec),
+  (unsigned long long)disp->generation);
+}
+
 // Flip-event thread: registers for flip events on the
 // captured game VideoOut handle (once per handle) and draws
 // the bubble into the buffer the event just put on scanout.
@@ -809,6 +853,18 @@ static void *flip_event_thread(void *arg) {
  int own_flip_opt_in = -1;
  int own_flip_aborts = 0;
  const char *last_own_flip_blocker = NULL;
+ // Phase-bucketed pending evidence (fg_pending_diag.h):
+ // pending=3 was only ever sampled at flip instants, so a
+ // queue draining before the midpoint was indistinguishable
+ // from one that never drains. Bucket 0 is fed at the event;
+ // buckets 1-3 are read-only GetFlipStatus polls woken by the
+ // equeue wait timeout between events.
+ PneFgPendingPhase fg_phase;
+ pne_fg_pending_phase_reset(&fg_phase, 0);
+ uint32_t fg_phase_mask = 0;
+ int32_t fg_event_current = -1;
+ const char *fg_phase_logged_verdict = NULL;
+ uint64_t fg_phase_logged_generation = 0;
  static uint8_t export_chunk[1024 * 1024];
  while (atomic_load(&g_running)) {
   PneDispSnapshot disp;
@@ -880,6 +936,30 @@ static void *flip_event_thread(void *arg) {
   // blocking forever in the kernel. Timeout type is the
   // libkernel header's OrbisKernelUseconds (microseconds).
   OrbisKernelUseconds timeout_us = 100000;
+  // Wake at the next pending-phase target (quarter/midpoint/
+  // three-quarter) while diagnosis is inconclusive, or while
+  // an opted-in one-shot attempt could still use a drained
+  // queue. Read-only status polls only; if the wait timeout
+  // semantics differ on device, no phase sample is fed and
+  // the verdict honestly stays coverage-unproven.
+  if (registered_handle != 0 && g_get_flip_status &&
+      cadence.generation == disp.generation &&
+      pne_nr_runtime_overlay_on() &&
+      (!pne_fg_pending_phase_coverage_proven(&fg_phase) ||
+       (own_flip_opt_in == 1 &&
+        own_flip_exec.state == PNE_OWN_FLIP_IDLE))) {
+   const uint64_t fg_interval =
+       pne_flip_cadence_avg_us(&cadence);
+   const uint64_t fg_target = pne_fg_phase_next_target_us(
+       cadence.last_event_us, fg_interval, fg_phase_mask);
+   const uint64_t fg_now = pne_now_us();
+   if (fg_target && fg_now < cadence.last_event_us + fg_interval) {
+    const uint64_t fg_delta =
+        fg_target > fg_now ? fg_target - fg_now : 1000;
+    timeout_us = fg_delta < 100000
+        ? (OrbisKernelUseconds)fg_delta : 100000;
+   }
+  }
   const int wait_result =
       sceKernelWaitEqueue(queue, &event, 1, &out, &timeout_us);
   if (wait_result != 0 || out < 1) {
@@ -888,6 +968,92 @@ static void *flip_event_thread(void *arg) {
    // this repo) previously looped with no sleep at all --
    // disp_snapshot/overlay_on mutex churn at full CPU,
    // contending the submit thread's record_flip locks.
+   // Phase sample between flip events (see fg_phase above).
+   if (registered_handle != 0 && g_get_flip_status &&
+       pne_nr_runtime_overlay_on() &&
+       disp_snapshot(&disp) &&
+       disp.handle == registered_handle &&
+       cadence.generation == disp.generation) {
+    const uint64_t fg_interval =
+        pne_flip_cadence_avg_us(&cadence);
+    const uint64_t fg_target = pne_fg_phase_next_target_us(
+        cadence.last_event_us, fg_interval, fg_phase_mask);
+    const uint64_t fg_now = pne_now_us();
+    if (fg_target && fg_now >= fg_target &&
+        fg_now < cadence.last_event_us + fg_interval) {
+     OrbisVideoOutFlipStatus pst = {0};
+     const int32_t pst_result =
+         g_get_flip_status(registered_handle, &pst);
+     const int32_t bucket = pne_fg_pending_phase_add(
+         &fg_phase, disp.generation, pst_result,
+         pst.numFlipPending, pst.numGpuFlipPending,
+         cadence.last_event_us, fg_interval, fg_now);
+     if (bucket > 0) {
+      fg_phase_mask |= 1u << (uint32_t)bucket;
+      const char *verdict =
+          pne_fg_pending_phase_verdict(&fg_phase);
+      if (verdict != fg_phase_logged_verdict ||
+          fg_phase_logged_generation != disp.generation) {
+       fg_phase_logged_verdict = verdict;
+       fg_phase_logged_generation = disp.generation;
+       final_printf("fg_pending_phase verdict=%s "
+        "min_pending=%d/%d/%d/%d samples=%u/%u/%u/%u "
+        "constant_pending=%d buffers=%d interval_us=%llu "
+        "vsync=%s gen=%llu\n", verdict,
+        fg_phase.min_pending[0], fg_phase.min_pending[1],
+        fg_phase.min_pending[2], fg_phase.min_pending[3],
+        fg_phase.samples[0], fg_phase.samples[1],
+        fg_phase.samples[2], fg_phase.samples[3],
+        fg_phase.constant_pending, disp.num,
+        (unsigned long long)fg_interval,
+        pne_fg_midpoint_vsync_class(fg_interval, 0),
+        (unsigned long long)disp.generation);
+      }
+      // Quarter phase: the only pre-midpoint sample with copy
+      // time left. Re-run the unchanged planner+executor
+      // decide with pending sampled now; submission still
+      // requires pending==0/gpu_pending==0 at this instant.
+      if (bucket == 1 &&
+          own_flip_exec.state == PNE_OWN_FLIP_IDLE &&
+          own_flip_opt_in == 1 && own_surface.prepared) {
+       const PneOwnFlipSurfaceInput psurface_in = {
+        own_surface.index, disp.start, disp.num, 1,
+        own_surface.address_distinct,
+        own_surface.register_result, disp.attr.pitchInPixel,
+        disp.attr.height, own_surface.bytes, disp.generation,
+        own_surface.generation};
+       const int psurface_qualified =
+           pne_own_flip_surface_qualified(&psurface_in);
+       const PneFgMidpointInput min_in = {
+        {g_submit_flip != NULL, &cadence, disp.generation,
+         pst.numFlipPending, psurface_qualified,
+         own_flip_opt_in, fg_now},
+        psurface_qualified, pst_result == 0,
+        pst.currentBuffer, fg_event_current, disp.start,
+        disp.num, pst.numGpuFlipPending,
+        own_surface.measured_copy_us};
+       PneOwnFlipPlan mplan;
+       const char *mdecide = pne_fg_midpoint_decide(
+           &own_flip_exec, &min_in, &mplan);
+       if (!strcmp(mdecide, "none")) {
+        const int32_t mrel = pst.currentBuffer - disp.start;
+        if (mrel >= 0 && mrel < disp.num &&
+            disp.buffers[mrel])
+         own_flip_attempt_submit(&own_flip_exec,
+          &own_surface, &disp, mrel, pst.currentBuffer,
+          &mplan, registered_handle, &own_flip_aborts,
+          cadence.last_event_us);
+       } else if (mdecide != last_own_flip_blocker) {
+        last_own_flip_blocker = mdecide;
+        final_printf("fg_midpoint decide blocker=%s "
+         "pending=%d gpu_pending=%d gen=%llu\n", mdecide,
+         pst.numFlipPending, pst.numGpuFlipPending,
+         (unsigned long long)disp.generation);
+       }
+      }
+     }
+    }
+   }
    sceKernelUsleep(1000);
    continue;
   }
@@ -975,6 +1141,15 @@ static void *flip_event_thread(void *arg) {
    st.numFlipPending, disp.start, disp.num);
   if (st_result == 0)
    pne_flip_cadence_add(&cadence, disp.generation, event_us);
+  // Phase bucket 0 (flip instant) + reset per-interval phase
+  // mask; buckets 1-3 are polled between events above.
+  fg_event_current = st.currentBuffer;
+  fg_phase_mask = 0;
+  if (pne_fg_pending_phase_add(&fg_phase, disp.generation,
+       st_result, st.numFlipPending, st.numGpuFlipPending,
+       cadence.last_event_us,
+       pne_flip_cadence_avg_us(&cadence), event_us) == 0)
+   fg_phase_mask = 1u << 0;
   pthread_mutex_lock(&g_flip_lock);
   const PneFlipIdentity identity = g_flip_identity;
   pthread_mutex_unlock(&g_flip_lock);
@@ -1166,11 +1341,16 @@ static void *flip_event_thread(void *arg) {
     st.numFlipPending, surface_qualified, own_flip_opt_in,
     pne_now_us()};
    PneOwnFlipPlan plan = pne_own_flip_plan(&plan_in);
-   if (own_flip_opt_in && !own_surface.prepared &&
-       own_flip_exec.state == PNE_OWN_FLIP_IDLE &&
-       plan.blocker[0] == 'o' &&
-       !strcmp(plan.blocker,
-        "own_flip_generated_surface_missing")) {
+   // Preparation (alloc/copy/register, no flip) is decoupled
+   // from pending depth: gating it behind pending==0 at the
+   // flip instant meant the surface could never exist before
+   // a pre-midpoint zero window. Symbol+stable cadence are
+   // already implied by these planner blockers; submission
+   // still requires pending==0 at the submit instant.
+   if (pne_fg_surface_prep_allowed(plan.blocker,
+        own_flip_opt_in,
+        own_flip_exec.state == PNE_OWN_FLIP_IDLE,
+        own_surface.prepared)) {
     const char *prep = own_flip_prepare_surface(
      &own_surface, &disp, disp.buffers[rel]);
     if (strcmp(prep, "none")) {
@@ -1201,41 +1381,9 @@ static void *flip_event_thread(void *arg) {
        decide, (unsigned long long)disp.generation);
      }
     } else {
-     // Refresh content from the displayed buffer, then submit
-     // only if still inside the planner deadline; aborting
-     // (no flip) beats presenting stale content off-pace.
-     const uint64_t need = pne_own_flip_surface_bytes(
-      disp.attr.pitchInPixel, disp.attr.height);
-     const uint64_t copy_begin = pne_now_us();
-     memcpy(own_surface.address, disp.buffers[rel],
-      (size_t)need);
-     own_surface.measured_copy_us =
-      pne_now_us() - copy_begin;
-     const uint64_t submit_us = pne_now_us();
-     if (!need || submit_us > plan.submit_by_us) {
-      ++own_flip_aborts;
-      final_printf("own_flip abort reason=midpoint_missed "
-       "aborts=%d copy_us=%llu gen=%llu\n", own_flip_aborts,
-       (unsigned long long)own_surface.measured_copy_us,
-       (unsigned long long)disp.generation);
-      if (own_flip_aborts >= 3)
-       pne_own_flip_exec_latch(&own_flip_exec,
-        "own_flip_midpoint_missed");
-     } else {
-      const int32_t flip_result = g_submit_flip(
-       registered_handle, own_surface.index,
-       ORBIS_VIDEO_OUT_FLIP_VSYNC, PNE_OWN_FLIP_ARG);
-      pne_own_flip_exec_record_submit(&own_flip_exec,
-       disp.generation, own_surface.index, st.currentBuffer,
-       (uint32_t)(disp.num + 1), plan.interval_us,
-       cadence.last_event_us, submit_us, flip_result);
-      final_printf("own_flip_submit result=%d index=%d "
-       "previous=%d interval_us=%llu blocker=%s gen=%llu\n",
-       flip_result, own_surface.index, st.currentBuffer,
-       (unsigned long long)plan.interval_us,
-       pne_own_flip_exec_blocker(&own_flip_exec),
-       (unsigned long long)disp.generation);
-     }
+     own_flip_attempt_submit(&own_flip_exec, &own_surface,
+      &disp, rel, st.currentBuffer, &plan, registered_handle,
+      &own_flip_aborts, cadence.last_event_us);
     }
    }
    const PneOwnFlipProofInput fproof =

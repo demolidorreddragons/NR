@@ -152,25 +152,74 @@ class GpuProbeTests(unittest.TestCase):
                              ["nvngx_dlss.dll"])
 
 
+class GeometryPlanTests(unittest.TestCase):
+    def test_geometry_matches_pinned_reference_examples(self):
+        # docs/network.md examples at the pinned commit.
+        geo = route.reference_geometry(512, 512)
+        self.assertEqual((geo["field_width"], geo["field_height"]),
+                         (576, 512))
+        self.assertEqual(
+            [(l["width"], l["height"]) for l in geo["levels"]],
+            [(288, 256), (144, 128), (72, 64), (36, 32), (20, 16),
+             (12, 8)])
+        geo = route.reference_geometry(1920, 1080)
+        self.assertEqual((geo["field_width"], geo["field_height"]),
+                         (1920, 1152))
+        self.assertEqual(geo["levels"][0],
+                         {"width": 960, "height": 576})
+        self.assertEqual(geo["levels"][5], {"width": 32, "height": 20})
+
+    def test_geometry_refuses_sizes_reference_refuses(self):
+        with self.assertRaises(route.RouteError):
+            route.reference_geometry(16, 512)
+
+    def test_capture_plan_transition_dims_and_skip_sources(self):
+        plan = route.capture_plan(1920, 1080)
+        by_block = {r["block"]: r for r in plan["records"]}
+        self.assertEqual(
+            {b: (r["in_w"], r["in_h"], r["out_w"], r["out_h"],
+                 r["skip_source_block"])
+             for b, r in by_block.items()},
+            {48: (60, 36, 120, 72, 22), 56: (120, 72, 240, 144, 14),
+             62: (240, 144, 480, 288, 8),
+             66: (480, 288, 960, 576, 4)})
+        for r in plan["records"]:
+            self.assertEqual((r["layout"], r["dtype"]),
+                             ("NHWC", "e4m3"))
+            self.assertIn("NOT the transition",
+                          r["stock_boundary_warning"])
+            self.assertEqual(
+                r["files"]["input_file"]["elements"],
+                r["in_c"] * r["in_w"] * r["in_h"])
+
+
 class AssembleDumpTests(unittest.TestCase):
-    """Synthetic captures: prove assembler mechanics/refusals only."""
+    """Synthetic captures: prove assembler mechanics/refusals only.
+    Values are on the E4M3 grid and dims follow the pinned
+    geometry for valid 128x128, as a real capture must."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        plan = route.capture_plan(128, 128)
         records = []
-        for block, c in sorted(TRANSITION_CHANNELS.items()):
-            count = c * 4 * 4
-            expected = [i / 1000 for i in range(count)]
-            candidate = [v + 0.001 for v in expected]
-            (self.root / f"b{block}_expected.f32").write_bytes(
-                struct.pack(f"<{count}f", *expected))
-            (self.root / f"b{block}_candidate.f32").write_bytes(
-                struct.pack(f"<{count}f", *candidate))
+        for spec in plan["records"]:
+            block = spec["block"]
+            for side in ("input", "skip", "expected", "candidate"):
+                count = spec["files"][f"{side}_file"]["elements"]
+                base = [0.5, -0.25, 1.0, 0.125]
+                values = [base[i % 4] for i in range(count)]
+                if side == "candidate":
+                    values = [v + 0.001 for v in values]
+                (self.root / f"b{block}_{side}.f32").write_bytes(
+                    struct.pack(f"<{count}f", *values))
             records.append({
-                "block": block, "in_h": 4, "in_w": 4,
-                "out_h": 4, "out_w": 4, "layout": "NHWC",
-                "dtype": "fp32", "capture_format": "f32le",
+                "block": block, "in_h": spec["in_h"],
+                "in_w": spec["in_w"], "out_h": spec["out_h"],
+                "out_w": spec["out_w"], "layout": "NHWC",
+                "dtype": "e4m3", "capture_format": "f32le",
+                "input_file": f"b{block}_input.f32",
+                "skip_file": f"b{block}_skip.f32",
                 "expected_file": f"b{block}_expected.f32",
                 "candidate_file": f"b{block}_candidate.f32"})
         self.capture = {
@@ -179,6 +228,17 @@ class AssembleDumpTests(unittest.TestCase):
             "source_description": "synthetic unit-test fixture",
             "export_sha256": AUDITED_STAGE_SHA256,
             "tolerance_milli": 2,
+            "reference": {
+                "repo": route.PINNED_REFERENCE_REPO,
+                "commit": route.PINNED_REFERENCE_COMMIT,
+                "capture_point": route.REQUIRED_CAPTURE_POINT,
+                "instrumentation": "synthetic fixture"},
+            "input": {
+                "valid_width": 128, "valid_height": 128,
+                "features_sha256": "a" * 64,
+                "description": "synthetic fixture"},
+            "candidate": {"implementation": "fixture",
+                          "version": "test"},
             "records": records}
         self.capture_path = self.root / "capture.json"
         self.manifest = self.root / "manifest.json"
@@ -232,6 +292,43 @@ class AssembleDumpTests(unittest.TestCase):
         # Capture path escape.
         self.capture["records"][0]["candidate_file"] = "../outside.f32"
         self._write_capture()
+        with self.assertRaises(route.RouteError):
+            route.assemble_dump(self.capture_path, self.manifest)
+
+    def test_provenance_geometry_grid_and_tolerance_refusals(self):
+        import copy
+        good = copy.deepcopy(self.capture)
+        # Unpinned reference commit / stock capture point / missing
+        # input hash / missing candidate identity.
+        for mutate in (
+                lambda c: c["reference"].update(commit="0" * 40),
+                lambda c: c["reference"].update(
+                    capture_point="block-48"),
+                lambda c: c["input"].update(features_sha256="nope"),
+                lambda c: c.pop("candidate"),
+                lambda c: c["records"][0].update(out_w=999),
+                lambda c: c["records"][0].update(dtype="fp32"),
+                lambda c: c["records"][0].pop("skip_file")):
+            self.capture = copy.deepcopy(good)
+            mutate(self.capture)
+            self._write_capture()
+            with self.assertRaises(route.RouteError):
+                route.assemble_dump(self.capture_path, self.manifest)
+        self.capture = good
+        self._write_capture()
+        # Expected off the E4M3 grid (wrong dtype/scaling/capture).
+        spec = route.capture_plan(128, 128)["records"][0]
+        count = spec["files"]["expected_file"]["elements"]
+        (self.root / "b48_expected.f32").write_bytes(
+            struct.pack(f"<{count}f", *([0.001] * count)))
+        with self.assertRaises(route.RouteError):
+            route.assemble_dump(self.capture_path, self.manifest)
+        (self.root / "b48_expected.f32").write_bytes(struct.pack(
+            f"<{count}f",
+            *([0.5, -0.25, 1.0, 0.125][i % 4] for i in range(count))))
+        # Candidate outside tolerance must not become vectors.
+        (self.root / "b48_candidate.f32").write_bytes(
+            struct.pack(f"<{count}f", *([0.75] * count)))
         with self.assertRaises(route.RouteError):
             route.assemble_dump(self.capture_path, self.manifest)
 
