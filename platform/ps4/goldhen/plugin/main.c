@@ -432,6 +432,30 @@ static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
 static OrbisPthread g_input_thread;
 static bool g_input_thread_started = false;
+// Audited export verification, shared between the dedicated
+// export thread (writer, started at plugin_load) and the flip
+// thread (reader for the neural/FG gate). state: 0=not
+// started, 1=hashing, 2=done (terminal for this load).
+// verified is meaningful only once state==2; it is never
+// set by default and never asserted without the exact-size +
+// SHA-256 match. Deliberately NOT owned by the flip thread:
+// v13 proved the old placement unreachable -- verification
+// there ran only after the bubble gate was ready, which
+// needs scanout + identity + layout + GPU fence, so a title
+// that never proves the bubble left klog with no
+// export_verify line at all and neural/FG gated on
+// export_unverified with no diagnosis.
+static atomic_int g_export_state = ATOMIC_VAR_INIT(0);
+static atomic_int g_export_verified = ATOMIC_VAR_INIT(0);
+// Terminal verdict detail, written once by the export thread
+// (or by plugin_load on thread-creation failure) and re-logged
+// by the flip thread: the thread's own load-time line predates
+// every klog capture, so without this the verdict would stay
+// invisible on device even when verification ran.
+static _Atomic uint64_t g_export_fed = 0;
+static atomic_int g_export_reason = ATOMIC_VAR_INIT(0);
+static OrbisPthread g_export_thread;
+static bool g_export_thread_started = false;
 
 // Monotonic us clock for the bridge enhance cap/adaptation.
 static uint64_t pne_now_us(void) {
@@ -804,6 +828,83 @@ static void own_flip_attempt_submit(
   (unsigned long long)disp->generation);
 }
 
+// Dedicated export-verification thread, started at
+// plugin_load: streams the audited packed stage in 64 KiB
+// chunks (pne_export_verify_stream) and logs begin + one
+// terminal done line (verified/fed/reason) exactly once per
+// load, independent of the toggle, the flip-event
+// registration, the pixels probe and the bubble gate. The
+// flip thread re-logs the stored verdict on first sight
+// (export_verify status ...) because a load-time line
+// predates every klog capture. Yielding 1 ms per MiB keeps
+// the hash off the game's threads; unload aborts at the next
+// yield. Peak RAM is one 64 KiB chunk plus verifier state --
+// the 147,683,778-byte stage is never loaded into RAM.
+// Absent / short / overlong / wrong-hash / read-error all
+// leave g_export_verified at 0; nothing is fabricated or
+// retried.
+static int pne_export_verify_yield(void* arg) {
+ (void)arg;
+ if (!atomic_load(&g_running)) return 0;
+ sceKernelUsleep(1000);
+ return 1;
+}
+
+static void* export_verify_thread(void* arg) {
+ (void)arg;
+ static uint8_t export_chunk[PNE_EXPORT_VERIFY_CHUNK_BYTES];
+ atomic_store(&g_export_state, 1);
+ FILE* f = fopen(PNE_AUDITED_STAGE_PATH, "rb");
+ if (!f) {
+  final_printf("export_verify missing path=%s\n",
+   PNE_AUDITED_STAGE_PATH);
+  atomic_store(&g_export_verified, 0);
+  atomic_store(&g_export_fed, 0);
+  atomic_store(&g_export_reason, PNE_EXPORT_REASON_MISSING);
+  atomic_store(&g_export_state, 2);
+  return NULL;
+ }
+ PneExportVerifier verifier;
+ if (!pne_export_verifier_init_audited(&verifier)) {
+  final_printf("export_verify failed reason=init_failed path=%s\n",
+   PNE_AUDITED_STAGE_PATH);
+  fclose(f);
+  atomic_store(&g_export_verified, 0);
+  atomic_store(&g_export_fed, 0);
+  atomic_store(&g_export_reason, PNE_EXPORT_REASON_INIT_FAILED);
+  atomic_store(&g_export_state, 2);
+  return NULL;
+ }
+ final_printf("export_verify begin bytes=%llu\n",
+  (unsigned long long)PNE_AUDITED_STAGE_BYTES);
+ PneExportVerifyResult result;
+ pne_export_verify_stream(f, &verifier, export_chunk,
+  sizeof(export_chunk), pne_export_verify_yield, NULL,
+  &result);
+ fclose(f);
+ atomic_store(&g_export_fed, result.fed);
+ if (!atomic_load(&g_running)) {
+  final_printf("export_verify aborted reason=unload fed=%llu\n",
+   (unsigned long long)result.fed);
+  atomic_store(&g_export_verified, 0);
+  atomic_store(&g_export_reason, PNE_EXPORT_REASON_ABORTED);
+  atomic_store(&g_export_state, 2);
+  return NULL;
+ }
+ atomic_store(&g_export_verified, result.verified);
+ const int reason = pne_export_stream_reason(
+     &result, PNE_AUDITED_STAGE_BYTES);
+ atomic_store(&g_export_reason, reason);
+ atomic_store(&g_export_state, 2);
+ // One terminal line for every outcome (verified, short,
+ // digest mismatch, overlong, read error): "done verified=0"
+ // with no reason used to hide which failure happened.
+ final_printf("export_verify done verified=%d fed=%llu reason=%s\n",
+  result.verified, (unsigned long long)result.fed,
+  pne_export_reason_name(reason));
+ return NULL;
+}
+
 // Flip-event thread: registers for flip events on the
 // captured game VideoOut handle (once per handle) and draws
 // the bubble into the buffer the event just put on scanout.
@@ -826,13 +927,6 @@ static void *flip_event_thread(void *arg) {
  int gate_ready_logged = 0;
  int bubble_drawn_logged = 0;
  uint64_t pixels_probe_generation = 0;
- // Audited export verification, streamed 1 MiB per flip event
- // so hashing 147 MB never stalls the bubble thread. State:
- // 0=not started, 1=hashing, 2=done (verified flag separate).
- FILE *export_file = NULL;
- PneExportVerifier export_verifier;
- int export_state = 0;
- int export_verified = 0;
  int pixels_ok_cached = 0;
  // Boundary-vector evidence, loaded once after export
  // verification; absent/unpinned keeps semantics blocked
@@ -865,7 +959,6 @@ static void *flip_event_thread(void *arg) {
  int32_t fg_event_current = -1;
  const char *fg_phase_logged_verdict = NULL;
  uint64_t fg_phase_logged_generation = 0;
- static uint8_t export_chunk[1024 * 1024];
  while (atomic_load(&g_running)) {
   PneDispSnapshot disp;
   // No flip-event registration before the user toggles the
@@ -1205,70 +1298,52 @@ static void *flip_event_thread(void *arg) {
    const PneNeuralFgGateInput nfg = {
     registration_stored, gate.identity_proven,
     gate.layout_qualified, gate.scanout_proven,
-    gate.gpu_fence_proven, pixels_ok_cached, export_verified};
+    gate.gpu_fence_proven, pixels_ok_cached,
+    atomic_load(&g_export_verified)};
    final_printf("pixels_probe cur_ok=%d prev_ok=%d "
     "cur_sum=%016llx prev_sum=%016llx gen=%llu\n",
     cur_ok, prev_ok, (unsigned long long)cur_sum,
     (unsigned long long)prev_sum,
     (unsigned long long)disp.generation);
-   final_printf("neural_fg_gate ready=%d blocker=%s gen=%llu\n",
+   final_printf("neural_fg_gate ready=%d blocker=%s gen=%llu "
+    "export_state=%d export_verified=%d\n",
     pne_neural_fg_gate_ready(&nfg),
     pne_neural_fg_gate_blocker(&nfg),
-    (unsigned long long)disp.generation);
+    (unsigned long long)disp.generation,
+    atomic_load(&g_export_state),
+    atomic_load(&g_export_verified));
   }
-  // Stream-verify the audited packed stage once per load.
-  // Absent/short/overlong/wrong-hash file: export stays
-  // unverified and the gate log names it; never fabricated.
-  if (export_state == 0 && pixels_probe_generation != 0) {
-   export_state = 1;
-   export_file = fopen(PNE_AUDITED_STAGE_PATH, "rb");
-   if (!export_file ||
-       !pne_export_verifier_init_audited(&export_verifier)) {
-    final_printf("export_verify missing path=%s\n",
-     PNE_AUDITED_STAGE_PATH);
-    if (export_file) fclose(export_file);
-    export_file = NULL;
-    export_state = 2;
-   } else {
-    final_printf("export_verify begin bytes=%llu\n",
-     (unsigned long long)PNE_AUDITED_STAGE_BYTES);
-   }
-  }
-  if (export_state == 1 && export_file) {
-   const size_t got = fread(export_chunk, 1,
-    sizeof(export_chunk), export_file);
-   if (got > 0 &&
-       !pne_export_verifier_feed(&export_verifier,
-        export_chunk, got)) {
-    final_printf("export_verify failed reason=overlong fed=%llu\n",
-     (unsigned long long)export_verifier.fed);
-    fclose(export_file); export_file = NULL; export_state = 2;
-   } else if (got < sizeof(export_chunk)) {
-    const int eof = feof(export_file);
-    fclose(export_file); export_file = NULL; export_state = 2;
-    export_verified = eof &&
-     pne_export_verifier_finish(&export_verifier);
-    final_printf("export_verify done verified=%d fed=%llu\n",
-     export_verified,
-     (unsigned long long)export_verifier.fed);
-    const PneNeuralFgGateInput nfg = {
-     registration_stored, gate.identity_proven,
-     gate.layout_qualified, gate.scanout_proven,
-     gate.gpu_fence_proven, pixels_ok_cached,
-     export_verified};
-    final_printf("neural_fg_gate ready=%d blocker=%s gen=%llu\n",
-     pne_neural_fg_gate_ready(&nfg),
-     pne_neural_fg_gate_blocker(&nfg),
-     (unsigned long long)disp.generation);
-   }
-  }
+  // Export verification runs in its own thread started at
+  // plugin_load (export_verify_thread above), not here: the
+  // old in-flip streaming only started after the bubble gate
+  // was ready, so it never ran -- and never logged -- on a
+  // title that never proves the bubble. The flip thread only
+  // reads the shared verdict (g_export_verified /
+  // g_export_state) for the gate below.
   // Final dispatch/presentation authorization, re-evaluated
   // every flip event once export verification finished, so
   // a descriptor proof arriving later closes its blocker
   // instead of being stuck behind the first evaluation.
   // Semantics/own-flip proofs carry no evidence yet and
   // report their named sub-blockers; nothing is relaxed.
-  if (export_state == 2) {
+  if (atomic_load(&g_export_state) == 2) {
+   // Re-log the terminal export verdict once, here in the
+   // flip thread: the export thread's own line was emitted at
+   // load, before any klog capture starts (the klog reader
+   // captures a live stream, not a replay), so without this
+   // a capture taken during gameplay would show the gate
+   // naming export_unverified but never the reason -- exactly
+   // the "export_verify ausente no klog" state that hid the
+   // v7-v13 diagnosis. First flip after state==2 only.
+   static int export_status_logged = 0;
+   if (!export_status_logged) {
+    export_status_logged = 1;
+    final_printf("export_verify status state=2 verified=%d "
+     "fed=%llu reason=%s\n",
+     atomic_load(&g_export_verified),
+     (unsigned long long)atomic_load(&g_export_fed),
+     pne_export_reason_name(atomic_load(&g_export_reason)));
+   }
    static PneNeuralFgDispatchState dispatch_state = {0, 0, 0};
    static const char* last_blocker = NULL;
    static const char* last_plan_blocker = NULL;
@@ -1277,7 +1352,7 @@ static void *flip_event_thread(void *arg) {
     registration_stored, gate.identity_proven,
     gate.layout_qualified, gate.scanout_proven,
     gate.gpu_fence_proven, pixels_ok_cached,
-    export_verified};
+    atomic_load(&g_export_verified)};
    if (boundary_state == 0) {
     boundary_state = 1;
     static uint8_t boundary_buf[PNE_BOUNDARY_VECTORS_MAX_BYTES];
@@ -1311,7 +1386,8 @@ static void *flip_event_thread(void *arg) {
     }
    }
    const PneSemanticsProofInput sproof =
-    pne_boundary_vectors_proof(&boundary, export_verified);
+    pne_boundary_vectors_proof(&boundary,
+    atomic_load(&g_export_verified));
    // Own-flip wiring: opt-in read once per load (absent by
    // default), surface prepared only when the planner already
    // reports generated_surface_missing (symbol resolved,
@@ -2479,6 +2555,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  disp_clear();
  g_input_thread_started = false;
  g_flip_thread_started = false;
+ g_export_thread_started = false;
  pne_nr_runtime_reset();
  pne_nr_runtime_set_preflight(1, 0, 0, 0, 0, 0, 0, 0);
  // Load while gated: no submit/flip detour, no config file
@@ -2503,6 +2580,28 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   return -1;
  }
  g_input_thread_started = true;
+ // Export verification starts here, at load, in its own
+ // thread -- never gated on the toggle, flip registration or
+ // bubble gate (see g_export_state). A thread-creation
+ // failure is non-fatal for the load: export simply stays
+ // unverified and the gate keeps naming export_unverified.
+ // It is still terminal in shared state (state=2, reason
+ // thread_failed) so the flip thread re-logs it instead of
+ // the failure vanishing with the load-time line.
+ atomic_store(&g_export_state, 0);
+ atomic_store(&g_export_verified, 0);
+ atomic_store(&g_export_fed, 0);
+ atomic_store(&g_export_reason, PNE_EXPORT_REASON_NONE);
+ g_export_thread_started = false;
+ if (scePthreadCreate(&g_export_thread, NULL,
+      export_verify_thread, NULL, "pne_export") == 0)
+  g_export_thread_started = true;
+ else {
+  final_printf("export_verify thread failed; export stays "
+   "unverified\n");
+  atomic_store(&g_export_reason, PNE_EXPORT_REASON_THREAD_FAILED);
+  atomic_store(&g_export_state, 2);
+ }
  // No flip-event thread at load: it starts on toggle ON to
  // collect scanout evidence, then draws only if the bubble
  // gate is ready in this load/generation.
@@ -2525,6 +2624,13 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  atomic_store(&g_running, false);
  remove_hooks();
  disp_clear();
+ // The export thread aborts at its next 1 MiB yield once
+ // g_running is false, so this join is bounded; join it
+ // before resetting shared state.
+ if (g_export_thread_started) {
+  scePthreadJoin(g_export_thread, NULL);
+  g_export_thread_started = false;
+ }
  if (g_flip_thread_started) {
   scePthreadJoin(g_flip_thread, NULL);
   g_flip_thread_started = false;
