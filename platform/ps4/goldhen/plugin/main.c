@@ -19,6 +19,7 @@
 #include "flip_status_probe.h"
 #include "gpu_hook_submit.h"
 #include "neural_fg_device_gate.h"
+#include "audited_export_verify.h"
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -637,6 +638,15 @@ static void *flip_event_thread(void *arg) {
  int gate_ready_logged = 0;
  int bubble_drawn_logged = 0;
  uint64_t pixels_probe_generation = 0;
+ // Audited export verification, streamed 1 MiB per flip event
+ // so hashing 147 MB never stalls the bubble thread. State:
+ // 0=not started, 1=hashing, 2=done (verified flag separate).
+ FILE *export_file = NULL;
+ PneExportVerifier export_verifier;
+ int export_state = 0;
+ int export_verified = 0;
+ int pixels_ok_cached = 0;
+ static uint8_t export_chunk[1024 * 1024];
  while (atomic_load(&g_running)) {
   PneDispSnapshot disp;
   // No flip-event registration before the user toggles the
@@ -810,10 +820,11 @@ static void *flip_event_thread(void *arg) {
     pne_pixels_tile_checksum(
      disp.buffers[prev_rel], disp.attr.pitchInPixel,
      disp.attr.width, disp.attr.height, 0, 0, 64, 64, &prev_sum);
+   pixels_ok_cached = cur_ok && prev_ok;
    const PneNeuralFgGateInput nfg = {
     registration_stored, gate.identity_proven,
     gate.layout_qualified, gate.scanout_proven,
-    gate.gpu_fence_proven, cur_ok && prev_ok, 0};
+    gate.gpu_fence_proven, pixels_ok_cached, export_verified};
    final_printf("pixels_probe cur_ok=%d prev_ok=%d "
     "cur_sum=%016llx prev_sum=%016llx gen=%llu\n",
     cur_ok, prev_ok, (unsigned long long)cur_sum,
@@ -823,6 +834,52 @@ static void *flip_event_thread(void *arg) {
     pne_neural_fg_gate_ready(&nfg),
     pne_neural_fg_gate_blocker(&nfg),
     (unsigned long long)disp.generation);
+  }
+  // Stream-verify the audited packed stage once per load.
+  // Absent/short/overlong/wrong-hash file: export stays
+  // unverified and the gate log names it; never fabricated.
+  if (export_state == 0 && pixels_probe_generation != 0) {
+   export_state = 1;
+   export_file = fopen(PNE_AUDITED_STAGE_PATH, "rb");
+   if (!export_file ||
+       !pne_export_verifier_init_audited(&export_verifier)) {
+    final_printf("export_verify missing path=%s\n",
+     PNE_AUDITED_STAGE_PATH);
+    if (export_file) fclose(export_file);
+    export_file = NULL;
+    export_state = 2;
+   } else {
+    final_printf("export_verify begin bytes=%llu\n",
+     (unsigned long long)PNE_AUDITED_STAGE_BYTES);
+   }
+  }
+  if (export_state == 1 && export_file) {
+   const size_t got = fread(export_chunk, 1,
+    sizeof(export_chunk), export_file);
+   if (got > 0 &&
+       !pne_export_verifier_feed(&export_verifier,
+        export_chunk, got)) {
+    final_printf("export_verify failed reason=overlong fed=%llu\n",
+     (unsigned long long)export_verifier.fed);
+    fclose(export_file); export_file = NULL; export_state = 2;
+   } else if (got < sizeof(export_chunk)) {
+    const int eof = feof(export_file);
+    fclose(export_file); export_file = NULL; export_state = 2;
+    export_verified = eof &&
+     pne_export_verifier_finish(&export_verifier);
+    final_printf("export_verify done verified=%d fed=%llu\n",
+     export_verified,
+     (unsigned long long)export_verifier.fed);
+    const PneNeuralFgGateInput nfg = {
+     registration_stored, gate.identity_proven,
+     gate.layout_qualified, gate.scanout_proven,
+     gate.gpu_fence_proven, pixels_ok_cached,
+     export_verified};
+    final_printf("neural_fg_gate ready=%d blocker=%s gen=%llu\n",
+     pne_neural_fg_gate_ready(&nfg),
+     pne_neural_fg_gate_blocker(&nfg),
+     (unsigned long long)disp.generation);
+   }
   }
   const uint32_t written = pne_nr_runtime_draw_bubble(
    disp.buffers[rel],
