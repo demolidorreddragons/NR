@@ -1757,8 +1757,24 @@ static void gpu_hook_arm_fence(void) {
 
 // Pre-stage + arm the enhance dispatch DCB (input thread).
 // DCB layout: driver SetCsShader (25) + user-data
-// SET_SH_REG (10) + driver DispatchDirect (12) + proven
-// EOP fence (6) = 53 dwords, surface in our own arena.
+// SET_SH_REG (10) + driver DispatchDirect (9) + proven
+// EOP fence (6) = 50 dwords, surface in our own arena.
+// DispatchDirect size is firmware-exact 9, NOT 12: the
+// Sony firmware ABI (mirrored by shadPS4 HLE,
+// src/core/libraries/gnmdriver/gnmdriver.cpp
+// sceGnmDispatchDirect) requires size == 9 and returns -1
+// otherwise, while SetCsShader requires size > 24. Device
+// 2026-12-10/11 proved exactly that split: arm_failed
+// stage=enhance set=0 dispatch=-1 with groups 8x8x1 and
+// flags 0, every other guard argument valid. The 12 came
+// from the pinned OpenGNM *generic* (host) backend, which
+// only checks size < 12 and writes 13 dwords -- a host
+// reimplementation, not firmware. The firmware writes
+// exactly 9 dwords (header + 3 dims + ordered-append +
+// 4-dword NOP), so the fence moves to dcb+44 with no gap;
+// the NOP packet declares 3 data dwords but initializes
+// only the first, so its last two dwords are zeroed below
+// for a deterministic stream and klog.
 static void gpu_hook_arm_enhance(void) {
  uint32_t next;
  if (!pne_gpu_hook_arm_enhance(atomic_load(&g_gpu_hook_state),
@@ -1808,17 +1824,23 @@ static void gpu_hook_arm_enhance(void) {
  memcpy(dcb + 25, g_gpu_enhance_t.user_data_dcb,
   sizeof(g_gpu_enhance_t.user_data_dcb));
  const int32_t dispatch_result = sceGnmDispatchDirect(
-  dcb + 35, 12, g_gpu_enhance_t.groups_x,
+  dcb + 35, 9, g_gpu_enhance_t.groups_x,
   g_gpu_enhance_t.groups_y, 1, 0);
+ // Firmware NOP tail: dwords 42-43 of the dispatch packet
+ // are declared but never written by the driver; zero them
+ // so the submitted stream is deterministic.
+ dcb[42] = 0;
+ dcb[43] = 0;
  const int fence_ok = pne_nr_runtime_gpu_probe_build_dcb(
-  (uint64_t)(uintptr_t)gpu_hook_label(), dcb + 47);
+  (uint64_t)(uintptr_t)gpu_hook_label(), dcb + 44);
  // Diagnostic only (submitted bytes unchanged): prove the
- // driver-encoded packet head/tail in klog.
+ // driver-encoded packet head/tail in klog. The 9 dispatch
+ // dwords are dcb[35..43]; dcb[44] is the fence head.
  final_printf("gpu_enhance_encode set0=%08x set24=%08x "
-  "disp=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
-  "%08x %08x\n", dcb[0], dcb[24], dcb[35], dcb[36], dcb[37],
+  "disp=%08x %08x %08x %08x %08x %08x %08x %08x %08x "
+  "fence0=%08x\n", dcb[0], dcb[24], dcb[35], dcb[36], dcb[37],
   dcb[38], dcb[39], dcb[40], dcb[41], dcb[42], dcb[43],
-  dcb[44], dcb[45], dcb[46]);
+  dcb[44]);
  if (set_result != 0 || dispatch_result != 0 || !fence_ok) {
   final_printf("gpu_hook_submit arm_failed stage=enhance "
    "set=%d dispatch=%d fence_ok=%d\n", set_result,
@@ -1826,7 +1848,7 @@ static void gpu_hook_arm_enhance(void) {
   atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
   return;
  }
- gpu_hook_arm_common(next, 53u * sizeof(uint32_t));
+ gpu_hook_arm_common(next, 50u * sizeof(uint32_t));
 }
 
 // Toggle ON edge (input thread): start the one-shot

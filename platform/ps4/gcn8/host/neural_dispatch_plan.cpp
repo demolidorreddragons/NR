@@ -184,7 +184,7 @@ NeuralDispatchError build_neural_dispatch_plan(
         plan.intermediate_bytes = intermediates;
 
         // Whole-frame stream budget from the device layer:
-        // 41 dwords/dispatch, EOP+WaitMem between, final EOP.
+        // 38 dwords/dispatch, EOP+WaitMem between, final EOP.
         // Scratch is gated above, so size with scratch clear;
         // the arithmetic must stay visible while blocked.
         if (plan.dispatch_count > 0xffffffffull)

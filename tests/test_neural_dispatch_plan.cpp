@@ -113,10 +113,10 @@ int main() {
     assert(plan.stages_per_pass == 14 && plan.total_passes == 510);
     assert(plan.dispatch_count == 510ull * 14);
     assert(plan.inter_dispatch_fences == plan.dispatch_count - 1);
-    // 41 dwords/dispatch + 13 fence pair between + final EOP 6.
+    // 38 dwords/dispatch + 13 fence pair between + final EOP 6.
     assert(plan.submission_valid);
     assert(plan.submission.total_dwords ==
-           7140u * 41 + 7139u * 13 + 6);
+           7140u * 38 + 7139u * 13 + 6);
     assert(plan.cmdbuf_bytes == plan.submission.dcb_size_bytes);
     // Arena: cmdbuf + embedded code + one table/shader + intermediates
     // (vit worst: (1+3) planes * 4096 * 32ch * 4B = 2 MiB),

@@ -44,6 +44,14 @@ namespace pne::gcn8 {
 //   drawcommandbuffer.c emits count 4 + shader-type bit).
 //   The 8x8 workgroup grid equals the 8x8 local size, so
 //   both readings of the dims program identical registers.
+// - DispatchDirect size is firmware-exact 9 dwords (header
+//   + 3 dims + ordered-append + 4-dword NOP), NOT the 12 the
+//   generic backend suggests: Sony firmware (mirrored by
+//   shadPS4 HLE gnmdriver.cpp) requires size == 9 and
+//   returns -1 otherwise. Device 2026-12-10/11: size 12
+//   returned dispatch=-1 while SetCsShader (size 25, guard
+//   size > 24) returned 0. The enhance arm DCB is therefore
+//   25 + 10 + 9 + 6 = 50 dwords, fence at offset 44, no gap.
 // - Fence: the device-proven EVENT_WRITE_EOP DCB
 //   (gnm_gpu_probe.h), appended after the dispatch.
 //
@@ -66,6 +74,18 @@ inline constexpr std::uint64_t kEnhanceSelfTestTableOffset = 8192;
 inline constexpr std::uint64_t kEnhanceSelfTestSurfaceOffset = 12288;
 inline constexpr std::uint32_t kEnhanceSelfTestUserDataDwords = 10;
 inline constexpr std::uint32_t kEnhanceSelfTestDescriptorDwords = 4;
+// Enhance arm DCB layout (plugin main.c, gpu_hook_arm_enhance):
+// SetCsShader 25 + user-data SET_SH_REG 10 + DispatchDirect 9
+// (firmware-exact size; 12 returns -1 on device) + EOP fence 6.
+inline constexpr std::uint32_t kEnhanceArmSetCsShaderDwords = 25;
+inline constexpr std::uint32_t kEnhanceArmDispatchDirectDwords = 9;
+inline constexpr std::uint32_t kEnhanceArmFenceDwords = 6;
+inline constexpr std::uint32_t kEnhanceArmDispatchOffset =
+    kEnhanceArmSetCsShaderDwords + kEnhanceSelfTestUserDataDwords;
+inline constexpr std::uint32_t kEnhanceArmFenceOffset =
+    kEnhanceArmDispatchOffset + kEnhanceArmDispatchDirectDwords;
+inline constexpr std::uint32_t kEnhanceArmTotalDwords =
+    kEnhanceArmFenceOffset + kEnhanceArmFenceDwords;
 // Fixed non-identity params (DisplayEnhanceParams ranges).
 inline constexpr std::uint32_t kEnhanceSelfTestVeil = 40;
 inline constexpr std::uint32_t kEnhanceSelfTestVibrance = 50;

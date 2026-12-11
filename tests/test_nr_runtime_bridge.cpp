@@ -337,6 +337,24 @@ int main() {
     assert(pne_nr_runtime_gpu_enhance_selftest_verify(
                surface, &first, &expected, &got) > 0);
     assert(got == surface[first] && expected != got);
+    // Host proof of the self-test verdict path: simulate a
+    // correct GPU execution by applying the CPU reference
+    // enhance (same params verify() uses: veil 40, vibrance
+    // 50, clarity 30, deep_blacks 20, temp 10, A2R10G10B10)
+    // to every filled pixel; the verdict must then read
+    // mismatches=0. This proves pattern + params + verify
+    // agree; it does NOT prove the GPU ran -- only the
+    // device klog line `gpu_enhance_selftest ... mismatches=0`
+    // proves that.
+    const pne::gcn8::DisplayEnhanceParams selftest_params{40, 50, 30,
+                                                          20, 10};
+    for (std::uint32_t i = 0; i < 4096; ++i)
+      surface[i] = pne::gcn8::display_enhance_packed_pixel(
+          (std::int32_t)0x88000000u, surface[i], selftest_params);
+    first = expected = got = 0;
+    assert(pne_nr_runtime_gpu_enhance_selftest_verify(
+               surface, &first, &expected, &got) == 0);
+    std::printf("gpu_enhance_selftest mismatches=0\n");
   }
 
   // Single toggle state machine: debounce applies to the

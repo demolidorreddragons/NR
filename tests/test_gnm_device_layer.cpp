@@ -43,7 +43,7 @@ int main() {
     SubmissionPlan sub{};
     assert(build_submission_plan(19, 4096, 0, false, &sub) ==
            GnmDeviceError::none);
-    assert(sub.total_dwords == 19 * 41 + 18 * 13 + 6);
+    assert(sub.total_dwords == 19 * 38 + 18 * 13 + 6);
     assert(sub.dcb_size_bytes == sub.total_dwords * 4);
     assert(sub.submit_done_required);
     assert(build_submission_plan(19, 100, 0, false, &sub) ==

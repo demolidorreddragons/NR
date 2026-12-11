@@ -5,7 +5,8 @@ namespace {
 
 constexpr std::uint64_t kArenaAlignment = 2ull * 1024 * 1024;
 constexpr std::uint64_t kArenaCap = 64ull * 1024 * 1024;
-constexpr std::uint32_t kStageDwords = 41;  // gnm_cs_backend budget
+constexpr std::uint32_t kStageDwords = 38;  // gnm_cs_backend budget
+// (SetCsShader 25 + user-data 4 + DispatchDirect 9)
 constexpr std::uint32_t kEopDwords = 6;
 constexpr std::uint32_t kWaitDwords = 7;
 constexpr std::uint32_t kDmaChunkMax = 0x1ffffc;

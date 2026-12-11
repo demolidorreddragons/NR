@@ -17,8 +17,15 @@ namespace pne::gcn8 {
 //   lo = addr >> 8, hi = addr >> 40; sceGnmSetCsShader rejects
 //   hi != 0 and needs 25 cmdbuf dwords
 //   (opengnm/src/driver_generic.c).
-// - sceGnmDispatchDirect needs 12 cmdbuf dwords and writes the
-//   thread counts to COMPUTE_NUM_THREAD_X/Y/Z + DISPATCH_DIRECT.
+// - sceGnmDispatchDirect needs exactly 9 cmdbuf dwords and
+//   writes the thread counts to COMPUTE_NUM_THREAD_X/Y/Z +
+//   DISPATCH_DIRECT. Firmware-exact (Sony libSceGnmDriver,
+//   mirrored by shadPS4 HLE gnmdriver.cpp): size == 9 or the
+//   call returns -1. The 12 previously written here came
+//   from the pinned OpenGNM *generic* (host) backend, which
+//   only checks size < 12 and writes 13 dwords; on device
+//   2026-12-10/11 size 12 returned dispatch=-1 while
+//   SetCsShader (size 25) returned 0.
 // - Every embedded stage .sb carries exactly one input usage
 //   slot: PTR_INDIRECTRESOURCETABLE (0x1c), apislot 0,
 //   startregister 2 (tools/validate_psbc_sb.py layout; slot
@@ -83,7 +90,7 @@ struct CsDispatchPlan {
     std::uint32_t threads_y = 0;
     std::uint32_t threads_z = 0;
     // Cmdbuf budget: SetCsShader 25 + user-data write 4
-    // (SET_SH_REG header+offset+2 dwords pointer) + dispatch 12.
+    // (SET_SH_REG header+offset+2 dwords pointer) + dispatch 9.
     std::uint32_t cmdbuf_dwords = 0;
 };
 

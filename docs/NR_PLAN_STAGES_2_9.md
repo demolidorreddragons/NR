@@ -57,9 +57,13 @@ the user-data write for the indirect resource table
 (PTR_INDIRECTRESOURCETABLE slot, startregister 2 ->
 COMPUTE_USER_DATA_2, 32-bit address) and the
 `sceGnmDispatchDirect` thread counts + cmdbuf budget
-(41 dwords/stage). Evidence: pinned opengnm headers +
+(38 dwords/stage: SetCsShader 25 + user-data 4 +
+DispatchDirect 9). Evidence: pinned opengnm headers +
 driver_generic.c + drawcommandbuffer.c; validated against
-all 19 real `.sb` blobs. `gnm_device_layer` (host,
+all 19 real `.sb` blobs. DispatchDirect is firmware-exact
+9 dwords, not the generic backend's 12: device 2026-12-10/11
+proved size 12 returns dispatch=-1 (set=0) while the Sony
+ABI (shadPS4 HLE gnmdriver.cpp) requires size == 9. `gnm_device_layer` (host,
 fail-closed, tested) adds the evidenced device plan: one
 WC_GARLIC direct-memory arena (cmdbuf/code/table/staging/
 fence, 2 MiB alignment, mapped VA as GPU address per the

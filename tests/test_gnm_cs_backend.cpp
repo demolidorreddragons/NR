@@ -53,7 +53,10 @@ int main() {
     assert(plan.user_data_register == 0x00B908u);   // USER_DATA_2
     assert(plan.user_data_value == 0x80000000u);
     assert(plan.threads_x == 32 && plan.threads_y == 16);
-    assert(plan.cmdbuf_dwords == 41);
+    // 25 SetCsShader + 4 user-data + 9 DispatchDirect
+    // (firmware-exact; the generic backend's 12 returns -1
+    // on device, see gnm_cs_backend.h).
+    assert(plan.cmdbuf_dwords == 38);
 
     // Fail-closed mutations.
     auto bad = sb; bad[0x24 + 11] = 1;  // BASE, not NEO
