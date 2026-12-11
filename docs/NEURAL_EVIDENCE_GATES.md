@@ -48,9 +48,20 @@ not relax a gate to make a test or a demo pass.
    split offsets/shapes/dtypes; skip binding with no skip tensor;
    NCHW vs NHWC. Needed: real record contents + per-block boundary
    vectors. Until then `block_upsample_reference()` writes nothing.
-4. **PS4 loading path.** The loader uses host `std::filesystem` and
-   loads the whole 147 MB stage into RAM. No PS4 I/O adaptation,
-   memory budget, or garlic-arena placement for weights is proven.
+4. **PS4 loading path.** The host loader uses `std::filesystem`
+   and loads the whole 147 MB stage into RAM. On device, the
+   PRX now verifies the audited stage without loading it:
+   `export_verify_thread` (started at `plugin_load`, not gated
+   on toggle/flip/bubble) streams
+   `/data/GoldHEN/ps4_neural_engine_packed_stage.bin` in 64 KiB
+   chunks (`pne_export_verify_stream`) against the pinned size
+   147,683,778 + SHA-256, logging `export_verify begin/done /
+   missing / failed` once per load; the flip thread only reads
+   the shared verdict for the neural/FG gate. Still unproven:
+   garlic-arena placement for weights and the load path from a
+   real packed export (no such stage file is on the console yet;
+   absent file = export stays unverified, gate names
+   `export_unverified`).
 5. **GPU execution.** No neural kernel dispatch has run on the
    PS4 Pro; descriptor binding, barriers/fences, tiling, and
    readback for the neural chain are unproven, and the GPU probe
@@ -73,6 +84,58 @@ distinct consecutive buffers/sequences/timestamps and complete
 `audited_export_verified`. This closes the host wiring path for
 neural/FG inputs. It does not locate the real packed export, prove
 layout/scanout coherency on device, or authorize dispatch/presentation.
+
+## Export path (v15): making `export_verify done verified=1` reachable
+
+Diagnosis of the v7-v13 state (main `81d78f7`): the verifier itself
+was sound on host (streaming 64 KiB chunks, exact size + SHA-256,
+peak RSS far below 147 MB, synthetic full-size fixture verified),
+but `export_verify` never appeared in any klog for three stacked
+reasons, none of which was the hash:
+
+1. **Wrong placement.** Verification ran inside the flip thread, 1 MiB
+   per flip, only after the pixels probe / bubble gate was ready -- a
+   title that never proves the bubble never started it and never
+   logged anything. Fixed by moving it to a dedicated thread started
+   at `plugin_load` (`export_verify_thread` in `main.c`), independent
+   of toggle, flip registration, pixels probe and bubble gate.
+2. **Unobservable even when it ran.** The thread logs its verdict
+   exactly once, at load -- but the klog reader
+   (`.github/workflows/nr-klog-read.yml`) captures a *live* TCP
+   stream starting at capture time, not a replay, so load-time lines
+   are never in a capture taken after load. Fixed by storing the
+   terminal verdict (state / verified / fed / reason) in shared
+   atomics and re-logging it from the flip thread on first sight
+   (`export_verify status state=2 verified=%d fed=%llu reason=%s`),
+   plus `export_state=%d export_verified=%d` on the per-generation
+   `neural_fg_gate` line. A terminal `done verified=0` now always
+   carries its reason (`missing` / `short` / `digest_mismatch` /
+   `overlong` / `read_error` / `aborted` / `init_failed` /
+   `thread_failed`); a thread-creation failure is terminal in shared
+   state too, instead of vanishing with the load-time line.
+3. **No way to get the stage onto the console.** Nothing located the
+   audited stage on the owner's PC, verified it, or transferred it to
+   `/data/GoldHEN/ps4_neural_engine_packed_stage.bin`.
+   `tools/stage_audited_export.py` (+ workflow
+   `nr-stage-audited-export.yml`, manual dispatch on the ps4-lan
+   runner) closes that half: locate from a packed-v1 manifest
+   (`<dir>/model/<file>`) or a direct path, verify exact size +
+   streaming SHA-256, then -- only with `live=true` -- FTP-upload to
+   a temp name, read back + re-hash, and rename onto the device path
+   only on a match (backup + rollback for a pre-existing wrong file;
+   no-op when the correct stage is already there; dry-run by
+   default). Only a metadata-only verdict JSON is uploaded; weights
+   are never copied to the repo or to any artifact.
+
+`verified=1` on device still needs all three, in order: (a) a PRX
+built from v15 (or later) actually deployed -- the last recorded
+green deploy before v15 was v6 (main `15d4f57`), which predates the
+export thread entirely, so no klog from that binary could ever
+contain an `export_verify` line; (b) a live staging run that reports
+`staged` or `already_present` for the audited pin; (c) a klog capture
+running during gameplay after load + toggle ON, so the re-logged
+verdict is inside the capture window. Until (a)-(c) are evidenced,
+the gate keeps naming `export_unverified` and neural/FG stay gated.
 
 ## Boundary-vector host tool (inventory/validate, fail-closed)
 
@@ -113,6 +176,42 @@ or first evidencing the intra-record tensor semantics so a host
 reference can compute them. Until then `generate` refuses and
 semantics stays `boundary_vectors_unpinned`.
 
+## Pixels probe v15 (host-proven; device proof still pending on console)
+
+`pixels_probe.h` + `tests/test_pixels_probe.cpp` + wiring in
+`platform/ps4/goldhen/plugin/main.c`. Root cause of the v13
+silence: the only `pixels_probe` in main.c ran behind
+`pne_bubble_gate_ready()` (scanout + identity + layout + GPU
+fence), and the v13 klog never showed the bubble gate ready,
+so `pixels_probe` never appeared in the log at all. The v15
+probe is decoupled from the bubble gate and the GPU fence: it
+feeds on every flip event once its own inputs hold
+(registration stored, layout qualified, scanout proven, all
+in the same generation) and proves two CONSECUTIVE frames --
+ring index advances by exactly 1 mod num, inter-event dt in
+(0, 100000] us, same generation and layout fingerprint
+(format/tiling/width/height/pitch) -- with a bounded 64x64
+tile checksum read at each frame's own flip instant
+(`pixels_probe cur_ok=1 prev_ok=1 cur_sum=... prev_sum=...
+prev_rel=.. cur_rel=.. dt_us=.. gen=..`). The previous
+checksum is cached from the previous event, never re-read
+(with num==2 the previous buffer may already be the game's
+next render target). A distinct blocker is logged once per
+generation (`pixels_probe blocker=...`) instead of silence.
+The audited-export stream-verify now starts only after a
+coherent pair in the current generation; no gate was relaxed
+and nothing here authorizes dispatch/presentation.
+Host proof: `test_pixels_probe` (consecutive pair, exact
+FNV-1a tile sums, 64x64 bounds, static-screen tolerance,
+skip/dt/generation/layout failures, fail-closed
+preconditions, once-per-generation) plus the unchanged
+`frame_capture_evidence` RGBA8 host path. Honest limit: the
+device checksum reads raw buffer bytes in pitch-linear
+order, so for tilingMode 0 it proves readability +
+consecutiveness, not a decoded RGBA8 tile; decoded RGBA8
+capture is proven host-side only. Device proof requires the
+klog line above on the PS4 Pro -- not claimed here.
+
 ## FG pending=3 diagnosis (v13, host + wiring, not device proof)
 
 `pending=3` blocked the midpoint in v12 for a narrower reason
@@ -145,3 +244,101 @@ unevidenced and not implemented). Midpoint presentation also
 needs `interval/2` on the vsync grid; the grid period is not
 evidenced in this repo, so the log reports
 `fg_midpoint_vsync_period_unproven` instead of assuming 60 Hz.
+
+## FG v15: block-motion synthesis, cost/deadline, cadence, sampling verdict (host, not device proof)
+
+v13 klog read: `fg_pending_phase coverage_unproven` with
+`min_pending=1` (phase buckets) and `own_flip min 1-2`
+(flip-event samples). That means the queue was observed
+draining from 3 down to 1, never to 0 in any sampled phase
+-- and the verdict cannot say whether buckets 1-3 were ever
+sampled at all, since `min_pending=1` may be bucket 0 alone.
+Midpoint submission still requires `pending==0` and
+`gpu_pending==0` at the submit instant; nothing here relaxes
+it, and no presentation is claimed.
+
+- `fg_pending_phase_no_inter_event_samples` (v15): bucket 0
+  has >= 10 samples but buckets 1-3 have none. That proves
+  the inter-event (equeue-timeout wakeup) path never fired
+  on device -- a different fact from sparse coverage. If the
+  next klog reports it, the fix is a different wakeup
+  mechanism (e.g. a dedicated sampling thread), not more
+  waiting: the equeue timeout semantics are unevidenced in
+  this repo and cannot be assumed.
+- Block-motion synthesis: the executor's only synthesis was
+  the global-translation `a2r10_synthesize`, while per-block
+  motion existed only in the RGBA8 path that never reaches
+  the A2R10 generated surface. `a2r10_synthesize_blocks`
+  ports the RGBA contract to native 10-bit (per-block
+  symmetric SAD, predictor `v = -2 * offset`, deviation
+  penalty 0.8, quality gate mean SAD 80.0 = RGBA 20.0 x4,
+  per-block fallback to the global blend; single-level
+  blocks, no quadtree yet). The executor uses it by default
+  (`global_translation` keeps the exact legacy path) and
+  reports `A2R10BlockStats` in the outcome.
+- Deadline with cost: the executor now requires a
+  calibrated `synthesis_cost_us` (0 = uncalibrated, fail
+  closed) and `now_us + cost <= generated_present_us`, so a
+  generated frame that cannot be ready by its midpoint
+  instant falls back to plain flip instead.
+- Stable cadence: the executor now requires
+  `cadence_intervals >= 30` with jitter within 1/8 of the
+  frame interval and <= 2000 us (the own-flip planner's
+  bounds). The presentation gate's equal-halves pacing
+  proves one pair, not the flip stream; one lucky pair amid
+  unstable cadence must not authorize synthesis.
+- `main.c` is unchanged in v15-FG: the midpoint decide,
+  the `pending==0` requirement and the phase sampling run
+  exactly as in v13.
+
+## Own-flip proof chain (v15, host-proven, device proof still open)
+
+`tests/test_own_flip_proof_chain.cpp` drives the whole chain end
+to end through the same functions `main.c` calls, in the same
+order, with a 30 fps title shape (33,332 us interval): exact-token
+opt-in -> 40 stable cadence intervals -> pending evidence
+(`min_pending=0`, `max_zero_streak=1`) -> phase verdict
+`fg_pending_zero_window_observed` (event samples still pending=3,
+queue drains at the quarter phase) -> planner `none` from the real
+cadence (midpoint/submit_by checked) -> quarter-phase midpoint
+decide `none` (the flip-event decide with pending=3 stays
+`own_flip_pending_flips`) -> exactly one submit, recorded only
+because decide closed with `none` (a second decide is
+`own_flip_already_attempted`) -> generated present observed exactly
+at the midpoint -> game fallback observed one interval later ->
+assembled v9 proof `none`, `pne_own_flip_proven==1`. The negative
+controls prove the fail-closed side: gpu pending, missing opt-in /
+surface, advanced current, unmeasured copy, missed deadline and
+failed status each block the decide and record no submit; a
+VSYNC-paced present (next vblank) fails `own_flip_pacing_invalid`
+honestly; generation change, present timeout (>3 intervals) and a
+failed flip result latch with no proof. No gate is relaxed:
+submission still needs pending==0 AND gpu_pending==0 at the submit
+instant, stable cadence, qualified distinct surface, opt-in, copy
+budget and deadline.
+
+Device status (klog v13): `own_flip_pending min_pending=1-2`,
+`max_zero_streak=0` at every sampled phase, i.e. the queue has
+never been observed drained on the console, so the v15 chain has
+not executed there and `own_flip_not_executed` is still the honest
+device verdict. The chain closes on device the first time a
+quarter-phase sample reports pending==0/gpu_pending==0 with the
+opt-in file present; the log lines that prove it are, in order,
+`fg_pending_phase verdict=fg_pending_zero_window_observed`,
+`fg_midpoint decide blocker=none` (or `own_flip decide
+blocker=none`), `own_flip_submit result=0`, `own_flip_observe
+state=2 blocker=own_flip_awaiting_fallback`, then `own_flip_observe
+state=3 blocker=none`. If the phase verdict instead stays
+`fg_pending_never_zero_queue_blocks_midpoint`, the exact blocker
+is the queue, not the planner, and no flip is attempted.
+
+Wiring change in this version (`main.c`, flip-event thread): the
+overlay-off early `continue` moved to after
+`pne_own_flip_exec_observe`, so a toggle-off between submit and
+present can no longer consume the generated-present/fallback
+events without feeding observe and strand the one-shot executor
+in SUBMITTED. Snapshot/status/pending/observe above it are
+read-only and still run while off; only drawing/gating stop. This
+is a host-unverifiable thread-ordering change (PS4-only file):
+it needs the PRX build + a device run, and no deploy is part of
+this front.
