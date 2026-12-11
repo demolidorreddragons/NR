@@ -55,11 +55,18 @@ PnePixelsProbeInput input(uint64_t gen, int32_t rel, int32_t abs,
   return in;
 }
 
+// Feed by value: taking the address of the temporary
+// returned by input() is ill-formed in C++ (and was
+// silently compiled out when NDEBUG disabled assert).
+int feed(PnePixelsProbe* s, PnePixelsProbeInput in) {
+  return pne_pixels_probe_feed(s, &in);
+}
+
 void feed_pair_ok(PnePixelsProbe* s, const Fixture& f, uint64_t gen) {
-  assert(!pne_pixels_probe_feed(s, &input(gen, 0, 0, 1000000, f.b0.data())));
+  assert(!feed(s, input(gen, 0, 0, 1000000, f.b0.data())));
   assert(std::string(pne_pixels_probe_blocker(s)) ==
          "awaiting_consecutive_frame");
-  assert(pne_pixels_probe_feed(s, &input(gen, 1, 1, 1016667, f.b1.data())));
+  assert(feed(s, input(gen, 1, 1, 1016667, f.b1.data())));
 }
 }  // namespace
 
@@ -81,19 +88,19 @@ int main() {
     assert(std::string(pne_pixels_probe_blocker(&s)) == "none");
     // Once per generation: a third consecutive event stays
     // coherent without needing a new pair.
-    assert(pne_pixels_probe_feed(
-        &s, &input(kGen, 2, 2, 1033334, f.b2.data())));
+    assert(feed(&s, input(kGen, 2, 2, 1033334, f.b2.data())));
     assert(s.coherent && s.probe_generation == kGen);
   }
   // 2. Static screen: identical consecutive frames are still
-  // coherent (equal checksums, not a failure).
+  // coherent (equal checksums, not a failure). The two frames
+  // are distinct ring buffers holding identical bytes -- the
+  // same pointer twice is not two frames (case 9).
   {
     PnePixelsProbe s{};
     pne_pixels_probe_reset(&s);
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 0, 0, 1000000, f.b0.data())));
-    assert(pne_pixels_probe_feed(
-        &s, &input(kGen, 1, 1, 1016667, f.b0.data())));
+    std::vector<uint8_t> identical = f.b0;
+    assert(!feed(&s, input(kGen, 0, 0, 1000000, f.b0.data())));
+    assert(feed(&s, input(kGen, 1, 1, 1016667, identical.data())));
     assert(s.coherent && s.cur_sum == s.prev_sum);
   }
   // 3. Tile is bounded to 64x64: a byte outside the tile
@@ -103,10 +110,8 @@ int main() {
     pne_pixels_probe_reset(&s);
     std::vector<uint8_t> outside = f.b0;
     outside[((uint64_t)70 * kPitch) * 4] ^= 0xff;
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 0, 0, 1000000, f.b0.data())));
-    assert(pne_pixels_probe_feed(
-        &s, &input(kGen, 1, 1, 1016667, outside.data())));
+    assert(!feed(&s, input(kGen, 0, 0, 1000000, f.b0.data())));
+    assert(feed(&s, input(kGen, 1, 1, 1016667, outside.data())));
     assert(s.coherent && s.cur_sum == s.prev_sum);
     assert(s.cur_sum == fnv_tile(f.b0.data()));
   }
@@ -115,28 +120,22 @@ int main() {
   {
     PnePixelsProbe s{};
     pne_pixels_probe_reset(&s);
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 0, 0, 1000000, f.b0.data())));
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 2, 2, 1016667, f.b2.data())));
+    assert(!feed(&s, input(kGen, 0, 0, 1000000, f.b0.data())));
+    assert(!feed(&s, input(kGen, 2, 2, 1016667, f.b2.data())));
     assert(std::string(pne_pixels_probe_blocker(&s)) ==
            "frames_not_consecutive");
-    assert(pne_pixels_probe_feed(
-        &s, &input(kGen, 0, 0, 1033334, f.b0.data())));
+    assert(feed(&s, input(kGen, 0, 0, 1033334, f.b0.data())));
     assert(s.coherent && s.prev_rel == 2 && s.cur_rel == 0);
   }
   // 5. dt == 0 and dt > 100000 us are not consecutive.
   {
     PnePixelsProbe s{};
     pne_pixels_probe_reset(&s);
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 0, 0, 1000000, f.b0.data())));
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 1, 1, 1000000, f.b1.data())));
+    assert(!feed(&s, input(kGen, 0, 0, 1000000, f.b0.data())));
+    assert(!feed(&s, input(kGen, 1, 1, 1000000, f.b1.data())));
     assert(std::string(pne_pixels_probe_blocker(&s)) ==
            "frames_not_consecutive");
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 2, 2, 1200001, f.b2.data())));
+    assert(!feed(&s, input(kGen, 2, 2, 1200001, f.b2.data())));
     assert(std::string(pne_pixels_probe_blocker(&s)) ==
            "frames_not_consecutive");
   }
@@ -145,22 +144,18 @@ int main() {
   {
     PnePixelsProbe s{};
     pne_pixels_probe_reset(&s);
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 0, 0, 1000000, f.b0.data())));
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen + 1, 1, 1, 1016667, f.b1.data())));
+    assert(!feed(&s, input(kGen, 0, 0, 1000000, f.b0.data())));
+    assert(!feed(&s, input(kGen + 1, 1, 1, 1016667, f.b1.data())));
     assert(std::string(pne_pixels_probe_blocker(&s)) ==
            "pixels_generation_changed");
-    assert(pne_pixels_probe_feed(
-        &s, &input(kGen + 1, 2, 2, 1033334, f.b2.data())));
+    assert(feed(&s, input(kGen + 1, 2, 2, 1033334, f.b2.data())));
     assert(s.coherent && s.probe_generation == kGen + 1);
   }
   // 7. Layout change (pitch) between frames voids the pair.
   {
     PnePixelsProbe s{};
     pne_pixels_probe_reset(&s);
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 0, 0, 1000000, f.b0.data())));
+    assert(!feed(&s, input(kGen, 0, 0, 1000000, f.b0.data())));
     auto in2 = input(kGen, 1, 1, 1016667, f.b1.data());
     in2.pitch = 256;
     assert(!pne_pixels_probe_feed(&s, &in2));
@@ -194,8 +189,7 @@ int main() {
     assert(!pne_pixels_probe_feed(&s, &in));
     assert(std::string(pne_pixels_probe_blocker(&s)) ==
            "awaiting_consecutive_frame");
-    assert(pne_pixels_probe_feed(
-        &s, &input(kGen, 1, 1, 1016667, f.b1.data())));
+    assert(feed(&s, input(kGen, 1, 1, 1016667, f.b1.data())));
     assert(s.coherent);
   }
   // 9. Geometry/pointer failures fail closed.
@@ -208,15 +202,17 @@ int main() {
     assert(std::string(pne_pixels_probe_blocker(&s)) ==
            "registration_or_surface_unqualified");
     in = input(kGen, 0, 0, 1000000, f.b0.data());
-    in.width = 32;  // tile 64x64 does not fit
+    in.width = 32;  // tile 64x64 does not fit: geometry check
+    // fires before the checksum call, so the blocker is the
+    // surface one (pixels_tile_unreadable stays as
+    // defense-in-depth for a checksum failure that survives
+    // geometry qualification).
     assert(!pne_pixels_probe_feed(&s, &in));
     assert(std::string(pne_pixels_probe_blocker(&s)) ==
-           "pixels_tile_unreadable");
+           "registration_or_surface_unqualified");
     // Same buffer pointer for both frames is not two frames.
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 0, 0, 1000000, f.b0.data())));
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen, 1, 1, 1016667, f.b0.data())));
+    assert(!feed(&s, input(kGen, 0, 0, 1000000, f.b0.data())));
+    assert(!feed(&s, input(kGen, 1, 1, 1016667, f.b0.data())));
     assert(std::string(pne_pixels_probe_blocker(&s)) ==
            "frames_not_consecutive");
     assert(!pne_pixels_probe_feed(nullptr, &in));
@@ -231,11 +227,9 @@ int main() {
     pne_pixels_probe_reset(&s);
     feed_pair_ok(&s, f, kGen);
     assert(s.coherent);
-    assert(!pne_pixels_probe_feed(
-        &s, &input(kGen + 1, 0, 0, 2000000, f.b0.data())));
+    assert(!feed(&s, input(kGen + 1, 0, 0, 2000000, f.b0.data())));
     assert(!s.coherent && s.probe_generation == 0);
-    assert(pne_pixels_probe_feed(
-        &s, &input(kGen + 1, 1, 1, 2016667, f.b1.data())));
+    assert(feed(&s, input(kGen + 1, 1, 1, 2016667, f.b1.data())));
     assert(s.coherent && s.probe_generation == kGen + 1);
   }
   return 0;
