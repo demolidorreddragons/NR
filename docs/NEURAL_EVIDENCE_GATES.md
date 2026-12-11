@@ -220,8 +220,15 @@ any precondition or surface check drops the pair (and a
 generation change clears the stale pair outputs), so
 `pixels_ok` never latches true past invalid evidence. A distinct blocker is logged once per
 generation (`pixels_probe blocker=...`) instead of silence.
-The audited-export stream-verify now starts only after a
-coherent pair in the current generation; no gate was relaxed
+The audited-export stream-verify does NOT start after a
+coherent pair: it runs in the dedicated
+`export_verify_thread` started at `plugin_load`, independent
+of toggle, flip registration, pixels probe and bubble gate
+(see "Export path (v15)" above). The direction is the
+opposite: `pixels_export_gate` additionally requires
+`audited_export_verified`, so a coherent pixels pair alone
+never authorizes dispatch/presentation, and export
+verification never waits for pixels. No gate was relaxed
 and nothing here authorizes dispatch/presentation.
 Host proof: `test_pixels_probe` (consecutive pair, exact
 FNV-1a tile sums, 64x64 bounds, static-screen tolerance,
