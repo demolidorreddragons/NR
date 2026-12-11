@@ -18,11 +18,24 @@ docs/REFERENCE_DUMP_ROUTE.md):
   known container keys, transition-record metadata verbatim). If the
   manifest carries no dtype/shape/scale fields, the verdict says so;
   semantics are never inferred from record sizes.
+* ``capture-plan``: exact per-block capture spec for one valid
+  frame size, replicating Geometry::fromValid and the decoder
+  stage table of the pinned OpenDLSS-NR commit (input/skip/
+  expected/candidate files, element counts, NHWC/E4M3). The stock
+  reference captureBoundaries() records post-block "block-N"
+  outputs only, never the decoder skip-merge output, so the plan
+  names the instrumentation point a real run must add.
 * ``assemble-dump``: build pne-boundary-reference-dump-v1 ONLY from
   captured activation files produced by executing the real model /
   a proven reference (expected) and a candidate implementation
   (candidate), plus a manifest that passes the audited profile.
-  Refuses synthetic sources, identical expected/candidate files and
+  Requires structured provenance (pinned reference repo/commit/
+  capture point/instrumentation, input-features SHA-256 + valid
+  size, candidate implementation/version), input+skip captures
+  per block (candidate reproducibility), dims/layout/dtype equal
+  to the pinned geometry, expected/input/skip values exactly on
+  the E4M3 grid, and max error within tolerance. Refuses
+  synthetic sources, identical expected/candidate files and
   all-zero error (a copy is not proof). Without captures it cannot
   run, and nothing here fabricates samples from weights.
 
@@ -91,6 +104,241 @@ MAX_PE_NAMES = 512
 
 class RouteError(ValueError):
     pass
+
+
+# Pinned instrumented reference (docs/DLSSNR_310_8_3_LAYOUT_AUDIT.md):
+# OpenDLSS-NR at this commit; its layout formulas match all 153
+# audited records. Its stock captureBoundaries() records "block-N"
+# AFTER each whole block and never the decoder skip-merge output,
+# so a transition capture additionally requires instrumentation at
+# the merged activation (see capture_plan()).
+PINNED_REFERENCE_REPO = "maanHimself/OpenDLSS-NR"
+PINNED_REFERENCE_COMMIT = "9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1"
+REQUIRED_CAPTURE_POINT = "decoder_skip_merge_merged"
+# Decoder stages in pinned src/nr_graph.cpp (decoderStages[]):
+# block -> (channels c, low level index, high level index,
+#           skip source block whose output is the skip tensor).
+# Transition: 2c->c GEMM at the low level (f16), nearest 2x
+# upsample, + skip * transitionScale (f16 FMA), E4M3 publication
+# at the high level (docs/network.md "Transitions").
+TRANSITION_STAGES = {
+    48: {"channels": 256, "low_level": 4, "high_level": 3,
+         "skip_source_block": 22, "stage_blocks": [48, 55]},
+    56: {"channels": 128, "low_level": 3, "high_level": 2,
+         "skip_source_block": 14, "stage_blocks": [56, 61]},
+    62: {"channels": 64, "low_level": 2, "high_level": 1,
+         "skip_source_block": 8, "stage_blocks": [62, 65]},
+    66: {"channels": 32, "low_level": 1, "high_level": 0,
+         "skip_source_block": 4, "stage_blocks": [66, 69]},
+}
+
+
+def _align_up(v: int, a: int) -> int:
+    return (v + a - 1) // a * a
+
+
+def _field_alignment(valid: int) -> int:
+    reductions, size = 0, valid
+    for level in range(6):
+        half = _align_up((size + 1) // 2, 4)
+        if half < size:
+            reductions += 1
+        if level == 0 and half % 8:
+            reductions += 1
+        size = half
+    return 1 << reductions
+
+
+def reference_geometry(valid_width: int, valid_height: int) -> dict:
+    """Geometry::fromValid replication (pinned nr_graph.cpp).
+
+    Raises RouteError for sizes the reference itself refuses
+    (level 0 not a whole number of 8-pixel windows).
+    """
+    for v in (valid_width, valid_height):
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise RouteError("valid width/height must be integers >= 1")
+    align_w = _field_alignment(valid_width)
+    align_h = _field_alignment(valid_height)
+    full_w = max(320, _align_up(valid_width, align_w))
+    full_h = max(320, _align_up(valid_height, align_h))
+    if full_w % (4 * align_w) == 0 and full_h % (4 * align_h) == 0:
+        full_w += align_w
+    levels, w, h = [], full_w, full_h
+    for _ in range(6):
+        w = _align_up((w + 1) // 2, 4)
+        h = _align_up((h + 1) // 2, 4)
+        levels.append({"width": w, "height": h})
+    if levels[0]["width"] % 8 or levels[0]["height"] % 8:
+        raise RouteError(
+            f"unsupported size {valid_width}x{valid_height}: level 0 "
+            f"({levels[0]['width']}x{levels[0]['height']}) is not a "
+            "whole number of 8-pixel windows (reference refuses it; "
+            "use at least 33 pixels on each axis)")
+    return {"valid_width": valid_width, "valid_height": valid_height,
+            "field_width": full_w, "field_height": full_h,
+            "levels": levels}
+
+
+def capture_plan(valid_width: int, valid_height: int) -> dict:
+    """Exact capture spec for one real reference+candidate run.
+
+    Per transition block: input = stage input at the low level
+    ([low_rows][2c] E4M3), skip = encoder skip at the high level
+    ([high_rows][c] E4M3), expected = decoder skip-merge output
+    ([high_rows][c] E4M3, NHWC token-major), candidate = candidate
+    implementation output for the same input+skip+weights. All
+    files f32le decoded values. This is a plan only: it contains
+    no samples and proves nothing until a real run fills it.
+    """
+    geo = reference_geometry(valid_width, valid_height)
+    records = []
+    for block in sorted(TRANSITION_STAGES):
+        stage = TRANSITION_STAGES[block]
+        c = stage["channels"]
+        low = geo["levels"][stage["low_level"]]
+        high = geo["levels"][stage["high_level"]]
+        records.append({
+            "block": block, "in_c": 2 * c, "out_c": c,
+            "in_h": low["height"], "in_w": low["width"],
+            "out_h": high["height"], "out_w": high["width"],
+            "layout": "NHWC", "dtype": "e4m3",
+            "capture_format": "f32le",
+            "capture_point": REQUIRED_CAPTURE_POINT,
+            "stock_boundary_name": f"block-{block}",
+            "stock_boundary_warning": (
+                f"stock captureBoundaries 'block-{block}' is the "
+                "post-block output at the same high-level shape; "
+                "it is NOT the transition merged output and must "
+                "not be used as expected"),
+            "skip_source_block": stage["skip_source_block"],
+            "files": {
+                "input_file": {
+                    "name": f"b{block}_input.f32",
+                    "elements": 2 * c * low["width"] * low["height"],
+                    "contents": "[low_rows][2c] E4M3 stage input, "
+                                "decoded to f32"},
+                "skip_file": {
+                    "name": f"b{block}_skip.f32",
+                    "elements": c * high["width"] * high["height"],
+                    "contents": "[high_rows][c] E4M3 encoder skip "
+                                f"(block {stage['skip_source_block']} "
+                                "output), decoded to f32"},
+                "expected_file": {
+                    "name": f"b{block}_expected.f32",
+                    "elements": c * high["width"] * high["height"],
+                    "contents": "[high_rows][c] E4M3 decoder "
+                                "skip-merge output, decoded to f32"},
+                "candidate_file": {
+                    "name": f"b{block}_candidate.f32",
+                    "elements": c * high["width"] * high["height"],
+                    "contents": "candidate output for the same "
+                                "input+skip+transition weights"},
+            },
+        })
+    return {
+        "format": "pne-boundary-capture-plan-v1",
+        "reference": {"repo": PINNED_REFERENCE_REPO,
+                      "commit": PINNED_REFERENCE_COMMIT,
+                      "capture_point": REQUIRED_CAPTURE_POINT,
+                      "instrumentation_required": (
+                          "stock captureBoundaries does not record "
+                          "the decoder skip-merge output; patch the "
+                          "pinned graph to also dump, per decoder "
+                          "stage, stageInput (input), stage.skip "
+                          "(skip) and merged (expected) activations "
+                          "decoded E4M3->f32le, and record the "
+                          "instrumentation diff/hash in the capture "
+                          "manifest provenance")},
+        "geometry": geo,
+        "records": records,
+        "capture_manifest_requirements": (
+            "pne-boundary-capture-v1 with structured provenance: "
+            "reference{repo,commit,capture_point,instrumentation}, "
+            "input{valid_width,valid_height,features_sha256,"
+            "description}, candidate{implementation,version}; "
+            "assemble-dump validates all of it fail-closed"),
+        "scope": "plan only; no samples, no proof",
+    }
+
+
+def _e4m3_values() -> frozenset:
+    """Exact OCP E4M3 finite values (NaN pattern excluded)."""
+    values = set()
+    for bits in range(256):
+        sign = -1.0 if bits & 0x80 else 1.0
+        exp, mant = (bits >> 3) & 0xF, bits & 0x7
+        if exp == 0xF and mant == 0x7:
+            continue  # NaN
+        if exp == 0:
+            values.add(sign * (mant / 8) * 2 ** -6)
+        else:
+            values.add(sign * (1 + mant / 8) * 2 ** (exp - 7))
+    return frozenset(values)
+
+
+E4M3_VALUES = _e4m3_values()
+
+
+def _require_e4m3_grid(values, label: str) -> None:
+    off_grid = set(values) - E4M3_VALUES
+    if off_grid:
+        raise RouteError(
+            f"{label}: value {sorted(off_grid)[0]!r} is not on the "
+            "E4M3 grid; an E4M3 publication decoded to f32 must be "
+            "exact (wrong capture point, dtype or scaling?)")
+
+
+def _is_sha256_hex(value) -> bool:
+    return (isinstance(value, str) and len(value) == 64
+            and all(ch in "0123456789abcdef" for ch in value))
+
+
+def validate_capture_provenance(capture: dict) -> dict:
+    """Structured provenance, fail-closed. Returns the geometry
+    the capture records must match exactly."""
+    ref = capture.get("reference")
+    if not isinstance(ref, dict):
+        raise RouteError("capture provenance: reference{} required")
+    if ref.get("repo") != PINNED_REFERENCE_REPO:
+        raise RouteError(
+            f"reference.repo must be {PINNED_REFERENCE_REPO}")
+    if ref.get("commit") != PINNED_REFERENCE_COMMIT:
+        raise RouteError(
+            "reference.commit must be the pinned "
+            f"{PINNED_REFERENCE_COMMIT}")
+    if ref.get("capture_point") != REQUIRED_CAPTURE_POINT:
+        raise RouteError(
+            f"reference.capture_point must be "
+            f"{REQUIRED_CAPTURE_POINT} (stock block-N boundaries "
+            "are post-block outputs, not transition outputs)")
+    if not (isinstance(ref.get("instrumentation"), str)
+            and ref["instrumentation"].strip()):
+        raise RouteError(
+            "reference.instrumentation must describe the capture "
+            "instrumentation (diff/hash) applied to the pinned "
+            "graph")
+    inp = capture.get("input")
+    if not isinstance(inp, dict):
+        raise RouteError("capture provenance: input{} required")
+    if not _is_sha256_hex(inp.get("features_sha256")):
+        raise RouteError(
+            "input.features_sha256 must be the SHA-256 of the "
+            "exact input-features file fed to both reference and "
+            "candidate")
+    if not (isinstance(inp.get("description"), str)
+            and inp["description"].strip()):
+        raise RouteError("input.description must be non-empty")
+    geo = reference_geometry(inp.get("valid_width"),
+                             inp.get("valid_height"))
+    cand = capture.get("candidate")
+    if not isinstance(cand, dict):
+        raise RouteError("capture provenance: candidate{} required")
+    for key in ("implementation", "version"):
+        if not (isinstance(cand.get(key), str)
+                and cand[key].strip()):
+            raise RouteError(f"candidate.{key} must be non-empty")
+    return geo
 
 
 # ------------------------------------------------------------------- PE
@@ -528,6 +776,13 @@ def assemble_dump(capture_path: Path, manifest_path: Path,
     if capture.get("export_sha256") != AUDITED_STAGE_SHA256:
         raise RouteError("export_sha256 must equal the audited stage "
                          "SHA-256")
+    tolerance = capture.get("tolerance_milli")
+    if (isinstance(tolerance, bool) or not isinstance(tolerance, int)
+            or tolerance <= 0):
+        raise RouteError("tolerance_milli must be an integer > 0")
+    geo = validate_capture_provenance(capture)
+    plan = {r["block"]: r for r in capture_plan(
+        geo["valid_width"], geo["valid_height"])["records"]}
     records_in = capture.get("records")
     if not isinstance(records_in, list) or len(records_in) != 4:
         raise RouteError("capture records must list exactly 4 blocks")
@@ -550,13 +805,36 @@ def assemble_dump(capture_path: Path, manifest_path: Path,
                     or not 1 <= value <= 4096):
                 raise RouteError(f"block {block}: {key} must be 1..4096")
             dims[key] = value
-        expected_count = (TRANSITION_CHANNELS[block]
-                          * dims["out_h"] * dims["out_w"])
+        # Dims/layout/dtype must equal the pinned-reference geometry
+        # for the declared valid size; a capture at other dims is a
+        # different (unprovenanced) run, not this one.
+        want = plan[block]
+        for key in ("in_h", "in_w", "out_h", "out_w"):
+            if dims[key] != want[key]:
+                raise RouteError(
+                    f"block {block}: {key}={dims[key]} != geometry "
+                    f"{want[key]} for valid "
+                    f"{geo['valid_width']}x{geo['valid_height']}")
+        if record.get("layout") != "NHWC" \
+                or record.get("dtype") != "e4m3":
+            raise RouteError(
+                f"block {block}: layout/dtype must be NHWC/e4m3 "
+                "(token-major E4M3 publication of the pinned graph)")
+        c = TRANSITION_CHANNELS[block]
+        counts = {
+            "input": 2 * c * dims["in_h"] * dims["in_w"],
+            "skip": c * dims["out_h"] * dims["out_w"],
+            "expected": c * dims["out_h"] * dims["out_w"],
+            "candidate": c * dims["out_h"] * dims["out_w"],
+        }
         sides = {}
-        for side in ("expected", "candidate"):
+        for side, expected_count in counts.items():
             rel = record.get(f"{side}_file")
             if not isinstance(rel, str) or not rel:
-                raise RouteError(f"block {block}: {side}_file required")
+                raise RouteError(
+                    f"block {block}: {side}_file required (input and "
+                    "skip captures make the candidate reproducible "
+                    "and chain its provenance)")
             path = (base / rel).resolve()
             if base not in path.parents and path != base:
                 raise RouteError(
@@ -568,9 +846,11 @@ def assemble_dump(capture_path: Path, manifest_path: Path,
             if len(values) != expected_count:
                 raise RouteError(
                     f"block {block}: {side} has {len(values)} values, "
-                    f"expected out_c*out_h*out_w={expected_count}")
+                    f"expected {expected_count}")
             if not all(math.isfinite(v) for v in values):
                 raise RouteError(f"block {block}: {side} not finite")
+            if side != "candidate":
+                _require_e4m3_grid(values, f"block {block} {side}")
             sides[side] = (path, values)
         exp_path, exp = sides["expected"]
         cand_path, cand = sides["candidate"]
@@ -583,6 +863,12 @@ def assemble_dump(capture_path: Path, manifest_path: Path,
             raise RouteError(
                 f"block {block}: candidate exactly equals expected "
                 "everywhere; refusing trivially-identical proof")
+        if round(max(errors) * 1000) > tolerance:
+            raise RouteError(
+                f"block {block}: max |expected-candidate| "
+                f"{max(errors)} exceeds tolerance_milli={tolerance}; "
+                "a failing candidate must not become a vector file "
+                "(device gate would report boundary_vector_error)")
         n = len(exp)
         k = min(max_samples, n)
         indices = sorted({i * (n - 1) // (k - 1) for i in range(k)})
@@ -596,6 +882,10 @@ def assemble_dump(capture_path: Path, manifest_path: Path,
         provenance_records.append({
             "block": block, "elements": n, "samples_taken": len(indices),
             "max_abs_err": max(errors),
+            "input_file": str(sides["input"][0]),
+            "input_sha256": sha256_file(sides["input"][0]),
+            "skip_file": str(sides["skip"][0]),
+            "skip_sha256": sha256_file(sides["skip"][0]),
             "expected_file": str(exp_path),
             "expected_sha256": sha256_file(exp_path),
             "candidate_file": str(cand_path),
@@ -617,6 +907,10 @@ def assemble_dump(capture_path: Path, manifest_path: Path,
         "manifest": str(manifest_path),
         "export_sha256": AUDITED_STAGE_SHA256,
         "source_description": capture.get("source_description"),
+        "reference": capture["reference"],
+        "input": capture["input"],
+        "candidate": capture["candidate"],
+        "geometry": geo,
         "records": provenance_records,
         "note": "hashes chain captures to the dump for the pinning "
                 "review; this tool cannot verify the captures really "
@@ -651,6 +945,11 @@ def main(argv=None) -> int:
                    help="replace the home-dir prefix with %%USERPROFILE%%")
     p = sub.add_parser("semantics-probe")
     p.add_argument("manifest", type=Path)
+    p = sub.add_parser("capture-plan")
+    p.add_argument("--width", type=int, required=True,
+                   help="valid (requested) frame width")
+    p.add_argument("--height", type=int, required=True,
+                   help="valid (requested) frame height")
     p = sub.add_parser("assemble-dump")
     p.add_argument("--capture", type=Path, required=True)
     p.add_argument("--manifest", type=Path, required=True)
@@ -673,6 +972,9 @@ def main(argv=None) -> int:
             return 0
         if args.command == "semantics-probe":
             _emit(semantics_probe(args.manifest))
+            return 0
+        if args.command == "capture-plan":
+            _emit(capture_plan(args.width, args.height))
             return 0
         if args.command == "assemble-dump":
             if args.out.exists():

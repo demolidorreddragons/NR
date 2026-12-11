@@ -112,3 +112,36 @@ outputs at blocks 48/56/62/66 with per-block H/W, layout and dtype,
 or first evidencing the intra-record tensor semantics so a host
 reference can compute them. Until then `generate` refuses and
 semantics stays `boundary_vectors_unpinned`.
+
+## FG pending=3 diagnosis (v13, host + wiring, not device proof)
+
+`pending=3` blocked the midpoint in v12 for a narrower reason
+than "the queue never drains": every pending sample was
+phase-locked to a flip instant, the planner was only evaluated
+at that phase, and generated-surface preparation was gated
+behind `pending==0` at the event, so the surface could never
+exist before a pre-midpoint window. That evidence cannot
+distinguish a queue that drains between events from one that
+never drains. `fg_pending_diag.h` adds phase-bucketed pending
+evidence (event/quarter/midpoint/three-quarter, read-only
+`GetFlipStatus` polls between events), decouples surface
+preparation (alloc/copy/register, no flip) from pending depth,
+and re-runs the unchanged planner+executor decide at the
+quarter phase. Submission still requires `pending==0` and
+`gpu_pending==0` at the actual submit instant, stable cadence,
+qualified distinct surface, opt-in, copy budget and deadline;
+nothing is relaxed and no presentation is claimed.
+
+Device log verdicts (`fg_pending_phase verdict=...`):
+`fg_pending_phase_coverage_unproven` (sampling-phase bias
+unresolved), `fg_pending_zero_window_observed` (queue drains
+before the midpoint; phase decision can use it),
+`fg_pending_zero_only_outside_window`, or
+`fg_pending_never_zero_queue_blocks_midpoint` (exact blocker:
+inserting our flip queues behind the game's flips at every
+phase; remaining FG paths would be replacing/holding a game
+flip or rewriting the repeated scanout frame in place, both
+unevidenced and not implemented). Midpoint presentation also
+needs `interval/2` on the vsync grid; the grid period is not
+evidenced in this repo, so the log reports
+`fg_midpoint_vsync_period_unproven` instead of assuming 60 Hz.
