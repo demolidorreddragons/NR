@@ -11,10 +11,13 @@ constexpr std::uint32_t kBufferWord3 =
     (4u << 0) | (5u << 3) | (6u << 6) | (7u << 9) |
     (4u << 12) | (4u << 15);
 // PKT3 SET_SH_REG (0x76), count = values written, register
-// offset (0x00B908 - 0x00B000) >> 2 = 0x3A2.
+// offset (0x00B908 - 0x00B000) >> 2 = 0x908 >> 2 = 0x242
+// (COMPUTE_USER_DATA_2; OpenGNM setpersistentregisterrange
+// writes dword[1] = (regaddr - SI_SH_REG_OFFSET) >> 2,
+// SI_SH_REG_OFFSET = 0xB000).
 constexpr std::uint32_t kSetShRegHeader =
     (3u << 30) | (8u << 16) | (0x76u << 8);
-constexpr std::uint32_t kUserData2Offset = 0x3a2u;
+constexpr std::uint32_t kUserData2Offset = 0x242u;
 }  // namespace
 
 EnhanceDispatchError build_enhance_buffer_descriptor(
