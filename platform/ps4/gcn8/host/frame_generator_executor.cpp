@@ -181,8 +181,10 @@ FrameGenExecutorOutcome frame_generator_executor_execute(
     outcome.blockers = verdict.blockers;
     outcome.synthesized = true;
     outcome.stats = stats;
-    // Presentation is still not authorized: no own-flip
-    // executor/ABI exists in this revision.
+    // Presentation is still not authorized here: only the
+    // plugin own-flip executor (own_flip_exec.h, wired in
+    // main.c) may submit a flip, and only after its
+    // executed-flip proof closes on device.
     outcome.may_present_generated = false;
     outcome.fallback_plain_flip = true;
     return outcome;
