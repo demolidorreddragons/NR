@@ -18,6 +18,7 @@
 #include "bubble_gate.h"
 #include "flip_status_probe.h"
 #include "gpu_hook_submit.h"
+#include "neural_fg_device_gate.h"
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -635,6 +636,7 @@ static void *flip_event_thread(void *arg) {
  PneBubbleScanoutEvidence scanout = {0, 0, 0};
  int gate_ready_logged = 0;
  int bubble_drawn_logged = 0;
+ uint64_t pixels_probe_generation = 0;
  while (atomic_load(&g_running)) {
   PneDispSnapshot disp;
   // No flip-event registration before the user toggles the
@@ -789,6 +791,37 @@ static void *flip_event_thread(void *arg) {
    gate_ready_logged = 1;
    final_printf("bubble_gate ready scanout=%u gen=%llu\n",
     scanout.consecutive,
+    (unsigned long long)disp.generation);
+  }
+  // Neural/FG device gate, evaluated once per generation
+  // after scanout is proven: bounded read-only tile checksums
+  // from current+previous registered buffers. Export stays
+  // unverified until the audited packed export is loaded and
+  // hash-verified on device, so dispatch/presentation remain
+  // off and the log names the exact blocker.
+  if (pixels_probe_generation != disp.generation) {
+   pixels_probe_generation = disp.generation;
+   const int32_t prev_rel = (rel + disp.num - 1) % disp.num;
+   uint64_t cur_sum = 0, prev_sum = 0;
+   const int cur_ok = pne_pixels_tile_checksum(
+    disp.buffers[rel], disp.attr.pitchInPixel,
+    disp.attr.width, disp.attr.height, 0, 0, 64, 64, &cur_sum);
+   const int prev_ok = disp.buffers[prev_rel] &&
+    pne_pixels_tile_checksum(
+     disp.buffers[prev_rel], disp.attr.pitchInPixel,
+     disp.attr.width, disp.attr.height, 0, 0, 64, 64, &prev_sum);
+   const PneNeuralFgGateInput nfg = {
+    registration_stored, gate.identity_proven,
+    gate.layout_qualified, gate.scanout_proven,
+    gate.gpu_fence_proven, cur_ok && prev_ok, 0};
+   final_printf("pixels_probe cur_ok=%d prev_ok=%d "
+    "cur_sum=%016llx prev_sum=%016llx gen=%llu\n",
+    cur_ok, prev_ok, (unsigned long long)cur_sum,
+    (unsigned long long)prev_sum,
+    (unsigned long long)disp.generation);
+   final_printf("neural_fg_gate ready=%d blocker=%s gen=%llu\n",
+    pne_neural_fg_gate_ready(&nfg),
+    pne_neural_fg_gate_blocker(&nfg),
     (unsigned long long)disp.generation);
   }
   const uint32_t written = pne_nr_runtime_draw_bubble(
