@@ -27,11 +27,28 @@ namespace pne::gcn8 {
 // - deadline: now must not be before the evidence clock, must
 //   be <= fallback_decision_by_us and < generated_present_us,
 //   so abandoning to plain flip is still possible;
+// - synthesis cost: synthesis_cost_us must be calibrated
+//   (nonzero) and now + cost must still be <=
+//   generated_present_us, so the generated frame is ready
+//   before its midpoint presentation instant;
+// - stable cadence: >= 30 measured intervals with jitter
+//   within 1/8 of the frame interval and <= 2000 us (the
+//   own-flip planner's bounds); without it a midpoint flip
+//   lands off-pace;
 // - replay: same registration generation with a current
 //   sequence <= the last synthesized one is rejected, so a
 //   stale pair cannot be synthesized twice;
 // - surface geometry must match the qualified identity
 //   surface; aliasing/invalid views fail in synthesis.
+// Synthesis is block-motion by default
+// (a2r10_synthesize_blocks); global_translation keeps the
+// exact legacy a2r10_synthesize path.
+
+// Stable-cadence bounds for the midpoint (mirror the
+// own-flip planner in own_flip_probe.h: >= 30 intervals,
+// jitter within 1/8 of the frame interval and <= 2000 us).
+inline constexpr std::uint32_t kFrameGenExecutorMinCadenceIntervals = 30;
+inline constexpr std::uint64_t kFrameGenExecutorMaxCadenceJitterUs = 2000;
 
 struct FrameGenExecutorState {
     std::uint64_t last_generation = 0;
@@ -49,6 +66,30 @@ struct FrameGenExecutorInput {
     std::int32_t offset_x_pixels = 0;
     std::int32_t offset_y_pixels = 0;
     std::uint64_t now_us = 0;
+    // Block-motion synthesis (v15): block_matching (default)
+    // estimates one motion vector per block in native 10-bit
+    // depth (a2r10_synthesize_blocks); global_translation
+    // keeps the exact legacy a2r10_synthesize path.
+    A2R10MotionEstimation motion_estimation =
+        A2R10MotionEstimation::block_matching;
+    std::uint32_t block_size_pixels = 0;     // 0 = default 16
+    std::uint32_t search_radius_pixels = 0;  // 0 = default 16
+    // Calibrated cost of synthesizing one generated frame.
+    // 0 = uncalibrated: fail closed (fallback_cost_unproven),
+    // mirroring frame_generator_evaluate's deadline rule.
+    // The device caller must supply a measured cost; the
+    // synthesis must still finish by generated_present_us.
+    std::uint64_t synthesis_cost_us = 0;
+    // Stable-cadence evidence for the midpoint (same bounds
+    // as the own-flip planner: >= 30 intervals, jitter within
+    // 1/8 of the frame interval and <= 2000 us). The
+    // presentation gate's equal-halves pacing check is
+    // necessary but not sufficient: one lucky pair can have
+    // equal halves amid unstable cadence, and a midpoint
+    // flip inside worse jitter lands visibly off-pace.
+    // 0 intervals = no evidence: fail closed.
+    std::uint32_t cadence_intervals = 0;
+    std::uint64_t cadence_jitter_us = 0;
 };
 
 enum class FrameGenExecutorResult : std::uint8_t {
@@ -61,6 +102,8 @@ enum class FrameGenExecutorResult : std::uint8_t {
     fallback_replay,            // stale or repeated pair
     fallback_invalid_surface,   // geometry != identity surface
     fallback_synthesis_failed,  // synthesis rejected the views
+    fallback_cost_unproven,     // synthesis cost uncalibrated
+    fallback_cadence_unstable,  // cadence evidence missing/unstable
 };
 
 struct FrameGenExecutorOutcome {
@@ -71,6 +114,9 @@ struct FrameGenExecutorOutcome {
     // Always false / true in this revision (see header).
     bool may_present_generated = false;
     bool fallback_plain_flip = true;
+    // Block synthesis diagnostics (0/0/0 when the global
+    // path ran or synthesis never ran).
+    A2R10BlockStats stats{};
 };
 
 FrameGenExecutorOutcome frame_generator_executor_execute(
