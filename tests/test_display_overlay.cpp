@@ -145,6 +145,109 @@ int main() {
   std::printf("enhance full surface %u px host %.2f ms\n", done,
       std::chrono::duration<double, std::milli>(t1 - t0).count());
   assert(done == 3840u * 2176u);
+  // Cached-offset blit (bubble deformation fix): offsets
+  // equal display_pixel_offset for every bbox pixel, the
+  // cached blit is byte-identical to the direct draw, and
+  // out-of-range/unqualified input fails closed.
+  {
+    const std::uint32_t bx0 = 34, by0 = 34, bw = 155, bh = 155;
+    static std::uint32_t offs[155 * 155];
+    assert(display_overlay_build_offsets(
+        s, DisplayGpuMode::neo, bx0, by0, bw, bh, offs));
+    for (std::uint32_t r = 0; r < bh; ++r)
+      for (std::uint32_t c = 0; c < bw; ++c)
+        assert(offs[r * bw + c] ==
+               display_pixel_offset(s, DisplayGpuMode::neo,
+                                    bx0 + c, by0 + r));
+    assert(display_overlay_build_offsets(
+        s, DisplayGpuMode::base, bx0, by0, bw, bh, offs));
+    for (std::uint32_t r = 0; r < bh; ++r)
+      for (std::uint32_t c = 0; c < bw; ++c)
+        assert(offs[r * bw + c] ==
+               display_pixel_offset(s, DisplayGpuMode::base,
+                                    bx0 + c, by0 + r));
+    // Byte-identical blit, mixed alpha staging.
+    static std::uint8_t mix[512 * 2160 * 4];
+    for (std::uint32_t i = 0; i < 512u * 2160u; ++i) {
+      mix[i * 4 + 0] = (std::uint8_t)(i * 7);
+      mix[i * 4 + 1] = (std::uint8_t)(i * 13);
+      mix[i * 4 + 2] = (std::uint8_t)(i * 29);
+      mix[i * 4 + 3] = (std::uint8_t)((i % 3 == 0) ? 0
+                                     : (i % 3 == 1) ? 128 : 255);
+    }
+    Rgba8Staging mstaging{mix, 512, 2160, 512 * 4};
+    static std::uint8_t buf_direct[34 * 1024 * 1024];
+    static std::uint8_t buf_cached[34 * 1024 * 1024];
+    std::memset(buf_direct, 0x5a, sizeof(buf_direct));
+    std::memcpy(buf_cached, buf_direct, sizeof(buf_direct));
+    Rgba8Staging view{mix, 512, 192, 512 * 4};
+    assert(display_overlay_build_offsets(
+        s, DisplayGpuMode::neo, bx0, by0, bw, bh, offs));
+    const std::uint32_t nd = display_overlay_draw(
+        s, DisplayGpuMode::neo, buf_direct, sizeof(buf_direct),
+        view);
+    const std::uint32_t nc = display_overlay_draw_offsets(
+        s, buf_cached, sizeof(buf_cached), mstaging, bx0, by0,
+        bw, bh, offs);
+    // Direct draw covers the whole 512-wide view; the cached
+    // blit only the bubble bbox: same pixels inside the bbox.
+    assert(nc > 0 && nc <= nd);
+    for (std::uint32_t r = 0; r < bh; ++r)
+      for (std::uint32_t c = 0; c < bw; ++c) {
+        const std::uint64_t o = display_pixel_offset(
+            s, DisplayGpuMode::neo, bx0 + c, by0 + r);
+        std::uint32_t vd, vc;
+        std::memcpy(&vd, buf_direct + o, 4);
+        std::memcpy(&vc, buf_cached + o, 4);
+        assert(vd == vc);
+      }
+    // Fail-closed: bbox past the surface, bad surface, null.
+    assert(!display_overlay_build_offsets(s, DisplayGpuMode::neo,
+                                          3800, 0, 155, 155, offs));
+    assert(!display_overlay_build_offsets(bad, DisplayGpuMode::neo,
+                                          bx0, by0, bw, bh, offs));
+    assert(display_overlay_draw_offsets(
+               s, buf_cached, sizeof(buf_cached), mstaging, bx0,
+               by0, bw, bh, nullptr) == 0);
+    assert(display_overlay_draw_offsets(
+               s, buf_cached, sizeof(buf_cached), mstaging, 3800,
+               0, bw, bh, offs) == 0);
+  }
+  // Bubble raster geometry is round: the non-transparent
+  // set has a square bounding box, empty bbox corners (a
+  // square fill would set them), and the four cardinal
+  // extremes set. An ellipse/stretch would break the square
+  // bbox; a square would fill the corners.
+  {
+    static std::uint8_t bpx[512 * 2160 * 4];
+    FpsOverlay bo; bo.visible = true; bo.fps_x10 = 600;
+    Rgba8Staging bs{bpx, 512, 2160, 512 * 4};
+    assert(fps_bubble_rasterize(bo, &bs) > 0);
+    std::uint32_t minx = 512, miny = 2160, maxx = 0, maxy = 0;
+    auto alpha_at = [&](std::uint32_t x, std::uint32_t y) {
+      return bpx[y * 512 * 4 + x * 4 + 3];
+    };
+    for (std::uint32_t y = 0; y < 2160; ++y)
+      for (std::uint32_t x = 0; x < 512; ++x) {
+        if (alpha_at(x, y) == 0) continue;
+        if (x < minx) minx = x;
+        if (x > maxx) maxx = x;
+        if (y < miny) miny = y;
+        if (y > maxy) maxy = y;
+      }
+    const std::uint32_t bw = maxx - minx + 1;
+    const std::uint32_t bh = maxy - miny + 1;
+    assert(bw == bh);  // square bbox: no stretch
+    assert(alpha_at(minx, miny) == 0 &&
+           alpha_at(maxx, miny) == 0 &&
+           alpha_at(minx, maxy) == 0 &&
+           alpha_at(maxx, maxy) == 0);  // corners empty: circle
+    const std::uint32_t cx = (minx + maxx) / 2;
+    const std::uint32_t cy = (miny + maxy) / 2;
+    assert(alpha_at(cx, miny) != 0 && alpha_at(cx, maxy) != 0 &&
+           alpha_at(minx, cy) != 0 && alpha_at(maxx, cy) != 0);
+    assert(alpha_at(cx, cy) != 0);
+  }
   std::printf("display_overlay ok neo=%llu base=%llu\n",
               (unsigned long long)neo, (unsigned long long)base);
   return 0;

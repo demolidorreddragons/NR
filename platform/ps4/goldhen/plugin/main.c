@@ -506,7 +506,7 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   "handle_ok=%d index_ok=%d disp=%u/%d+%d score_base=%llu "
   "score_neo=%llu winner=%d streak=%u locked=%d "
   "enhance_px=%u enhance_us=%u budget=%u cursor=%llu "
-  "written=%u attempts=%llu drawn=%llu draw_us=%u/%u\n",
+  "written=%u attempts=%llu drawn=%llu draw_us=%u/%u blit=%u\n",
   d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
   displayBufferIndex, disp_start, disp_num,
   (unsigned long long)d.score_base,
@@ -516,7 +516,7 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   (unsigned long long)d.enhance_cursor, d.written_last,
   (unsigned long long)d.attempts,
   (unsigned long long)d.drawn_frames, d.draw_last_us,
-  d.draw_max_us);
+  d.draw_max_us, d.blit_cached);
 }
 
 // Record the flipped buffer for the flip-event thread.

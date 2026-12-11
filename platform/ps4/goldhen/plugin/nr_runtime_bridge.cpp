@@ -163,6 +163,7 @@ struct BridgeState {
   DisplaySurface enhance_surface{};
   // Overlay draw diagnosis (klog): last gate outcome.
   std::uint32_t diag_reason = PNE_NR_REASON_OVERLAY_OFF;
+  std::uint32_t diag_blit_cached = 0;  // last draw used cached offsets
   std::uint64_t diag_score_base = 0;
   std::uint64_t diag_score_neo = 0;
   std::uint32_t diag_written_last = 0;
@@ -502,12 +503,60 @@ void run_enhance_pass(const DisplaySurface& surf,
   g_state.enhance_budget = next_budget;
 }
 
+// Cached bubble blit offsets (see display_overlay.h): the
+// per-flip draw used to recompute display_pixel_offset for
+// every pixel and lost the race against scanout, tearing the
+// bubble on device. Offsets depend only on surface+layout+
+// geometry, so they are built once per key and the blit
+// becomes plain indexed stores. Max bubble side: 2160px
+// height * 144 permille (largest size) = 311px.
+constexpr std::uint32_t kBubbleBlitMaxSide = 312;
+struct BubbleBlitCache {
+  bool valid = false;
+  DisplaySurface surf{};
+  DisplayGpuMode gpu = DisplayGpuMode::neo;
+  std::uint32_t x0 = 0, y0 = 0, side = 0;
+  std::uint32_t offsets[kBubbleBlitMaxSide * kBubbleBlitMaxSide]{};
+};
+BubbleBlitCache g_bubble_blit_cache;  // single flip thread, under StateLock
+
+// Raster cache: fps_bubble_rasterize is a pure function of
+// the overlay + staging size, and its inputs (FPS digits,
+// temperature) change rarely, yet it ran every flip before
+// the draw -- another ~300us of the scanout race on host,
+// far more on the PS4 CPU. Skip clear+rasterize when the
+// key matches; the staging buffer keeps the last raster.
+struct BubbleRasterKey {
+  bool visible = false;
+  std::uint32_t margin_permille = 0, diameter_permille = 0;
+  std::uint32_t fps_x10 = 0;
+  bool temperature_display = false, temperature_known = false,
+       temperature_alert = false;
+  std::int32_t temperature_c_x10 = 0;
+  std::uint8_t bubble_style = 0;
+  std::uint32_t height = 0;
+  bool operator==(const BubbleRasterKey& o) const {
+    return visible == o.visible &&
+           margin_permille == o.margin_permille &&
+           diameter_permille == o.diameter_permille &&
+           fps_x10 == o.fps_x10 &&
+           temperature_display == o.temperature_display &&
+           temperature_known == o.temperature_known &&
+           temperature_alert == o.temperature_alert &&
+           temperature_c_x10 == o.temperature_c_x10 &&
+           bubble_style == o.bubble_style && height == o.height;
+  }
+};
+BubbleRasterKey g_bubble_raster_key{};
+bool g_bubble_raster_valid = false;
+
 // Rasterize the bubble into staging and composite it into
 // the displayed buffer. Only the bubble's bounding rows are
 // cleared/scanned: the old full staging clear + draw scan
 // touched ~1.1M px per flip at 4K on top of the enhance
 // pass. Rasterize still sees the full height (permille
-// sizing); the draw view is clipped to the bubble extent.
+// sizing); the draw is the cached-offset blit over the
+// bubble's d x d bounding box only.
 std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
                                   DisplayGpuMode gpu,
                                   std::uint8_t* buffer,
@@ -524,18 +573,59 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
   if (extent > height) extent = height;
   static std::uint8_t staging_px[kBubbleStagingWidth *
                                  kBubbleStagingHeight * 4];
-  for (std::uint32_t i = 0; i < kBubbleStagingWidth * extent * 4u; ++i)
-    staging_px[i] = 0;
+  const BubbleRasterKey rkey{
+      overlay.visible, overlay.margin_permille,
+      overlay.diameter_permille, overlay.fps_x10,
+      overlay.temperature_display, overlay.temperature_known,
+      overlay.temperature_alert, overlay.temperature_c_x10,
+      static_cast<std::uint8_t>(overlay.bubble_style), height};
+  if (!g_bubble_raster_valid || !(g_bubble_raster_key == rkey)) {
+    for (std::uint32_t i = 0; i < kBubbleStagingWidth * extent * 4u; ++i)
+      staging_px[i] = 0;
+    Rgba8Staging fresh{staging_px, kBubbleStagingWidth, height,
+                       kBubbleStagingWidth * 4};
+    if (!fps_bubble_rasterize(overlay, &fresh)) {
+      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
+      g_bubble_raster_valid = false;
+      return 0;
+    }
+    g_bubble_raster_key = rkey;
+    g_bubble_raster_valid = true;
+  }
   Rgba8Staging staging{staging_px, kBubbleStagingWidth, height,
                        kBubbleStagingWidth * 4};
-  if (!fps_bubble_rasterize(overlay, &staging)) {
+  // Bubble bounding box in staging/display pixels (same
+  // formulas as fps_bubble_rasterize, so the box matches
+  // the rasterized circle exactly).
+  const std::uint32_t margin = height * overlay.margin_permille / 1000;
+  std::uint32_t d = height * overlay.diameter_permille / 1000;
+  if (d < 8) d = 8;
+  if (d > kBubbleBlitMaxSide || margin + d > kBubbleStagingWidth ||
+      margin + d > height) {
     g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
     return 0;
   }
-  Rgba8Staging draw_view{staging_px, kBubbleStagingWidth, extent,
-                         kBubbleStagingWidth * 4};
-  const std::uint32_t written =
-      display_overlay_draw(surf, gpu, buffer, buffer_bytes, draw_view);
+  BubbleBlitCache& cache = g_bubble_blit_cache;
+  if (!cache.valid || !same_surface(cache.surf, surf) ||
+      cache.gpu != gpu || cache.x0 != margin || cache.y0 != margin ||
+      cache.side != d) {
+    cache.valid = false;
+    if (!display_overlay_build_offsets(surf, gpu, margin, margin, d,
+                                       d, cache.offsets)) {
+      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
+      return 0;
+    }
+    cache.surf = surf;
+    cache.gpu = gpu;
+    cache.x0 = margin;
+    cache.y0 = margin;
+    cache.side = d;
+    cache.valid = true;
+  }
+  const std::uint32_t written = display_overlay_draw_offsets(
+      surf, buffer, buffer_bytes, staging, margin, margin, d, d,
+      cache.offsets);
+  g_state.diag_blit_cached = 1;
   g_state.diag_written_last = written;
   g_state.diag_reason =
       written ? PNE_NR_REASON_DRAWN : PNE_NR_REASON_DRAW_WROTE_NOTHING;
@@ -1167,6 +1257,7 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
   StateLock lock;
   ++g_state.diag_attempts;
   g_state.diag_written_last = 0;
+  g_state.diag_blit_cached = 0;
   if (!g_state.overlay_on) {
     g_state.diag_reason = PNE_NR_REASON_OVERLAY_OFF;
     return 0;
@@ -1235,6 +1326,7 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.drawn_frames = g_state.diag_drawn_frames;
   out.draw_last_us = g_state.diag_draw_last_us;
   out.draw_max_us = g_state.diag_draw_max_us;
+  out.blit_cached = g_state.diag_blit_cached;
   return out;
 }
 const char* pne_nr_runtime_build_id(void) {
