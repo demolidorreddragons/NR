@@ -48,9 +48,20 @@ not relax a gate to make a test or a demo pass.
    split offsets/shapes/dtypes; skip binding with no skip tensor;
    NCHW vs NHWC. Needed: real record contents + per-block boundary
    vectors. Until then `block_upsample_reference()` writes nothing.
-4. **PS4 loading path.** The loader uses host `std::filesystem` and
-   loads the whole 147 MB stage into RAM. No PS4 I/O adaptation,
-   memory budget, or garlic-arena placement for weights is proven.
+4. **PS4 loading path.** The host loader uses `std::filesystem`
+   and loads the whole 147 MB stage into RAM. On device, the
+   PRX now verifies the audited stage without loading it:
+   `export_verify_thread` (started at `plugin_load`, not gated
+   on toggle/flip/bubble) streams
+   `/data/GoldHEN/ps4_neural_engine_packed_stage.bin` in 64 KiB
+   chunks (`pne_export_verify_stream`) against the pinned size
+   147,683,778 + SHA-256, logging `export_verify begin/done /
+   missing / failed` once per load; the flip thread only reads
+   the shared verdict for the neural/FG gate. Still unproven:
+   garlic-arena placement for weights and the load path from a
+   real packed export (no such stage file is on the console yet;
+   absent file = export stays unverified, gate names
+   `export_unverified`).
 5. **GPU execution.** No neural kernel dispatch has run on the
    PS4 Pro; descriptor binding, barriers/fences, tiling, and
    readback for the neural chain are unproven, and the GPU probe
@@ -73,6 +84,58 @@ distinct consecutive buffers/sequences/timestamps and complete
 `audited_export_verified`. This closes the host wiring path for
 neural/FG inputs. It does not locate the real packed export, prove
 layout/scanout coherency on device, or authorize dispatch/presentation.
+
+## Export path (v15): making `export_verify done verified=1` reachable
+
+Diagnosis of the v7-v13 state (main `81d78f7`): the verifier itself
+was sound on host (streaming 64 KiB chunks, exact size + SHA-256,
+peak RSS far below 147 MB, synthetic full-size fixture verified),
+but `export_verify` never appeared in any klog for three stacked
+reasons, none of which was the hash:
+
+1. **Wrong placement.** Verification ran inside the flip thread, 1 MiB
+   per flip, only after the pixels probe / bubble gate was ready -- a
+   title that never proves the bubble never started it and never
+   logged anything. Fixed by moving it to a dedicated thread started
+   at `plugin_load` (`export_verify_thread` in `main.c`), independent
+   of toggle, flip registration, pixels probe and bubble gate.
+2. **Unobservable even when it ran.** The thread logs its verdict
+   exactly once, at load -- but the klog reader
+   (`.github/workflows/nr-klog-read.yml`) captures a *live* TCP
+   stream starting at capture time, not a replay, so load-time lines
+   are never in a capture taken after load. Fixed by storing the
+   terminal verdict (state / verified / fed / reason) in shared
+   atomics and re-logging it from the flip thread on first sight
+   (`export_verify status state=2 verified=%d fed=%llu reason=%s`),
+   plus `export_state=%d export_verified=%d` on the per-generation
+   `neural_fg_gate` line. A terminal `done verified=0` now always
+   carries its reason (`missing` / `short` / `digest_mismatch` /
+   `overlong` / `read_error` / `aborted` / `init_failed` /
+   `thread_failed`); a thread-creation failure is terminal in shared
+   state too, instead of vanishing with the load-time line.
+3. **No way to get the stage onto the console.** Nothing located the
+   audited stage on the owner's PC, verified it, or transferred it to
+   `/data/GoldHEN/ps4_neural_engine_packed_stage.bin`.
+   `tools/stage_audited_export.py` (+ workflow
+   `nr-stage-audited-export.yml`, manual dispatch on the ps4-lan
+   runner) closes that half: locate from a packed-v1 manifest
+   (`<dir>/model/<file>`) or a direct path, verify exact size +
+   streaming SHA-256, then -- only with `live=true` -- FTP-upload to
+   a temp name, read back + re-hash, and rename onto the device path
+   only on a match (backup + rollback for a pre-existing wrong file;
+   no-op when the correct stage is already there; dry-run by
+   default). Only a metadata-only verdict JSON is uploaded; weights
+   are never copied to the repo or to any artifact.
+
+`verified=1` on device still needs all three, in order: (a) a PRX
+built from v15 (or later) actually deployed -- the last recorded
+green deploy before v15 was v6 (main `15d4f57`), which predates the
+export thread entirely, so no klog from that binary could ever
+contain an `export_verify` line; (b) a live staging run that reports
+`staged` or `already_present` for the audited pin; (c) a klog capture
+running during gameplay after load + toggle ON, so the re-logged
+verdict is inside the capture window. Until (a)-(c) are evidenced,
+the gate keeps naming `export_unverified` and neural/FG stay gated.
 
 ## Boundary-vector host tool (inventory/validate, fail-closed)
 
