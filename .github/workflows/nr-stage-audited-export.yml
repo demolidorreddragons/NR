@@ -43,7 +43,18 @@ jobs:
             if ($cmd) { $python = $cmd.Source; break }
           }
           if (-not $python) { Write-Host 'BLOCKER python_not_found'; exit 1 }
-          & $python tools/stage_audited_export.py stage --ps4-ip '${{ inputs.ps4_ip }}' --run-id "$env:GITHUB_RUN_ID" --out stage-audited-export-verdict.json
+          # Forward the dispatched inputs: the script fails closed
+          # unless exactly one of --manifest/--stage is given, and
+          # only --live actually transfers. A previous revision of
+          # this step called the script with neither, so every
+          # dispatch failed with "locate requires exactly one of
+          # --manifest/--stage" and nothing could ever be staged.
+          $scriptArgs = @('tools/stage_audited_export.py', 'stage')
+          if ('${{ inputs.manifest_path }}') { $scriptArgs += '--manifest', '${{ inputs.manifest_path }}' }
+          if ('${{ inputs.stage_path }}') { $scriptArgs += '--stage', '${{ inputs.stage_path }}' }
+          if ('${{ inputs.live }}' -eq 'true') { $scriptArgs += '--live' }
+          $scriptArgs += '--ps4-ip', '${{ inputs.ps4_ip }}', '--run-id', "$env:GITHUB_RUN_ID", '--out', 'stage-audited-export-verdict.json'
+          & $python @scriptArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload verdict JSON only (no weights)
         uses: actions/upload-artifact@v4
