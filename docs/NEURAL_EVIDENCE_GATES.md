@@ -1,6 +1,6 @@
 # Neural evidence gates (exact missing evidence)
 
-Status at main `82acdd0`. Nothing here is proven by host tests alone.
+Status at main `6bfd061` (merge of PR #129). Nothing here is proven by host tests alone.
 Neural dispatch stays gated until every item below is evidenced; do
 not relax a gate to make a test or a demo pass.
 
@@ -65,7 +65,10 @@ not relax a gate to make a test or a demo pass.
 5. **GPU execution.** No neural kernel dispatch has run on the
    PS4 Pro; descriptor binding, barriers/fences, tiling, and
    readback for the neural chain are unproven, and the GPU probe
-   is still intermittent (`allowed=0` in the 2026-12-10 capture).
+   is still intermittent (`allowed=0` in the 2026-12-10 capture
+   from build `8e79b8e`, PR #110; the later build `1f741ae`
+   captured `allowed=1`, so the value is capture/build-specific,
+   not a standing property of the console).
 6. **Presentation.** No neural output has been presented in game;
    display-buffer identity correlation (flip_status) is necessary
    but not sufficient for writing an enhanced frame.
@@ -146,10 +149,10 @@ reasons, none of which was the hash:
    are never copied to the repo or to any artifact.
 
 `verified=1` on device still needs all three, in order: (a) a PRX
-built from v15 (or later) actually deployed -- the last recorded
-green deploy before v15 was v6 (main `15d4f57`), which predates the
-export thread entirely, so no klog from that binary could ever
-contain an `export_verify` line; (b) a live staging run that reports
+built from v15 (or later) actually deployed — no PRX built from
+v15 or later has a recorded green observe-only deploy yet, so no
+klog from such a binary could ever contain an `export_verify`
+line; (b) a live staging run that reports
 `staged` or `already_present` for the audited pin; (c) a klog capture
 running during gameplay after load + toggle ON, so the re-logged
 verdict is inside the capture window. Until (a)-(c) are evidenced,
