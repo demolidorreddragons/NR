@@ -299,6 +299,9 @@ enum class A2R10Result : std::uint8_t {
 
 // On any result other than ok the output is not written at
 // all (padding beyond width in each row is never written).
+// Previous and current must also be distinct buffers: an
+// aliased pair is one frame, not a bracketing pair, and is
+// rejected with invalid_argument.
 A2R10Result a2r10_convert_from_rgba8(
     const FrameImageView& rgba8,
     const A2R10ImageMutableView& output) noexcept;

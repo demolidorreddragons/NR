@@ -507,8 +507,11 @@ int main() {
             assert(out[x * 4] ==
                    static_cast<std::uint8_t>((x + 1) * 30));
         }
-        // Zero offset over identical frames reproduces them.
-        request.current = image_view(previous_ro, 8, 1, 32);
+        // Zero offset over identical frames reproduces them
+        // (identical content in a distinct buffer: the same
+        // buffer twice is not a pair).
+        std::memcpy(current, previous, sizeof(current));
+        request.current = image_view(current_ro, 8, 1, 32);
         request.offset_x_tiles = 0.0f;
         assert(frame_generator_synthesize(request) ==
                FrameSynthesisResult::ok);
@@ -518,15 +521,21 @@ int main() {
     // padding: 0.5px vertical half-step averages adjacent rows;
     // padding bytes are neither read as pixels nor written.
     {
-        // 1x3, stride 8 (4 padding bytes per row).
+        // 1x3, stride 8 (4 padding bytes per row). Previous and
+        // current are distinct buffers with identical content
+        // (same frame twice in one buffer is not a pair).
         const std::uint8_t previous[24] = {0, 0, 0, 255, 9, 9, 9, 9,
+                                           100, 100, 100, 255, 9, 9,
+                                           9, 9, 200, 200, 200, 255,
+                                           9, 9, 9, 9};
+        const std::uint8_t current[24] = {0, 0, 0, 255, 9, 9, 9, 9,
                                            100, 100, 100, 255, 9, 9,
                                            9, 9, 200, 200, 200, 255,
                                            9, 9, 9, 9};
         std::uint8_t out[24];
         std::memset(out, 0xAB, sizeof(out));
         auto request = synth_request(image_view(previous, 1, 3, 8),
-                                     image_view(previous, 1, 3, 8),
+                                     image_view(current, 1, 3, 8),
                                      mutable_image_view(out, 1, 3, 8));
         request.offset_y_tiles = 0.125f;  // 0.125 * 4px = 0.5px
         assert(frame_generator_synthesize(request) ==
@@ -615,6 +624,25 @@ int main() {
             const_cast<std::uint8_t*>(previous);  // aliases input
         expect_rejected(request,
                         FrameSynthesisResult::output_aliases_input);
+        // Previous and current sharing one buffer is a single
+        // frame, not a pair: same pointer, and a partial
+        // overlap (current starting inside previous' rows).
+        // Both are rejected and the output is untouched.
+        request = base();
+        request.current.pixels = previous;
+        expect_rejected(request,
+                        FrameSynthesisResult::invalid_argument);
+        request = base();
+        request.current.pixels = previous + 4;
+        request.current.stride_bytes = 8;
+        expect_rejected(request,
+                        FrameSynthesisResult::invalid_argument);
+        request = base();
+        request.current.pixels = previous;
+        request.motion_estimation =
+            FrameMotionEstimation::global_translation;
+        expect_rejected(request,
+                        FrameSynthesisResult::invalid_argument);
         assert(frame_synthesis_result_string(
                    FrameSynthesisResult::ok)[0] == 'o');
     }
@@ -771,18 +799,21 @@ int main() {
     }
     // Identical frames: zero vectors, exact reproduction, no
     // fallback. Global mode reports zero blocks in stats.
+    // Identical content in two distinct buffers: the same
+    // buffer twice is not a pair.
     {
         const std::uint32_t w = 96, h = 80;
         const auto frame = make_scene(w, h, {{20, 20, 40, 30, 5u}});
+        const auto frame2 = frame;
         FrameSynthesisStats stats;
         const auto block_out = synthesize_scene(
-            frame, frame, w, h,
+            frame, frame2, w, h,
             FrameMotionEstimation::block_matching, 0.0f, 0.0f,
             &stats);
         FG_CHECK(block_out == frame);
         FG_CHECK(stats.blocks_fallback == 0);
         FG_CHECK(stats.blocks_matched == stats.blocks_total);
-        synthesize_scene(frame, frame, w, h,
+        synthesize_scene(frame, frame2, w, h,
                          FrameMotionEstimation::global_translation,
                          0.0f, 0.0f, &stats);
         FG_CHECK(stats.blocks_total == 0);
@@ -792,12 +823,13 @@ int main() {
     {
         const std::uint32_t w = 64, h = 64;
         std::vector<std::uint8_t> frame(w * h * 4, 90);
+        std::vector<std::uint8_t> frame2 = frame;  // distinct pair
         std::vector<std::uint8_t> out(w * h * 4);
         const auto base = [&]() {
             std::memset(out.data(), 0xAB, out.size());
             return synth_request(
                 image_view(frame.data(), w, h, w * 4),
-                image_view(frame.data(), w, h, w * 4),
+                image_view(frame2.data(), w, h, w * 4),
                 mutable_image_view(out.data(), w, h, w * 4));
         };
         const auto expect_invalid =

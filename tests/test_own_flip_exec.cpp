@@ -97,7 +97,7 @@ int main() {
 
   // One-shot happy path: submit -> generated at midpoint ->
   // game fallback; v9 verifier accepts the assembled proof.
-  pne_own_flip_exec_record_submit(&x, 2, 3, 1, 4, 16666,
+  pne_own_flip_exec_record_submit(&x, 2, 3, 1, 4, 0, 3, 16666,
                                   100000, 104000, 0);
   assert(eq(pne_own_flip_exec_decide(&x, &in),
             "own_flip_already_attempted"));
@@ -111,7 +111,7 @@ int main() {
   // VSYNC-paced present (next vblank, not midpoint) fails
   // pacing honestly instead of proving.
   PneOwnFlipExec y; pne_own_flip_exec_init(&y);
-  pne_own_flip_exec_record_submit(&y, 2, 3, 1, 4, 16666,
+  pne_own_flip_exec_record_submit(&y, 2, 3, 1, 4, 0, 3, 16666,
                                   100000, 104000, 0);
   assert(pne_own_flip_exec_observe(&y, 2, 0, 3, 0, 3, 116666));
   assert(pne_own_flip_exec_observe(&y, 2, 0, 2, 0, 3, 125000));
@@ -120,14 +120,83 @@ int main() {
 
   // Timeout / generation change / failed flip latch forever.
   PneOwnFlipExec z; pne_own_flip_exec_init(&z);
-  pne_own_flip_exec_record_submit(&z, 2, 3, 1, 4, 16666,
+  pne_own_flip_exec_record_submit(&z, 2, 3, 1, 4, 0, 3, 16666,
                                   100000, 104000, 0);
   assert(pne_own_flip_exec_observe(&z, 2, 0, 2, 0, 3, 200000));
   assert(eq(pne_own_flip_exec_blocker(&z),
             "own_flip_present_timeout"));
   PneOwnFlipExec w; pne_own_flip_exec_init(&w);
-  pne_own_flip_exec_record_submit(&w, 2, 3, 1, 4, 16666,
+  pne_own_flip_exec_record_submit(&w, 2, 3, 1, 4, 0, 3, 16666,
                                   100000, 104000, -1);
   assert(eq(pne_own_flip_exec_blocker(&w), "own_flip_failed"));
+
+  // game_start != 0 happy path: game buffers 2..4, generated
+  // exactly 2+3 = 5, registered = 3+1 = 4. The assembled proof
+  // carries the range and the v9 verifier accepts it.
+  PneOwnFlipExec g; pne_own_flip_exec_init(&g);
+  pne_own_flip_exec_record_submit(&g, 2, 5, 2, 4, 2, 3, 16666,
+                                  100000, 104000, 0);
+  assert(pne_own_flip_exec_observe(&g, 2, 0, 5, 2, 3, 108333));
+  assert(pne_own_flip_exec_observe(&g, 2, 0, 4, 2, 3, 116666));
+  assert(g.state == PNE_OWN_FLIP_DONE);
+  assert(eq(pne_own_flip_exec_blocker(&g), "none"));
+  {
+    const PneOwnFlipProofInput p = pne_own_flip_exec_proof(&g);
+    assert(p.game_start == 2 && p.game_num == 3 &&
+           p.generated_index == 5);
+    assert(pne_own_flip_proven(&p));
+  }
+  // Generated index inside the game range never proves, even
+  // with a textbook present/fallback sequence: buffer 4 here
+  // is a game buffer (2..4), not the generated surface.
+  PneOwnFlipExec h; pne_own_flip_exec_init(&h);
+  pne_own_flip_exec_record_submit(&h, 2, 4, 2, 4, 2, 3, 16666,
+                                  100000, 104000, 0);
+  assert(pne_own_flip_exec_observe(&h, 2, 0, 4, 2, 3, 108333));
+  assert(pne_own_flip_exec_observe(&h, 2, 0, 3, 2, 3, 116666));
+  assert(h.state == PNE_OWN_FLIP_DONE);
+  assert(eq(pne_own_flip_exec_blocker(&h),
+            "own_flip_surface_invalid"));
+  {
+    const PneOwnFlipProofInput p = pne_own_flip_exec_proof(&h);
+    assert(!pne_own_flip_proven(&p));
+  }
+
+  // Timeout with a failed status: a failed GetFlipStatus
+  // before the deadline neither latches nor consumes the
+  // attempt (the honest present still lands), but once the
+  // clock is past the deadline the executor latches on the
+  // failed status alone -- it never waits forever.
+  PneOwnFlipExec t; pne_own_flip_exec_init(&t);
+  pne_own_flip_exec_record_submit(&t, 2, 3, 1, 4, 0, 3, 16666,
+                                  100000, 104000, 0);
+  assert(!pne_own_flip_exec_observe(&t, 2, -1, 2, 0, 3, 105000));
+  assert(t.state == PNE_OWN_FLIP_SUBMITTED);
+  assert(pne_own_flip_exec_observe(&t, 2, 0, 3, 0, 3, 108333));
+  assert(pne_own_flip_exec_observe(&t, 2, 0, 2, 0, 3, 116666));
+  assert(eq(pne_own_flip_exec_blocker(&t), "none"));
+  PneOwnFlipExec u; pne_own_flip_exec_init(&u);
+  pne_own_flip_exec_record_submit(&u, 2, 3, 1, 4, 0, 3, 16666,
+                                  100000, 104000, 0);
+  assert(!pne_own_flip_exec_observe(&u, 2, -1, 2, 0, 3, 105000));
+  assert(u.state == PNE_OWN_FLIP_SUBMITTED);
+  assert(pne_own_flip_exec_observe(&u, 2, -1, 2, 0, 3, 200000));
+  assert(u.state == PNE_OWN_FLIP_LATCHED);
+  assert(eq(pne_own_flip_exec_blocker(&u),
+            "own_flip_present_timeout"));
+  // Same stall in PRESENTED: the generated frame presented,
+  // then status keeps failing -- the missing fallback times
+  // out instead of stranding the executor.
+  PneOwnFlipExec v; pne_own_flip_exec_init(&v);
+  pne_own_flip_exec_record_submit(&v, 2, 3, 1, 4, 0, 3, 16666,
+                                  100000, 104000, 0);
+  assert(pne_own_flip_exec_observe(&v, 2, 0, 3, 0, 3, 108333));
+  assert(v.state == PNE_OWN_FLIP_PRESENTED);
+  assert(!pne_own_flip_exec_observe(&v, 2, -1, 2, 0, 3, 109000));
+  assert(v.state == PNE_OWN_FLIP_PRESENTED);
+  assert(pne_own_flip_exec_observe(&v, 2, -1, 2, 0, 3, 200000));
+  assert(v.state == PNE_OWN_FLIP_LATCHED);
+  assert(eq(pne_own_flip_exec_blocker(&v),
+            "own_flip_fallback_timeout"));
   return 0;
 }

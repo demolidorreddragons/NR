@@ -245,8 +245,10 @@ const char* frame_generator_blocker_string(
 // rather than guessing a scale. Likewise every invalid input
 // (null pixels, non-RGBA8 format, mismatched geometry, stride
 // smaller than a row, weights not summing to 1000 permille,
-// non-finite/oversized offset, output aliasing an input) fails
-// closed and leaves the output buffer untouched.
+// non-finite/oversized offset, output aliasing an input,
+// or previous and current sharing (any overlapping part of)
+// one buffer -- a single frame is not a bracketing pair --
+// fails closed and leaves the output buffer untouched.
 
 enum class FramePixelFormat : std::uint8_t {
     unknown = 0,

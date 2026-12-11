@@ -3,6 +3,18 @@
 #include <vector>
 #include "fps_bubble_raster.h"
 using namespace pne::gcn8;
+
+// Host proof tests call state-changing functions inside
+// assert() (probe report, self-test prepare, dispatch
+// simulation); under NDEBUG those calls compile out and
+// the test passes vacuously -- found 2026-12-11, when a
+// Release run printed `mismatches=4096` for the self-test
+// yet still printed "ok". Refuse that build instead of
+// pretending to prove anything. CI builds with no build
+// type, so asserts stay live there.
+#ifdef NDEBUG
+#error "Build host proof tests with asserts enabled (no NDEBUG)"
+#endif
 int main() {
     std::vector<std::uint8_t> px(640 * 360 * 4, 0);
     Rgba8Staging s{px.data(), 640, 360, 640 * 4};
@@ -145,6 +157,103 @@ int main() {
                normal.first < large.first);
         assert(small.second < normal.second &&
                normal.second < large.second);
+    }
+    // Displayed-values key (raster-cache fix): overlays that
+    // differ only in the tenths the raster never draws share
+    // a key AND rasterize byte-identically; overlays that
+    // differ in a shown digit differ in both.
+    {
+        FpsOverlay base{};
+        base.visible = true;
+        base.fps_x10 = 600;              // shown 60
+        base.temperature_display = true;
+        base.temperature_known = true;
+        base.temperature_c_x10 = 720;    // shown 72C
+        const BubbleDisplayedValues shown =
+            fps_bubble_displayed_values(base);
+        assert(shown.fps == 60 && shown.temperature_c == 72);
+        FpsOverlay tenths = base;
+        tenths.fps_x10 = 609;            // still shown 60
+        tenths.temperature_c_x10 = 729;  // still shown 72C
+        assert(fps_bubble_displayed_values(tenths) == shown);
+        FpsOverlay next_fps = base;
+        next_fps.fps_x10 = 610;          // shown 61
+        assert(!(fps_bubble_displayed_values(next_fps) == shown));
+        assert(fps_bubble_displayed_values(next_fps).fps == 61);
+        FpsOverlay next_temp = base;
+        next_temp.temperature_c_x10 = 730;  // shown 73C
+        assert(!(fps_bubble_displayed_values(next_temp) == shown));
+        // Negative temperatures truncate toward zero, as the
+        // raster does: -15 and -19 both show -1C, -20 shows -2C.
+        FpsOverlay neg = base;
+        neg.temperature_c_x10 = -15;
+        assert(fps_bubble_displayed_values(neg).temperature_c == -1);
+        neg.temperature_c_x10 = -19;
+        assert(fps_bubble_displayed_values(neg).temperature_c == -1);
+        neg.temperature_c_x10 = -20;
+        assert(fps_bubble_displayed_values(neg).temperature_c == -2);
+        // Unknown temperature ignores the raw tenths: "--".
+        FpsOverlay unknown = base;
+        unknown.temperature_known = false;
+        unknown.temperature_c_x10 = 9999;
+        FpsOverlay unknown2 = unknown;
+        unknown2.temperature_c_x10 = -999;
+        assert(fps_bubble_displayed_values(unknown) ==
+               fps_bubble_displayed_values(unknown2));
+        // Alert flag is a shown value too.
+        FpsOverlay alert = base;
+        alert.temperature_alert = true;
+        assert(!(fps_bubble_displayed_values(alert) == shown));
+        // Out-of-range styles all fall back to deep_lens.
+        FpsOverlay bad_style = base;
+        bad_style.bubble_style = static_cast<BubbleStyle>(99);
+        FpsOverlay bad_style2 = base;
+        bad_style2.bubble_style = static_cast<BubbleStyle>(250);
+        assert(fps_bubble_displayed_values(bad_style) ==
+               fps_bubble_displayed_values(bad_style2));
+        assert(fps_bubble_displayed_values(bad_style) == shown);
+        // Byte-identity sweep: tenths-only changes rasterize
+        // identically (1080p staging, so the temperature line
+        // is actually drawn); a shown-digit change changes
+        // the render.
+        std::vector<std::uint8_t> a(1920 * 1080 * 4, 0),
+            b(1920 * 1080 * 4, 0);
+        Rgba8Staging sa{a.data(), 1920, 1080, 1920 * 4};
+        Rgba8Staging sb{b.data(), 1920, 1080, 1920 * 4};
+        for (std::uint32_t fx = 0; fx <= 9000; fx += 1000) {
+            for (std::int32_t tc = -990; tc <= 9010; tc += 2000) {
+                FpsOverlay o1 = base, o2 = base;
+                o1.fps_x10 = fx;
+                o1.temperature_c_x10 = tc;
+                o2.fps_x10 = fx + 9;
+                o2.temperature_c_x10 = tc + 9;
+                if (fps_bubble_displayed_values(o1) ==
+                    fps_bubble_displayed_values(o2)) {
+                    std::fill(a.begin(), a.end(), 0);
+                    std::fill(b.begin(), b.end(), 0);
+                    // Hoisted out of assert(): rasterize writes
+                    // the buffers, so it must run even when
+                    // asserts compile out (see NDEBUG guard).
+                    const std::uint32_t w1 =
+                        fps_bubble_rasterize(o1, &sa);
+                    const std::uint32_t w2 =
+                        fps_bubble_rasterize(o2, &sb);
+                    assert(w1 == w2);
+                    assert(a == b);
+                }
+            }
+        }
+        {
+            FpsOverlay o1 = base, o2 = base;
+            o2.fps_x10 = 610;
+            std::fill(a.begin(), a.end(), 0);
+            std::fill(b.begin(), b.end(), 0);
+            const std::uint32_t w1 = fps_bubble_rasterize(o1, &sa);
+            const std::uint32_t w2 = fps_bubble_rasterize(o2, &sb);
+            assert(w1 > 0);
+            assert(w2 > 0);
+            assert(a != b);
+        }
     }
     return 0;
 }

@@ -51,8 +51,12 @@ foreach ($target in $targets) {
       if ($appListing -and $appListing.local_file) {
         $listingPath = Join-Path $env:EVIDENCE_DIR $appListing.local_file
         if (Test-Path -LiteralPath $listingPath -PathType Leaf) {
-          $listingText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($listingPath))
-          $listed = if ($listingText -match "app\.pkg") { "true" } else { "false" }
+          # Anchor to a LIST line ending with the bare file name: a
+          # substring match would also report "true" for app.pkg.bak
+          # or any other name merely containing app.pkg, hiding that
+          # the required file is actually absent on the console.
+          $listingLines = Get-Content -LiteralPath $listingPath
+          $listed = if ($listingLines | Where-Object { $_ -match '\sapp\.pkg\s*$' }) { "true" } else { "false" }
         }
       }
       $detail = "collector_result=$collectorResult; listed_in_app_directory=$listed"

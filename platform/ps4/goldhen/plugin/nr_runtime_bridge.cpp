@@ -171,6 +171,12 @@ struct BridgeState {
   std::uint64_t diag_drawn_frames = 0;
   std::uint32_t diag_draw_last_us = 0;
   std::uint32_t diag_draw_max_us = 0;
+  // Raster runs: times fps_bubble_rasterize actually ran.
+  // Attempts minus this is the raster-cache hit count; on
+  // device the v15 key (raw tenths) re-rasterized nearly
+  // every flip, so this counter is the klog proof the
+  // displayed-values key below really hits.
+  std::uint64_t diag_raster_runs = 0;
 };
 
 BridgeState g_state{};
@@ -526,25 +532,20 @@ BubbleBlitCache g_bubble_blit_cache;  // single flip thread, under StateLock
 // the draw -- another ~300us of the scanout race on host,
 // far more on the PS4 CPU. Skip clear+rasterize when the
 // key matches; the staging buffer keeps the last raster.
+//
+// The key MUST be the values the raster actually draws
+// (fps_bubble_displayed_values): the v15 key stored the raw
+// tenths (fps_x10, temperature_c_x10), which the EMA jitters
+// on nearly every flip while the shown digits ("60", "72C")
+// do not move -- so the cache almost never hit and the
+// raster ran every flip anyway. Keying on the shown integers
+// is exact, not an approximation: equal displayed values
+// rasterize byte-identically (see test_fps_bubble_raster).
 struct BubbleRasterKey {
-  bool visible = false;
-  std::uint32_t margin_permille = 0, diameter_permille = 0;
-  std::uint32_t fps_x10 = 0;
-  bool temperature_display = false, temperature_known = false,
-       temperature_alert = false;
-  std::int32_t temperature_c_x10 = 0;
-  std::uint8_t bubble_style = 0;
+  BubbleDisplayedValues shown{};
   std::uint32_t height = 0;
   bool operator==(const BubbleRasterKey& o) const {
-    return visible == o.visible &&
-           margin_permille == o.margin_permille &&
-           diameter_permille == o.diameter_permille &&
-           fps_x10 == o.fps_x10 &&
-           temperature_display == o.temperature_display &&
-           temperature_known == o.temperature_known &&
-           temperature_alert == o.temperature_alert &&
-           temperature_c_x10 == o.temperature_c_x10 &&
-           bubble_style == o.bubble_style && height == o.height;
+    return shown == o.shown && height == o.height;
   }
 };
 BubbleRasterKey g_bubble_raster_key{};
@@ -573,17 +574,14 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
   if (extent > height) extent = height;
   static std::uint8_t staging_px[kBubbleStagingWidth *
                                  kBubbleStagingHeight * 4];
-  const BubbleRasterKey rkey{
-      overlay.visible, overlay.margin_permille,
-      overlay.diameter_permille, overlay.fps_x10,
-      overlay.temperature_display, overlay.temperature_known,
-      overlay.temperature_alert, overlay.temperature_c_x10,
-      static_cast<std::uint8_t>(overlay.bubble_style), height};
+  const BubbleRasterKey rkey{fps_bubble_displayed_values(overlay),
+                             height};
   if (!g_bubble_raster_valid || !(g_bubble_raster_key == rkey)) {
     for (std::uint32_t i = 0; i < kBubbleStagingWidth * extent * 4u; ++i)
       staging_px[i] = 0;
     Rgba8Staging fresh{staging_px, kBubbleStagingWidth, height,
                        kBubbleStagingWidth * 4};
+    ++g_state.diag_raster_runs;
     if (!fps_bubble_rasterize(overlay, &fresh)) {
       g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
       g_bubble_raster_valid = false;
@@ -640,6 +638,13 @@ extern "C" {
 void pne_nr_runtime_reset(void) {
   StateLock lock;
   g_state = BridgeState{};
+  // The bubble caches live outside BridgeState (globals); a
+  // reset that left them would keep drawing a stale raster
+  // while diag_raster_runs restarts at 0. Both rebuild on
+  // demand from their keys, so clearing them is exact.
+  g_bubble_raster_valid = false;
+  g_bubble_raster_key = BubbleRasterKey{};
+  g_bubble_blit_cache = BubbleBlitCache{};
 }
 
 // Explicit off for quit/unload: clears BOTH
@@ -1016,28 +1021,40 @@ int pne_nr_runtime_gpu_enhance_selftest_prepare(
       regs.num_thread_z != 1 || !regs.needs_indirect_table ||
       regs.table_start_register != 2 || regs.scratch_bytes != 0)
     return 0;
-  *out = PneNrGpuEnhanceSelfTest{};
-  out->code_data = shader->data + regs.code_offset;
-  out->code_bytes = regs.code_bytes;
-  out->code_offset = kEnhanceSelfTestCodeOffset;
-  out->table_offset = kEnhanceSelfTestTableOffset;
-  out->surface_offset = kEnhanceSelfTestSurfaceOffset;
-  out->groups_x = kEnhanceSelfTestGroupsX;
-  out->groups_y = kEnhanceSelfTestGroupsY;
-  out->pixel_count = kEnhanceSelfTestPixels;
+  // Build into a LOCAL staged struct: every failure path
+  // below used to return 0 after *out had already been
+  // half-filled (code_data/code_bytes/offsets/groups/
+  // pixel_count set, stage registers/descriptor/user-data
+  // DCB partially built), so a caller reusing the struct --
+  // or the device global g_gpu_enhance_t -- saw a plausible
+  // but unbuilt self-test after a failed prepare. A failed
+  // prepare now leaves *out byte-identical to the caller's
+  // struct; only a fully built staging is committed, and
+  // the one-shot latch is set only on success, so a failed
+  // attempt stays retryable.
+  PneNrGpuEnhanceSelfTest staged{};
+  staged.code_data = shader->data + regs.code_offset;
+  staged.code_bytes = regs.code_bytes;
+  staged.code_offset = kEnhanceSelfTestCodeOffset;
+  staged.table_offset = kEnhanceSelfTestTableOffset;
+  staged.surface_offset = kEnhanceSelfTestSurfaceOffset;
+  staged.groups_x = kEnhanceSelfTestGroupsX;
+  staged.groups_y = kEnhanceSelfTestGroupsY;
+  staged.pixel_count = kEnhanceSelfTestPixels;
   if (build_cs_stage_registers(
           regs, arena_base + kEnhanceSelfTestCodeOffset,
-          out->stage_registers) != GnmCsError::none)
+          staged.stage_registers) != GnmCsError::none)
     return 0;
   if (build_enhance_buffer_descriptor(
           arena_base + kEnhanceSelfTestSurfaceOffset,
-          kEnhanceSelfTestPixels * 4u, out->descriptor) !=
+          kEnhanceSelfTestPixels * 4u, staged.descriptor) !=
       EnhanceDispatchError::none)
     return 0;
   if (build_enhance_user_data_dcb(
           arena_base + kEnhanceSelfTestTableOffset,
-          out->user_data_dcb) != EnhanceDispatchError::none)
+          staged.user_data_dcb) != EnhanceDispatchError::none)
     return 0;
+  *out = staged;
   g_state.enhance_selftest_attempted = true;
   return 1;
 }
@@ -1051,7 +1068,23 @@ void pne_nr_runtime_gpu_enhance_selftest_fill(uint32_t* surface) {
 uint32_t pne_nr_runtime_gpu_enhance_selftest_verify(
     const uint32_t* surface, uint32_t* first_index,
     uint32_t* first_expected, uint32_t* first_got) {
-  if (!surface) return kEnhanceSelfTestPixels;
+  // Defined on every path: no first mismatch exists on
+  // success (or on a null surface), so the out params get
+  // the sentinel first_index == pixel_count ("none") with
+  // zero expected/got -- never the caller's stale values
+  // from a previous failed verify, and never a 0 that
+  // reads as "pixel 0 mismatched".
+  auto write_first = [&](std::uint32_t index,
+                         std::uint32_t expected,
+                         std::uint32_t got) {
+    if (first_index) *first_index = index;
+    if (first_expected) *first_expected = expected;
+    if (first_got) *first_got = got;
+  };
+  if (!surface) {
+    write_first(kEnhanceSelfTestPixels, 0, 0);
+    return kEnhanceSelfTestPixels;
+  }
   const DisplayEnhanceParams params{
       static_cast<std::uint8_t>(kEnhanceSelfTestVeil),
       static_cast<std::uint8_t>(kEnhanceSelfTestVibrance),
@@ -1065,13 +1098,13 @@ uint32_t pne_nr_runtime_gpu_enhance_selftest_verify(
         enhance_selftest_pattern_pixel(i), params);
     if (surface[i] != expected) {
       if (mismatches == 0) {
-        if (first_index) *first_index = i;
-        if (first_expected) *first_expected = expected;
-        if (first_got) *first_got = surface[i];
+        write_first(i, expected, surface[i]);
       }
       ++mismatches;
     }
   }
+  if (mismatches == 0)
+    write_first(kEnhanceSelfTestPixels, 0, 0);
   return mismatches;
 }
 
@@ -1327,6 +1360,7 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.draw_last_us = g_state.diag_draw_last_us;
   out.draw_max_us = g_state.diag_draw_max_us;
   out.blit_cached = g_state.diag_blit_cached;
+  out.raster_runs = g_state.diag_raster_runs;
   return out;
 }
 const char* pne_nr_runtime_build_id(void) {

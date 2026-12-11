@@ -91,8 +91,8 @@ int submit_only_on_decide_none(PneOwnFlipExec* x,
                                uint64_t submit_us) {
   if (!eq(decide, "none")) return 0;
   pne_own_flip_exec_record_submit(x, kGen, kGenerated, 1, 4,
-                                  kInterval, kLastEvent, submit_us,
-                                  0);
+                                  kGameStart, kGameNum, kInterval,
+                                  kLastEvent, submit_us, 0);
   return 1;
 }
 
@@ -325,8 +325,8 @@ int main() {
   pne_own_flip_exec_init(&vf);
   assert(eq(pne_fg_midpoint_decide(&vf, &in_q, nullptr), "none"));
   pne_own_flip_exec_record_submit(&vf, kGen, kGenerated, 1, 4,
-                                  kInterval, kLastEvent, kSubmitUs,
-                                  -1);
+                                  kGameStart, kGameNum, kInterval,
+                                  kLastEvent, kSubmitUs, -1);
   assert(vf.state == PNE_OWN_FLIP_LATCHED);
   assert(eq(pne_own_flip_exec_blocker(&vf), "own_flip_failed"));
   assert(eq(pne_fg_midpoint_decide(&vf, &in_q, nullptr),
@@ -335,5 +335,82 @@ int main() {
     const PneOwnFlipProofInput p = pne_own_flip_exec_proof(&vf);
     assert(!pne_own_flip_proven(&p));
   }
+  // E. game_start != 0, executor level: game buffers 2..4,
+  // generated exactly 2+3 = 5, registered = 3+1 = 4. The
+  // chain closes with the range carried in the proof.
+  PneOwnFlipExec e2{};
+  pne_own_flip_exec_init(&e2);
+  pne_own_flip_exec_record_submit(&e2, kGen, 5, 2, 4, 2, 3,
+                                  kInterval, kLastEvent, kSubmitUs,
+                                  0);
+  assert(pne_own_flip_exec_observe(&e2, kGen, 0, 5, 2, 3,
+                                    kLastEvent + kInterval / 2));
+  assert(e2.state == PNE_OWN_FLIP_PRESENTED);
+  assert(pne_own_flip_exec_observe(&e2, kGen, 0, 4, 2, 3,
+                                    kLastEvent + kInterval));
+  assert(e2.state == PNE_OWN_FLIP_DONE);
+  {
+    const PneOwnFlipProofInput p = pne_own_flip_exec_proof(&e2);
+    assert(p.game_start == 2 && p.game_num == 3);
+    assert(eq(pne_own_flip_proof_blocker(&p), "none"));
+    assert(pne_own_flip_proven(&p));
+    assert(eq(pne_own_flip_exec_blocker(&e2), "none"));
+  }
+  // Same range, generated index inside it: a game buffer
+  // presenting at the midpoint is not a generated present.
+  PneOwnFlipExec e3{};
+  pne_own_flip_exec_init(&e3);
+  pne_own_flip_exec_record_submit(&e3, kGen, 4, 2, 4, 2, 3,
+                                  kInterval, kLastEvent, kSubmitUs,
+                                  0);
+  assert(pne_own_flip_exec_observe(&e3, kGen, 0, 4, 2, 3,
+                                    kLastEvent + kInterval / 2));
+  assert(pne_own_flip_exec_observe(&e3, kGen, 0, 3, 2, 3,
+                                    kLastEvent + kInterval));
+  assert(e3.state == PNE_OWN_FLIP_DONE);
+  assert(eq(pne_own_flip_exec_blocker(&e3),
+            "own_flip_surface_invalid"));
+  {
+    const PneOwnFlipProofInput p = pne_own_flip_exec_proof(&e3);
+    assert(!pne_own_flip_proven(&p));
+  }
+  // F. Timeout with a failed status: no latch before the
+  // deadline, latch once the clock is past it, in both
+  // SUBMITTED (present timeout) and PRESENTED (fallback
+  // timeout). A failed status never strands the executor.
+  PneOwnFlipExec e4{};
+  pne_own_flip_exec_init(&e4);
+  pne_own_flip_exec_record_submit(&e4, kGen, kGenerated, 1, 4,
+                                  kGameStart, kGameNum, kInterval,
+                                  kLastEvent, kSubmitUs, 0);
+  assert(!pne_own_flip_exec_observe(&e4, kGen, -1, 2, kGameStart,
+                                     kGameNum, kSubmitUs + 1000));
+  assert(e4.state == PNE_OWN_FLIP_SUBMITTED);
+  assert(pne_own_flip_exec_observe(&e4, kGen, -1, 2, kGameStart,
+                                    kGameNum,
+                                    kLastEvent + 4 * kInterval));
+  assert(e4.state == PNE_OWN_FLIP_LATCHED);
+  assert(eq(pne_own_flip_exec_blocker(&e4),
+            "own_flip_present_timeout"));
+  PneOwnFlipExec e5{};
+  pne_own_flip_exec_init(&e5);
+  pne_own_flip_exec_record_submit(&e5, kGen, kGenerated, 1, 4,
+                                  kGameStart, kGameNum, kInterval,
+                                  kLastEvent, kSubmitUs, 0);
+  assert(pne_own_flip_exec_observe(&e5, kGen, 0, kGenerated,
+                                    kGameStart, kGameNum,
+                                    kLastEvent + kInterval / 2));
+  assert(e5.state == PNE_OWN_FLIP_PRESENTED);
+  assert(!pne_own_flip_exec_observe(&e5, kGen, -1, 2, kGameStart,
+                                     kGameNum,
+                                     kLastEvent + kInterval / 2 +
+                                         1000));
+  assert(e5.state == PNE_OWN_FLIP_PRESENTED);
+  assert(pne_own_flip_exec_observe(&e5, kGen, -1, 2, kGameStart,
+                                    kGameNum,
+                                    kLastEvent + 4 * kInterval));
+  assert(e5.state == PNE_OWN_FLIP_LATCHED);
+  assert(eq(pne_own_flip_exec_blocker(&e5),
+            "own_flip_fallback_timeout"));
   return 0;
 }

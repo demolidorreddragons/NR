@@ -69,6 +69,12 @@ assert "collector_result" in script and "collector_error" in script
 assert 'status="not_collected"' in script
 assert '@("ok","size_or_mutability_mismatch","partial")' in script
 assert '[pscustomobject]@{path="/user/app/PNEU00001/app.pkg";role="installed_app";required=$true}' in script
+# Reaudit: the listing signal must be anchored to a LIST line ending
+# with the bare file name. A substring match also reports "true" for
+# app.pkg.bak (or any name merely containing app.pkg), hiding that
+# the required file is actually absent on the console.
+assert r"$_ -match '\sapp\.pkg\s*$'" in script
+assert '$listingText -match "app\\.pkg"' not in script
 
 # The preflight collector provides the exact package and PRX files used by the offline inspector.
 for path in (

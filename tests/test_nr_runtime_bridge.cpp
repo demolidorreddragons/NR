@@ -37,6 +37,18 @@ extern "C" std::uint64_t fake_now_slow() {
 namespace {
 }  // namespace
 
+// Host proof tests call state-changing functions inside
+// assert() (combo samples, draws, probe reports); under
+// NDEBUG those calls compile out and the test passes
+// vacuously -- found 2026-12-11 in the GPU self-test,
+// which printed `mismatches=4096` in Release yet "ok".
+// Refuse that build instead of pretending to prove
+// anything. CI builds with no build type, so asserts
+// stay live there.
+#ifdef NDEBUG
+#error "Build host proof tests with asserts enabled (no NDEBUG)"
+#endif
+
 int main() {
   pne_nr_runtime_reset();
   // Empty evidence: blockers present, plain flip, toggle blocked.
@@ -242,6 +254,58 @@ int main() {
              frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
              1920, 1080, 1920, 16667, fake_now_fast) > 0);
   assert(pne_nr_runtime_overlay_diag().blit_cached == 1);
+  // Raster cache keyed on SHOWN values: tenths-only FPS
+  // changes must NOT re-rasterize. The frame times below
+  // move the EMA tenths (fps_x10 500 -> 503) while the
+  // shown FPS stays 50; a shown-digit change re-rasterizes
+  // exactly once. (With the old raw-tenths key the second
+  // draw re-rasterized: raster_runs would be 2, not 1.)
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  pne_nr_runtime_combo_sample(0, 1200000);
+  pne_nr_runtime_set_bubble_write_authorized(1);
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 20000,
+      fake_now_fast) > 0);
+  assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 19000,
+      fake_now_fast) > 0);
+  assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
+      fake_now_fast) > 0);
+  assert(pne_nr_runtime_overlay_diag().raster_runs == 2);
+  // Reset clears the bubble caches, not just the diag
+  // counters. Settle the EMA at 10000 us first (shown 100):
+  // the raster cache then holds the 100 key, and the first
+  // post-reset draw at the same frame time shows the same
+  // 100 (a fresh EMA starts at the sample itself) -- so a
+  // surviving cache would serve it with raster_runs staying
+  // 0, while a cleared cache re-rasterizes exactly once.
+  for (int i = 0; i < 40; ++i)
+    assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+        (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
+        fake_now_fast) > 0);
+  const std::uint64_t settled =
+      pne_nr_runtime_overlay_diag().raster_runs;
+  assert(settled > 2);
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
+      fake_now_fast) > 0);
+  assert(pne_nr_runtime_overlay_diag().raster_runs == settled);
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  pne_nr_runtime_combo_sample(0, 1200000);
+  pne_nr_runtime_set_bubble_write_authorized(1);
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
+      fake_now_fast) > 0);
+  assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
+      fake_now_fast) > 0);
+  assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
   pne_nr_runtime_reset();
   assert(pne_nr_runtime_display_write_enabled() == 0);
 

@@ -85,6 +85,19 @@ distinct consecutive buffers/sequences/timestamps and complete
 neural/FG inputs. It does not locate the real packed export, prove
 layout/scanout coherency on device, or authorize dispatch/presentation.
 
+Flip-thread write order (device, `main.c`): the pixels probe reads
+its pristine 64x64 tile first, the bubble is drawn immediately
+after the gate-ready log, and only then do the boundary-vector
+read, own-flip prep and neural/FG dispatch evaluation run. The
+v15 order drew the bubble last, after that heavy work, so scanout
+had already passed the top-left rows when the write landed (the
+deformed bubble on device). The raster cache key is the values
+the raster actually draws (shown FPS integer, shown whole
+degrees), not the raw EMA tenths, which jitter every flip while
+the shown digits do not move; `overlay_diag` reports
+`raster=%llu` (raster runs) so the cache hit rate is visible in
+the klog.
+
 ## Export path (v15): making `export_verify done verified=1` reachable
 
 Diagnosis of the v7-v13 state (main `81d78f7`): the verifier itself
@@ -108,7 +121,12 @@ reasons, none of which was the hash:
    atomics and re-logging it from the flip thread on first sight
    (`export_verify status state=2 verified=%d fed=%llu reason=%s`),
    plus `export_state=%d export_verified=%d` on the per-generation
-   `neural_fg_gate` line. A terminal `done verified=0` now always
+   `neural_fg_gate` line. The re-log fires on the first processed
+   flip after state==2, BEFORE the bubble-gate check: the v15
+   placement re-logged only inside the ready-gated dispatch
+   block, so on a title whose gate never becomes ready the
+   gameplay capture showed `export_unverified` but never the
+   reason -- the same silence the re-log was added to fix. A terminal `done verified=0` now always
    carries its reason (`missing` / `short` / `digest_mismatch` /
    `overlong` / `read_error` / `aborted` / `init_failed` /
    `thread_failed`); a thread-creation failure is terminal in shared
@@ -196,10 +214,21 @@ tile checksum read at each frame's own flip instant
 prev_rel=.. cur_rel=.. dt_us=.. gen=..`). The previous
 checksum is cached from the previous event, never re-read
 (with num==2 the previous buffer may already be the game's
-next render target). A distinct blocker is logged once per
+next render target). A pair proven by an earlier event stays
+proven only for a currently-valid event: an event that fails
+any precondition or surface check drops the pair (and a
+generation change clears the stale pair outputs), so
+`pixels_ok` never latches true past invalid evidence. A distinct blocker is logged once per
 generation (`pixels_probe blocker=...`) instead of silence.
-The audited-export stream-verify now starts only after a
-coherent pair in the current generation; no gate was relaxed
+The audited-export stream-verify does NOT start after a
+coherent pair: it runs in the dedicated
+`export_verify_thread` started at `plugin_load`, independent
+of toggle, flip registration, pixels probe and bubble gate
+(see "Export path (v15)" above). The direction is the
+opposite: `pixels_export_gate` additionally requires
+`audited_export_verified`, so a coherent pixels pair alone
+never authorizes dispatch/presentation, and export
+verification never waits for pixels. No gate was relaxed
 and nothing here authorizes dispatch/presentation.
 Host proof: `test_pixels_probe` (consecutive pair, exact
 FNV-1a tile sums, 64x64 bounds, static-screen tolerance,

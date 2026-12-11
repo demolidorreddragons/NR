@@ -700,6 +700,21 @@ FrameSynthesisResult frame_generator_synthesize(
                                   current.stride_bytes))) {
         return FrameSynthesisResult::output_aliases_input;
     }
+    // The pair must be two distinct frames: previous and
+    // current sharing (any overlapping part of) one buffer is
+    // a single frame, not a bracketing pair. Blending it with
+    // itself would "synthesize" a generated frame with zero
+    // motion from one frame's pixels, so it fails closed and
+    // leaves the output untouched. This is an invalid pair,
+    // not an output alias, hence invalid_argument.
+    if (ranges_overlap(previous.pixels,
+                       view_bytes(previous.width, previous.height,
+                                  previous.stride_bytes),
+                       current.pixels,
+                       view_bytes(current.width, current.height,
+                                  current.stride_bytes))) {
+        return FrameSynthesisResult::invalid_argument;
+    }
     if (request.stats != nullptr) {
         const std::uint8_t* stats_bytes =
             reinterpret_cast<const std::uint8_t*>(request.stats);

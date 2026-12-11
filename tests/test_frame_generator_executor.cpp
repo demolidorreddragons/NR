@@ -157,6 +157,26 @@ int main() {
                FrameGenExecutorResult::fallback_synthesis_failed);
         assert(!o.synthesized);
     }
+    {
+        // Previous and current sharing one buffer is a single
+        // frame, not a pair: the executor-level alias check
+        // falls back with fallback_pair_aliased, the
+        // generated surface stays untouched, and nothing may
+        // be presented.
+        auto bad = complete_input(prev, curr, gen);
+        bad.current.pixels = prev.data();
+        expect_fallback(
+            bad, FrameGenExecutorResult::fallback_pair_aliased);
+    }
+    {
+        // Partial overlap: current starts inside previous.
+        std::vector<std::uint32_t> big(kW * kH * 2, 0u);
+        auto bad = complete_input(prev, curr, gen);
+        bad.previous.pixels = big.data();
+        bad.current.pixels = big.data() + 10;
+        expect_fallback(
+            bad, FrameGenExecutorResult::fallback_pair_aliased);
+    }
     // v15 gates: uncalibrated cost, cost that does not fit
     // before the midpoint instant, and missing/unstable
     // cadence all fall back with the surface untouched.

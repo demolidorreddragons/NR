@@ -36,20 +36,29 @@ def _pin(data: bytes) -> tuple[int, str]:
 class FakeFTP:
     """Minimal in-memory FTP surface used by stage_to_console."""
 
-    def __init__(self, files=None, corrupt_readback=False):
+    def __init__(self, files=None, corrupt_readback=False,
+                 refuse_size=(), corrupt_names=(), fail_rename_srcs=()):
         self.files = dict(files or {})  # name -> bytes
         self.cwd_dir = None
         self.stor_calls = []
         self.corrupt_readback = corrupt_readback
+        self.refuse_size = set(refuse_size)
+        self.corrupt_names = set(corrupt_names)
+        self.fail_rename_srcs = set(fail_rename_srcs)
         self.deleted = []
 
     def cwd(self, path):
         self.cwd_dir = path
 
     def size(self, name):
+        if name in self.refuse_size:
+            raise Exception(f"550 {name}: SIZE refused.")
         if name not in self.files:
             raise Exception(f"550 {name}: No such file.")
         return len(self.files[name])
+
+    def nlst(self):
+        return list(self.files.keys())
 
     def storbinary(self, cmd, fp):
         name = cmd.split(" ", 1)[1]
@@ -59,12 +68,14 @@ class FakeFTP:
     def retrbinary(self, cmd, callback):
         name = cmd.split(" ", 1)[1]
         data = self.files[name]
-        if self.corrupt_readback:
+        if self.corrupt_readback or name in self.corrupt_names:
             data = bytes([data[0] ^ 0xFF]) + data[1:] if data else data
         for i in range(0, len(data), 65536):
             callback(data[i:i + 65536])
 
     def rename(self, src, dst):
+        if src in self.fail_rename_srcs:
+            raise Exception(f"550 {src}: rename refused.")
         self.files[dst] = self.files.pop(src)
 
     def delete(self, name):
@@ -198,6 +209,73 @@ class TransferTests(unittest.TestCase):
         self.assertIn("readback_mismatch", str(cm.exception))
         self.assertNotIn(stage.DEVICE_NAME, ftp.files)
         self.assertIn(f"{stage.DEVICE_NAME}.tmp-test-run", ftp.deleted)
+
+    def test_refused_temp_size_still_stages_on_readback_match(self):
+        # Failure #139 class: a refused SIZE probe on the temp file
+        # must not discard it -- the streaming readback hash is the
+        # authoritative check.
+        temp = f"{stage.DEVICE_NAME}.tmp-test-run"
+        ftp = FakeFTP(refuse_size={temp})
+        v = self._stage(ftp)
+        self.assertEqual(v["status"], "staged")
+        self.assertEqual(ftp.files[stage.DEVICE_NAME], self.data)
+
+    def test_refused_size_for_existing_wrong_file_still_backs_up(self):
+        # A refused SIZE probe must never be read as "no file there":
+        # the listing proves the wrong file exists, so it is backed
+        # up instead of overwritten without a backup.
+        old = b"stale-wrong-stage" * 8
+        ftp = FakeFTP({stage.DEVICE_NAME: old},
+                      refuse_size={stage.DEVICE_NAME})
+        v = self._stage(ftp)
+        self.assertEqual(v["status"], "staged")
+        self.assertEqual(ftp.files[stage.DEVICE_NAME], self.data)
+        self.assertEqual(
+            ftp.files[f"{stage.DEVICE_NAME}.pre-stage-test-run.bak"], old)
+        self.assertEqual(
+            v["backup"], f"{stage.DEVICE_NAME}.pre-stage-test-run.bak")
+
+    def test_refused_size_for_existing_correct_file_stages_not_noop(self):
+        # With SIZE refused the no-op cannot be proven, so the run
+        # uploads and replaces -- but the identical previous file is
+        # still preserved as a backup, never silently overwritten.
+        ftp = FakeFTP({stage.DEVICE_NAME: self.data},
+                      refuse_size={stage.DEVICE_NAME})
+        v = self._stage(ftp)
+        self.assertEqual(v["status"], "staged")
+        self.assertEqual(ftp.files[stage.DEVICE_NAME], self.data)
+        self.assertEqual(
+            ftp.files[f"{stage.DEVICE_NAME}.pre-stage-test-run.bak"],
+            self.data)
+
+    def test_final_readback_mismatch_restores_backup_and_reports_it(self):
+        # Temp readback is clean, final readback is corrupt: the
+        # backup must come back, the restore must be reported as
+        # proven, and the bad device file must not remain.
+        old = b"stale-wrong-stage" * 8
+        ftp = FakeFTP({stage.DEVICE_NAME: old},
+                      corrupt_names={stage.DEVICE_NAME})
+        with self.assertRaises(stage.StageError) as cm:
+            self._stage(ftp)
+        self.assertIn("stage_final_readback_mismatch", str(cm.exception))
+        self.assertIn("backup_restore=restored", str(cm.exception))
+        self.assertEqual(ftp.files[stage.DEVICE_NAME], old)
+        self.assertIn(f"{stage.DEVICE_NAME}.tmp-test-run", ftp.deleted)
+
+    def test_rename_failure_restores_backup_and_reports_it(self):
+        # The temp->final rename fails after the backup: the restore
+        # must not raise a raw error masking the original failure,
+        # and the previous device file must come back.
+        old = b"stale-wrong-stage" * 8
+        temp = f"{stage.DEVICE_NAME}.tmp-test-run"
+        ftp = FakeFTP({stage.DEVICE_NAME: old},
+                      fail_rename_srcs={temp})
+        with self.assertRaises(stage.StageError) as cm:
+            self._stage(ftp)
+        self.assertIn("stage_rename_failed", str(cm.exception))
+        self.assertIn("backup_restore=restored", str(cm.exception))
+        self.assertEqual(ftp.files[stage.DEVICE_NAME], old)
+        self.assertIn(temp, ftp.deleted)
 
     def test_local_verify_failure_uploads_nothing(self):
         bad = _fixture(self.root, b"not-the-stage", "bad.bin")

@@ -71,6 +71,17 @@ void feed_pair_ok(PnePixelsProbe* s, const Fixture& f, uint64_t gen) {
 }
 }  // namespace
 
+// Host proof tests feed the probe state machine inside
+// assert(); under NDEBUG those feeds compile out and the
+// test passes vacuously -- found 2026-12-11 in the GPU
+// self-test, which printed `mismatches=4096` in Release
+// yet "ok". Refuse that build instead of pretending to
+// prove anything. CI builds with no build type, so
+// asserts stay live there.
+#ifdef NDEBUG
+#error "Build host proof tests with asserts enabled (no NDEBUG)"
+#endif
+
 int main() {
   Fixture f;
   // 1. Coherent consecutive pair: rel 0->1, dt 16667 us,
@@ -233,6 +244,53 @@ int main() {
     assert(s.coherent);
     assert(!feed(&s, input(kGen + 1, 0, 0, 2000000, f.b0.data())));
     assert(!s.coherent && s.probe_generation == 0);
+    assert(feed(&s, input(kGen + 1, 1, 1, 2016667, f.b1.data())));
+    assert(s.coherent && s.probe_generation == kGen + 1);
+  }
+  // 11. A proven pair does not latch past a currently-invalid
+  // event: scanout lost, or an unreadable buffer, drops the
+  // pair (fail-closed) instead of returning 1 for the rest
+  // of the generation; a fresh pair then proves again.
+  {
+    PnePixelsProbe s{};
+    pne_pixels_probe_reset(&s);
+    feed_pair_ok(&s, f, kGen);
+    assert(s.coherent);
+    // Third valid event still coherent (documented latch).
+    assert(feed(&s, input(kGen, 2, 2, 1033334, f.b2.data())));
+    // Scanout lost on the next event drops the pair.
+    auto bad = input(kGen, 0, 0, 1050000, f.b0.data());
+    bad.scanout_proven = 0;
+    assert(!feed(&s, bad));
+    assert(!s.coherent && s.probe_generation == 0);
+    assert(std::string(pne_pixels_probe_blocker(&s)) ==
+           "scanout_timing_unproven");
+    // A fresh pair in the same generation proves again.
+    assert(!feed(&s, input(kGen, 1, 1, 1066667, f.b1.data())));
+    assert(feed(&s, input(kGen, 2, 2, 1083334, f.b2.data())));
+    assert(s.coherent && s.probe_generation == kGen);
+    // An unreadable buffer drops the pair as well.
+    auto bad2 = input(kGen, 0, 0, 1100000, f.b0.data());
+    bad2.current_buffer = nullptr;
+    assert(!feed(&s, bad2));
+    assert(!s.coherent);
+    assert(std::string(pne_pixels_probe_blocker(&s)) ==
+           "registration_or_surface_unqualified");
+  }
+  // 12. Generation change clears the stale pair outputs: no
+  // reader sees the old generation's cur_ok/cur_sum after
+  // the pair is void; the new generation's first frame is
+  // cached as prev with prev_ok set.
+  {
+    PnePixelsProbe s{};
+    pne_pixels_probe_reset(&s);
+    feed_pair_ok(&s, f, kGen);
+    assert(s.coherent && s.cur_ok && s.prev_ok);
+    assert(s.cur_sum != 0 && s.prev_sum != 0);
+    assert(!feed(&s, input(kGen + 1, 0, 0, 2000000, f.b0.data())));
+    assert(!s.coherent && s.probe_generation == 0);
+    assert(s.cur_ok == 0 && s.cur_sum == 0);
+    assert(s.prev_ok == 1 && s.prev_sum == fnv_tile(f.b0.data()));
     assert(feed(&s, input(kGen + 1, 1, 1, 2016667, f.b1.data())));
     assert(s.coherent && s.probe_generation == kGen + 1);
   }

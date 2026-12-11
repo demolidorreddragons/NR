@@ -84,6 +84,31 @@ assert '$sizeProbe="getsize_unavailable"' in script
 assert 'stability_proof="double_get_sha256_match"' in script
 assert "exceeds the 16777216-byte evidence cap" in script
 assert 'result="skipped_size_limit"' in script
+# Reaudit: a size/mutability mismatch is a failed attempt, not a
+# verdict. Both snapshot paths retry while attempts remain and only
+# record size_or_mutability_mismatch once the bounded retries are
+# exhausted -- otherwise one transient mid-transfer change still
+# ends the inspection with no usable evidence, the same failure
+# #139 class the retry loop was added for.
+assert script.count("size_or_mutability_mismatch") >= 2
+assert "if(-not $stable -and $attempt -lt $script:MaxFtpSnapshotAttempts)" in script
+# Reaudit: the normal path must stream through the capped
+# downloader. The previous uncapped CopyTo let a file growing
+# past the evidence cap mid-download bypass the cap entirely.
+assert "$downloaded=Save-BoundedDownload $remotePath $destination" in script
+assert "size_probe=$sizeProbe" in script
+# Reaudit: LIST evidence gets the same bounded retry. The offline
+# inspector's "absent on the console" diagnosis depends on the
+# /user/app/ listing, and a single transient LIST failure used to
+# record it unavailable with no retry.
+assert "while($listAttempt -lt $script:MaxFtpSnapshotAttempts)" in script
+assert "if($listAttempt -ge $script:MaxFtpSnapshotAttempts)" in script
+# The retry bounds must be defined before first use: Save-Listing
+# runs before the snapshot loop, so the constants cannot live
+# below it.
+list_def = script.index("$script:MaxFtpSnapshotAttempts = 3")
+assert list_def < script.index("function Save-Listing")
+assert list_def < script.index("foreach($remotePath in $directories)")
 # The fallback still reads only the exact remote path, under the same cap,
 # and proves stability with two consecutive GETs of that same path.
 assert "Save-BoundedDownload $remotePath $destination" in script

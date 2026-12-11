@@ -79,6 +79,19 @@ typedef struct PneOwnFlipProofInput {
   uint64_t current_present_us;
   uint64_t midpoint_tolerance_us;
   int fallback_observed;
+  // Game registration range the proof was assembled against.
+  // The generated index is only distinct when it is exactly
+  // game_start + game_num (the qualified surface index); a
+  // bare generated != previous/current check is not enough,
+  // because any third game buffer differs from both while
+  // still being a game buffer the game will flip to. With
+  // game_start != 0 an absolute index must never be compared
+  // against registered_count as if the range started at 0:
+  // main.c records registered_count as game_num + 1, so the
+  // range check below is start-aware and count is only a
+  // lower bound (>= game_num + 1).
+  int32_t game_start;
+  int32_t game_num;
 } PneOwnFlipProofInput;
 static inline const char* pne_own_flip_proof_blocker(
     const PneOwnFlipProofInput* in) {
@@ -86,10 +99,14 @@ static inline const char* pne_own_flip_proof_blocker(
   if (in->flip_result != 0) return "own_flip_failed";
   if (!in->generation || in->generation != in->proof_generation)
     return "own_flip_stale_generation";
-  if (in->registered_count < 2u || in->generated_index < 0 ||
-      (uint32_t)in->generated_index >= in->registered_count ||
-      in->generated_index == in->previous_index ||
-      in->generated_index == in->current_index)
+  if (in->game_start < 0 || in->game_num < 2 ||
+      in->game_num > 16 ||
+      in->generated_index != in->game_start + in->game_num ||
+      in->registered_count < (uint32_t)in->game_num + 1u ||
+      in->previous_index < in->game_start ||
+      in->previous_index >= in->game_start + in->game_num ||
+      in->current_index < in->game_start ||
+      in->current_index >= in->game_start + in->game_num)
     return "own_flip_surface_invalid";
   if (!in->previous_present_us ||
       in->generated_present_us <= in->previous_present_us ||

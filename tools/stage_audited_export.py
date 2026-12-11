@@ -26,7 +26,12 @@ What it does, in order, all fail-closed:
   device file already exists with the correct hash the run is an
   idempotent no-op (no upload). If it exists with a wrong hash it is
   first renamed to a ``.pre-stage-<run-id>.bak`` backup, and restored
-  if the final readback fails.
+  if the final readback fails. Existence is proven by SIZE or by the
+  directory listing, so a refused SIZE probe never lets an existing
+  file be overwritten without a backup, and a refused SIZE probe on
+  the temp file never discards it before the readback hash -- the
+  same 550 class as collector failure #139. A restore is verified
+  against the pre-backup size when that size was known.
 
 What it never does: copy weights into this (public) repo, upload the
 stage (or any payload) to GitHub/artifacts, load or execute a DLL, or
@@ -154,6 +159,52 @@ def _remote_size(ftp, remote_name: str) -> int | None:
         return None
 
 
+def _remote_listed(ftp, remote_name: str) -> bool:
+    """True when the name appears in the remote directory listing.
+
+    SIZE alone cannot prove absence: the GoldHEN FTP server refuses
+    SIZE on some paths (the same 550 class as collector failure
+    #139), so a refused SIZE must never be read as "no file there"
+    and must never let an existing file be overwritten without a
+    backup. Listing membership is the second witness.
+    """
+    try:
+        names = ftp.nlst()
+    except Exception:
+        return False
+    return any(Path(n).name == remote_name for n in names)
+
+
+def _restore_backup(ftp, backup_name: str, final_name: str,
+                    expected_old_bytes: int | None) -> str:
+    """Rename a backup back onto the device path and prove it.
+
+    Returns "restored" (rename ok, size proven against the known
+    pre-backup size), "restored_unverified" (rename ok but the old
+    size was never known, so the size could not be proven),
+    "restore_failed" (the rename itself failed) or
+    "restore_unverified" (rename ok but the restored size differs).
+    Never raises: the caller still has to report the original
+    failure, with the restore outcome attached.
+    """
+    try:
+        try:
+            ftp.delete(final_name)
+        except Exception:
+            pass
+        ftp.rename(backup_name, final_name)
+    except Exception:
+        return "restore_failed"
+    if expected_old_bytes is None:
+        return "restored_unverified"
+    restored_size = _remote_size(ftp, final_name)
+    if restored_size == expected_old_bytes:
+        return "restored"
+    if restored_size is None:
+        return "restored_unverified"
+    return "restore_unverified"
+
+
 def stage_to_console(ftp, local_path: Path, *, run_id: str,
                      expected_bytes: int = AUDITED_STAGE_BYTES,
                      expected_sha256: str = AUDITED_STAGE_SHA256,
@@ -181,12 +232,23 @@ def stage_to_console(ftp, local_path: Path, *, run_id: str,
                             "remote_bytes": got_bytes,
                             "remote_sha256": got_sha})
             return verdict
+    # Existence needs two witnesses: a SIZE number proves the file
+    # is there, a listing hit proves it when SIZE is refused. Only
+    # when both are silent is the path treated as absent. An existing
+    # file is always backed up before the rename, never overwritten
+    # in place, even when its SIZE probe was refused.
+    listed = _remote_listed(ftp, final_name)
+    should_back_up = listed or existing is not None
 
+    backed_up = False
     with local_path.open("rb") as f:
         ftp.storbinary(f"STOR {temp_name}", f)
     try:
         temp_size = _remote_size(ftp, temp_name)
-        if temp_size != expected_bytes:
+        # A refused SIZE probe is not a size mismatch: the streaming
+        # readback hash below is the authoritative check for the temp
+        # file. Only a SIZE that answers and disagrees fails here.
+        if temp_size is not None and temp_size != expected_bytes:
             raise StageError(
                 f"stage_temp_size_mismatch remote={temp_name} "
                 f"bytes={temp_size} expected={expected_bytes}")
@@ -195,28 +257,30 @@ def stage_to_console(ftp, local_path: Path, *, run_id: str,
             raise StageError(
                 f"stage_temp_readback_mismatch remote={temp_name} "
                 f"bytes={temp_bytes} sha256={temp_sha}")
-        backed_up = False
-        if existing is not None:
+        if should_back_up:
             ftp.rename(final_name, backup_name)
             backed_up = True
         try:
             ftp.rename(temp_name, final_name)
         except Exception as e:
+            restore = "restore_not_needed"
             if backed_up:
-                ftp.rename(backup_name, final_name)
-            raise StageError(f"stage_rename_failed: {e}") from e
+                restore = _restore_backup(
+                    ftp, backup_name, final_name, existing)
+            raise StageError(
+                f"stage_rename_failed: {e} backup_restore={restore}") from e
         final_bytes, final_sha = _hash_ftp_download(ftp, final_name)
         if final_bytes != expected_bytes or final_sha != expected_sha256:
-            # Roll back to the previous device file, if one was kept.
-            try:
-                ftp.delete(final_name)
-            except Exception:
-                pass
+            # Roll back to the previous device file, if one was kept,
+            # and report whether the restore itself was proven.
+            restore = "restore_not_needed"
             if backed_up:
-                ftp.rename(backup_name, final_name)
+                restore = _restore_backup(
+                    ftp, backup_name, final_name, existing)
             raise StageError(
                 f"stage_final_readback_mismatch remote={final_name} "
-                f"bytes={final_bytes} sha256={final_sha}")
+                f"bytes={final_bytes} sha256={final_sha} "
+                f"backup_restore={restore}")
     except StageError:
         try:
             ftp.delete(temp_name)
@@ -228,7 +292,7 @@ def stage_to_console(ftp, local_path: Path, *, run_id: str,
                     "remote_path": f"{remote_dir}/{final_name}",
                     "remote_bytes": final_bytes,
                     "remote_sha256": final_sha,
-                    "backup": backup_name if existing is not None else None})
+                    "backup": backup_name if backed_up else None})
     return verdict
 
 

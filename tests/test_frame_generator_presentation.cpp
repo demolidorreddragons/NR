@@ -486,15 +486,20 @@ int main() {
                 &p));
             frame[i] = p;
         }
+        // Distinct buffers, identical content: the warp math
+        // is verified per side, and the same buffer twice is
+        // not a pair (see the aliasing rejection below).
+        std::vector<std::uint32_t> frame2 = frame;
         std::vector<std::uint32_t> out(4, 0);
         const A2R10ImageView fv{frame.data(), 4, 1, 4};
+        const A2R10ImageView fv2{frame2.data(), 4, 1, 4};
         const A2R10ImageMutableView ov{out.data(), 4, 1, 4};
-        assert(a2r10_synthesize(fv, fv, ov, 1, 0, 1000, 0) ==
+        assert(a2r10_synthesize(fv, fv2, ov, 1, 0, 1000, 0) ==
                A2R10Result::ok);
         const std::uint16_t expect_prev[4] = {100, 200, 300, 300};
         for (int i = 0; i < 4; ++i)
             assert(a2r10_unpack(out[i]).r10 == expect_prev[i]);
-        assert(a2r10_synthesize(fv, fv, ov, 1, 0, 0, 1000) ==
+        assert(a2r10_synthesize(fv, fv2, ov, 1, 0, 0, 1000) ==
                A2R10Result::ok);
         const std::uint16_t expect_curr[4] = {0, 0, 100, 200};
         for (int i = 0; i < 4; ++i)
@@ -513,6 +518,28 @@ int main() {
         const A2R10ImageMutableView alias{frame.data(), 4, 1, 4};
         assert(a2r10_synthesize(fv, fv, alias, 0, 0, 500, 500) ==
                A2R10Result::output_aliases_input);
+        // Aliased previous/current: one frame, not a pair --
+        // rejected with the output untouched, in both the
+        // global path and the block path.
+        assert(a2r10_synthesize(fv, fv, gv, 0, 0, 500, 500) ==
+               A2R10Result::invalid_argument);
+        {
+            A2R10BlockSynthesisRequest block_req;
+            block_req.previous = fv;
+            block_req.current = fv;
+            block_req.output = gv;
+            block_req.offset_x_pixels = 0;
+            block_req.offset_y_pixels = 0;
+            block_req.previous_weight_permille = 500;
+            block_req.current_weight_permille = 500;
+            assert(a2r10_synthesize_blocks(block_req) ==
+                   A2R10Result::invalid_argument);
+            block_req.previous = fv;
+            block_req.current = fv2;
+            block_req.output = ov;  // ok path writes: not guard
+            assert(a2r10_synthesize_blocks(block_req) ==
+                   A2R10Result::ok);
+        }
         for (const std::uint32_t v : guard) assert(v == 0x12345678u);
         assert(std::strcmp(a2r10_result_string(A2R10Result::ok),
                            "ok") == 0);

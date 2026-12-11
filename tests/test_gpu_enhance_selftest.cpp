@@ -38,6 +38,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include "display_overlay.h"
 #include "gnm_cs_backend.h"
@@ -74,6 +75,18 @@ std::uint32_t make_pixel8(std::uint32_t a, std::uint32_t r,
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 }  // namespace
+
+// Host proof tests call state-changing functions inside
+// assert() (probe report, self-test prepare, dispatch
+// simulation, verify); under NDEBUG those calls compile
+// out and the test passes vacuously -- found 2026-12-11,
+// when a Release run printed `mismatches=4096` for the
+// self-test yet still printed "ok". Refuse that build
+// instead of pretending to prove anything. CI builds with
+// no build type, so asserts stay live there.
+#ifdef NDEBUG
+#error "Build host proof tests with asserts enabled (no NDEBUG)"
+#endif
 
 int main() {
     pne_nr_runtime_reset();
@@ -113,6 +126,28 @@ int main() {
     PneNrGpuEnhanceSelfTest selftest{};
     assert(pne_nr_runtime_gpu_enhance_selftest_prepare(
                kHighArena, &selftest) == 0);
+    // Failed prepare leaves *out untouched (staging fix):
+    // a sentinel-filled struct survives both a failure at
+    // the first build step (high arena: code address >=
+    // 2^40) and a failure at the last build step (arena
+    // 0xFFFFE000: table address > 4 GiB -- stage registers
+    // and the V# build, the user-data DCB does not). The
+    // old code returned 0 with *out half-filled (code
+    // pointer/bytes, offsets, groups, pixel count set).
+    // Neither failure consumes the one-shot: the low-arena
+    // prepare below still succeeds.
+    {
+        PneNrGpuEnhanceSelfTest dirty{};
+        std::memset(&dirty, 0xA5, sizeof(dirty));
+        PneNrGpuEnhanceSelfTest before = dirty;
+        assert(pne_nr_runtime_gpu_enhance_selftest_prepare(
+                   kHighArena, &dirty) == 0);
+        assert(std::memcmp(&dirty, &before, sizeof(dirty)) == 0);
+        constexpr std::uint64_t kTableOverflowArena = 0xFFFFE000ull;
+        assert(pne_nr_runtime_gpu_enhance_selftest_prepare(
+                   kTableOverflowArena, &dirty) == 0);
+        assert(std::memcmp(&dirty, &before, sizeof(dirty)) == 0);
+    }
     assert(pne_nr_runtime_gpu_enhance_selftest_prepare(
                kArena, &selftest) == 1);
     assert(selftest.groups_x == kEnhanceSelfTestGroupsX);
@@ -265,6 +300,20 @@ int main() {
                     selftest.pixel_count, mismatches, first,
                     expected, got);
         assert(mismatches == 0);
+        // Success writes the sentinel first_index ==
+        // pixel_count ("no first mismatch"), never a stale
+        // first mismatch from an earlier verify.
+        assert(first == kEnhanceSelfTestPixels && expected == 0 &&
+               got == 0);
+    }
+    // Null surface: same sentinels, full mismatch count.
+    {
+        std::uint32_t first = 7, expected = 8, got = 9;
+        assert(pne_nr_runtime_gpu_enhance_selftest_verify(
+                   nullptr, &first, &expected, &got) ==
+               kEnhanceSelfTestPixels);
+        assert(first == kEnhanceSelfTestPixels && expected == 0 &&
+               got == 0);
     }
 
     // Negative controls: a wrong param or a wrong format in
