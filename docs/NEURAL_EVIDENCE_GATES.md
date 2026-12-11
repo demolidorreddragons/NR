@@ -113,6 +113,42 @@ or first evidencing the intra-record tensor semantics so a host
 reference can compute them. Until then `generate` refuses and
 semantics stays `boundary_vectors_unpinned`.
 
+## Pixels probe v15 (host-proven; device proof still pending on console)
+
+`pixels_probe.h` + `tests/test_pixels_probe.cpp` + wiring in
+`platform/ps4/goldhen/plugin/main.c`. Root cause of the v13
+silence: the only `pixels_probe` in main.c ran behind
+`pne_bubble_gate_ready()` (scanout + identity + layout + GPU
+fence), and the v13 klog never showed the bubble gate ready,
+so `pixels_probe` never appeared in the log at all. The v15
+probe is decoupled from the bubble gate and the GPU fence: it
+feeds on every flip event once its own inputs hold
+(registration stored, layout qualified, scanout proven, all
+in the same generation) and proves two CONSECUTIVE frames --
+ring index advances by exactly 1 mod num, inter-event dt in
+(0, 100000] us, same generation and layout fingerprint
+(format/tiling/width/height/pitch) -- with a bounded 64x64
+tile checksum read at each frame's own flip instant
+(`pixels_probe cur_ok=1 prev_ok=1 cur_sum=... prev_sum=...
+prev_rel=.. cur_rel=.. dt_us=.. gen=..`). The previous
+checksum is cached from the previous event, never re-read
+(with num==2 the previous buffer may already be the game's
+next render target). A distinct blocker is logged once per
+generation (`pixels_probe blocker=...`) instead of silence.
+The audited-export stream-verify now starts only after a
+coherent pair in the current generation; no gate was relaxed
+and nothing here authorizes dispatch/presentation.
+Host proof: `test_pixels_probe` (consecutive pair, exact
+FNV-1a tile sums, 64x64 bounds, static-screen tolerance,
+skip/dt/generation/layout failures, fail-closed
+preconditions, once-per-generation) plus the unchanged
+`frame_capture_evidence` RGBA8 host path. Honest limit: the
+device checksum reads raw buffer bytes in pitch-linear
+order, so for tilingMode 0 it proves readability +
+consecutiveness, not a decoded RGBA8 tile; decoded RGBA8
+capture is proven host-side only. Device proof requires the
+klog line above on the PS4 Pro -- not claimed here.
+
 ## FG pending=3 diagnosis (v13, host + wiring, not device proof)
 
 `pending=3` blocked the midpoint in v12 for a narrower reason
