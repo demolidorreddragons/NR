@@ -38,6 +38,13 @@ namespace pne::gcn8 {
 // - replay: same registration generation with a current
 //   sequence <= the last synthesized one is rejected, so a
 //   stale pair cannot be synthesized twice;
+// - pair aliasing: the previous/current views must not
+//   overlap -- the presentation gate proves distinct buffer
+//   indices in the evidence structs, but the views handed
+//   here are separate inputs, and synthesizing a buffer
+//   against itself would count a self-blend as a generated
+//   frame. Overlapping views fall back with the generated
+//   surface untouched;
 // - surface geometry must match the qualified identity
 //   surface; aliasing/invalid views fail in synthesis.
 // Synthesis is block-motion by default
@@ -100,6 +107,7 @@ enum class FrameGenExecutorResult : std::uint8_t {
     fallback_pixels_unproven,   // no coherent pixel capture
     fallback_deadline,          // too late / stale clock
     fallback_replay,            // stale or repeated pair
+    fallback_pair_aliased,      // previous/current views overlap
     fallback_invalid_surface,   // geometry != identity surface
     fallback_synthesis_failed,  // synthesis rejected the views
     fallback_cost_unproven,     // synthesis cost uncalibrated

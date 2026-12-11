@@ -255,7 +255,11 @@ int pne_nr_runtime_gpu_enhance_selftest_prepare(
 // Fill the self-test surface with the pattern and verify it
 // after the fence: returns mismatch count vs the CPU
 // reference; first mismatch index/expected/got via out
-// params (any may be NULL). Pure helpers, no state.
+// params (any may be NULL). On success (or a null surface)
+// the out params are still written: first_index is
+// pixel_count ("no first mismatch"), expected/got are 0 --
+// a failed verify never leaves stale values behind for the
+// next call's log line. Pure helpers, no state.
 void pne_nr_runtime_gpu_enhance_selftest_fill(uint32_t* surface);
 uint32_t pne_nr_runtime_gpu_enhance_selftest_verify(
     const uint32_t* surface, uint32_t* first_index,
@@ -464,6 +468,7 @@ typedef struct PneNrOverlayDiag {
   uint32_t draw_last_us;
   uint32_t draw_max_us;
   uint32_t blit_cached;  // last draw used precomputed offsets
+  uint64_t raster_runs;  // times fps_bubble_rasterize ran
 } PneNrOverlayDiag;
 PneNrOverlayDiag pne_nr_runtime_overlay_diag(void);
 

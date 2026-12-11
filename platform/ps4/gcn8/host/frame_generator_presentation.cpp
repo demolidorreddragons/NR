@@ -454,6 +454,18 @@ A2R10Result a2r10_synthesize(const A2R10ImageView& previous,
                                    current.height),
                        output.pixels, out_bytes))
         return A2R10Result::output_aliases_input;
+    // Two distinct frames are required: previous and current
+    // sharing (any overlapping part of) one buffer is a single
+    // frame, not a bracketing pair, and blending it with
+    // itself would fabricate a generated frame from one
+    // frame's pixels. Invalid pair, output untouched.
+    if (ranges_overlap(previous.pixels,
+                       a2r10_bytes(previous.pitch_pixels,
+                                   previous.height),
+                       current.pixels,
+                       a2r10_bytes(current.pitch_pixels,
+                                   current.height)))
+        return A2R10Result::invalid_argument;
 
     for (std::uint32_t y = 0; y < output.height; ++y) {
         const std::uint32_t prev_y = clamp_coord(
@@ -748,6 +760,15 @@ A2R10Result a2r10_synthesize_blocks(
                                    current.height),
                        output.pixels, out_bytes))
         return A2R10Result::output_aliases_input;
+    // Same distinct-pair rule as a2r10_synthesize: aliased
+    // previous/current is one frame, not a pair.
+    if (ranges_overlap(previous.pixels,
+                       a2r10_bytes(previous.pitch_pixels,
+                                   previous.height),
+                       current.pixels,
+                       a2r10_bytes(current.pitch_pixels,
+                                   current.height)))
+        return A2R10Result::invalid_argument;
     if (request.stats != nullptr) {
         const std::uint8_t* stats_bytes =
             reinterpret_cast<const std::uint8_t*>(request.stats);

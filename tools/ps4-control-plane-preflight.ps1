@@ -22,6 +22,10 @@ function New-FtpRequest([string]$remotePath, [string]$method) {
   return $request
 }
 # Strictly read-only FTP: LIST, GETSIZE and GET. Preserve LIST bytes verbatim.
+# Bounded retries are defined before first use: a single transient FTP
+# failure must not end the run with no usable evidence (failure #139).
+$script:MaxFtpSnapshotAttempts = 3
+$script:MaxRemoteFileBytes = 16777216
 function Get-LocalKey([string]$value) {
   $sha=[Security.Cryptography.SHA256]::Create()
   try { $bytes=[Text.Encoding]::UTF8.GetBytes($value); return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace("-","").ToLowerInvariant() }
@@ -31,24 +35,35 @@ function Save-Listing([string]$remotePath) {
   $key=Get-LocalKey $remotePath
   $destination=Join-Path $root ("listing-"+$key+".raw.bin")
   $started=[DateTime]::UtcNow.ToString("o")
-  try {
-    $response=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::ListDirectoryDetails)).GetResponse()
+  $listAttempt=0
+  while($listAttempt -lt $script:MaxFtpSnapshotAttempts) {
+    $listAttempt++
+    if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+    if(Test-Path -LiteralPath ($destination+".partial")){Remove-Item -LiteralPath ($destination+".partial") -Force}
     try {
-      $sourceStream=$response.GetResponseStream()
-      $output=[IO.File]::Open($destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-      try { $sourceStream.CopyTo($output); $output.Flush($true) }
-      finally { $output.Dispose(); $sourceStream.Dispose() }
-    } finally { $response.Dispose() }
-    $item=Get-Item -LiteralPath $destination
-    $hash=(Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
-    $evidence.Add([pscustomobject]@{operation="LIST";path=$remotePath;result="ok";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");local_bytes=$item.Length;sha256=$hash;local_file=[IO.Path]::GetFileName($destination)})
-  } catch {
-    $detail=$_.Exception.GetBaseException().Message
-    if(Test-Path -LiteralPath $destination) {
-      $partial=$destination+".partial"; Move-Item -LiteralPath $destination -Destination $partial
-      $item=Get-Item -LiteralPath $partial; $hash=(Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
-      $evidence.Add([pscustomobject]@{operation="LIST";path=$remotePath;result="partial";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");error=$detail;local_bytes=$item.Length;sha256=$hash;local_file=[IO.Path]::GetFileName($partial)})
-    } else { $evidence.Add([pscustomobject]@{operation="LIST";path=$remotePath;result="unavailable";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");error=$detail}) }
+      $response=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::ListDirectoryDetails)).GetResponse()
+      try {
+        $sourceStream=$response.GetResponseStream()
+        $output=[IO.File]::Open($destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $sourceStream.CopyTo($output); $output.Flush($true) }
+        finally { $output.Dispose(); $sourceStream.Dispose() }
+      } finally { $response.Dispose() }
+      $item=Get-Item -LiteralPath $destination
+      $hash=(Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+      $evidence.Add([pscustomobject]@{operation="LIST";path=$remotePath;result="ok";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");local_bytes=$item.Length;sha256=$hash;local_file=[IO.Path]::GetFileName($destination)})
+      return
+    } catch {
+      $detail=$_.Exception.GetBaseException().Message
+      if($listAttempt -ge $script:MaxFtpSnapshotAttempts) {
+        if(Test-Path -LiteralPath $destination) {
+          $partial=$destination+".partial"; Move-Item -LiteralPath $destination -Destination $partial
+          $item=Get-Item -LiteralPath $partial; $hash=(Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
+          $evidence.Add([pscustomobject]@{operation="LIST";path=$remotePath;result="partial";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");error=$detail;local_bytes=$item.Length;sha256=$hash;local_file=[IO.Path]::GetFileName($partial)})
+        } else { $evidence.Add([pscustomobject]@{operation="LIST";path=$remotePath;result="unavailable";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");error=$detail}) }
+        return
+      }
+      if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+    }
   }
 }
 $directories=@("/data/","/data/pkg/","/data/pkg/old/","/data/pkg/old_versions/","/data/GoldHEN/","/data/GoldHEN/plugins/","/user/app/","/user/app/PNEU00004/","/user/app/PNEU00001/")
@@ -64,8 +79,6 @@ foreach($remotePath in $directories){Save-Listing $remotePath}
 # are still read only from this exact remote path, under the same byte cap,
 # and stability is proven by two consecutive GETs with equal SHA-256 instead
 # of by size probes. Nothing is ever substituted from a staged or source PKG.
-$script:MaxFtpSnapshotAttempts = 3
-$script:MaxRemoteFileBytes = 16777216
 function Save-BoundedDownload([string]$remotePath, [string]$destination) {
   $response=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::DownloadFile)).GetResponse()
   try {
@@ -115,22 +128,32 @@ function Save-RemoteFile([string]$remotePath) {
           $second=Save-BoundedDownload $remotePath $secondDestination
         } finally {if(Test-Path -LiteralPath $secondDestination){Remove-Item -LiteralPath $secondDestination -Force}}
         $stable=($first.sha256 -eq $second.sha256 -and $first.bytes -eq $second.bytes)
+        # A mismatch is a failed attempt, not a verdict: the file may
+        # have changed mid-transfer (or the transfer was transiently
+        # corrupt), so retry while attempts remain and only record
+        # the mismatch once the bounded retries are exhausted.
+        if(-not $stable -and $attempt -lt $script:MaxFtpSnapshotAttempts) {
+          if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+          continue
+        }
         $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$first.bytes;size_stable=$stable;size_probe=$sizeProbe;stability_proof="double_get_sha256_match";second_sha256=$second.sha256;sha256=$first.sha256;local_file=[IO.Path]::GetFileName($destination)})
         return
       }
-      $response=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::DownloadFile)).GetResponse()
-      try {
-        $sourceStream=$response.GetResponseStream()
-        $output=[IO.File]::Open($destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-        try {$sourceStream.CopyTo($output);$output.Flush($true)}
-        finally {$output.Dispose();$sourceStream.Dispose()}
-      } finally {$response.Dispose()}
+      # Capped streaming download: the previous CopyTo had no byte
+      # cap, so a file growing past the evidence cap mid-download
+      # bypassed it. Save-BoundedDownload throws on cap breach and
+      # the outer catch records skipped_size_limit.
+      $downloaded=Save-BoundedDownload $remotePath $destination
       $sizeResponse=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::GetFileSize)).GetResponse()
       try {$remoteAfter=[int64]$sizeResponse.ContentLength} finally {$sizeResponse.Dispose()}
-      $item=Get-Item -LiteralPath $destination
-      $hash=(Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
-      $stable=($remoteBefore -eq $remoteAfter -and $remoteAfter -eq $item.Length)
-      $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$item.Length;size_stable=$stable;sha256=$hash;local_file=[IO.Path]::GetFileName($destination)})
+      $stable=($remoteBefore -eq $remoteAfter -and $remoteAfter -eq $downloaded.bytes)
+      # Same retry rule as the double-GET fallback: a mismatch is a
+      # failed attempt while retries remain.
+      if(-not $stable -and $attempt -lt $script:MaxFtpSnapshotAttempts) {
+        if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+        continue
+      }
+      $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$downloaded.bytes;size_stable=$stable;size_probe=$sizeProbe;sha256=$downloaded.sha256;local_file=[IO.Path]::GetFileName($destination)})
       return
     } catch {
       $detail=$_.Exception.GetBaseException().Message

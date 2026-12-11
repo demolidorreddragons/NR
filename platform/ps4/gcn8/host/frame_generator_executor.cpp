@@ -31,6 +31,34 @@ bool geometry_matches(const FrameGenPresentationInput& in,
                    input.generated.pitch_pixels);
 }
 
+// Byte-range overlap of two A2R10 views (pitch*height*4
+// bytes each, padding included: a conservative extent, so
+// two genuinely distinct buffers never test as overlapping
+// unless their declared ranges intersect). True when the
+// byte count is unrepresentable: an overflowing view is
+// invalid, never synthesizable.
+bool view_byte_count(std::uint32_t pitch, std::uint32_t height,
+                     std::uint64_t* out) noexcept {
+    if (height != 0 &&
+        pitch > UINT64_MAX / 4u / height)
+        return false;
+    *out = static_cast<std::uint64_t>(pitch) * height * 4u;
+    return true;
+}
+
+bool views_overlap(const A2R10ImageView& a,
+                   const A2R10ImageView& b) noexcept {
+    std::uint64_t a_bytes = 0, b_bytes = 0;
+    if (!view_byte_count(a.pitch_pixels, a.height, &a_bytes) ||
+        !view_byte_count(b.pitch_pixels, b.height, &b_bytes))
+        return true;
+    const std::uint64_t a0 =
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(a.pixels));
+    const std::uint64_t b0 =
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(b.pixels));
+    return a0 < b0 + b_bytes && b0 < a0 + a_bytes;
+}
+
 }  // namespace
 
 FrameGenExecutorOutcome frame_generator_executor_execute(
@@ -104,6 +132,15 @@ FrameGenExecutorOutcome frame_generator_executor_execute(
             state,
             FrameGenExecutorResult::fallback_invalid_surface,
             verdict.blockers);
+    // The evidence structs prove distinct buffer indices,
+    // but the views are separate inputs: a previous/current
+    // pair that overlaps is one buffer, not two frames, and
+    // synthesizing it would count a self-blend as generated.
+    if (views_overlap(input.previous, input.current))
+        return fallback(
+            state,
+            FrameGenExecutorResult::fallback_pair_aliased,
+            verdict.blockers);
 
     A2R10BlockStats stats;
     A2R10Result synth;
@@ -164,6 +201,8 @@ const char* frame_gen_executor_result_string(
             return "fallback_deadline";
         case FrameGenExecutorResult::fallback_replay:
             return "fallback_replay";
+        case FrameGenExecutorResult::fallback_pair_aliased:
+            return "fallback_pair_aliased";
         case FrameGenExecutorResult::fallback_invalid_surface:
             return "fallback_invalid_surface";
         case FrameGenExecutorResult::fallback_synthesis_failed:

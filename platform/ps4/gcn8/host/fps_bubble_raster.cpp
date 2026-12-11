@@ -88,6 +88,38 @@ bool staging_valid(const Rgba8Staging* s) noexcept {
 }
 }  // namespace
 
+BubbleDisplayedValues fps_bubble_displayed_values(
+    const FpsOverlay& o) noexcept {
+    BubbleDisplayedValues v{};
+    v.visible = o.visible;
+    v.margin_permille = o.margin_permille;
+    v.diameter_permille = o.diameter_permille;
+    // Same arithmetic as fps_bubble_rasterize: truncating
+    // /10 (C++ truncates toward zero, so -15 -> -1, matching
+    // the "-1C" the raster draws), then the same clamps.
+    std::uint32_t fps = o.fps_x10 / 10;
+    if (fps > 999) fps = 999;
+    v.fps = fps;
+    v.temperature_display = o.temperature_display;
+    v.temperature_known = o.temperature_known;
+    v.temperature_alert = o.temperature_alert;
+    if (o.temperature_known) {
+        std::int32_t c = o.temperature_c_x10 / 10;
+        if (c > 999) c = 999;
+        if (c < -99) c = -99;
+        v.temperature_c = c;
+    }
+    // Same normalization as fps_bubble_rasterize: an
+    // out-of-range style falls back to deep_lens, so the key
+    // must not distinguish two invalid styles.
+    v.bubble_style =
+        static_cast<std::uint8_t>(o.bubble_style) <
+                static_cast<std::uint8_t>(BubbleStyle::count)
+            ? static_cast<std::uint8_t>(o.bubble_style)
+            : static_cast<std::uint8_t>(BubbleStyle::deep_lens);
+    return v;
+}
+
 std::uint32_t overlay_text_width(const char* text,
                                  std::uint32_t scale) noexcept {
     if (!text || scale == 0) return 0;

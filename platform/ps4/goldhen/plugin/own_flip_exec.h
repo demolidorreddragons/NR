@@ -218,6 +218,12 @@ typedef struct PneOwnFlipExec {
   int32_t previous_index;
   int32_t current_index;
   uint32_t registered_count;
+  // Game registration range recorded at submit time, so the
+  // assembled proof can be judged start-aware (see
+  // neural_fg_proofs.h): -1/0 means "never recorded", which
+  // the proof then fails closed instead of assuming start 0.
+  int32_t game_start;
+  int32_t game_num;
   int flip_result;
   uint64_t interval_us;
   uint64_t previous_present_us;
@@ -235,6 +241,8 @@ static inline void pne_own_flip_exec_init(PneOwnFlipExec* x) {
   x->generated_index = -1;
   x->previous_index = -1;
   x->current_index = -1;
+  x->game_start = -1;
+  x->game_num = 0;
 }
 static inline void pne_own_flip_exec_latch(PneOwnFlipExec* x,
                                            const char* blocker) {
@@ -286,10 +294,15 @@ static inline const char* pne_own_flip_exec_decide(
 // Record the submission attempt. Called once, immediately
 // around the real sceVideoOutSubmitFlip in main.c; a failed
 // flip latches (no retry loop against an unknown queue).
+// game_start/game_num are the registration range at submit
+// time and are carried into the assembled proof, so the v9
+// judge can verify the generated index is outside the game
+// range even when the range does not start at 0.
 static inline void pne_own_flip_exec_record_submit(
     PneOwnFlipExec* x, uint64_t generation,
     int32_t generated_index, int32_t previous_index,
-    uint32_t registered_count, uint64_t interval_us,
+    uint32_t registered_count, int32_t game_start,
+    int32_t game_num, uint64_t interval_us,
     uint64_t previous_present_us, uint64_t submit_us,
     int flip_result) {
   if (!x) return;
@@ -297,6 +310,8 @@ static inline void pne_own_flip_exec_record_submit(
   x->generated_index = generated_index;
   x->previous_index = previous_index;
   x->registered_count = registered_count;
+  x->game_start = game_start;
+  x->game_num = game_num;
   x->interval_us = interval_us;
   x->previous_present_us = previous_present_us;
   x->submit_us = submit_us;
@@ -314,7 +329,15 @@ static inline void pne_own_flip_exec_record_submit(
 // surface belongs to the old registration and must never
 // flip beside a new one. Timeout latches too: a generated
 // frame queued behind game flips is not midpoint evidence
-// and must not be retried blind.
+// and must not be retried blind. The timeout is clock-based,
+// not status-based: a failed GetFlipStatus must not stall
+// the executor past the deadline. A failed status only means
+// the reported buffer is untrustworthy (no present/fallback
+// is accepted from it); the event clock still advances, so a
+// SUBMITTED executor times out and a PRESENTED executor
+// times out on the missing fallback instead of waiting
+// forever. With no event clock at all (event_us == 0) there
+// is nothing to time out against, so the event is ignored.
 static inline int pne_own_flip_exec_observe(
     PneOwnFlipExec* x, uint64_t generation,
     int32_t status_result, int32_t current_buffer,
@@ -326,17 +349,21 @@ static inline int pne_own_flip_exec_observe(
     pne_own_flip_exec_latch(x, "own_flip_stale_generation");
     return 1;
   }
-  if (status_result != 0 || !event_us) return 0;
+  // Overflow-safe "event is more than N intervals after t":
+  // subtraction, never t + N * interval.
+  const int has_clock = event_us != 0;
   if (x->state == PNE_OWN_FLIP_SUBMITTED) {
-    if (current_buffer == x->generated_index) {
+    if (status_result == 0 && event_us &&
+        current_buffer == x->generated_index) {
       x->generated_present_us = event_us;
       x->state = PNE_OWN_FLIP_PRESENTED;
       return 1;
     }
-    if (x->interval_us &&
-        event_us > x->submit_us +
-                       PNE_OWN_FLIP_PRESENT_TIMEOUT_INTERVALS *
-                           x->interval_us) {
+    if (has_clock && x->interval_us &&
+        event_us > x->submit_us &&
+        event_us - x->submit_us >
+            PNE_OWN_FLIP_PRESENT_TIMEOUT_INTERVALS *
+                x->interval_us) {
       pne_own_flip_exec_latch(x, "own_flip_present_timeout");
       return 1;
     }
@@ -345,7 +372,8 @@ static inline int pne_own_flip_exec_observe(
   // PRESENTED: the next game-range present is the plain-flip
   // fallback observation. Anything else (generated again,
   // out of range) is contradictory evidence: latch.
-  if (current_buffer >= game_start &&
+  if (status_result == 0 && event_us &&
+      current_buffer >= game_start &&
       current_buffer < game_start + game_num &&
       current_buffer != x->generated_index) {
     x->current_index = current_buffer;
@@ -354,6 +382,15 @@ static inline int pne_own_flip_exec_observe(
     x->state = PNE_OWN_FLIP_DONE;
     return 1;
   }
+  if (has_clock && x->interval_us &&
+      x->generated_present_us &&
+      event_us > x->generated_present_us &&
+      event_us - x->generated_present_us >
+          PNE_OWN_FLIP_PRESENT_TIMEOUT_INTERVALS * x->interval_us) {
+    pne_own_flip_exec_latch(x, "own_flip_fallback_timeout");
+    return 1;
+  }
+  if (status_result != 0 || !event_us) return 0;
   pne_own_flip_exec_latch(x, "own_flip_fallback_unproven");
   return 1;
 }
@@ -374,6 +411,8 @@ static inline PneOwnFlipProofInput pne_own_flip_exec_proof(
   p.registered_count = x->registered_count;
   p.generation = x->generation;
   p.proof_generation = x->generation;
+  p.game_start = x->game_start;
+  p.game_num = x->game_num;
   p.previous_present_us = x->previous_present_us;
   p.generated_present_us = x->generated_present_us;
   p.current_present_us = x->current_present_us;

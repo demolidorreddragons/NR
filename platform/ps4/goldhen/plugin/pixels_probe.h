@@ -141,7 +141,12 @@ static inline int pne_pixels_probe_layout_matches(
 
 // Feed one flip event. Returns 1 when a coherent consecutive
 // pair is proven for this generation (including a pair proven
-// by an earlier event in the same generation), 0 otherwise.
+// by an earlier event in the same generation, but only for a
+// currently-valid event: registration stored, layout
+// qualified, scanout proven, buffer readable and in range --
+// an event that fails any of those drops the pair and
+// returns 0 instead of latching pixels_ok true for the rest
+// of the generation). 0 otherwise.
 // Pure logic: no logging, no I/O, no dispatch.
 static inline int pne_pixels_probe_feed(
     PnePixelsProbe* s, const PnePixelsProbeInput* in) {
@@ -155,22 +160,57 @@ static inline int pne_pixels_probe_feed(
   }
   // New registration generation: any previous pair or cached
   // prev frame belongs to the old registration and is void.
+  // Clear the pair outputs too: a proven pair's cur_ok /
+  // cur_sum / prev_sum describe the OLD generation, and
+  // leaving them set would let a reader see a "proven" pair
+  // that no longer exists (the same stale-*out class as a
+  // failed self-test prepare leaving a half-built struct).
   if (s->probe_generation != 0 && s->probe_generation != in->generation) {
     s->has_prev = 0;
     s->coherent = 0;
     s->probe_generation = 0;
-  }
-  if (s->coherent && s->probe_generation == in->generation) {
-    if (pne_pixels_probe_layout_matches(s, in)) return 1;
-    pne_pixels_probe_reset(s);
+    s->cur_ok = 0;
+    s->prev_ok = 0;
+    s->cur_sum = 0;
+    s->prev_sum = 0;
+    s->prev_rel = -1;
+    s->cur_rel = -1;
+    s->dt_us = 0;
   }
   if (!in->registration_stored) {
     s->has_prev = 0;
+    // A live pair does not survive its own preconditions:
+    // the sticky return below must not keep reporting a
+    // proven pair for an event whose registration, layout
+    // or scanout evidence is gone. The neural/FG gate
+    // re-checks these inputs per event anyway; dropping the
+    // pair here only makes the probe's own verdict track
+    // the current event instead of latching true for the
+    // rest of the generation. Re-pairing needs a fresh
+    // first frame + a consecutive second one.
+    s->coherent = 0;
+    s->probe_generation = 0;
+    s->cur_ok = 0;
+    s->prev_ok = 0;
+    s->cur_sum = 0;
+    s->prev_sum = 0;
+    s->cur_rel = -1;
+    s->prev_rel = -1;
+    s->dt_us = 0;
     s->blocker = "registration_missing";
     return 0;
   }
   if (!in->layout_qualified) {
     s->has_prev = 0;
+    s->coherent = 0;
+    s->probe_generation = 0;
+    s->cur_ok = 0;
+    s->prev_ok = 0;
+    s->cur_sum = 0;
+    s->prev_sum = 0;
+    s->cur_rel = -1;
+    s->prev_rel = -1;
+    s->dt_us = 0;
     s->blocker = "layout_unqualified";
     return 0;
   }
@@ -178,6 +218,15 @@ static inline int pne_pixels_probe_feed(
     // No accumulation before scanout is proven: the current
     // buffer index is not yet trusted as the presented frame.
     s->has_prev = 0;
+    s->coherent = 0;
+    s->probe_generation = 0;
+    s->cur_ok = 0;
+    s->prev_ok = 0;
+    s->cur_sum = 0;
+    s->prev_sum = 0;
+    s->cur_rel = -1;
+    s->prev_rel = -1;
+    s->dt_us = 0;
     s->blocker = "scanout_timing_unproven";
     return 0;
   }
@@ -187,8 +236,29 @@ static inline int pne_pixels_probe_feed(
       in->height < PNE_PIXELS_PROBE_TILE ||
       in->pitch < in->width) {
     s->has_prev = 0;
+    s->coherent = 0;
+    s->probe_generation = 0;
+    s->cur_ok = 0;
+    s->prev_ok = 0;
+    s->cur_sum = 0;
+    s->prev_sum = 0;
+    s->cur_rel = -1;
+    s->prev_rel = -1;
+    s->dt_us = 0;
     s->blocker = "registration_or_surface_unqualified";
     return 0;
+  }
+  // A pair proven by an earlier event in this generation
+  // stays proven ONLY for a currently-valid event: the v15
+  // code returned 1 here before any precondition/surface
+  // check, so a null buffer, an out-of-range rel or a lost
+  // scanout still reported pixels_ok for the rest of the
+  // generation. The checks above already rejected those
+  // events (and dropped the pair); a layout change still
+  // resets and re-pairs from this event.
+  if (s->coherent && s->probe_generation == in->generation) {
+    if (pne_pixels_probe_layout_matches(s, in)) return 1;
+    pne_pixels_probe_reset(s);
   }
   uint64_t cur_sum = 0;
   const int cur_ok = pne_pixels_tile_checksum(

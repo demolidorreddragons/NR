@@ -531,7 +531,8 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   "handle_ok=%d index_ok=%d disp=%u/%d+%d score_base=%llu "
   "score_neo=%llu winner=%d streak=%u locked=%d "
   "enhance_px=%u enhance_us=%u budget=%u cursor=%llu "
-  "written=%u attempts=%llu drawn=%llu draw_us=%u/%u blit=%u\n",
+  "written=%u attempts=%llu drawn=%llu draw_us=%u/%u blit=%u "
+  "raster=%llu\n",
   d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
   displayBufferIndex, disp_start, disp_num,
   (unsigned long long)d.score_base,
@@ -541,7 +542,8 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   (unsigned long long)d.enhance_cursor, d.written_last,
   (unsigned long long)d.attempts,
   (unsigned long long)d.drawn_frames, d.draw_last_us,
-  d.draw_max_us, d.blit_cached);
+  d.draw_max_us, d.blit_cached,
+  (unsigned long long)d.raster_runs);
 }
 
 // Record the flipped buffer for the flip-event thread.
@@ -819,6 +821,7 @@ static void own_flip_attempt_submit(
   PNE_OWN_FLIP_ARG);
  pne_own_flip_exec_record_submit(exec, disp->generation,
   surface->index, current, (uint32_t)(disp->num + 1),
+  disp->start, disp->num,
   plan->interval_us, previous_present_us, submit_us,
   flip_result);
  final_printf("own_flip_submit result=%d index=%d "
@@ -1338,6 +1341,29 @@ static void *flip_event_thread(void *arg) {
     }
    }
   }
+  // Re-log the terminal export verdict once, here in the
+  // flip thread, on the first processed flip after the
+  // export thread finishes (state==2) -- BEFORE the bubble
+  // gate check below. The export thread's own line was
+  // emitted at load, before any klog capture starts (the
+  // klog reader captures a live stream, not a replay). The
+  // v15 placement re-logged only inside the ready-gated
+  // dispatch block, so on a title whose bubble gate never
+  // becomes ready (the v13 state) a gameplay capture showed
+  // the gate naming export_unverified but never the reason
+  // -- the same silence the re-log was added to fix.
+  // First flip after state==2 only, gate or no gate.
+  if (atomic_load(&g_export_state) == 2) {
+   static int export_status_logged = 0;
+   if (!export_status_logged) {
+    export_status_logged = 1;
+    final_printf("export_verify status state=2 verified=%d "
+     "fed=%llu reason=%s\n",
+     atomic_load(&g_export_verified),
+     (unsigned long long)atomic_load(&g_export_fed),
+     pne_export_reason_name(atomic_load(&g_export_reason)));
+   }
+  }
   if (!ready) {
    if (scanout.consecutive != 0 &&
        (scanout.consecutive % PNE_BUBBLE_SCANOUT_MIN_EVENTS) == 0)
@@ -1354,6 +1380,33 @@ static void *flip_event_thread(void *arg) {
     scanout.consecutive,
     (unsigned long long)disp.generation);
   }
+  // Draw FIRST, before the dispatch/own-flip work below.
+  // The buffer this event put on scanout is being scanned
+  // out already: the v15 order ran the boundary-vector file
+  // read, the own-flip surface prep (alloc/copy/register)
+  // and the neural/FG dispatch evaluation first and drew
+  // the bubble last, so scanout had already passed the
+  // top-left rows by the time the write landed -- the torn/
+  // deformed bubble seen on device. The pixels probe above
+  // already read its pristine 64x64 tile before this draw,
+  // and the dispatch evaluation below reads no pixels, so
+  // drawing here changes no evidence; the own-flip prep
+  // below copies this buffer afterwards, so a generated
+  // frame keeps the bubble instead of losing it.
+  const uint32_t written = pne_nr_runtime_draw_bubble(
+   disp.buffers[rel],
+   (uint64_t)disp.attr.pitchInPixel *
+       (disp.attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
+   disp.attr.pixelFormat, disp.attr.tilingMode,
+   disp.attr.width, disp.attr.height,
+   disp.attr.pitchInPixel,
+   rec.frame_us, pne_now_us);
+  if (written > 0 && !bubble_drawn_logged) {
+   bubble_drawn_logged = 1;
+   final_printf("bubble_drawn written=%u index=%d gen=%llu\n",
+    written, st.currentBuffer,
+    (unsigned long long)disp.generation);
+  }
   // Export verification runs in its own thread started at
   // plugin_load (export_verify_thread above), not here: the
   // old in-flip streaming only started after the bubble gate
@@ -1368,23 +1421,11 @@ static void *flip_event_thread(void *arg) {
   // Semantics/own-flip proofs carry no evidence yet and
   // report their named sub-blockers; nothing is relaxed.
   if (atomic_load(&g_export_state) == 2) {
-   // Re-log the terminal export verdict once, here in the
-   // flip thread: the export thread's own line was emitted at
-   // load, before any klog capture starts (the klog reader
-   // captures a live stream, not a replay), so without this
-   // a capture taken during gameplay would show the gate
-   // naming export_unverified but never the reason -- exactly
-   // the "export_verify ausente no klog" state that hid the
-   // v7-v13 diagnosis. First flip after state==2 only.
-   static int export_status_logged = 0;
-   if (!export_status_logged) {
-    export_status_logged = 1;
-    final_printf("export_verify status state=2 verified=%d "
-     "fed=%llu reason=%s\n",
-     atomic_load(&g_export_verified),
-     (unsigned long long)atomic_load(&g_export_fed),
-     pne_export_reason_name(atomic_load(&g_export_reason)));
-   }
+   // Terminal verdict re-log lives above, before the gate
+   // check: it must fire even when the gate never becomes
+   // ready. This block is only the dispatch/own-flip
+   // authorization, re-evaluated every flip event once
+   // export verification finished.
    static PneNeuralFgDispatchState dispatch_state = {0, 0, 0};
    static const char* last_blocker = NULL;
    static const char* last_plan_blocker = NULL;
@@ -1539,20 +1580,9 @@ static void *flip_event_thread(void *arg) {
      pending_evidence.min_pending, own_flip_opt_in);
    }
   }
-  const uint32_t written = pne_nr_runtime_draw_bubble(
-   disp.buffers[rel],
-   (uint64_t)disp.attr.pitchInPixel *
-       (disp.attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
-   disp.attr.pixelFormat, disp.attr.tilingMode,
-   disp.attr.width, disp.attr.height,
-   disp.attr.pitchInPixel,
-   rec.frame_us, pne_now_us);
-  if (written > 0 && !bubble_drawn_logged) {
-   bubble_drawn_logged = 1;
-   final_printf("bubble_drawn written=%u index=%d gen=%llu\n",
-    written, st.currentBuffer,
-    (unsigned long long)disp.generation);
-  }
+  // Bubble draw lives above, right after the gate-ready
+  // log: it must land before the dispatch/own-flip work,
+  // while scanout is still above the top-left bubble.
  }
  // Thread owns the equeue/event registration: delete both on
  // exit (unload/quit) so nothing fires into unloaded code.

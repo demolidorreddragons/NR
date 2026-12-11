@@ -32,7 +32,9 @@ int main() {
   assert(!pne_own_flip_proven(&f));
   assert(std::strcmp(pne_own_flip_proof_blocker(&f),
                      "own_flip_not_executed") == 0);
-  f = {1, 0, 2, 0, 1, 3, 7, 7, 1000, 9000, 17000, 500, 1};
+  // Consistent shape: game buffers 0..2, generated exactly
+  // start+num = 3, registered = num+1 = 4.
+  f = {1, 0, 3, 0, 1, 4, 7, 7, 1000, 9000, 17000, 500, 1, 0, 3};
   assert(pne_own_flip_proven(&f));
   f.generated_index = 1; assert(!pne_own_flip_proven(&f));
   f.generated_index = 2; f.generated_present_us = 12000;
@@ -41,5 +43,27 @@ int main() {
   assert(!pne_own_flip_proven(&f));
   f.fallback_observed = 1; f.proof_generation = 6;
   assert(!pne_own_flip_proven(&f));
+
+  // game_start != 0: game buffers 2..4, generated exactly
+  // 2+3 = 5, registered = 3+1 = 4 (count from the range, not
+  // an absolute index bound).
+  f = {1, 0, 5, 2, 3, 4, 7, 7, 1000, 9000, 17000, 500, 1, 2, 3};
+  assert(pne_own_flip_proven(&f));
+  f.generated_index = 4;  // a game buffer, not the generated one
+  assert(!pne_own_flip_proven(&f));
+  assert(std::strcmp(pne_own_flip_proof_blocker(&f),
+                     "own_flip_surface_invalid") == 0);
+  f.generated_index = 5; f.previous_index = 1;  // below the range
+  assert(!pne_own_flip_proven(&f));
+  assert(std::strcmp(pne_own_flip_proof_blocker(&f),
+                     "own_flip_surface_invalid") == 0);
+  f.previous_index = 2; f.current_index = 5;  // current is generated
+  assert(!pne_own_flip_proven(&f));
+  f.current_index = 3; f.game_start = 0;  // range no longer matches
+  assert(!pne_own_flip_proven(&f));
+  f.game_start = 2; f.game_num = 0;  // unrecorded range fails closed
+  assert(!pne_own_flip_proven(&f));
+  assert(std::strcmp(pne_own_flip_proof_blocker(&f),
+                     "own_flip_surface_invalid") == 0);
   std::printf("neural_fg_proofs ok\n");
 }
