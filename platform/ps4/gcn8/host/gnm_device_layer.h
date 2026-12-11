@@ -93,7 +93,7 @@ struct SubmissionPlan {
 };
 
 // Whole-frame command stream budget: per stage the backend's
-// 41 dwords, an EOP fence + WaitMem between stages, and a
+// 38 dwords, an EOP fence + WaitMem between stages, and a
 // final EOP fence the CPU polls before reading results.
 // scratch_bytes_max > 0 blocks unless the caller carries
 // device evidence qualifying scratch programming.

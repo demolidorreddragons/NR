@@ -17,7 +17,9 @@ constexpr std::uint8_t kMaxTableStartRegister = 15;
 // Cmdbuf budget per stage: SetCsShader + DispatchDirect, plus the
 // user-data packet when an indirect table is bound.
 constexpr std::uint32_t kSetCsShaderDwords = 25;
-constexpr std::uint32_t kDispatchDirectDwords = 12;
+// Firmware-exact DispatchDirect size: 9 dwords (header + 3
+// dims + ordered-append + 4-dword NOP). See gnm_cs_backend.h.
+constexpr std::uint32_t kDispatchDirectDwords = 9;
 constexpr std::uint32_t kUserDataDwords = 4;
 constexpr std::uint32_t kUserDataRegisterBase = 0x00B900u;
 constexpr std::uint64_t kCodeAddressAlignmentMask = 0xFF;

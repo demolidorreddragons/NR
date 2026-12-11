@@ -290,6 +290,12 @@ add_executable(test_gnm_enhance_dispatch tests/test_gnm_enhance_dispatch.cpp pla
 target_include_directories(test_gnm_enhance_dispatch PRIVATE platform/ps4/gcn8/host)
 add_test(NAME gnm_enhance_dispatch COMMAND test_gnm_enhance_dispatch)
 
+# GPU enhance arm DCB guard: firmware-exact DispatchDirect
+# size 9 (device dispatch=-1 with 12), 50-dword arm layout.
+add_executable(test_gpu_enhance_arm tests/test_gpu_enhance_arm.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp)
+target_include_directories(test_gpu_enhance_arm PRIVATE platform/ps4/gcn8/host)
+add_test(NAME gpu_enhance_arm COMMAND test_gpu_enhance_arm)
+
 # Packed-v1 model loader (fail-closed mirror of
 # tools/validate_model_manifest.py; host-side, synthetic fixtures)
 add_executable(test_packed_model_loader tests/test_packed_model_loader.cpp platform/ps4/gcn8/host/packed_model_loader.cpp)
