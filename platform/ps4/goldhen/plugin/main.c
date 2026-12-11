@@ -531,7 +531,7 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   "handle_ok=%d index_ok=%d disp=%u/%d+%d score_base=%llu "
   "score_neo=%llu winner=%d streak=%u locked=%d "
   "enhance_px=%u enhance_us=%u budget=%u cursor=%llu "
-  "written=%u attempts=%llu drawn=%llu draw_us=%u/%u blit=%u\n",
+  "written=%u attempts=%llu drawn=%llu draw_us=%u/%u blit=%u raster=%llu\n",
   d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
   displayBufferIndex, disp_start, disp_num,
   (unsigned long long)d.score_base,
@@ -541,7 +541,8 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   (unsigned long long)d.enhance_cursor, d.written_last,
   (unsigned long long)d.attempts,
   (unsigned long long)d.drawn_frames, d.draw_last_us,
-  d.draw_max_us, d.blit_cached);
+  d.draw_max_us, d.blit_cached,
+  (unsigned long long)d.raster_runs);
 }
 
 // Record the flipped buffer for the flip-event thread.
@@ -818,7 +819,7 @@ static void own_flip_attempt_submit(
   handle, surface->index, ORBIS_VIDEO_OUT_FLIP_VSYNC,
   PNE_OWN_FLIP_ARG);
  pne_own_flip_exec_record_submit(exec, disp->generation,
-  surface->index, current, (uint32_t)(disp->num + 1),
+  surface->index, current, disp->start, disp->num,
   plan->interval_us, previous_present_us, submit_us,
   flip_result);
  final_printf("own_flip_submit result=%d index=%d "
@@ -1354,6 +1355,31 @@ static void *flip_event_thread(void *arg) {
     scanout.consecutive,
     (unsigned long long)disp.generation);
   }
+  // Draw FIRST, before the export/dispatch work below: the
+  // buffer is already on scanout and the bubble's top row
+  // passes ~260us after the flip event, so every microsecond
+  // of file I/O (boundary vectors, up to 4 MiB, first ready
+  // flip) and dispatch evaluation sequenced before the draw
+  // is scanout time lost -- the v14 cached blit only
+  // shortens the blit itself. The pixels probe already ran
+  // above (its 64x64 tile checksum must read the pristine
+  // frame, before any bubble pixel lands in it), and the
+  // export/dispatch block reads only atomics and its own
+  // state, so drawing here changes no verdict.
+  const uint32_t written = pne_nr_runtime_draw_bubble(
+   disp.buffers[rel],
+   (uint64_t)disp.attr.pitchInPixel *
+       (disp.attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
+   disp.attr.pixelFormat, disp.attr.tilingMode,
+   disp.attr.width, disp.attr.height,
+   disp.attr.pitchInPixel,
+   rec.frame_us, pne_now_us);
+  if (written > 0 && !bubble_drawn_logged) {
+   bubble_drawn_logged = 1;
+   final_printf("bubble_drawn written=%u index=%d gen=%llu\n",
+    written, st.currentBuffer,
+    (unsigned long long)disp.generation);
+  }
   // Export verification runs in its own thread started at
   // plugin_load (export_verify_thread above), not here: the
   // old in-flip streaming only started after the bubble gate
@@ -1538,20 +1564,6 @@ static void *flip_event_thread(void *arg) {
      (unsigned long long)plan.jitter_us,
      pending_evidence.min_pending, own_flip_opt_in);
    }
-  }
-  const uint32_t written = pne_nr_runtime_draw_bubble(
-   disp.buffers[rel],
-   (uint64_t)disp.attr.pitchInPixel *
-       (disp.attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
-   disp.attr.pixelFormat, disp.attr.tilingMode,
-   disp.attr.width, disp.attr.height,
-   disp.attr.pitchInPixel,
-   rec.frame_us, pne_now_us);
-  if (written > 0 && !bubble_drawn_logged) {
-   bubble_drawn_logged = 1;
-   final_printf("bubble_drawn written=%u index=%d gen=%llu\n",
-    written, st.currentBuffer,
-    (unsigned long long)disp.generation);
   }
  }
  // Thread owns the equeue/event registration: delete both on
