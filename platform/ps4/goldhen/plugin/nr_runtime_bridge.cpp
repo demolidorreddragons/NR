@@ -61,6 +61,24 @@ constexpr std::uint32_t kLayoutStreakToLock = 3;
 // win * 200 <= lose * 197.
 constexpr std::uint64_t kLayoutMarginWinScale = 200;
 constexpr std::uint64_t kLayoutMarginLoseScale = 197;
+// Layout scoring throttle while unlocked: display_layout_score
+// runs ~37k samples x 3 offset computations per mode (~222k
+// offset computations, ~6ms on host, several times that on
+// the PS4 CPU) and decide_layout ran it on EVERY flip until
+// the layout locked. On content where the two layouts tie
+// (uniform / white-noise frames score ~0.2% apart, far under
+// the 1.5% margin) it never locked, so every flip burned
+// ~6ms+ in the flip-event thread -- inside the same vblank
+// race window as the bubble write -- and the bubble never
+// drew. The layout depends only on surface+GPU, not on frame
+// content, so re-sampling the same surface every flip adds
+// no information: score at most once per 15 unlocked draw
+// attempts (~0.25s at 60fps; lock still needs 3 consistent
+// scored wins, so first draw lands within ~0.75s of toggle).
+// Non-scored attempts defer the bubble with reason
+// LAYOUT_STREAK and leave the streak untouched (paused,
+// same as an ambiguous frame since the 2d26ce1 re-audit).
+constexpr std::uint64_t kLayoutScoreEvery = 15;
 // Title key of the universal default profile (any title
 // without a saved profile; also what the menu app saves).
 constexpr std::uint64_t kUniversalTitleKey = 1;
@@ -166,6 +184,15 @@ struct BridgeState {
   std::uint32_t diag_blit_cached = 0;  // last draw used cached offsets
   std::uint64_t diag_score_base = 0;
   std::uint64_t diag_score_neo = 0;
+  // Layout-scoring runs (throttled while unlocked, see
+  // kLayoutScoreEvery) and unlocked decide_layout calls, so
+  // the klog proves the throttle is what it is and a
+  // never-locking surface is diagnosable as scoring-bound
+  // rather than draw-bound.
+  std::uint64_t layout_score_calls = 0;
+  std::uint64_t diag_layout_scores = 0;
+  std::uint32_t diag_draw_delay_last_us = 0;
+  std::uint32_t diag_draw_delay_max_us = 0;
   std::uint32_t diag_written_last = 0;
   std::uint64_t diag_attempts = 0;
   std::uint64_t diag_drawn_frames = 0;
@@ -377,6 +404,17 @@ LayoutDecision decide_layout(const DisplaySurface& surf,
     return LayoutDecision{false, gpu_for_winner(g_state.layout_winner)};
   }
   g_state.layout_locked = false;
+  // Throttled scoring (see kLayoutScoreEvery): the layout
+  // depends only on surface+GPU, so score at most once per
+  // kLayoutScoreEvery unlocked attempts. A non-scored attempt
+  // defers the bubble and pauses the streak; it must not
+  // reset it (an ambiguous frame pauses since 2d26ce1, and a
+  // skipped sample is weaker evidence than an ambiguous one).
+  if (++g_state.layout_score_calls % kLayoutScoreEvery != 1) {
+    g_state.diag_reason = PNE_NR_REASON_LAYOUT_STREAK;
+    return LayoutDecision{true, gpu_for_winner(g_state.layout_winner)};
+  }
+  ++g_state.diag_layout_scores;
   const std::uint64_t score_base = display_layout_score(
       surf, DisplayGpuMode::base, buffer, buffer_bytes);
   const std::uint64_t score_neo = display_layout_score(
@@ -1286,11 +1324,34 @@ int pne_nr_runtime_overlay_on(void) {
 uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
-    PneNrClockUsFn now_us) {
+    uint64_t event_us, PneNrClockUsFn now_us) {
   StateLock lock;
   ++g_state.diag_attempts;
   g_state.diag_written_last = 0;
   g_state.diag_blit_cached = 0;
+  // Time the whole bridge-side pre-write work, not just the
+  // blit: draw_last_us used to start AFTER layout scoring
+  // and the enhance pass, so it understated the scanout race
+  // by the scoring cost (~6ms/host per unlocked flip before
+  // the kLayoutScoreEvery throttle). The flip-event instant
+  // (event_us, 0 = unknown) additionally measures the
+  // event-to-draw-start delay: a fast blit that starts
+  // milliseconds after the flip event still tears, because
+  // scanout reaches the bubble's top row ~260us after the
+  // event and its bottom row ~1.5ms after. draw_delay_us is
+  // that delay (last/max); 0 when event_us is unknown or the
+  // clock runs backwards.
+  const std::uint64_t draw_t0 = now_us ? now_us() : 0;
+  if (now_us && event_us != 0 && draw_t0 >= event_us) {
+    const std::uint64_t delay = draw_t0 - event_us;
+    g_state.diag_draw_delay_last_us =
+        delay > 0xffffffffull ? 0xffffffffu
+                              : static_cast<std::uint32_t>(delay);
+    if (g_state.diag_draw_delay_last_us >
+        g_state.diag_draw_delay_max_us)
+      g_state.diag_draw_delay_max_us =
+          g_state.diag_draw_delay_last_us;
+  }
   if (!g_state.overlay_on) {
     g_state.diag_reason = PNE_NR_REASON_OVERLAY_OFF;
     return 0;
@@ -1316,16 +1377,14 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
   }
   std::uint8_t* pixels = static_cast<std::uint8_t*>(buffer);
   // Layout first, then the (currently disabled) CPU enhance
-  // pass, then the bubble.
+  // pass, then the bubble. draw_t0 above already covers the
+  // layout/enhance cost: draw_last_us is the whole
+  // bridge-side draw (layout + enhance + raster + blit), the
+  // quantity the scanout race is actually run against.
   const LayoutDecision layout =
       decide_layout(surf, pixels, buffer_bytes);
   run_enhance_pass(surf, pixels, buffer_bytes, now_us);
   if (layout.blocked) return 0;
-  // Time the CPU composite: drawn>0 with an invisible bubble
-  // is only diagnosable if klog shows whether the write
-  // finished inside vblank/top-of-scanout or milliseconds
-  // after scanout passed the top-left bubble.
-  const std::uint64_t draw_t0 = now_us ? now_us() : 0;
   const std::uint32_t written = draw_bubble_staging(
       surf, layout.gpu, pixels, buffer_bytes, height,
       frame_time_us);
@@ -1361,6 +1420,9 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.draw_max_us = g_state.diag_draw_max_us;
   out.blit_cached = g_state.diag_blit_cached;
   out.raster_runs = g_state.diag_raster_runs;
+  out.layout_scores = g_state.diag_layout_scores;
+  out.draw_delay_last_us = g_state.diag_draw_delay_last_us;
+  out.draw_delay_max_us = g_state.diag_draw_delay_max_us;
   return out;
 }
 const char* pne_nr_runtime_build_id(void) {
