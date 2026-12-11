@@ -233,6 +233,15 @@ int main() {
         frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
         1920, 1080, 1920, 16667, fake_now_fast);
   assert(authorized_written > 0);
+  // Deformed-bubble fix: the authorized draw uses the
+  // precomputed-offset blit (no per-pixel offset math in
+  // the flip thread), proven by the diag flag.
+  assert(pne_nr_runtime_overlay_diag().blit_cached == 1);
+  // A second draw on the same surface reuses the cache.
+  assert(pne_nr_runtime_draw_bubble(
+             frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+             1920, 1080, 1920, 16667, fake_now_fast) > 0);
+  assert(pne_nr_runtime_overlay_diag().blit_cached == 1);
   pne_nr_runtime_reset();
   assert(pne_nr_runtime_display_write_enabled() == 0);
 
