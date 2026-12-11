@@ -171,6 +171,11 @@ struct BridgeState {
   std::uint64_t diag_drawn_frames = 0;
   std::uint32_t diag_draw_last_us = 0;
   std::uint32_t diag_draw_max_us = 0;
+  // Raster runs (fps_bubble_rasterize calls): vs
+  // diag_drawn_frames this is the raster-cache hit rate on
+  // device -- a raster run per flip means the key misses
+  // every frame and the cache is not helping the scanout race.
+  std::uint64_t diag_raster_runs = 0;
 };
 
 BridgeState g_state{};
@@ -526,24 +531,35 @@ BubbleBlitCache g_bubble_blit_cache;  // single flip thread, under StateLock
 // the draw -- another ~300us of the scanout race on host,
 // far more on the PS4 CPU. Skip clear+rasterize when the
 // key matches; the staging buffer keeps the last raster.
+//
+// The key holds DISPLAYED values only, not the raw tenths:
+// fps_bubble_rasterize renders fps_x10/10 (clamped to 999)
+// and whole degrees (temperature_c_x10/10, clamped), so
+// keying on the raw tenths re-rasterized on every flip whose
+// EMA moved a tenth while the digits on screen did not
+// change -- the cache almost never hit during gameplay.
+// Temperature is likewise normalized: no line when the
+// display is off ("--" when shown-but-unknown, degrees when
+// known), and the alert colour only matters when the line
+// is shown at all.
 struct BubbleRasterKey {
   bool visible = false;
   std::uint32_t margin_permille = 0, diameter_permille = 0;
-  std::uint32_t fps_x10 = 0;
+  std::uint32_t fps_shown = 0;  // fps_x10/10, clamped to 999
   bool temperature_display = false, temperature_known = false,
        temperature_alert = false;
-  std::int32_t temperature_c_x10 = 0;
+  std::int32_t temperature_shown = 0;  // whole degrees, clamped
   std::uint8_t bubble_style = 0;
   std::uint32_t height = 0;
   bool operator==(const BubbleRasterKey& o) const {
     return visible == o.visible &&
            margin_permille == o.margin_permille &&
            diameter_permille == o.diameter_permille &&
-           fps_x10 == o.fps_x10 &&
+           fps_shown == o.fps_shown &&
            temperature_display == o.temperature_display &&
            temperature_known == o.temperature_known &&
            temperature_alert == o.temperature_alert &&
-           temperature_c_x10 == o.temperature_c_x10 &&
+           temperature_shown == o.temperature_shown &&
            bubble_style == o.bubble_style && height == o.height;
   }
 };
@@ -573,17 +589,31 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
   if (extent > height) extent = height;
   static std::uint8_t staging_px[kBubbleStagingWidth *
                                  kBubbleStagingHeight * 4];
+  // Displayed-value key (see BubbleRasterKey): the same
+  // clamping fps_bubble_rasterize applies, so two overlays
+  // that render identically share one raster.
+  const std::uint32_t fps_shown =
+      overlay.fps_x10 / 10 > 999 ? 999 : overlay.fps_x10 / 10;
+  const bool temp_line = overlay.temperature_display;
+  const bool temp_known = temp_line && overlay.temperature_known;
+  const bool temp_alert = temp_line && overlay.temperature_alert;
+  std::int32_t temp_shown = 0;
+  if (temp_known) {
+    temp_shown = overlay.temperature_c_x10 / 10;
+    if (temp_shown > 999) temp_shown = 999;
+    if (temp_shown < -99) temp_shown = -99;
+  }
   const BubbleRasterKey rkey{
       overlay.visible, overlay.margin_permille,
-      overlay.diameter_permille, overlay.fps_x10,
-      overlay.temperature_display, overlay.temperature_known,
-      overlay.temperature_alert, overlay.temperature_c_x10,
+      overlay.diameter_permille, fps_shown,
+      temp_line, temp_known, temp_alert, temp_shown,
       static_cast<std::uint8_t>(overlay.bubble_style), height};
   if (!g_bubble_raster_valid || !(g_bubble_raster_key == rkey)) {
     for (std::uint32_t i = 0; i < kBubbleStagingWidth * extent * 4u; ++i)
       staging_px[i] = 0;
     Rgba8Staging fresh{staging_px, kBubbleStagingWidth, height,
                        kBubbleStagingWidth * 4};
+    ++g_state.diag_raster_runs;
     if (!fps_bubble_rasterize(overlay, &fresh)) {
       g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
       g_bubble_raster_valid = false;
@@ -640,6 +670,13 @@ extern "C" {
 void pne_nr_runtime_reset(void) {
   StateLock lock;
   g_state = BridgeState{};
+  // The bubble caches live outside BridgeState (globals); a
+  // reset that left them would keep drawing a stale raster
+  // while diag_raster_runs restarts at 0. Both rebuild on
+  // demand from their keys, so clearing them is exact.
+  g_bubble_raster_valid = false;
+  g_bubble_raster_key = BubbleRasterKey{};
+  g_bubble_blit_cache = BubbleBlitCache{};
 }
 
 // Explicit off for quit/unload: clears BOTH
@@ -1016,28 +1053,35 @@ int pne_nr_runtime_gpu_enhance_selftest_prepare(
       regs.num_thread_z != 1 || !regs.needs_indirect_table ||
       regs.table_start_register != 2 || regs.scratch_bytes != 0)
     return 0;
-  *out = PneNrGpuEnhanceSelfTest{};
-  out->code_data = shader->data + regs.code_offset;
-  out->code_bytes = regs.code_bytes;
-  out->code_offset = kEnhanceSelfTestCodeOffset;
-  out->table_offset = kEnhanceSelfTestTableOffset;
-  out->surface_offset = kEnhanceSelfTestSurfaceOffset;
-  out->groups_x = kEnhanceSelfTestGroupsX;
-  out->groups_y = kEnhanceSelfTestGroupsY;
-  out->pixel_count = kEnhanceSelfTestPixels;
+  // Build into a local first: every failure above already
+  // leaves *out untouched, and the three builders below can
+  // still fail (high arena, table over 4 GiB) after the
+  // struct was assigned -- a caller reading *out after a
+  // failed prepare must never see a zeroed or half-filled
+  // self-test. *out is written only on full success.
+  PneNrGpuEnhanceSelfTest staged{};
+  staged.code_data = shader->data + regs.code_offset;
+  staged.code_bytes = regs.code_bytes;
+  staged.code_offset = kEnhanceSelfTestCodeOffset;
+  staged.table_offset = kEnhanceSelfTestTableOffset;
+  staged.surface_offset = kEnhanceSelfTestSurfaceOffset;
+  staged.groups_x = kEnhanceSelfTestGroupsX;
+  staged.groups_y = kEnhanceSelfTestGroupsY;
+  staged.pixel_count = kEnhanceSelfTestPixels;
   if (build_cs_stage_registers(
           regs, arena_base + kEnhanceSelfTestCodeOffset,
-          out->stage_registers) != GnmCsError::none)
+          staged.stage_registers) != GnmCsError::none)
     return 0;
   if (build_enhance_buffer_descriptor(
           arena_base + kEnhanceSelfTestSurfaceOffset,
-          kEnhanceSelfTestPixels * 4u, out->descriptor) !=
+          kEnhanceSelfTestPixels * 4u, staged.descriptor) !=
       EnhanceDispatchError::none)
     return 0;
   if (build_enhance_user_data_dcb(
           arena_base + kEnhanceSelfTestTableOffset,
-          out->user_data_dcb) != EnhanceDispatchError::none)
+          staged.user_data_dcb) != EnhanceDispatchError::none)
     return 0;
+  *out = staged;
   g_state.enhance_selftest_attempted = true;
   return 1;
 }
@@ -1326,6 +1370,7 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.drawn_frames = g_state.diag_drawn_frames;
   out.draw_last_us = g_state.diag_draw_last_us;
   out.draw_max_us = g_state.diag_draw_max_us;
+  out.raster_runs = g_state.diag_raster_runs;
   out.blit_cached = g_state.diag_blit_cached;
   return out;
 }
