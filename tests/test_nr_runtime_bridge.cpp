@@ -34,6 +34,9 @@ extern "C" std::uint64_t fake_now_slow() {
   static std::uint64_t t = 0;
   return t += 100;
 }
+// Settable fake clock for the event-to-draw delay test.
+static std::uint64_t g_fake_set_t = 0;
+extern "C" std::uint64_t fake_now_set() { return g_fake_set_t; }
 namespace {
 }  // namespace
 
@@ -189,7 +192,7 @@ int main() {
   }
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
-      fake_now_fast) == 0);
+      0, fake_now_fast) == 0);
   assert(pne_nr_runtime_overlay_diag().reason == 8);
   for (std::uint32_t i = 0; i < 1920u * 1080u; ++i) {
     std::uint32_t v; std::memcpy(&v, frame + i * 4, 4);
@@ -201,7 +204,7 @@ int main() {
   // Repeated flips: still no slice, cursor never advances.
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
-      fake_now_slow) == 0);
+      0, fake_now_slow) == 0);
   stats = pne_nr_runtime_enhance_stats();
   assert(stats.last_pixels == 0 && stats.cursor == 0);
   // Overlay off: nothing drawn.
@@ -210,7 +213,7 @@ int main() {
   assert(pne_nr_runtime_overlay_on() == 0);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
-      fake_now_fast) == 0);
+      0, fake_now_fast) == 0);
 
   // Tiled 4K (device geometry): gated draw alters no pixel
   // and diag names the identity blocker, enhance_px=0.
@@ -225,7 +228,7 @@ int main() {
   for (int i = 0; i < 3; ++i)
     assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
         (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
-        fake_now_fast) == 0);
+        0, fake_now_fast) == 0);
   PneNrOverlayDiag diag = pne_nr_runtime_overlay_diag();
   assert(diag.reason == 8 && diag.enhance_last_pixels == 0);
   assert(diag.written_last == 0 && diag.drawn_frames == 0);
@@ -243,7 +246,7 @@ int main() {
   for (int i = 0; i < 4 && authorized_written == 0; ++i)
     authorized_written = pne_nr_runtime_draw_bubble(
         frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
-        1920, 1080, 1920, 16667, fake_now_fast);
+        1920, 1080, 1920, 16667, 0, fake_now_fast);
   assert(authorized_written > 0);
   // Deformed-bubble fix: the authorized draw uses the
   // precomputed-offset blit (no per-pixel offset math in
@@ -252,7 +255,7 @@ int main() {
   // A second draw on the same surface reuses the cache.
   assert(pne_nr_runtime_draw_bubble(
              frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
-             1920, 1080, 1920, 16667, fake_now_fast) > 0);
+             1920, 1080, 1920, 16667, 0, fake_now_fast) > 0);
   assert(pne_nr_runtime_overlay_diag().blit_cached == 1);
   // Raster cache keyed on SHOWN values: tenths-only FPS
   // changes must NOT re-rasterize. The frame times below
@@ -266,15 +269,15 @@ int main() {
   pne_nr_runtime_set_bubble_write_authorized(1);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 20000,
-      fake_now_fast) > 0);
+      0, fake_now_fast) > 0);
   assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 19000,
-      fake_now_fast) > 0);
+      0, fake_now_fast) > 0);
   assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
-      fake_now_fast) > 0);
+      0, fake_now_fast) > 0);
   assert(pne_nr_runtime_overlay_diag().raster_runs == 2);
   // Reset clears the bubble caches, not just the diag
   // counters. Settle the EMA at 10000 us first (shown 100):
@@ -286,13 +289,13 @@ int main() {
   for (int i = 0; i < 40; ++i)
     assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
         (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
-        fake_now_fast) > 0);
+        0, fake_now_fast) > 0);
   const std::uint64_t settled =
       pne_nr_runtime_overlay_diag().raster_runs;
   assert(settled > 2);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
-      fake_now_fast) > 0);
+      0, fake_now_fast) > 0);
   assert(pne_nr_runtime_overlay_diag().raster_runs == settled);
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);
@@ -300,12 +303,107 @@ int main() {
   pne_nr_runtime_set_bubble_write_authorized(1);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
-      fake_now_fast) > 0);
+      0, fake_now_fast) > 0);
   assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
-      fake_now_fast) > 0);
+      0, fake_now_fast) > 0);
   assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
+  pne_nr_runtime_reset();
+  assert(pne_nr_runtime_display_write_enabled() == 0);
+
+  // Layout-score throttle + event-to-draw delay (bubble
+  // scanout race): scoring ran on EVERY unlocked flip
+  // (~6ms/host per flip, several times that on the PS4 CPU)
+  // and never locked on tying content, while draw_us
+  // excluded the scoring cost entirely, so the klog could
+  // not tell a fast blit from a late one. Smooth 4K tiled
+  // frame (Neo-written gradient, like a real game frame):
+  // exactly 3 scoring runs lock the layout -- scores on
+  // attempts 1, 16, 31 -- first draw on the 31st attempt,
+  // then the cached blit draws every flip.
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  pne_nr_runtime_combo_sample(0, 1200000);
+  pne_nr_runtime_set_bubble_write_authorized(1);
+  const pne::gcn8::DisplaySurface surf4k{
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840};
+  static std::uint8_t smooth[3840ull * 2176 * 4];
+  for (std::uint32_t y = 0; y < 2160; ++y)
+    for (std::uint32_t x = 0; x < 3840; ++x) {
+      std::uint32_t rgba = (x >> 4) | (y >> 4) << 8 | 128u << 16 |
+                           255u << 24;
+      std::uint32_t packed = pne::gcn8::display_pack_pixel(
+          (std::int32_t)0x88000000u, rgba);
+      std::memcpy(smooth + pne::gcn8::display_pixel_offset(
+                               surf4k, pne::gcn8::DisplayGpuMode::neo,
+                               x, y),
+                  &packed, 4);
+    }
+  for (int i = 0; i < 30; ++i)
+    assert(pne_nr_runtime_draw_bubble(smooth, sizeof(smooth),
+        (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+        0, fake_now_fast) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.layout_locked == 0 && diag.layout_scores == 2);
+  assert(diag.layout_streak == 2 && diag.drawn_frames == 0);
+  assert(pne_nr_runtime_draw_bubble(smooth, sizeof(smooth),
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+      0, fake_now_fast) > 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.layout_locked == 1 && diag.layout_scores == 3);
+  assert(diag.layout_streak == 3 && diag.blit_cached == 1);
+  assert(diag.drawn_frames == 1 && diag.raster_runs == 1);
+  assert(pne_nr_runtime_draw_bubble(smooth, sizeof(smooth),
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+      0, fake_now_fast) > 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.layout_scores == 3 && diag.drawn_frames == 2);
+  // Uniform 4K tiled frame (layouts tie 0 vs 0): scoring is
+  // throttled to 3 runs in 31 attempts, the layout never
+  // locks, nothing is drawn, and a throttled attempt pauses
+  // (never resets) the streak.
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  pne_nr_runtime_combo_sample(0, 1200000);
+  pne_nr_runtime_set_bubble_write_authorized(1);
+  for (int i = 0; i < 31; ++i)
+    assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
+        (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+        0, fake_now_fast) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.layout_scores == 3 && diag.layout_locked == 0);
+  assert(diag.drawn_frames == 0 &&
+         diag.reason == PNE_NR_REASON_LAYOUT_AMBIGUOUS);
+  for (int i = 0; i < 14; ++i)
+    assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
+        (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+        0, fake_now_fast) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.layout_scores == 3 && diag.layout_locked == 0);
+  assert(diag.reason == PNE_NR_REASON_LAYOUT_STREAK);
+  // Event-to-draw delay: settable clock fixed at 1000us,
+  // flip event at 900us -> delay is exactly 100us, and the
+  // whole bridge-side draw (layout+enhance+raster+blit) is
+  // what draw_last_us reports.
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  pne_nr_runtime_combo_sample(0, 1200000);
+  pne_nr_runtime_set_bubble_write_authorized(1);
+  g_fake_set_t = 1000;
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      900, fake_now_set) > 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.draw_delay_last_us == 100);
+  assert(diag.draw_delay_max_us == 100);
+  // Unknown event instant (0): no delay recorded, no
+  // underflow -- max stays 100 from the previous draw.
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      0, fake_now_set) > 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.draw_delay_max_us == 100);
   pne_nr_runtime_reset();
   assert(pne_nr_runtime_display_write_enabled() == 0);
 
@@ -485,7 +583,7 @@ int main() {
     for (int i = 0; i < 200; ++i) {
       pne_nr_runtime_draw_bubble(small, sizeof(small),
           (std::int32_t)0x80000000u, 1, 640, 360, 640, 16667,
-          fake_now_fast);
+          0, fake_now_fast);
       (void)pne_nr_runtime_overlay_diag();
       (void)pne_nr_runtime_overlay_on();
     }
