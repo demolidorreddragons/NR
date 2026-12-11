@@ -59,6 +59,17 @@ assert "$expectedTitle" in script
 assert "not_assumed_to_be_raw_file_sha256" in script
 assert 'hardware_validation="not_performed"' in script
 
+# Failure #139: the required-evidence throw must keep failing closed, but
+# it must carry the collector verdict and the app-directory listing signal so
+# "absent on the console" is distinguishable from "GET failed".
+assert 'Required installed package evidence is unavailable: $($target.path) ($detail)' in script
+assert "collector_result=$collectorResult" in script
+assert "listed_in_app_directory=$listed" in script
+assert "collector_result" in script and "collector_error" in script
+assert 'status="not_collected"' in script
+assert '@("ok","size_or_mutability_mismatch","partial")' in script
+assert '[pscustomobject]@{path="/user/app/PNEU00001/app.pkg";role="installed_app";required=$true}' in script
+
 # The preflight collector provides the exact package and PRX files used by the offline inspector.
 for path in (
     "/user/app/PNEU00001/app.pkg",
