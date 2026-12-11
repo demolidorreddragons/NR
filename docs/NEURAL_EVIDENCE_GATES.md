@@ -73,3 +73,42 @@ distinct consecutive buffers/sequences/timestamps and complete
 `audited_export_verified`. This closes the host wiring path for
 neural/FG inputs. It does not locate the real packed export, prove
 layout/scanout coherency on device, or authorize dispatch/presentation.
+
+## Boundary-vector host tool (inventory/validate, fail-closed)
+
+`tools/boundary_vectors.py` is the host side of the PNEBV001
+ingestion in `platform/ps4/goldhen/plugin/boundary_vectors.h`. It
+does not close any blocker above and derives no samples from
+weights: the boundary mathematics (blockers 2-3) is not evidenced,
+so samples can only come from executing the real ceded model.
+
+```sh
+# Candidate manifest on the owner's PC (format/totals/stages only):
+python3 tools/boundary_vectors.py probe-manifest <models/test/manifest.json>
+# Packed-v1 manifest: generic + audited profile, transition records
+# 48/56/62/66 (offset/length/reference size/slice SHA-256/segments);
+# weights.bin and other files are sized+hashed only, never copied:
+python3 tools/boundary_vectors.py inventory <manifest.json> \
+  --weights-bin <models/test/weights.bin>
+# Strict PNEBV001 check (mirror of the device parser; pin is still
+# all-zero, so a well-formed file reports boundary_vectors_unpinned):
+python3 tools/boundary_vectors.py check-vectors <vectors.bin>
+# Emit PNEBV001: requires BOTH the audited manifest AND a reference
+# dump (schema pne-boundary-reference-dump-v1, documented in the
+# tool) of expected/candidate samples from real model execution.
+# Without either it fails closed, names the missing evidence and
+# creates no output. Emission writes a provenance sidecar
+# (<out>.provenance.json) for the separate pinning review; the
+# device pin stays zero until that review compiles the SHA-256 in.
+python3 tools/boundary_vectors.py generate --manifest <manifest.json> \
+  --reference-dump <dump.json> --out <vectors.bin>
+```
+
+Remaining concrete blocker for a real vector file: no reference
+dump exists yet. Producing one needs, on the owner's PC/runner,
+either executing the ceded model (or a reference implementation
+proven against it) and capturing expected outputs plus candidate
+outputs at blocks 48/56/62/66 with per-block H/W, layout and dtype,
+or first evidencing the intra-record tensor semantics so a host
+reference can compute them. Until then `generate` refuses and
+semantics stays `boundary_vectors_unpinned`.

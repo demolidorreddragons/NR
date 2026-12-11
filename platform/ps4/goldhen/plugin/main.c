@@ -24,6 +24,7 @@
 #include "neural_fg_proofs.h"
 #include "boundary_vectors.h"
 #include "own_flip_probe.h"
+#include "own_flip_exec.h"
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -146,6 +147,20 @@ static PneVideoOutGetFlipStatusFn g_get_flip_status = NULL;
 typedef int32_t (*PneVideoOutSubmitFlipFn)(int32_t handle,
     int32_t buffer_index, int32_t flip_mode, int64_t flip_arg);
 static PneVideoOutSubmitFlipFn g_submit_flip = NULL;
+// Own generated-surface registration (own_flip_exec.h):
+// calling the resolved RegisterBuffers address re-enters our
+// detour, so the hook recognizes the one in-flight own
+// registration (flag + handle + start index + count 1) and
+// does NOT disp_store it over the game's registration.
+// Preparation is gated in the flip thread (opt-in file,
+// stable cadence, pending==0); with the observed pending=3
+// this never runs. The surface allocation is intentionally
+// never freed/unregistered: it may sit in the flip queue,
+// and unregistering from the game's handle is unevidenced.
+static PneVideoOutRegisterBuffersFn g_register_buffers = NULL;
+static atomic_bool g_own_reg_active = ATOMIC_VAR_INIT(false);
+static atomic_int g_own_reg_handle = ATOMIC_VAR_INIT(0);
+static atomic_int g_own_reg_index = ATOMIC_VAR_INIT(-1);
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
  void *const *addresses, int32_t bufferNum,
  const PneVideoOutBufferAttribute *attribute);
@@ -172,6 +187,7 @@ static bool install_display_probe_hook(void) {
    "(module=%d) registration_missing\n", module);
   return false;
  }
+ g_register_buffers = (PneVideoOutRegisterBuffersFn)address;
  Detour_Construct(&Detour_sceVideoOutRegisterBuffers, DetourMode_x32);
  if (!Detour_DetourFunction(&Detour_sceVideoOutRegisterBuffers,
       (uint64_t)address,
@@ -637,6 +653,113 @@ static void record_flip_for_overlay(int32_t flip_result,
   have_disp ? disp.num : 0);
 }
 
+// Own-flip opt-in: exact-token file, absent by default.
+// Created explicitly for a test (deploy/Deniz); the plugin
+// only reads it, once per load, on the flip thread.
+#define PNE_OWN_FLIP_OPT_IN_PATH \
+ "/data/GoldHEN/ps4_neural_engine_own_flip.txt"
+static int own_flip_read_opt_in(void) {
+ char text[64];
+ FILE *f = fopen(PNE_OWN_FLIP_OPT_IN_PATH, "rb");
+ if (!f) {
+  final_printf("own_flip_opt_in=0 source=absent\n");
+  return 0;
+ }
+ size_t n = fread(text, 1, sizeof(text), f);
+ const int oversize = n == sizeof(text) && fgetc(f) != EOF;
+ const int read_error = ferror(f) != 0;
+ fclose(f);
+ const int opt_in = !oversize && !read_error &&
+     pne_own_flip_opt_in_parse(text, (uint32_t)n);
+ final_printf("own_flip_opt_in=%d source=file bytes=%u\n",
+  opt_in, (unsigned)n);
+ return opt_in;
+}
+
+typedef struct PneOwnFlipSurface {
+ int prepared;
+ int32_t index;
+ void *address;
+ uint64_t bytes;
+ uint64_t generation;
+ uint64_t measured_copy_us;
+ int register_result;
+ int address_distinct;
+} PneOwnFlipSurface;
+
+// Prepare the generated surface: direct-memory allocation
+// and mapping use the menu app's evidenced sequence
+// (WC_GARLIC type 3, CPU R/W + GPU R protection, 64 KiB
+// alignment); the attribute is the game's exact captured
+// attribute and the index is the first slot after the
+// game's range. Content is a timed raw copy of the
+// currently displayed buffer (same tiling/layout), which
+// also measures the copy budget for the attempt. Caller
+// gates this on opt-in + planner surface-missing (stable
+// cadence, pending==0); any failure latches the executor.
+static const char *own_flip_prepare_surface(
+ PneOwnFlipSurface *surface, const PneDispSnapshot *disp,
+ const void *current_buffer) {
+ const uint64_t need = pne_own_flip_surface_bytes(
+  disp->attr.pitchInPixel, disp->attr.height);
+ const int32_t index = disp->start + disp->num;
+ if (!need || !current_buffer || !g_register_buffers)
+  return "own_flip_surface_invalid";
+ const uint64_t alloc_bytes =
+     (need + 0xffffull) & ~0xffffull;
+ off_t direct = -1;
+ const int32_t alloc_result = sceKernelAllocateDirectMemory(
+  0, (off_t)sceKernelGetDirectMemorySize(),
+  (size_t)alloc_bytes, 64 * 1024, 3 /* WC_GARLIC */, &direct);
+ void *mapped = NULL;
+ int32_t map_result = -1;
+ if (alloc_result == 0)
+  map_result = sceKernelMapDirectMemory(&mapped,
+   (size_t)alloc_bytes, 0x01 | 0x02 | 0x10, 0, direct,
+   64 * 1024);
+ if (alloc_result != 0 || map_result != 0 || !mapped) {
+  final_printf("own_flip_surface prepare_failed alloc=%d "
+   "map=%d bytes=%llu\n", alloc_result, map_result,
+   (unsigned long long)alloc_bytes);
+  return "own_flip_surface_alloc_failed";
+ }
+ const uint64_t copy_begin = pne_now_us();
+ memcpy(mapped, current_buffer, (size_t)need);
+ const uint64_t copy_us = pne_now_us() - copy_begin;
+ int address_distinct = mapped != current_buffer;
+ for (int32_t i = 0; i < disp->num; ++i)
+  if (disp->buffers[i] == mapped) address_distinct = 0;
+ PneVideoOutBufferAttribute attr = disp->attr;
+ void *addresses[1] = {mapped};
+ atomic_store(&g_own_reg_handle, disp->handle);
+ atomic_store(&g_own_reg_index, index);
+ atomic_store(&g_own_reg_active, true);
+ const int32_t register_result = g_register_buffers(
+  disp->handle, index, addresses, 1, &attr);
+ atomic_store(&g_own_reg_active, false);
+ surface->prepared = 1;
+ surface->index = index;
+ surface->address = mapped;
+ surface->bytes = alloc_bytes;
+ surface->generation = disp->generation;
+ surface->measured_copy_us = copy_us;
+ surface->register_result = register_result;
+ surface->address_distinct = address_distinct;
+ const PneOwnFlipSurfaceInput qualify = {
+  index, disp->start, disp->num, 1, address_distinct,
+  register_result, disp->attr.pitchInPixel,
+  disp->attr.height, alloc_bytes, disp->generation,
+  disp->generation};
+ const char *blocker = pne_own_flip_surface_blocker(&qualify);
+ final_printf("own_flip_surface prepared index=%d bytes=%llu "
+  "copy_us=%llu register=%d distinct=%d blocker=%s "
+  "gen=%llu\n", index, (unsigned long long)alloc_bytes,
+  (unsigned long long)copy_us, register_result,
+  address_distinct, blocker,
+  (unsigned long long)disp->generation);
+ return blocker;
+}
+
 // Flip-event thread: registers for flip events on the
 // captured game VideoOut handle (once per handle) and draws
 // the bubble into the buffer the event just put on scanout.
@@ -675,6 +798,17 @@ static void *flip_event_thread(void *arg) {
  boundary.blocker = "boundary_vectors_missing";
  // Real flip-event cadence for the own-flip planner.
  PneFlipCadence cadence = {0};
+ // Own-flip executor state (own_flip_exec.h): pending-depth
+ // evidence, one-shot attempt, prepared surface, opt-in.
+ PneOwnFlipPendingEvidence pending_evidence = {0};
+ PneOwnFlipExec own_flip_exec;
+ pne_own_flip_exec_init(&own_flip_exec);
+ PneOwnFlipSurface own_surface = {0, -1, NULL, 0, 0, 0, -1, 0};
+ uint64_t pending_logged_generation = 0;
+ int32_t pending_logged_min = -2;
+ int own_flip_opt_in = -1;
+ int own_flip_aborts = 0;
+ const char *last_own_flip_blocker = NULL;
  static uint8_t export_chunk[1024 * 1024];
  while (atomic_load(&g_running)) {
   PneDispSnapshot disp;
@@ -786,6 +920,47 @@ static void *flip_event_thread(void *arg) {
   OrbisVideoOutFlipStatus st = {0};
   const int32_t st_result = g_get_flip_status
       ? g_get_flip_status(registered_handle, &st) : -1;
+  // Own-flip queue-depth evidence per generation: min_pending
+  // decides whether a midpoint flip is schedulable at all on
+  // this title (device evidence so far: pending=3). Logged
+  // when the generation or its minimum changes; the planner's
+  // pending==0 requirement is never relaxed.
+  pne_own_flip_pending_add(&pending_evidence, disp.generation,
+   st_result, st.numFlipPending, st.numGpuFlipPending);
+  if (pending_evidence.samples &&
+      (pending_logged_generation != disp.generation ||
+       pending_logged_min != pending_evidence.min_pending)) {
+   pending_logged_generation = disp.generation;
+   pending_logged_min = pending_evidence.min_pending;
+   final_printf("own_flip_pending min_pending=%d "
+    "max_pending=%d min_gpu_pending=%d samples=%u "
+    "max_zero_streak=%u gen=%llu\n",
+    pending_evidence.min_pending,
+    pending_evidence.max_pending,
+    pending_evidence.min_gpu_pending,
+    pending_evidence.samples,
+    pending_evidence.max_zero_streak,
+    (unsigned long long)disp.generation);
+  }
+  // Observe a submitted own flip before the range check: the
+  // generated present (currentBuffer == start+num) is outside
+  // the game range and must neither reset scanout evidence
+  // nor feed cadence (it would halve the measured interval).
+  if (pne_own_flip_exec_observe(&own_flip_exec,
+       disp.generation, st_result, st.currentBuffer,
+       disp.start, disp.num, event_us))
+   final_printf("own_flip_observe state=%d blocker=%s "
+    "current=%d gen=%llu\n", (int)own_flip_exec.state,
+    pne_own_flip_exec_blocker(&own_flip_exec),
+    st.currentBuffer, (unsigned long long)disp.generation);
+  if (own_surface.prepared &&
+      st_result == 0 &&
+      st.currentBuffer == own_surface.index &&
+      own_flip_exec.state != PNE_OWN_FLIP_IDLE) {
+   // Generated surface on scanout: no bubble draw, no
+   // scanout/cadence evidence from this event.
+   continue;
+  }
   const int32_t rel = pne_nr_runtime_bubble_target_index(
       disp.start, disp.num, st.currentBuffer);
   if (rel < 0 || !disp.buffers[rel]) {
@@ -962,11 +1137,113 @@ static void *flip_event_thread(void *arg) {
    }
    const PneSemanticsProofInput sproof =
     pne_boundary_vectors_proof(&boundary, export_verified);
-   const PneOwnFlipProofInput fproof = {0};
-   const PneOwnFlipPlanInput plan_in = {
+   // Own-flip wiring: opt-in read once per load (absent by
+   // default), surface prepared only when the planner already
+   // reports generated_surface_missing (symbol resolved,
+   // stable cadence, pending==0) plus opt-in, and exactly one
+   // submission attempt when exec_decide closes. No flip is
+   // ever submitted blind; any doubt keeps the plain flip.
+   if (own_flip_opt_in < 0)
+    own_flip_opt_in = own_flip_read_opt_in();
+   if (own_surface.prepared &&
+       own_surface.generation != disp.generation &&
+       own_flip_exec.state == PNE_OWN_FLIP_IDLE) {
+    pne_own_flip_exec_latch(&own_flip_exec,
+     "own_flip_stale_generation");
+    final_printf("own_flip latch blocker=%s gen=%llu\n",
+     pne_own_flip_exec_blocker(&own_flip_exec),
+     (unsigned long long)disp.generation);
+   }
+   const PneOwnFlipSurfaceInput surface_in = {
+    own_surface.index, disp.start, disp.num, 1,
+    own_surface.address_distinct, own_surface.register_result,
+    disp.attr.pitchInPixel, disp.attr.height, own_surface.bytes,
+    disp.generation, own_surface.generation};
+   int surface_qualified = own_surface.prepared &&
+    pne_own_flip_surface_qualified(&surface_in);
+   PneOwnFlipPlanInput plan_in = {
     g_submit_flip != NULL, &cadence, disp.generation,
-    st.numFlipPending, 0, 0, pne_now_us()};
-   const PneOwnFlipPlan plan = pne_own_flip_plan(&plan_in);
+    st.numFlipPending, surface_qualified, own_flip_opt_in,
+    pne_now_us()};
+   PneOwnFlipPlan plan = pne_own_flip_plan(&plan_in);
+   if (own_flip_opt_in && !own_surface.prepared &&
+       own_flip_exec.state == PNE_OWN_FLIP_IDLE &&
+       plan.blocker[0] == 'o' &&
+       !strcmp(plan.blocker,
+        "own_flip_generated_surface_missing")) {
+    const char *prep = own_flip_prepare_surface(
+     &own_surface, &disp, disp.buffers[rel]);
+    if (strcmp(prep, "none")) {
+     pne_own_flip_exec_latch(&own_flip_exec, prep);
+     final_printf("own_flip latch blocker=%s gen=%llu\n",
+      pne_own_flip_exec_blocker(&own_flip_exec),
+      (unsigned long long)disp.generation);
+    } else {
+     surface_qualified = 1;
+     plan_in.generated_surface_ready = 1;
+     plan_in.now_us = pne_now_us();
+     plan = pne_own_flip_plan(&plan_in);
+    }
+   }
+   if (own_flip_exec.state == PNE_OWN_FLIP_IDLE &&
+       !strcmp(plan.blocker, "none")) {
+    const PneOwnFlipExecInput exec_in = {
+     plan, surface_qualified, own_flip_opt_in,
+     st_result == 0, st.currentBuffer, disp.start, disp.num,
+     st.numGpuFlipPending, own_surface.measured_copy_us,
+     disp.generation};
+    const char *decide =
+     pne_own_flip_exec_decide(&own_flip_exec, &exec_in);
+    if (strcmp(decide, "none")) {
+     if (decide != last_own_flip_blocker) {
+      last_own_flip_blocker = decide;
+      final_printf("own_flip decide blocker=%s gen=%llu\n",
+       decide, (unsigned long long)disp.generation);
+     }
+    } else {
+     // Refresh content from the displayed buffer, then submit
+     // only if still inside the planner deadline; aborting
+     // (no flip) beats presenting stale content off-pace.
+     const uint64_t need = pne_own_flip_surface_bytes(
+      disp.attr.pitchInPixel, disp.attr.height);
+     const uint64_t copy_begin = pne_now_us();
+     memcpy(own_surface.address, disp.buffers[rel],
+      (size_t)need);
+     own_surface.measured_copy_us =
+      pne_now_us() - copy_begin;
+     const uint64_t submit_us = pne_now_us();
+     if (!need || submit_us > plan.submit_by_us) {
+      ++own_flip_aborts;
+      final_printf("own_flip abort reason=midpoint_missed "
+       "aborts=%d copy_us=%llu gen=%llu\n", own_flip_aborts,
+       (unsigned long long)own_surface.measured_copy_us,
+       (unsigned long long)disp.generation);
+      if (own_flip_aborts >= 3)
+       pne_own_flip_exec_latch(&own_flip_exec,
+        "own_flip_midpoint_missed");
+     } else {
+      const int32_t flip_result = g_submit_flip(
+       registered_handle, own_surface.index,
+       ORBIS_VIDEO_OUT_FLIP_VSYNC, PNE_OWN_FLIP_ARG);
+      pne_own_flip_exec_record_submit(&own_flip_exec,
+       disp.generation, own_surface.index, st.currentBuffer,
+       (uint32_t)(disp.num + 1), plan.interval_us,
+       cadence.last_event_us, submit_us, flip_result);
+      final_printf("own_flip_submit result=%d index=%d "
+       "previous=%d interval_us=%llu blocker=%s gen=%llu\n",
+       flip_result, own_surface.index, st.currentBuffer,
+       (unsigned long long)plan.interval_us,
+       pne_own_flip_exec_blocker(&own_flip_exec),
+       (unsigned long long)disp.generation);
+     }
+    }
+   }
+   const PneOwnFlipProofInput fproof =
+    pne_own_flip_exec_proof(&own_flip_exec);
+   const char *own_flip_blocker =
+    own_flip_exec.state == PNE_OWN_FLIP_IDLE
+     ? pne_own_flip_proof_blocker(&fproof)
+     : pne_own_flip_exec_blocker(&own_flip_exec);
    const uint64_t now = pne_now_us();
    const PneNeuralFgDispatchInput din = {
     nfg, pne_semantics_complete(&sproof),
@@ -983,16 +1260,18 @@ static void *flip_event_thread(void *arg) {
     final_printf("neural_fg_dispatch authorized=%d blocker=%s "
      "tiles=%llu dispatches=%llu gen=%llu "
      "semantics=%s descriptor=%d own_flip=%s plan=%s "
-     "interval_us=%llu jitter_us=%llu\n",
+     "interval_us=%llu jitter_us=%llu min_pending=%d "
+     "opt_in=%d\n",
      dv.authorized, dv.blocker,
      (unsigned long long)dv.tiles,
      (unsigned long long)dv.dispatches,
      (unsigned long long)disp.generation,
      boundary.blocker,
      din.descriptor_qualified,
-     pne_own_flip_proof_blocker(&fproof), plan.blocker,
+     own_flip_blocker, plan.blocker,
      (unsigned long long)plan.interval_us,
-     (unsigned long long)plan.jitter_us);
+     (unsigned long long)plan.jitter_us,
+     pending_evidence.min_pending, own_flip_opt_in);
    }
   }
   const uint32_t written = pne_nr_runtime_draw_bubble(
@@ -1722,6 +2001,19 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
  int32_t result = HOOK_CONTINUE(sceVideoOutRegisterBuffers,
   PneVideoOutRegisterBuffersFn,
   handle,startIndex,addresses,bufferNum,attribute);
+ // Our own generated-surface registration re-enters here:
+ // bookkeeping only, never disp_store over the game's
+ // buffers/generation. A coincidental game registration
+ // matching all three fields in this window would be
+ // skipped the same way and the gates fail closed on the
+ // stale generation; it cannot write a display buffer.
+ if (atomic_load(&g_own_reg_active) && bufferNum == 1 &&
+     handle == atomic_load(&g_own_reg_handle) &&
+     startIndex == atomic_load(&g_own_reg_index)) {
+  final_printf("own_flip_register result=%d handle=%d "
+   "index=%d\n", result, handle, startIndex);
+  return result;
+ }
  uint32_t nulls = 0;
  if (addresses && bufferNum > 0 &&
      bufferNum <= PNE_MAX_DISPLAY_BUFFERS)
