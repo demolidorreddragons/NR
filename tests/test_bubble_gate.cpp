@@ -22,6 +22,21 @@ int main() {
   assert(!pne_bubble_scanout_add(&e, 7, 1, 0, 1, 0, 3,
                                  PNE_BUBBLE_EVENT_MAX_AGE_US + 1));
 
+  // Event/current evidence: pending pre-registration flips
+  // need no FIFO alignment; rotating current proves, a
+  // constant current and out-of-range current do not.
+  pne_bubble_scanout_reset(&e);
+  for (uint32_t i = 0; i < 30; ++i)
+    assert(pne_bubble_scanout_add_current(
+        &e, 9, 0, (int32_t)(i % 3), 3, 0, 3));
+  assert(pne_bubble_scanout_proven(&e, 9));
+  assert(!pne_bubble_scanout_add_current(&e, 9, 0, 3, 0, 0, 3));
+  assert(e.consecutive == 0);
+  for (uint32_t i = 0; i < 30; ++i)
+    assert(pne_bubble_scanout_add_current(&e, 9, 0, 1, 0, 0, 3));
+  assert(!pne_bubble_scanout_proven(&e, 9));
+  assert(!pne_bubble_scanout_add_current(&e, 9, -1, 1, 0, 0, 3));
+
   assert(pne_bubble_layout_qualified(0x88000000u, 0, 3840, 2160, 3840));
   assert(!pne_bubble_layout_qualified(0x88000000u, 0, 3840, 2160, 3904));
   assert(!pne_bubble_layout_qualified(0x12345678u, 1, 1920, 1080, 1920));
