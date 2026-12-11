@@ -139,10 +139,23 @@ static inline int pne_fg_pending_phase_coverage_proven(
 // Exact named verdict for the log. A zero in bucket 1 or 2 is
 // a usable pre-midpoint window; zero only at the event or
 // three-quarter phase cannot feed a midpoint submission.
+// v15: a distinct verdict when the flip-event bucket alone
+// has enough samples but buckets 1-3 have none at all --
+// that proves the inter-event (equeue-timeout wakeup) path
+// never fired on device, which is a different fact from
+// "samples exist but are sparse" (coverage_unproven). The
+// v13 klog (coverage_unproven, min_pending=1) cannot
+// distinguish the two: min_pending=1 may be bucket 0 alone.
+// No verdict here relaxes pending==0 at submit.
 static inline const char* pne_fg_pending_phase_verdict(
     const PneFgPendingPhase* d) {
-  if (!pne_fg_pending_phase_coverage_proven(d))
+  if (!pne_fg_pending_phase_coverage_proven(d)) {
+    if (d && d->samples[0] >= PNE_FG_PHASE_MIN_SAMPLES &&
+        d->samples[1] == 0 && d->samples[2] == 0 &&
+        d->samples[3] == 0)
+      return "fg_pending_phase_no_inter_event_samples";
     return "fg_pending_phase_coverage_unproven";
+  }
   if (d->min_pending[1] == 0 || d->min_pending[2] == 0)
     return "fg_pending_zero_window_observed";
   if (d->min_pending[0] == 0 || d->min_pending[3] == 0)
