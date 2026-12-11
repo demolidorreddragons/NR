@@ -20,6 +20,10 @@
 #include "gpu_hook_submit.h"
 #include "neural_fg_device_gate.h"
 #include "audited_export_verify.h"
+#include "neural_fg_dispatch.h"
+#include "neural_fg_proofs.h"
+#include "boundary_vectors.h"
+#include "own_flip_probe.h"
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -134,6 +138,14 @@ static PneVideoOutAddFlipEventFn g_delete_flip_event = NULL;
 typedef int32_t (*PneVideoOutGetFlipStatusFn)(
     int32_t handle, OrbisVideoOutFlipStatus *status);
 static PneVideoOutGetFlipStatusFn g_get_flip_status = NULL;
+// Own-flip submission symbol, resolved like the others
+// (installer/menu_app.cpp evidences the signature). Resolved
+// only: execution additionally needs the own_flip_probe plan
+// to close (stable cadence, no pending flips, distinct
+// generated surface, opt-in), so nothing flips blind.
+typedef int32_t (*PneVideoOutSubmitFlipFn)(int32_t handle,
+    int32_t buffer_index, int32_t flip_mode, int64_t flip_arg);
+static PneVideoOutSubmitFlipFn g_submit_flip = NULL;
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
  void *const *addresses, int32_t bufferNum,
  const PneVideoOutBufferAttribute *attribute);
@@ -191,6 +203,12 @@ static bool install_display_probe_hook(void) {
       (PneVideoOutGetFlipStatusFn)flip_status_address;
  else
   final_printf("flip_status unresolved; identity probe off\n");
+ void *submit_flip_address = NULL;
+ if (sceKernelDlsym(module, "sceVideoOutSubmitFlip",
+      &submit_flip_address) == 0 && submit_flip_address)
+  g_submit_flip = (PneVideoOutSubmitFlipFn)submit_flip_address;
+ else
+  final_printf("own_flip symbol unresolved; plan fail-closed\n");
  g_display_hook_installed = true;
  final_printf("display_registration hook installed "
   "(registration only, no display write)\n");
@@ -389,6 +407,9 @@ static atomic_bool g_recording = ATOMIC_VAR_INIT(false);
 // flip_status sampling. Cleared on OFF edge and unload.
 static atomic_bool g_flip_probe = ATOMIC_VAR_INIT(false);
 static atomic_bool g_bubble_gpu_fence_proven = ATOMIC_VAR_INIT(false);
+// Set only by an exact own-surface enhance self-test pass
+// (pne_descriptor_qualified); never asserted by default.
+static atomic_bool g_descriptor_qualified = ATOMIC_VAR_INIT(false);
 static uint64_t g_load_us = 0;
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
@@ -646,6 +667,14 @@ static void *flip_event_thread(void *arg) {
  int export_state = 0;
  int export_verified = 0;
  int pixels_ok_cached = 0;
+ // Boundary-vector evidence, loaded once after export
+ // verification; absent/unpinned keeps semantics blocked
+ // with the exact named blocker (boundary_vectors.h).
+ int boundary_state = 0;
+ PneBoundaryVectorsResult boundary = {0};
+ boundary.blocker = "boundary_vectors_missing";
+ // Real flip-event cadence for the own-flip planner.
+ PneFlipCadence cadence = {0};
  static uint8_t export_chunk[1024 * 1024];
  while (atomic_load(&g_running)) {
   PneDispSnapshot disp;
@@ -769,6 +798,8 @@ static void *flip_event_thread(void *arg) {
   (void)pne_bubble_scanout_add_current(&scanout,
    disp.generation, st_result, st.currentBuffer,
    st.numFlipPending, disp.start, disp.num);
+  if (st_result == 0)
+   pne_flip_cadence_add(&cadence, disp.generation, event_us);
   pthread_mutex_lock(&g_flip_lock);
   const PneFlipIdentity identity = g_flip_identity;
   pthread_mutex_unlock(&g_flip_lock);
@@ -879,6 +910,89 @@ static void *flip_event_thread(void *arg) {
      pne_neural_fg_gate_ready(&nfg),
      pne_neural_fg_gate_blocker(&nfg),
      (unsigned long long)disp.generation);
+   }
+  }
+  // Final dispatch/presentation authorization, re-evaluated
+  // every flip event once export verification finished, so
+  // a descriptor proof arriving later closes its blocker
+  // instead of being stuck behind the first evaluation.
+  // Semantics/own-flip proofs carry no evidence yet and
+  // report their named sub-blockers; nothing is relaxed.
+  if (export_state == 2) {
+   static PneNeuralFgDispatchState dispatch_state = {0, 0, 0};
+   static const char* last_blocker = NULL;
+   static const char* last_plan_blocker = NULL;
+   static uint64_t dispatch_sequence = 0;
+   const PneNeuralFgGateInput nfg = {
+    registration_stored, gate.identity_proven,
+    gate.layout_qualified, gate.scanout_proven,
+    gate.gpu_fence_proven, pixels_ok_cached,
+    export_verified};
+   if (boundary_state == 0) {
+    boundary_state = 1;
+    static uint8_t boundary_buf[PNE_BOUNDARY_VECTORS_MAX_BYTES];
+    FILE *bf = fopen(PNE_BOUNDARY_VECTORS_PATH, "rb");
+    if (!bf) {
+     final_printf("boundary_vectors missing path=%s\n",
+      PNE_BOUNDARY_VECTORS_PATH);
+    } else {
+     const size_t got = fread(boundary_buf, 1,
+      sizeof(boundary_buf), bf);
+     const int oversize = got == sizeof(boundary_buf) &&
+      fgetc(bf) != EOF;
+     const int read_error = ferror(bf) != 0;
+     fclose(bf);
+     if (oversize || read_error) {
+      boundary.blocker = "boundary_vectors_malformed";
+     } else {
+      boundary = pne_boundary_vectors_parse(
+       boundary_buf, (uint32_t)got,
+       PNE_BOUNDARY_VECTORS_PIN);
+     }
+     char sha_hex[65];
+     for (int i = 0; i < 32; ++i)
+      snprintf(sha_hex + i * 2, 3, "%02x",
+       boundary.file_sha256[i]);
+     final_printf("boundary_vectors blocker=%s blocks=%u "
+      "min_samples=%u max_err_milli=%u tol_milli=%u "
+      "sha256=%s\n", boundary.blocker, boundary.blocks,
+      boundary.min_samples, boundary.max_abs_err_milli,
+      boundary.tolerance_milli, sha_hex);
+    }
+   }
+   const PneSemanticsProofInput sproof =
+    pne_boundary_vectors_proof(&boundary, export_verified);
+   const PneOwnFlipProofInput fproof = {0};
+   const PneOwnFlipPlanInput plan_in = {
+    g_submit_flip != NULL, &cadence, disp.generation,
+    st.numFlipPending, 0, 0, pne_now_us()};
+   const PneOwnFlipPlan plan = pne_own_flip_plan(&plan_in);
+   const uint64_t now = pne_now_us();
+   const PneNeuralFgDispatchInput din = {
+    nfg, pne_semantics_complete(&sproof),
+    atomic_load(&g_descriptor_qualified) ? 1 : 0,
+    pne_own_flip_proven(&fproof),
+    disp.generation, ++dispatch_sequence, now, now + 8000,
+    disp.attr.width, disp.attr.height, 64, 14};
+   const PneNeuralFgDispatchVerdict dv =
+    pne_neural_fg_dispatch_evaluate(&dispatch_state, &din);
+   if (dv.blocker != last_blocker ||
+       plan.blocker != last_plan_blocker) {
+    last_blocker = dv.blocker;
+    last_plan_blocker = plan.blocker;
+    final_printf("neural_fg_dispatch authorized=%d blocker=%s "
+     "tiles=%llu dispatches=%llu gen=%llu "
+     "semantics=%s descriptor=%d own_flip=%s plan=%s "
+     "interval_us=%llu jitter_us=%llu\n",
+     dv.authorized, dv.blocker,
+     (unsigned long long)dv.tiles,
+     (unsigned long long)dv.dispatches,
+     (unsigned long long)disp.generation,
+     boundary.blocker,
+     din.descriptor_qualified,
+     pne_own_flip_proof_blocker(&fproof), plan.blocker,
+     (unsigned long long)plan.interval_us,
+     (unsigned long long)plan.jitter_us);
    }
   }
   const uint32_t written = pne_nr_runtime_draw_bubble(
@@ -1446,6 +1560,19 @@ static void gpu_hook_service(void) {
    g_gpu_enhance_t.pixel_count, mismatches, first_index,
    first_expected, first_got,
    atomic_load(&g_gpu_hook_flips_waited));
+  const PneDescriptorProofInput dproof = {
+   atomic_load(&g_gpu_hook_submit_result),
+   atomic_load(&g_gpu_hook_done_result), label_seen,
+   g_gpu_enhance_t.pixel_count, mismatches,
+   (uint64_t)(uintptr_t)g_gpu_enhance_arena +
+    g_gpu_enhance_t.table_offset};
+  const int descriptor_qualified =
+   pne_descriptor_qualified(&dproof);
+  atomic_store(&g_descriptor_qualified,
+   descriptor_qualified != 0);
+  final_printf("descriptor_proof qualified=%d mismatches=%u "
+   "pixels=%u label=%d\n", descriptor_qualified, mismatches,
+   g_gpu_enhance_t.pixel_count, label_seen);
   uint32_t next;
   if (pne_gpu_hook_complete(state,
        label_seen && mismatches == 0, &next))
