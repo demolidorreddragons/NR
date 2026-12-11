@@ -53,6 +53,24 @@ class ControlPlanePreflightContractTests(unittest.TestCase):
         ):
             self.assertIn(flag, SCRIPT)
 
+    def test_installed_app_pkg_snapshot_is_retried_and_survives_size_probe_failure(self):
+        # Failure #139: one transient FTP failure, or a refused SIZE probe on
+        # /user/app/PNEU00001/app.pkg, used to leave the offline inspector
+        # with no usable evidence for the required installed package.
+        self.assertIn("MaxFtpSnapshotAttempts", SCRIPT)
+        self.assertIn("while($attempt -lt $script:MaxFtpSnapshotAttempts)", SCRIPT)
+        self.assertIn('$sizeProbe="getsize_unavailable"', SCRIPT)
+        self.assertIn('stability_proof="double_get_sha256_match"', SCRIPT)
+        self.assertIn("$first.sha256 -eq $second.sha256", SCRIPT)
+        self.assertIn("Save-BoundedDownload $remotePath $destination", SCRIPT)
+        # The byte cap still bounds every download, including the fallback.
+        self.assertIn("exceeds the 16777216-byte evidence cap", SCRIPT)
+        self.assertIn('result="skipped_size_limit"', SCRIPT)
+        # No substitution: fallback bytes still come only from the exact
+        # remote path, never from a staged or app.json source PKG.
+        self.assertIn('"/user/app/PNEU00001/app.pkg"', SCRIPT)
+        self.assertNotIn("PS4-Neural-Engine-015.pkg", SCRIPT.split("function Save-RemoteFile")[1].split("$files=@(")[0])
+
     def test_workflow_is_default_branch_workflow_run_on_existing_bridge(self):
         self.assertIn("workflow_run:", WORKFLOW)
         self.assertIn('workflows: ["PS4 PRX and PKG build"]', WORKFLOW)
