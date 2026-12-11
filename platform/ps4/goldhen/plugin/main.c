@@ -19,6 +19,7 @@
 #include "flip_status_probe.h"
 #include "gpu_hook_submit.h"
 #include "neural_fg_device_gate.h"
+#include "pixels_probe.h"
 #include "audited_export_verify.h"
 #include "neural_fg_dispatch.h"
 #include "neural_fg_proofs.h"
@@ -825,7 +826,11 @@ static void *flip_event_thread(void *arg) {
  PneBubbleScanoutEvidence scanout = {0, 0, 0};
  int gate_ready_logged = 0;
  int bubble_drawn_logged = 0;
- uint64_t pixels_probe_generation = 0;
+ uint64_t pixels_probe_logged_generation = 0;
+ uint64_t pixels_probe_blocker_logged_generation = 0;
+ const char* pixels_probe_last_blocker = NULL;
+ PnePixelsProbe pixels_probe;
+ pne_pixels_probe_reset(&pixels_probe);
  // Audited export verification, streamed 1 MiB per flip event
  // so hashing 147 MB never stalls the bubble thread. State:
  // 0=not started, 1=hashing, 2=done (verified flag separate).
@@ -913,6 +918,10 @@ static void *flip_event_thread(void *arg) {
    // before this event registration existed.
    flip_queue_reset();
    pne_bubble_scanout_reset(&scanout);
+   pne_pixels_probe_reset(&pixels_probe);
+   pixels_probe_logged_generation = 0;
+   pixels_probe_blocker_logged_generation = 0;
+   pixels_probe_last_blocker = NULL;
    gate_ready_logged = 0;
    pne_nr_runtime_set_bubble_write_authorized(0);
    if (g_add_flip_event(queue, handle, NULL) != 0) {
@@ -1168,6 +1177,63 @@ static void *flip_event_thread(void *arg) {
    atomic_load(&g_bubble_gpu_fence_proven) ? 1 : 0};
   const int ready = pne_bubble_gate_ready(&gate);
   pne_nr_runtime_set_bubble_write_authorized(ready);
+  // v15 pixels probe: decoupled from the bubble gate (v13
+  // never logged pixels_probe because the gate never became
+  // ready). Runs on every flip event once its own inputs
+  // hold -- registration stored, layout qualified, scanout
+  // proven, same generation -- and proves two CONSECUTIVE
+  // frames (ring +1, dt in (0,100ms]) with a 64x64 tile
+  // checksum read at each frame's own flip instant. No GPU
+  // fence or bubble draw is required, and nothing here
+  // authorizes dispatch/presentation; pixels_ok_cached only
+  // feeds the existing neural/FG gate input.
+  {
+   const PnePixelsProbeInput probe_in = {
+    disp.generation, registration_stored,
+    gate.layout_qualified, gate.scanout_proven, disp.start,
+    disp.num, rel, st.currentBuffer, event_us,
+    (const uint8_t*)disp.buffers[rel],
+    (uint32_t)disp.attr.pixelFormat, disp.attr.tilingMode,
+    disp.attr.width, disp.attr.height, disp.attr.pitchInPixel};
+   const int probe_coherent =
+       pne_pixels_probe_feed(&pixels_probe, &probe_in);
+   pixels_ok_cached = probe_coherent;
+   if (probe_coherent &&
+       pixels_probe_logged_generation != disp.generation) {
+    pixels_probe_logged_generation = disp.generation;
+    const PneNeuralFgGateInput nfg = {
+     registration_stored, gate.identity_proven,
+     gate.layout_qualified, gate.scanout_proven,
+     gate.gpu_fence_proven, pixels_ok_cached, export_verified};
+    final_printf("pixels_probe cur_ok=%d prev_ok=%d "
+     "cur_sum=%016llx prev_sum=%016llx "
+     "prev_rel=%d cur_rel=%d dt_us=%llu gen=%llu\n",
+     pixels_probe.cur_ok, pixels_probe.prev_ok,
+     (unsigned long long)pixels_probe.cur_sum,
+     (unsigned long long)pixels_probe.prev_sum,
+     pixels_probe.prev_rel, pixels_probe.cur_rel,
+     (unsigned long long)pixels_probe.dt_us,
+     (unsigned long long)disp.generation);
+    final_printf("neural_fg_gate ready=%d blocker=%s gen=%llu\n",
+     pne_neural_fg_gate_ready(&nfg),
+     pne_neural_fg_gate_blocker(&nfg),
+     (unsigned long long)disp.generation);
+   } else if (!probe_coherent) {
+    // Blocker visibility: the v13 failure mode was silence.
+    // Log each distinct blocker once per generation (the
+    // arming state is routine, not a blocker to report).
+    const char* blocker = pne_pixels_probe_blocker(&pixels_probe);
+    if (strcmp(blocker, "awaiting_consecutive_frame") != 0 &&
+        (pixels_probe_blocker_logged_generation !=
+             disp.generation ||
+         pixels_probe_last_blocker != blocker)) {
+     pixels_probe_blocker_logged_generation = disp.generation;
+     pixels_probe_last_blocker = blocker;
+     final_printf("pixels_probe blocker=%s gen=%llu\n", blocker,
+      (unsigned long long)disp.generation);
+    }
+   }
+  }
   if (!ready) {
    if (scanout.consecutive != 0 &&
        (scanout.consecutive % PNE_BUBBLE_SCANOUT_MIN_EVENTS) == 0)
@@ -1184,42 +1250,14 @@ static void *flip_event_thread(void *arg) {
     scanout.consecutive,
     (unsigned long long)disp.generation);
   }
-  // Neural/FG device gate, evaluated once per generation
-  // after scanout is proven: bounded read-only tile checksums
-  // from current+previous registered buffers. Export stays
-  // unverified until the audited packed export is loaded and
-  // hash-verified on device, so dispatch/presentation remain
-  // off and the log names the exact blocker.
-  if (pixels_probe_generation != disp.generation) {
-   pixels_probe_generation = disp.generation;
-   const int32_t prev_rel = (rel + disp.num - 1) % disp.num;
-   uint64_t cur_sum = 0, prev_sum = 0;
-   const int cur_ok = pne_pixels_tile_checksum(
-    disp.buffers[rel], disp.attr.pitchInPixel,
-    disp.attr.width, disp.attr.height, 0, 0, 64, 64, &cur_sum);
-   const int prev_ok = disp.buffers[prev_rel] &&
-    pne_pixels_tile_checksum(
-     disp.buffers[prev_rel], disp.attr.pitchInPixel,
-     disp.attr.width, disp.attr.height, 0, 0, 64, 64, &prev_sum);
-   pixels_ok_cached = cur_ok && prev_ok;
-   const PneNeuralFgGateInput nfg = {
-    registration_stored, gate.identity_proven,
-    gate.layout_qualified, gate.scanout_proven,
-    gate.gpu_fence_proven, pixels_ok_cached, export_verified};
-   final_printf("pixels_probe cur_ok=%d prev_ok=%d "
-    "cur_sum=%016llx prev_sum=%016llx gen=%llu\n",
-    cur_ok, prev_ok, (unsigned long long)cur_sum,
-    (unsigned long long)prev_sum,
-    (unsigned long long)disp.generation);
-   final_printf("neural_fg_gate ready=%d blocker=%s gen=%llu\n",
-    pne_neural_fg_gate_ready(&nfg),
-    pne_neural_fg_gate_blocker(&nfg),
-    (unsigned long long)disp.generation);
-  }
-  // Stream-verify the audited packed stage once per load.
-  // Absent/short/overlong/wrong-hash file: export stays
-  // unverified and the gate log names it; never fabricated.
-  if (export_state == 0 && pixels_probe_generation != 0) {
+  // Stream-verify the audited packed stage once per load,
+  // only after the v15 pixels probe proved a coherent
+  // consecutive pair in this generation (see probe block
+  // above). Absent/short/overlong/wrong-hash file: export
+  // stays unverified and the gate log names it; never
+  // fabricated.
+  if (export_state == 0 && pixels_probe.coherent &&
+      pixels_probe.probe_generation == disp.generation) {
    export_state = 1;
    export_file = fopen(PNE_AUDITED_STAGE_PATH, "rb");
    if (!export_file ||
