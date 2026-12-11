@@ -10,7 +10,19 @@ name: NR PRX deploy (observe-only)
 # or [settings] show_load_notification=true is fixed with a byte-exact
 # backup preserved first, keeping every other line.
 #
-# Rollback (manual, via FTP in /data/GoldHEN/plugins):
+# The plugins.ini fix runs only AFTER the PRX swap passes its final
+# LIST-size check, so every PRX failure leaves plugins.ini untouched.
+# A failed deploy rolls back everything it changed, and the run still
+# fails either way:
+#   - final LIST check fails (missing entry, size mismatch, or the LIST
+#     itself errors): the backup is renamed back onto the active path
+#     and the restored LIST size must equal the pre-swap LIST size
+#     captured before the swap; plugins.ini was not touched yet.
+#   - swap rename fails: same PRX rollback, also proven by re-LIST size.
+#   - plugins.ini fix fails after a verified swap: the PRX is rolled
+#     back the same way, and plugins.ini is restored from its console
+#     backup and proven by SHA-256 against the pre-fix file.
+# Manual fallback (same names, printed in the log):
 #   RNFR ps4_neural_engine.prx        -> RNTO ps4_neural_engine.prx.failed-observeonly
 #   RNFR <backup name printed in log>  -> RNTO ps4_neural_engine.prx
 # plugins.ini rollback: restore the plugins.ini.pre-observeonly-*.bak
@@ -60,10 +72,12 @@ jobs:
           $sums = Get-ChildItem -LiteralPath $extract -Recurse -File -Filter "SHA256SUMS.txt" | Select-Object -First 1
           if ($null -eq $prx -or $null -eq $sums) { throw "ARTIFACT_MISSING_PRX_OR_SHA256SUMS" }
           $expectedHash = $null
+          $prxEntryCount = 0
           foreach ($line in Get-Content $sums.FullName) {
-            if ($line -match '^([0-9a-fA-F]{64})\s+\*?ps4/ps4_neural_engine\.prx\s*$') { $expectedHash = $Matches[1].ToLowerInvariant() }
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?ps4/ps4_neural_engine\.prx\s*$') { $expectedHash = $Matches[1].ToLowerInvariant(); $prxEntryCount++ }
           }
-          if ($null -eq $expectedHash) { throw "SHA256SUMS_HAS_NO_PRX_ENTRY" }
+          if ($prxEntryCount -eq 0) { throw "SHA256SUMS_HAS_NO_PRX_ENTRY" }
+          if ($prxEntryCount -gt 1) { throw "SHA256SUMS_PRX_ENTRY_AMBIGUOUS" }
           $actualHash = (Get-FileHash $prx.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actualHash -ne $expectedHash) { throw "ARTIFACT_PRX_HASH_MISMATCH" }
           Write-Host "ARTIFACT_PRX_VERIFIED bytes=$($prx.Length) sha256=$actualHash"
@@ -87,6 +101,11 @@ jobs:
           $active = "ps4_neural_engine.prx"
           $stage = "pne_observeonly_stage_$($env:GITHUB_RUN_ID).dat"
           $backup = "ps4_neural_engine.prx.pre-observeonly-$($env:GITHUB_RUN_ID).bak"
+          $iniState = "unchanged"
+          $iniBackup = "plugins.ini.pre-observeonly-$($env:GITHUB_RUN_ID).bak"
+          $iniLocal = Join-Path $env:RUNNER_TEMP "nr-plugins.ini"
+          $activePath = "/data/GoldHEN/plugins/$active"
+          $notifyLine = "show_load_notification=true"
 
           function Get-Listing {
             $out = & curl.exe --fail --silent --show-error --ftp-pasv --user $creds $dirUrl 2>&1
@@ -96,29 +115,50 @@ jobs:
           function Test-Listed($listing, $name) {
             return $null -ne ($listing | Where-Object { $_ -match ('\s' + [regex]::Escape($name) + '\s*$') } | Select-Object -First 1)
           }
+          function Get-ListedSize($listing, $name) {
+            $line = $listing | Where-Object { $_ -match ('\s' + [regex]::Escape($name) + '\s*$') } | Select-Object -First 1
+            if ($null -eq $line) { return $null }
+            $fields = $line.Split([char[]]@(' '), [System.StringSplitOptions]::RemoveEmptyEntries)
+            if ($fields.Count -lt 5) { return $null }
+            $size = 0
+            if (-not [int64]::TryParse($fields[4], [ref]$size)) { return $null }
+            return $size
+          }
           function Invoke-Rename($from, $to) {
             $out = & curl.exe --silent --show-error --ftp-pasv --user $creds --quote "CWD data" --quote "CWD GoldHEN" --quote "CWD plugins" --quote ("RNFR " + $from) --quote ("RNTO " + $to) $base 2>&1
             $code = $LASTEXITCODE
             $out | ForEach-Object { Write-Host ([string]$_) }
             return $code
           }
-
-          # plugins.ini: parse sections/comments properly. A bare substring
-          # match passes even when the entry is commented out (';path') or
-          # under a title section instead of [default] -- GoldHEN then never
-          # loads it. The loader also only shows its "Loaded N plugin(s)"
-          # toast when [settings] has show_load_notification=true (the code
-          # default is false), so require that exact line too. If either is
-          # missing/wrong, preserve a byte-exact backup first, then fix only
-          # those lines -- inserting under the existing section header when
-          # present, creating the section at the end when absent, replacing
-          # a non-true value in place -- keeping every other line, upload
-          # via staging + rename, and read back to verify both.
-          $iniLocal = Join-Path $env:RUNNER_TEMP "nr-plugins.ini"
-          & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $iniLocal ($base + "data/GoldHEN/plugins.ini") 2>&1 | ForEach-Object { Write-Host ([string]$_) }
-          if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_READ_FAILED=$LASTEXITCODE" }
-          $activePath = "/data/GoldHEN/plugins/$active"
-          $notifyLine = "show_load_notification=true"
+          # Roll the backup back onto the active path and prove the
+          # pre-swap LIST size is restored. Returns "rolled_back",
+          # "rollback_failed" or "rollback_unverified" (the rename
+          # reported success but the proving LIST itself errored, so
+          # the console state is unknown, not proven restored).
+          function Invoke-RollbackPrx {
+            if ((Invoke-Rename $backup $active) -ne 0) { return "rollback_failed" }
+            try { $restoredSize = Get-ListedSize (Get-Listing) $active }
+            catch { return "rollback_unverified" }
+            if ($null -ne $restoredSize -and $restoredSize -eq $preSwapListedSize) { return "rolled_back" }
+            return "rollback_failed"
+          }
+          # Restore plugins.ini from its console backup and prove the
+          # restored bytes equal the pre-fix file downloaded at the
+          # start of the plugins.ini fix. Returns "restored",
+          # "restore_failed" or "restore_unverified".
+          function Invoke-RestoreIni {
+            if (-not (Test-Path -LiteralPath $iniLocal)) { return "restore_unverified" }
+            $originalHash = (Get-FileHash $iniLocal -Algorithm SHA256).Hash.ToLowerInvariant()
+            $renameOut = & curl.exe --silent --show-error --ftp-pasv --user $creds --quote "CWD data" --quote "CWD GoldHEN" --quote ("RNFR " + $iniBackup) --quote "RNTO plugins.ini" $base 2>&1
+            $renameOut | ForEach-Object { Write-Host ([string]$_) }
+            if ($LASTEXITCODE -ne 0) { return "restore_failed" }
+            $verify = Join-Path $env:RUNNER_TEMP "nr-plugins-restore-verify.ini"
+            & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $verify ($base + "data/GoldHEN/plugins.ini") 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+            if ($LASTEXITCODE -ne 0) { return "restore_unverified" }
+            $restoredHash = (Get-FileHash $verify -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($restoredHash -eq $originalHash) { return "restored" }
+            return "restore_failed"
+          }
           function Test-DefaultRegistration($path) {
             $section = ""
             foreach ($raw in (Get-Content -LiteralPath $path)) {
@@ -143,68 +183,20 @@ jobs:
             }
             return $found
           }
-          $iniState = "unchanged"
-          if ((Test-DefaultRegistration $iniLocal) -and (Test-ShowLoadNotification $iniLocal)) {
-            Write-Host "PLUGINS_INI_OK section=[default] entry=$activePath section=[settings] $notifyLine"
-          } else {
-            Write-Host "PLUGINS_INI_FIX_NEEDED default_registered=$(Test-DefaultRegistration $iniLocal) show_load_notification=$(Test-ShowLoadNotification $iniLocal)"
-            Get-Content -LiteralPath $iniLocal | ForEach-Object { Write-Host "PLUGINS_INI_LINE: $_" }
-            $iniBackup = "plugins.ini.pre-observeonly-$($env:GITHUB_RUN_ID).bak"
-            & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $iniLocal ($base + "data/GoldHEN/" + $iniBackup) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
-            if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_BACKUP_UPLOAD_FAILED=$LASTEXITCODE" }
-            $iniFixed = Join-Path $env:RUNNER_TEMP "nr-plugins-fixed.ini"
-            $lines = @(Get-Content -LiteralPath $iniLocal)
-            $hasSettingsKey = $false
-            $section = ""
-            foreach ($raw in $lines) {
-              $line = $raw.Trim()
-              if ($line -eq "" -or $line.StartsWith(";") -or $line.StartsWith("#")) { continue }
-              if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim(); continue }
-              if ($section -ceq "settings" -and $line -match '^show_load_notification\s*=') { $hasSettingsKey = $true }
-            }
-            $needDefaultEntry = -not (Test-DefaultRegistration $iniLocal)
-            $out = New-Object System.Collections.Generic.List[string]
-            $insertedDefault = $false
-            $insertedNotify = $false
-            $section = ""
-            foreach ($raw in $lines) {
-              $line = $raw.Trim()
-              $isSection = $false
-              if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim(); $isSection = $true }
-              if ($section -ceq "settings" -and -not $isSection -and $line -match '^show_load_notification\s*=') {
-                # Normalize every settings occurrence (false/spaced/cased)
-                # to the exact line the loader expects; a later duplicate
-                # must not override the true value.
-                $out.Add($notifyLine)
-                $insertedNotify = $true
-                continue
-              }
-              $out.Add($raw)
-              if ($needDefaultEntry -and -not $insertedDefault -and $line -ceq "[default]") { $out.Add($activePath); $insertedDefault = $true }
-              if (-not $hasSettingsKey -and -not $insertedNotify -and $line -ceq "[settings]") { $out.Add($notifyLine); $insertedNotify = $true }
-            }
-            if ($needDefaultEntry -and -not $insertedDefault) { $out.Add("[default]"); $out.Add($activePath) }
-            if (-not $insertedNotify) { $out.Add("[settings]"); $out.Add($notifyLine) }
-            [IO.File]::WriteAllText($iniFixed, (($out -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
-            if (-not (Test-DefaultRegistration $iniFixed)) { throw "PLUGINS_INI_FIX_SELF_CHECK_FAILED_DEFAULT" }
-            if (-not (Test-ShowLoadNotification $iniFixed)) { throw "PLUGINS_INI_FIX_SELF_CHECK_FAILED_SETTINGS" }
-            $iniStage = "plugins.ini.observeonly-stage-$($env:GITHUB_RUN_ID).dat"
-            & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $iniFixed ($base + "data/GoldHEN/" + $iniStage) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
-            if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_STAGE_UPLOAD_FAILED=$LASTEXITCODE" }
-            $iniRename = & curl.exe --silent --show-error --ftp-pasv --user $creds --quote "CWD data" --quote "CWD GoldHEN" --quote ("RNFR " + $iniStage) --quote "RNTO plugins.ini" $base 2>&1
-            $iniRename | ForEach-Object { Write-Host ([string]$_) }
-            if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_RENAME_FAILED backup=$iniBackup" }
-            $iniVerify = Join-Path $env:RUNNER_TEMP "nr-plugins-verify.ini"
-            & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $iniVerify ($base + "data/GoldHEN/plugins.ini") 2>&1 | ForEach-Object { Write-Host ([string]$_) }
-            if ($LASTEXITCODE -ne 0 -or -not (Test-DefaultRegistration $iniVerify) -or -not (Test-ShowLoadNotification $iniVerify)) { throw "PLUGINS_INI_FIX_READBACK_FAILED backup=$iniBackup" }
-            $iniState = "fixed backup=$iniBackup"
-            Write-Host "PLUGINS_INI_FIXED section=[default] entry=$activePath section=[settings] $notifyLine backup=$iniBackup"
-          }
 
           $listing = Get-Listing
           if (-not (Test-Listed $listing $active)) { throw "ACTIVE_PRX_NOT_FOUND_REFUSING_SWAP" }
           if (Test-Listed $listing $stage) { throw "STAGE_NAME_ALREADY_EXISTS_REFUSING_OVERWRITE" }
           if (Test-Listed $listing $backup) { throw "BACKUP_NAME_ALREADY_EXISTS_REFUSING_OVERWRITE" }
+          # Pre-swap LIST size of the active PRX: the only
+          # value a later rollback can be verified against
+          # (FTP GET of a registered .prx may return
+          # decrypted bytes, so its hash is not comparable).
+          # Refuse the swap when it cannot be read: a final
+          # check that fails must be able to prove the
+          # pre-swap file is back on the active path.
+          $preSwapListedSize = Get-ListedSize $listing $active
+          if ($null -eq $preSwapListedSize) { throw "PRE_SWAP_LIST_SIZE_UNREADABLE_REFUSING_SWAP" }
 
           & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $source ($dirUrl + $stage) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
           if ($LASTEXITCODE -ne 0) { throw "STAGE_UPLOAD_FAILED=$LASTEXITCODE" }
@@ -222,18 +214,128 @@ jobs:
           Write-Host "BACKUP_PRESERVED name=$backup"
           if ((Invoke-Rename $stage $active) -ne 0) {
             Write-Host "SWAP_RENAME_FAILED_ATTEMPTING_ROLLBACK"
-            if ((Invoke-Rename $backup $active) -ne 0) { throw "SWAP_FAILED_AND_ROLLBACK_FAILED_MANUAL_RESTORE_FROM_$backup" }
-            throw "SWAP_RENAME_FAILED_ROLLED_BACK"
+            $swapRollback = Invoke-RollbackPrx
+            if ($swapRollback -eq "rolled_back") { throw "SWAP_RENAME_FAILED_ROLLED_BACK" }
+            if ($swapRollback -eq "rollback_unverified") { throw "SWAP_FAILED_AND_ROLLBACK_UNVERIFIED_MANUAL_RESTORE_FROM_$backup" }
+            throw "SWAP_FAILED_AND_ROLLBACK_FAILED_MANUAL_RESTORE_FROM_$backup"
           }
 
           # Final check by LIST size only: FTP GET of a registered .prx may
           # return decrypted ELF bytes, so its hash is not comparable.
-          $finalListing = Get-Listing
-          $line = $finalListing | Where-Object { $_ -match ('\s' + [regex]::Escape($active) + '\s*$') } | Select-Object -First 1
-          if ($null -eq $line) { throw "ACTIVE_PRX_MISSING_IN_FINAL_LIST_ROLLBACK_FROM_$backup" }
-          $fields = $line.Split([char[]]@(' '), [System.StringSplitOptions]::RemoveEmptyEntries)
-          if ($fields.Count -lt 5) { throw "FINAL_LIST_LINE_UNREADABLE" }
-          $remoteSize = [int64]$fields[4]
-          Write-Host "DEPLOYED_OBSERVEONLY_PRX path=/data/GoldHEN/plugins/$active listed_bytes=$remoteSize expected_bytes=$expectedSize backup=$backup"
-          if ($remoteSize -ne $expectedSize) { throw "FINAL_LIST_SIZE_MISMATCH_ROLLBACK_FROM_$backup" }
+          # A failed final check must actually roll back: throwing while
+          # leaving the unverified new PRX on the active path is not
+          # fail-closed. The rollback renames the backup back and
+          # re-lists to prove the pre-swap size is restored; only then
+          # is the failure reported as rolled back. A LIST error in the
+          # check itself also rolls back: an unprovable new PRX is not
+          # left active just because the check could not run.
+          # The run still fails either way.
+          $finalOk = $false
+          $finalError = ""
+          $remoteSize = $null
+          try {
+            $finalListing = Get-Listing
+            $remoteSize = Get-ListedSize $finalListing $active
+            Write-Host "DEPLOYED_OBSERVEONLY_PRX path=/data/GoldHEN/plugins/$active listed_bytes=$remoteSize expected_bytes=$expectedSize backup=$backup"
+            if ($null -eq $remoteSize) { $finalError = "FINAL_LIST_ACTIVE_PRX_MISSING_OR_UNREADABLE" }
+            elseif ($remoteSize -ne $expectedSize) { $finalError = "FINAL_LIST_SIZE_MISMATCH" }
+            else { $finalOk = $true }
+          } catch {
+            $finalError = "FINAL_LIST_FAILED"
+            Write-Host "FINAL_LIST_FAILED error=$($_.Exception.Message)"
+          }
+          if (-not $finalOk) {
+            Write-Host "FINAL_CHECK_FAILED_ATTEMPTING_ROLLBACK reason=$finalError listed_size=$remoteSize expected_bytes=$expectedSize"
+            $finalRollback = Invoke-RollbackPrx
+            if ($finalRollback -eq "rolled_back") { throw "${finalError}_ROLLED_BACK_TO_$backup" }
+            if ($finalRollback -eq "rollback_unverified") { throw "${finalError}_AND_ROLLBACK_UNVERIFIED_MANUAL_RESTORE_FROM_$backup" }
+            throw "${finalError}_AND_ROLLBACK_FAILED_MANUAL_RESTORE_FROM_$backup"
+          }
+
+          # plugins.ini: parse sections/comments properly. A bare substring
+          # match passes even when the entry is commented out (';path') or
+          # under a title section instead of [default] -- GoldHEN then never
+          # loads it. The loader also only shows its "Loaded N plugin(s)"
+          # toast when [settings] has show_load_notification=true (the code
+          # default is false), so require that exact line too. If either is
+          # missing/wrong, preserve a byte-exact backup first, then fix only
+          # those lines -- inserting under the existing section header when
+          # present, creating the section at the end when absent, replacing
+          # a non-true value in place -- keeping every other line, upload
+          # via staging + rename, and read back to verify both.
+          # This runs only after the PRX swap is verified, so a PRX
+          # failure can never leave a modified plugins.ini behind.
+          # If the fix itself fails after the swap, the PRX is rolled
+          # back and plugins.ini is restored from its console backup
+          # and proven by SHA-256 against the pre-fix file, so the
+          # console is left exactly as found.
+          $iniChanged = $false
+          try {
+            & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $iniLocal ($base + "data/GoldHEN/plugins.ini") 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+            if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_READ_FAILED=$LASTEXITCODE" }
+            $iniState = "unchanged"
+            if ((Test-DefaultRegistration $iniLocal) -and (Test-ShowLoadNotification $iniLocal)) {
+              Write-Host "PLUGINS_INI_OK section=[default] entry=$activePath section=[settings] $notifyLine"
+            } else {
+              Write-Host "PLUGINS_INI_FIX_NEEDED default_registered=$(Test-DefaultRegistration $iniLocal) show_load_notification=$(Test-ShowLoadNotification $iniLocal)"
+              Get-Content -LiteralPath $iniLocal | ForEach-Object { Write-Host "PLUGINS_INI_LINE: $_" }
+              & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $iniLocal ($base + "data/GoldHEN/" + $iniBackup) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+              if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_BACKUP_UPLOAD_FAILED=$LASTEXITCODE" }
+              $iniFixed = Join-Path $env:RUNNER_TEMP "nr-plugins-fixed.ini"
+              $lines = @(Get-Content -LiteralPath $iniLocal)
+              $hasSettingsKey = $false
+              $section = ""
+              foreach ($raw in $lines) {
+                $line = $raw.Trim()
+                if ($line -eq "" -or $line.StartsWith(";") -or $line.StartsWith("#")) { continue }
+                if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim(); continue }
+                if ($section -ceq "settings" -and $line -match '^show_load_notification\s*=') { $hasSettingsKey = $true }
+              }
+              $needDefaultEntry = -not (Test-DefaultRegistration $iniLocal)
+              $out = New-Object System.Collections.Generic.List[string]
+              $insertedDefault = $false
+              $insertedNotify = $false
+              $section = ""
+              foreach ($raw in $lines) {
+                $line = $raw.Trim()
+                $isSection = $false
+                if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim(); $isSection = $true }
+                if ($section -ceq "settings" -and -not $isSection -and $line -match '^show_load_notification\s*=') {
+                  # Normalize every settings occurrence (false/spaced/cased)
+                  # to the exact line the loader expects; a later duplicate
+                  # must not override the true value.
+                  $out.Add($notifyLine)
+                  $insertedNotify = $true
+                  continue
+                }
+                $out.Add($raw)
+                if ($needDefaultEntry -and -not $insertedDefault -and $line -ceq "[default]") { $out.Add($activePath); $insertedDefault = $true }
+                if (-not $hasSettingsKey -and -not $insertedNotify -and $line -ceq "[settings]") { $out.Add($notifyLine); $insertedNotify = $true }
+              }
+              if ($needDefaultEntry -and -not $insertedDefault) { $out.Add("[default]"); $out.Add($activePath) }
+              if (-not $insertedNotify) { $out.Add("[settings]"); $out.Add($notifyLine) }
+              [IO.File]::WriteAllText($iniFixed, (($out -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+              if (-not (Test-DefaultRegistration $iniFixed)) { throw "PLUGINS_INI_FIX_SELF_CHECK_FAILED_DEFAULT" }
+              if (-not (Test-ShowLoadNotification $iniFixed)) { throw "PLUGINS_INI_FIX_SELF_CHECK_FAILED_SETTINGS" }
+              $iniStage = "plugins.ini.observeonly-stage-$($env:GITHUB_RUN_ID).dat"
+              & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --upload-file $iniFixed ($base + "data/GoldHEN/" + $iniStage) 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+              if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_STAGE_UPLOAD_FAILED=$LASTEXITCODE" }
+              $iniRename = & curl.exe --silent --show-error --ftp-pasv --user $creds --quote "CWD data" --quote "CWD GoldHEN" --quote ("RNFR " + $iniStage) --quote "RNTO plugins.ini" $base 2>&1
+              $iniRename | ForEach-Object { Write-Host ([string]$_) }
+              if ($LASTEXITCODE -ne 0) { throw "PLUGINS_INI_RENAME_FAILED backup=$iniBackup" }
+              $iniChanged = $true
+              $iniVerify = Join-Path $env:RUNNER_TEMP "nr-plugins-verify.ini"
+              & curl.exe --fail --silent --show-error --ftp-pasv --user $creds --output $iniVerify ($base + "data/GoldHEN/plugins.ini") 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+              if ($LASTEXITCODE -ne 0 -or -not (Test-DefaultRegistration $iniVerify) -or -not (Test-ShowLoadNotification $iniVerify)) { throw "PLUGINS_INI_FIX_READBACK_FAILED backup=$iniBackup" }
+              $iniState = "fixed backup=$iniBackup"
+              Write-Host "PLUGINS_INI_FIXED section=[default] entry=$activePath section=[settings] $notifyLine backup=$iniBackup"
+            }
+          } catch {
+            $iniError = $_.Exception.Message
+            Write-Host "PLUGINS_INI_FIX_FAILED_ATTEMPTING_ROLLBACK error=$iniError"
+            $prxRollback = Invoke-RollbackPrx
+            $iniRestore = "restore_not_needed"
+            if ($iniChanged) { $iniRestore = Invoke-RestoreIni }
+            throw "PLUGINS_INI_FIX_FAILED error=$iniError prx_rollback=$prxRollback ini_restore=$iniRestore manual_restore_from=$backup"
+          }
           Write-Host "OBSERVEONLY_DEPLOY_VERIFIED plugins_ini=$iniState rollback_backup=$backup"
