@@ -718,14 +718,15 @@ static void *flip_event_thread(void *arg) {
   }
   // Consume exactly one submitted-flip record per event,
   // even when the overlay is off, so pairing never drifts.
-  PneFlipRecord rec;
+  PneFlipRecord rec = {0, -1, 0, 0, 0};
   const uint64_t event_us = pne_now_us();
-  if (!flip_queue_pop(&rec, event_us)) {
-   pne_bubble_scanout_reset(&scanout);
-   gate_ready_logged = 0;
-   pne_nr_runtime_set_bubble_write_authorized(0);
-   continue;
-  }
+  // Drain only: FIFO pairing cannot align at registration
+  // (events first fire for flips submitted before this
+  // registration, pending=3 on device), so gating evidence
+  // on head==current reset the streak forever
+  // (scanout_timing_unproven). Evidence/target below use
+  // GetFlipStatus.currentBuffer at the flip event itself.
+  (void)flip_queue_pop(&rec, event_us);
   if (!pne_nr_runtime_overlay_on()) {
    pne_bubble_scanout_reset(&scanout);
    gate_ready_logged = 0;
@@ -735,31 +736,27 @@ static void *flip_event_thread(void *arg) {
   // Fresh snapshot for the draw: the registration may have
   // changed while waiting; never draw from torn globals, and
   // never draw a record from a previous registration.
-  if (!disp_snapshot(&disp) || disp.handle != registered_handle ||
-      rec.handle != registered_handle ||
-      rec.generation != disp.generation) {
-   flip_queue_desync();
-   final_printf("flip_queue generation mismatch; "
-    "bubble desync fail-closed\n");
+  if (!disp_snapshot(&disp) || disp.handle != registered_handle) {
+   pne_bubble_scanout_reset(&scanout);
+   gate_ready_logged = 0;
+   pne_nr_runtime_set_bubble_write_authorized(0);
    continue;
   }
+  OrbisVideoOutFlipStatus st = {0};
+  const int32_t st_result = g_get_flip_status
+      ? g_get_flip_status(registered_handle, &st) : -1;
   const int32_t rel = pne_nr_runtime_bubble_target_index(
-      disp.start, disp.num, rec.index);
+      disp.start, disp.num, st.currentBuffer);
   if (rel < 0 || !disp.buffers[rel]) {
    pne_bubble_scanout_reset(&scanout);
    pne_nr_runtime_set_bubble_write_authorized(0);
    continue;
   }
-  // Scanout evidence: this event must pair with a submitted
-  // record whose index GetFlipStatus still reports current.
-  // No draw until 30 consecutive coherent pairs (bubble_gate.h).
-  OrbisVideoOutFlipStatus st = {0};
-  const int32_t st_result = g_get_flip_status
-      ? g_get_flip_status(registered_handle, &st) : -1;
-  (void)pne_bubble_scanout_add(&scanout, disp.generation,
-   rec.index, st_result, st.currentBuffer,
-   st.numFlipPending, disp.num,
-   event_us >= rec.submit_us ? event_us - rec.submit_us : 0);
+  // Scanout evidence: 30 consecutive flip events whose
+  // status currentBuffer is inside this registration.
+  (void)pne_bubble_scanout_add_current(&scanout,
+   disp.generation, st_result, st.currentBuffer,
+   st.numFlipPending, disp.start, disp.num);
   pthread_mutex_lock(&g_flip_lock);
   const PneFlipIdentity identity = g_flip_identity;
   pthread_mutex_unlock(&g_flip_lock);
@@ -779,9 +776,12 @@ static void *flip_event_thread(void *arg) {
   const int ready = pne_bubble_gate_ready(&gate);
   pne_nr_runtime_set_bubble_write_authorized(ready);
   if (!ready) {
-   if (scanout.consecutive == PNE_BUBBLE_SCANOUT_MIN_EVENTS)
-    final_printf("bubble_gate blocker=%s scanout=%u gen=%llu\n",
+   if (scanout.consecutive != 0 &&
+       (scanout.consecutive % PNE_BUBBLE_SCANOUT_MIN_EVENTS) == 0)
+    final_printf("bubble_gate blocker=%s scanout=%u "
+     "current=%d pending=%d gen=%llu\n",
      pne_bubble_gate_blocker(&gate), scanout.consecutive,
+     st.currentBuffer, st.numFlipPending,
      (unsigned long long)disp.generation);
    continue;
   }
@@ -802,7 +802,7 @@ static void *flip_event_thread(void *arg) {
   if (written > 0 && !bubble_drawn_logged) {
    bubble_drawn_logged = 1;
    final_printf("bubble_drawn written=%u index=%d gen=%llu\n",
-    written, rec.index,
+    written, st.currentBuffer,
     (unsigned long long)disp.generation);
   }
  }
@@ -1146,12 +1146,17 @@ static void gpu_hook_arm_enhance(void) {
   // Prepare latches the bridge one-shot; it runs only
   // behind the fence label proven above, and the built
   // DCB below is reused verbatim on an expiry re-arm.
+  // Prepare against the LOW enhance arena, not the probe
+  // arena: device 2026-12-10 enhance arena mapped low but
+  // prepare still received the probe arena (arena_hi=8), so
+  // the 32-bit table gate skipped the self-test and the
+  // hook stage failed terminally without submitting.
   if (!pne_nr_runtime_gpu_enhance_selftest_prepare(
-       (uint64_t)(uintptr_t)g_gpu_probe_arena,
+       (uint64_t)(uintptr_t)g_gpu_enhance_arena,
        &g_gpu_enhance_t)) {
    final_printf("gpu_enhance_selftest skipped=gate "
     "arena_hi=%u\n",
-    (uint32_t)((uint64_t)(uintptr_t)g_gpu_probe_arena >> 32));
+    (uint32_t)((uint64_t)(uintptr_t)g_gpu_enhance_arena >> 32));
    atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
    return;
   }

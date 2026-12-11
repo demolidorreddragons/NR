@@ -8,9 +8,10 @@ extern "C" {
 // plugin load and registration generation, all of these are
 // evidenced: coherent registration retained, flip-status
 // identity proven, qualified surface layout, 30 consecutive
-// flip events paired FIFO to submitted records whose
-// GetFlipStatus currentBuffer equals the record index, and
-// the hook-context GPU fence label proven. Any mismatch,
+// flip events whose GetFlipStatus currentBuffer lies inside
+// the registration (FIFO record pairing cannot align at
+// registration: first events fire for pre-registration
+// pending flips), and the hook-context GPU fence label. Any mismatch,
 // desync, generation change or toggle-off resets evidence.
 // This header is pure logic shared by main.c and host tests.
 #define PNE_BUBBLE_SCANOUT_MIN_EVENTS 30u
@@ -53,6 +54,34 @@ static inline int pne_bubble_scanout_add(
   }
   ++e->consecutive;
   e->index_mask |= 1u << (uint32_t)record_index;
+  return 1;
+}
+
+// Event/status evidence used by the plugin: current must
+// be inside [start, start+num), status ok, pending bounded
+// by the buffer count. Distinctness is enforced by
+// pne_bubble_scanout_proven, so a constant current (status
+// stuck) never proves. Anything else resets (fail-closed).
+static inline int pne_bubble_scanout_add_current(
+    PneBubbleScanoutEvidence* e, uint64_t generation,
+    int32_t status_result, int32_t current_buffer,
+    int32_t num_pending, int32_t start, int32_t buffer_num) {
+  if (!e) return 0;
+  if (generation == 0 || status_result != 0 || start < 0 ||
+      buffer_num < 2 || current_buffer < start ||
+      current_buffer >= start + buffer_num ||
+      current_buffer >= 32 || num_pending < 0 ||
+      num_pending > buffer_num) {
+    pne_bubble_scanout_reset(e);
+    return 0;
+  }
+  if (e->generation != generation) {
+    e->generation = generation;
+    e->consecutive = 0;
+    e->index_mask = 0;
+  }
+  ++e->consecutive;
+  e->index_mask |= 1u << (uint32_t)current_buffer;
   return 1;
 }
 
