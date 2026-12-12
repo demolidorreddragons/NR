@@ -1,0 +1,330 @@
+// FG substitute-next-flip presentation: arm/hook/record/
+// observe/proof, fail-closed at every step. Device state this
+// path exists for: pending never zero (min_pending=1,
+// max_zero_streak=0), so the midpoint insertion cannot present
+// and the generated frame takes the next game flip's slot.
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+
+#include "fg_substitute_flip.h"
+
+namespace {
+bool eq(const char* a, const char* b) {
+  return std::strcmp(a, b) == 0;
+}
+
+// Complete evidenced arm input (30 fps title, queue never
+// drains, qualified surface at start+num, raw-copy proof
+// content, synthesis opt-in off).
+PneFgSubstituteArmInput arm_input() {
+  PneFgSubstituteArmInput in{};
+  in.opt_in = 1;
+  in.submit_flip_resolved = 1;
+  in.surface_qualified = 1;
+  in.generation = 7;
+  in.handle = 3;
+  in.game_start = 0;
+  in.game_num = 3;
+  in.generated_index = 3;
+  in.current_buffer = 1;
+  in.cadence_intervals = 40;
+  in.interval_us = 33332;
+  in.jitter_us = 500;
+  in.pending_samples = 60;
+  in.min_pending = 1;
+  in.max_zero_streak = 0;
+  in.measured_copy_us = 2000;
+  in.synthesis_opt_in = 0;
+  in.content_synthesized = 0;
+  in.now_us = 1000000;
+  return in;
+}
+
+PneFgSubstituteExec armed() {
+  PneFgSubstituteExec x;
+  pne_fg_substitute_init(&x);
+  const auto in = arm_input();
+  assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
+  assert(x.state == PNE_FG_SUB_ARMED);
+  return x;
+}
+
+PneFgSubstituteExec submitted() {
+  PneFgSubstituteExec x = armed();
+  const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+  assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+  assert(x.real_index == 2);
+  pne_fg_substitute_record_submit(&x, 1010000, 0, 0);
+  assert(x.state == PNE_FG_SUB_SUBMITTED);
+  return x;
+}
+}  // namespace
+
+int main() {
+  // Opt-in: exact token only, absent/garbage is off.
+  assert(pne_fg_substitute_opt_in_parse(
+      "fg_substitute_flip_opt_in=1", 27));
+  assert(pne_fg_substitute_opt_in_parse(
+      "fg_substitute_flip_opt_in=1\n", 28));
+  assert(!pne_fg_substitute_opt_in_parse(
+      "fg_substitute_flip_opt_in=0", 27));
+  assert(!pne_fg_substitute_opt_in_parse(
+      " fg_substitute_flip_opt_in=1", 28));
+  assert(!pne_fg_substitute_opt_in_parse("", 0));
+  assert(!pne_fg_substitute_opt_in_parse(nullptr, 27));
+
+  // Default: nothing armed, hook passes through, no proof.
+  {
+    PneFgSubstituteExec x;
+    pne_fg_substitute_init(&x);
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1000000};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook),
+              "fg_substitute_not_armed"));
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_not_executed"));
+    assert(!pne_fg_substitute_may_present_generated(&x));
+  }
+
+  // Every arm gate blocks by name (default-off first).
+  {
+    const struct {
+      void (*mutate)(PneFgSubstituteArmInput*);
+      const char* blocker;
+    } cases[] = {
+        {[](PneFgSubstituteArmInput* i) { i->opt_in = 0; },
+         "fg_substitute_opt_in_missing"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->submit_flip_resolved = 0;
+         },
+         "fg_substitute_symbol_unresolved"},
+        {[](PneFgSubstituteArmInput* i) { i->generation = 0; },
+         "fg_substitute_registration_unproven"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->cadence_intervals = 29;
+         },
+         "fg_substitute_cadence_unstable"},
+        {[](PneFgSubstituteArmInput* i) { i->jitter_us = 5000; },
+         "fg_substitute_cadence_unstable"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->interval_us = 16666;
+         },
+         "fg_substitute_interval_too_short"},
+        // Queue drains: midpoint path owns presentation.
+        {[](PneFgSubstituteArmInput* i) { i->min_pending = 0; },
+         "fg_substitute_pending_evidence_unproven"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->max_zero_streak = 1;
+         },
+         "fg_substitute_pending_evidence_unproven"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->pending_samples = 29;
+         },
+         "fg_substitute_pending_evidence_unproven"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->surface_qualified = 0;
+         },
+         "fg_substitute_generated_surface_missing"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->generated_index = 2;  // game-owned buffer
+         },
+         "fg_substitute_surface_invalid"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->current_buffer = 3;
+         },
+         "fg_substitute_surface_invalid"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->measured_copy_us = 0;  // unmeasured
+         },
+         "fg_substitute_copy_budget_unproven"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->measured_copy_us = 20000;  // over half interval
+         },
+         "fg_substitute_copy_budget_unproven"},
+        // Synthesis on + raw copy: never as generated.
+        {[](PneFgSubstituteArmInput* i) {
+           i->synthesis_opt_in = 1;
+         },
+         "fg_substitute_synthesis_blocked"},
+        {[](PneFgSubstituteArmInput* i) { i->now_us = 0; },
+         "fg_substitute_clock_unproven"},
+    };
+    for (const auto& c : cases) {
+      PneFgSubstituteExec x;
+      pne_fg_substitute_init(&x);
+      auto in = arm_input();
+      c.mutate(&in);
+      assert(eq(pne_fg_substitute_arm(&x, &in), c.blocker));
+      assert(x.state == PNE_FG_SUB_IDLE);
+    }
+  }
+
+  // Synthesis on + synthesized content may arm.
+  {
+    PneFgSubstituteExec x;
+    pne_fg_substitute_init(&x);
+    auto in = arm_input();
+    in.synthesis_opt_in = 1;
+    in.content_synthesized = 1;
+    assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
+    // One-shot: a second arm is refused.
+    assert(eq(pne_fg_substitute_arm(&x, &in),
+              "fg_substitute_already_attempted"));
+  }
+
+  // Hook mismatches pass the game flip through and latch.
+  {
+    const struct {
+      PneFgSubstituteHookInput hook;
+      const char* blocker;
+    } cases[] = {
+        {{3, 2, 1, 1000000 + 3 * 33332},
+         "fg_substitute_arm_expired"},
+        {{4, 2, 1, 1010000}, "fg_substitute_handle_mismatch"},
+        {{3, 3, 1, 1010000},
+         "fg_substitute_index_out_of_range"},
+        {{3, -1, 1, 1010000},
+         "fg_substitute_index_out_of_range"},
+        {{3, 2, 0, 1010000},
+         "fg_substitute_flip_mode_unproven"},
+    };
+    for (const auto& c : cases) {
+      PneFgSubstituteExec x = armed();
+      assert(eq(pne_fg_substitute_hook_decide(&x, &c.hook),
+                c.blocker));
+      assert(x.state == PNE_FG_SUB_LATCHED);
+      assert(eq(pne_fg_substitute_proof_blocker(&x), c.blocker));
+    }
+  }
+
+  // Submission outcomes: only both-ok reaches SUBMITTED.
+  {
+    PneFgSubstituteExec x = armed();
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+    pne_fg_substitute_record_submit(&x, 1010000, -1, 0);
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_generated_flip_failed"));
+  }
+  {
+    PneFgSubstituteExec x = armed();
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+    pne_fg_substitute_record_submit(&x, 1010000, 0, -1);
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_real_flip_failed"));
+  }
+  {
+    PneFgSubstituteExec x = armed();
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+    pne_fg_substitute_record_submit(&x, 1010000, -1, -1);
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_both_flips_failed"));
+  }
+
+  // Full proof: queued game present ahead is ignored, then
+  // generated, then the substituted real half an interval
+  // later. Raw-copy content: substitution proven, generated
+  // presentation still not authorized.
+  {
+    PneFgSubstituteExec x = submitted();
+    assert(!pne_fg_substitute_observe(&x, 7, 0, 0, 1033332));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(x.state == PNE_FG_SUB_PRESENTED);
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
+    assert(x.state == PNE_FG_SUB_DONE);
+    assert(pne_fg_substitute_proven(&x));
+    assert(!pne_fg_substitute_may_present_generated(&x));
+  }
+
+  // Same proof over synthesized content authorizes generated
+  // presentation through this path.
+  {
+    PneFgSubstituteExec x;
+    pne_fg_substitute_init(&x);
+    auto in = arm_input();
+    in.synthesis_opt_in = 1;
+    in.content_synthesized = 1;
+    assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+    pne_fg_substitute_record_submit(&x, 1010000, 0, 0);
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
+    assert(pne_fg_substitute_may_present_generated(&x));
+  }
+
+  // Pacing failures: real a full interval after generated
+  // (generated held two vsyncs) and real too soon both fail.
+  for (const std::uint64_t real_us :
+       {1066664 + 33332, 1066664 + 4000}) {
+    PneFgSubstituteExec x = submitted();
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2, real_us));
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_pacing_invalid"));
+    assert(!pne_fg_substitute_proven(&x));
+  }
+
+  // Queue order broken / timeouts / stale generation latch.
+  {
+    PneFgSubstituteExec x = submitted();
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 0, 1083330));
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_queue_order_broken"));
+  }
+  {
+    PneFgSubstituteExec x = submitted();
+    assert(pne_fg_substitute_observe(
+        &x, 7, 0, 0, 1010000 + 5 * 33332));
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_present_timeout"));
+  }
+  {
+    PneFgSubstituteExec x = submitted();
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(
+        &x, 7, -1, -1, 1066664 + 5 * 33332));
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_real_timeout"));
+  }
+  {
+    PneFgSubstituteExec x = submitted();
+    assert(pne_fg_substitute_observe(&x, 8, 0, 3, 1066664));
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_stale_generation"));
+  }
+
+  // Consumed arm leaves ARMED immediately (arm-expiry latch
+  // cannot race the in-flight submission), and a generated
+  // present observed before record_submit still records.
+  {
+    PneFgSubstituteExec x = armed();
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+    assert(x.state == PNE_FG_SUB_SUBMITTED);
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    pne_fg_substitute_record_submit(&x, 1010000, 0, 0);
+    assert(x.state == PNE_FG_SUB_PRESENTED);
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
+    assert(pne_fg_substitute_proven(&x));
+  }
+
+  // Midpoint path untouched: its pending==0 requirement is
+  // exactly as before (regression guard for this front).
+  {
+    PneFlipCadence cadence;
+    pne_flip_cadence_reset(&cadence, 7);
+    for (int i = 0; i < 40; ++i)
+      pne_flip_cadence_add(&cadence, 7,
+                           1000000 + (std::uint64_t)i * 33332);
+    const PneOwnFlipPlanInput plan_in{
+        1, &cadence, 7, 1, 1, 1, cadence.last_event_us + 1000};
+    assert(eq(pne_own_flip_plan(&plan_in).blocker,
+              "own_flip_pending_flips"));
+  }
+  return 0;
+}
