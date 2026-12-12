@@ -351,3 +351,8 @@ add_test(NAME block_upsample_reference COMMAND test_block_upsample_reference)
 add_executable(test_ceded_neural tests/test_ceded_neural.cpp platform/ps4/gcn8/host/ceded_neural.cpp platform/ps4/gcn8/host/packed_model_loader.cpp)
 target_include_directories(test_ceded_neural PRIVATE platform/ps4/gcn8/host)
 add_test(NAME ceded_neural COMMAND test_ceded_neural)
+
+# PM4-direct candidate encoder/validator (gated, no submit)
+add_executable(test_pm4_direct tests/test_pm4_direct.cpp)
+target_include_directories(test_pm4_direct PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME pm4_direct COMMAND test_pm4_direct)

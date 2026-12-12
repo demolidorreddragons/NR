@@ -18,6 +18,7 @@
 #include "bubble_gate.h"
 #include "flip_status_probe.h"
 #include "gpu_enhance_encode.h"
+#include "pm4_direct.h"
 #include "gpu_hook_submit.h"
 #include "neural_fg_device_gate.h"
 #include "pixels_probe.h"
@@ -2492,6 +2493,28 @@ static void gpu_enhance_encode_probe(void) {
     scratch, PNE_GPU_ENHANCE_PROBE_SCRATCH_DWORDS),
    scratch[0], scratch[1], scratch[2], scratch[3]);
  }
+ // PM4-direct candidate in scratch only (pm4_direct.h):
+ // build + validate + log, never submitted. Compare with
+ // the driver packets above on device before any submit.
+ {
+  uint32_t cand[PNE_PM4_MAX_DCB_DWORDS];
+  const uint32_t cand_n = pne_pm4_build_compute_dcb(
+   g_gpu_enhance_t.stage_registers,
+   g_gpu_enhance_t.user_data_dcb,
+   PNE_GPU_ENHANCE_USER_DATA_DWORDS, g_gpu_enhance_t.groups_x,
+   g_gpu_enhance_t.groups_y, 1,
+   (uint64_t)(uintptr_t)gpu_hook_label(), 1, cand,
+   PNE_PM4_MAX_DCB_DWORDS);
+  uint32_t cand_packets = 0;
+  const int cand_valid = cand_n != 0 &&
+   pne_pm4_validate_dcb(cand, cand_n, &cand_packets) ==
+    PNE_PM4_OK;
+  final_printf("pm4_direct candidate_dwords=%u valid=%d "
+   "packets=%u submit=0 head=%08x %08x %08x %08x\n",
+   cand_n, cand_valid, cand_packets,
+   cand_n > 0 ? cand[0] : 0, cand_n > 1 ? cand[1] : 0,
+   cand_n > 2 ? cand[2] : 0, cand_n > 3 ? cand[3] : 0);
+ }
 }
 
 // Pre-stage + arm the enhance dispatch DCB (input thread).
@@ -3265,7 +3288,8 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   "dlszika=graph106_plan_gated_dispatch_off "
   "fg=substitute_synthesis_opt_in_off_raw_copy_proof_only "
   "export=verify_thread menu=separate_pkg_unproven "
-  "flicker=no_load_toast deploy=head_pinned\n");
+  "flicker=no_load_toast deploy=head_pinned "
+  "pm4=encoder_validator_gated_submit_off\n");
  // No visual loading notification: device 2026-12-09 the
  // screen flickered 10-15 s at plugin loading during the
  // HDR10 transition, with no hooks/display writes at load.
