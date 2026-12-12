@@ -3,6 +3,7 @@
 // device calls. See nr_runtime_bridge.h for the contract.
 #include "nr_runtime_bridge.h"
 
+#include <cstring>
 #include <pthread.h>
 
 #include "display_buffer_probe.h"
@@ -595,6 +596,13 @@ struct BubbleRasterKey {
 };
 BubbleRasterKey g_bubble_raster_key{};
 bool g_bubble_raster_valid = false;
+// Non-transparent staging pixels in the cached raster's box:
+// the exact count a complete blit must write. Computed once
+// at raster time (scanning the box per flip would add the
+// very pre-blit work the scanout race cannot afford), so a
+// blit that stops mid-bubble is detected as partial instead
+// of counting as a drawn frame.
+std::uint32_t g_bubble_expected_written = 0;
 
 // Rasterize the bubble into staging and composite it into
 // the displayed buffer. Only the bubble's bounding rows are
@@ -622,32 +630,11 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
   config.bubble_size_index = 0;
   const FpsOverlay overlay =
       fps_counter_update(&g_state.fps, config, frame_time_us);
-  std::uint32_t extent = height * (overlay.margin_permille +
-      overlay.diameter_permille) / 1000 + 2;
-  if (extent > height) extent = height;
-  static std::uint8_t staging_px[kBubbleStagingWidth *
-                                 kBubbleStagingHeight * 4];
-  const BubbleRasterKey rkey{fps_bubble_displayed_values(overlay),
-                             height};
-  if (!g_bubble_raster_valid || !(g_bubble_raster_key == rkey)) {
-    for (std::uint32_t i = 0; i < kBubbleStagingWidth * extent * 4u; ++i)
-      staging_px[i] = 0;
-    Rgba8Staging fresh{staging_px, kBubbleStagingWidth, height,
-                       kBubbleStagingWidth * 4};
-    ++g_state.diag_raster_runs;
-    if (!fps_bubble_rasterize(overlay, &fresh)) {
-      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
-      g_bubble_raster_valid = false;
-      return 0;
-    }
-    g_bubble_raster_key = rkey;
-    g_bubble_raster_valid = true;
-  }
-  Rgba8Staging staging{staging_px, kBubbleStagingWidth, height,
-                       kBubbleStagingWidth * 4};
   // Bubble bounding box in staging/display pixels (same
   // formulas as fps_bubble_rasterize, so the box matches
-  // the rasterized circle exactly).
+  // the rasterized circle exactly). Validated BEFORE any
+  // clear/raster work: an unusable geometry must not burn
+  // scanout-window time clearing staging it will not draw.
   const std::uint32_t margin = height * overlay.margin_permille / 1000;
   std::uint32_t d = height * overlay.diameter_permille / 1000;
   if (d < 8) d = 8;
@@ -656,6 +643,42 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
     g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
     return 0;
   }
+  static std::uint8_t staging_px[kBubbleStagingWidth *
+                                 kBubbleStagingHeight * 4];
+  const BubbleRasterKey rkey{fps_bubble_displayed_values(overlay),
+                             height};
+  if (!g_bubble_raster_valid || !(g_bubble_raster_key == rkey)) {
+    // Clear only the bubble box, not the full staging width
+    // down to margin+d: the raster writes nothing outside
+    // the box and the blit reads nothing outside it, so the
+    // old 512-wide clear touched ~6x the pixels it needed
+    // to (512x94 vs 77x77 at 2160p simple) inside the
+    // scanout window.
+    for (std::uint32_t row = 0; row < d; ++row)
+      std::memset(staging_px +
+                      ((margin + row) * kBubbleStagingWidth + margin) * 4,
+                  0, d * 4);
+    Rgba8Staging fresh{staging_px, kBubbleStagingWidth, height,
+                       kBubbleStagingWidth * 4};
+    ++g_state.diag_raster_runs;
+    if (!fps_bubble_rasterize(overlay, &fresh)) {
+      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
+      g_bubble_raster_valid = false;
+      g_bubble_expected_written = 0;
+      return 0;
+    }
+    std::uint32_t expected = 0;
+    for (std::uint32_t row = 0; row < d; ++row)
+      for (std::uint32_t col = 0; col < d; ++col)
+        if (staging_px[((margin + row) * kBubbleStagingWidth +
+                        margin + col) * 4 + 3] != 0)
+          ++expected;
+    g_bubble_expected_written = expected;
+    g_bubble_raster_key = rkey;
+    g_bubble_raster_valid = true;
+  }
+  Rgba8Staging staging{staging_px, kBubbleStagingWidth, height,
+                       kBubbleStagingWidth * 4};
   BubbleBlitCache& cache = g_bubble_blit_cache;
   if (!cache.valid || !same_surface(cache.surf, surf) ||
       cache.gpu != gpu || cache.x0 != margin || cache.y0 != margin ||
@@ -678,9 +701,20 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
       cache.offsets);
   g_state.diag_blit_cached = 1;
   g_state.diag_written_last = written;
-  g_state.diag_reason =
-      written ? PNE_NR_REASON_DRAWN : PNE_NR_REASON_DRAW_WROTE_NOTHING;
-  if (written) ++g_state.diag_drawn_frames;
+  // Partial write is a failure, not a drawn frame: the blit
+  // stops at the first out-of-bounds/unpackable pixel, so
+  // written>0 used to count a truncated bubble as success
+  // (drawn_frames++, bubble_drawn logged) with no diag
+  // naming the truncation. written_last keeps the partial
+  // count as evidence; the return is 0.
+  if (!written || written != g_bubble_expected_written) {
+    g_state.diag_reason = written
+        ? PNE_NR_REASON_DRAW_PARTIAL
+        : PNE_NR_REASON_DRAW_WROTE_NOTHING;
+    return 0;
+  }
+  g_state.diag_reason = PNE_NR_REASON_DRAWN;
+  ++g_state.diag_drawn_frames;
   return written;
 }
 
@@ -696,6 +730,7 @@ void pne_nr_runtime_reset(void) {
   // while diag_raster_runs restarts at 0. Both rebuild on
   // demand from their keys, so clearing them is exact.
   g_bubble_raster_valid = false;
+  g_bubble_expected_written = 0;
   g_bubble_raster_key = BubbleRasterKey{};
   g_bubble_blit_cache = BubbleBlitCache{};
 }
@@ -1340,23 +1375,40 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
     uint64_t event_us, PneNrClockUsFn now_us) {
+  // t0 BEFORE the state lock: lock wait is part of the
+  // scanout race (a contended flip thread draws late), and
+  // the old t0-after-lock excluded it. finish() stamps
+  // draw_last/max on EVERY return path -- overlay-off, bad
+  // buffer, unauthorized, unqualified and layout-blocked
+  // flips (the expensive scoring flips among them) used to
+  // return without touching draw_us, leaving the klog
+  // showing the last successful blit's cost as if it were
+  // the current flip's.
+  const std::uint64_t draw_t0 = now_us ? now_us() : 0;
   StateLock lock;
   ++g_state.diag_attempts;
   g_state.diag_written_last = 0;
   g_state.diag_blit_cached = 0;
-  // Time the whole bridge-side pre-write work, not just the
-  // blit: draw_last_us used to start AFTER layout scoring
-  // and the enhance pass, so it understated the scanout race
-  // by the scoring cost (~6ms/host per unlocked flip before
-  // the kLayoutScoreEvery throttle). The flip-event instant
-  // (event_us, 0 = unknown) additionally measures the
-  // event-to-draw-start delay: a fast blit that starts
+  const auto finish = [&](std::uint32_t written) {
+    if (now_us && draw_t0) {
+      const std::uint64_t end_us = now_us();
+      const std::uint64_t dt =
+          end_us >= draw_t0 ? end_us - draw_t0 : 0;
+      g_state.diag_draw_last_us =
+          dt > 0xffffffffull ? 0xffffffffu
+                             : static_cast<std::uint32_t>(dt);
+      if (g_state.diag_draw_last_us > g_state.diag_draw_max_us)
+        g_state.diag_draw_max_us = g_state.diag_draw_last_us;
+    }
+    return written;
+  };
+  // The flip-event instant (event_us, 0 = unknown) measures
+  // the event-to-draw-start delay: a fast blit that starts
   // milliseconds after the flip event still tears, because
   // scanout reaches the bubble's top row ~260us after the
   // event and its bottom row ~1.5ms after. draw_delay_us is
   // that delay (last/max); 0 when event_us is unknown or the
   // clock runs backwards.
-  const std::uint64_t draw_t0 = now_us ? now_us() : 0;
   if (now_us && event_us != 0 && draw_t0 >= event_us) {
     const std::uint64_t delay = draw_t0 - event_us;
     g_state.diag_draw_delay_last_us =
@@ -1369,11 +1421,11 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
   }
   if (!g_state.overlay_on) {
     g_state.diag_reason = PNE_NR_REASON_OVERLAY_OFF;
-    return 0;
+    return finish(0);
   }
   if (!buffer || height > kMaxOverlayHeight) {
     g_state.diag_reason = PNE_NR_REASON_BAD_BUFFER;
-    return 0;
+    return finish(0);
   }
   if (!g_state.bubble_write_authorized) {
     // Fail-closed before any display read/write: layout
@@ -1382,36 +1434,28 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     // unproven. Diag/log and the GPU probe stay live.
     g_state.diag_reason =
         PNE_NR_REASON_DISPLAY_IDENTITY_UNPROVEN;
-    return 0;
+    return finish(0);
   }
   const DisplaySurface surf{pixel_format, tiling_mode, width, height,
                             pitch};
   if (!display_surface_qualified(surf)) {
     g_state.diag_reason = PNE_NR_REASON_SURFACE_UNQUALIFIED;
-    return 0;
+    return finish(0);
   }
   std::uint8_t* pixels = static_cast<std::uint8_t*>(buffer);
   // Layout first, then the (currently disabled) CPU enhance
   // pass, then the bubble. draw_t0 above already covers the
-  // layout/enhance cost: draw_last_us is the whole
-  // bridge-side draw (layout + enhance + raster + blit), the
-  // quantity the scanout race is actually run against.
+  // lock wait and the layout/enhance cost: draw_last_us is
+  // the whole bridge-side draw (lock + layout + enhance +
+  // raster + blit), the quantity the scanout race is
+  // actually run against.
   const LayoutDecision layout =
       decide_layout(surf, pixels, buffer_bytes);
   run_enhance_pass(surf, pixels, buffer_bytes, now_us);
-  if (layout.blocked) return 0;
-  const std::uint32_t written = draw_bubble_staging(
+  if (layout.blocked) return finish(0);
+  return finish(draw_bubble_staging(
       surf, layout.gpu, pixels, buffer_bytes, height,
-      frame_time_us);
-  if (now_us && draw_t0) {
-    const std::uint64_t dt = now_us() - draw_t0;
-    g_state.diag_draw_last_us =
-        dt > 0xffffffffull ? 0xffffffffu
-                           : static_cast<std::uint32_t>(dt);
-    if (g_state.diag_draw_last_us > g_state.diag_draw_max_us)
-      g_state.diag_draw_max_us = g_state.diag_draw_last_us;
-  }
-  return written;
+      frame_time_us));
 }
 PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   StateLock lock;
