@@ -17,3 +17,4 @@ the transferred version, and every component logs in the test.
 
 `component_status` is logged at every plugin load so no
 component can be silently absent from a klog capture.
+| PM4 | candidate encoder/validator, submit off | `component_status ... pm4=encoder_validator_gated_submit_off`, `pm4_direct candidate_dwords=` | driver-encode comparison + scratch submit proof |
