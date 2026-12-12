@@ -340,10 +340,16 @@ int main() {
     in.synthesized_at_us = in.now_us;
     in.vsync_period_us = 16666;
     assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
+    // Armed synthesized content is not yet authorized:
+    // may_present_generated rises only on the closed DONE
+    // proof below, never at arm/submit/present alone.
+    assert(!pne_fg_substitute_may_present_generated(&x));
     const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
     assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
     pne_fg_substitute_record_submit(&x, 1010000, 0, 0);
+    assert(!pne_fg_substitute_may_present_generated(&x));
     assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(!pne_fg_substitute_may_present_generated(&x));
     assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
     assert(pne_fg_substitute_may_present_generated(&x));
   }

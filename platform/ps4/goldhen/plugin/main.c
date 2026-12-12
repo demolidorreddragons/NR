@@ -1041,6 +1041,7 @@ static void own_flip_attempt_submit(
    pne_own_flip_exec_latch(exec, "own_flip_midpoint_missed");
   return;
  }
+ pne_own_flip_exec_set_content(exec, fg.synthesized);
  const int32_t flip_result = g_submit_flip(
   handle, surface->index, ORBIS_VIDEO_OUT_FLIP_VSYNC,
   PNE_OWN_FLIP_ARG);
@@ -1050,9 +1051,10 @@ static void own_flip_attempt_submit(
   plan->interval_us, previous_present_us, submit_us,
   flip_result);
  final_printf("own_flip_submit result=%d index=%d "
-  "previous=%d content=%s interval_us=%llu blocker=%s "
-  "gen=%llu\n",
+  "previous=%d content=%s may_present_generated=%d "
+  "interval_us=%llu blocker=%s gen=%llu\n",
   flip_result, surface->index, current, content,
+  pne_own_flip_may_present_generated(exec),
   (unsigned long long)plan->interval_us,
   pne_own_flip_exec_blocker(exec),
   (unsigned long long)disp->generation);
@@ -2042,12 +2044,16 @@ static void *flip_event_thread(void *arg) {
       }
      }
      arm_in.now_us = pne_now_us();
+     int arm_may_present = 0;
      pthread_mutex_lock(&g_fg_substitute_lock);
      arm_blocker =
          pne_fg_substitute_arm(&g_fg_substitute, &arm_in);
      if (!strcmp(arm_blocker, "none")) {
       atomic_store(&g_fg_substitute_active, true);
       atomic_store(&g_fg_substitute_armed, true);
+      arm_may_present =
+          pne_fg_substitute_may_present_generated(
+              &g_fg_substitute);
      }
      pthread_mutex_unlock(&g_fg_substitute_lock);
      if (!strcmp(arm_blocker, "none"))
@@ -2062,7 +2068,10 @@ static void *flip_event_thread(void *arg) {
        (unsigned long long)own_surface.measured_copy_us,
        content_synthesized ? "fg_synthesis"
                            : "raw_copy_proof",
-       content_synthesized && prior_proven,
+       // 0 at arm time by construction: only a closed
+       // DONE proof over synthesized content raises it
+       // (fg_substitute_observe), never the arm itself.
+       arm_may_present,
        (unsigned long long)arm_in.previous_sequence,
        (unsigned long long)arm_in.current_sequence,
        (unsigned long long)arm_in.submit_sequence,
@@ -3269,10 +3278,15 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   pne_nr_runtime_build_id());
  // Component inventory: every component names itself in klog
  // at load, present or blocked (Deniz: log all components).
- // DLSZIKA graph106/plan proven on host, dispatch gated.
+ // Honest states only: DLSZIKA graph106/plan proven on host,
+ // dispatch gated; FG presentation gated off until its
+ // device proofs exist (content today is at most the
+ // raw-copy proof frame, never a generated frame); menu is
+ // a separate package.
  final_printf("component_status bubble=simple_code "
   "pixels=probe shader_gpu=selftest_gated "
-  "dlszika=graph106_plan_gated_dispatch_off fg=substitute_opt_in_off "
+  "dlszika=graph106_plan_gated_dispatch_off "
+  "fg=substitute_synthesis_opt_in_off_raw_copy_proof_only "
   "export=verify_thread menu=separate_pkg_unproven "
   "flicker=no_load_toast deploy=head_pinned "
   "pm4=encoder_validator_gated_submit_off\n");
