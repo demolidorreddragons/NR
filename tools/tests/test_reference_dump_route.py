@@ -89,6 +89,94 @@ class SemanticsProbeTests(unittest.TestCase):
         self.assertEqual(len(result["transition_records"]), 4)
         self.assertIn("NOT", result["verdict"])
 
+    def _real_schema_manifest(self, topo=(5, 0), n_shapes=40):
+        # Synthetic fixture in the REAL evidenced schema (discovery
+        # 2026-12-12): 12 top-level keys, 11 tensor keys. Block
+        # contents invented only to prove verbatim emission.
+        tensors = [{
+            "block_id": 0, "dtype": "float16", "is_input": False,
+            "is_intermediate": False, "is_output": False,
+            "is_weight": True, "layout": "nchw", "name": "w0",
+            "offset": 0, "shape": [2, 2], "size": 8}]
+        for i in range(n_shapes):
+            tensors.append({
+                "block_id": 5, "dtype": "float16", "is_input": True,
+                "is_intermediate": True, "is_output": False,
+                "is_weight": False, "layout": "nchw",
+                "name": f"a{i}", "offset": i * 2,
+                "shape": [1, i + 1, 1080, 1920], "size": 2})
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps({
+            "blocks": [
+                {"id": 0, "op": "conv", "inputs": ["in"],
+                 "outputs": ["a0"], "attrs": {"stride": 1}},
+                {"id": 5, "type": "transition", "inputs": [0],
+                 "outputs": ["out"]}],
+            "max_dispatch_threads": 256,
+            "max_intermediate_size": 4096,
+            "model_name": "synthetic",
+            "source_commit": "deadbeef",
+            "tensors": tensors,
+            "topo_order": list(topo),
+            "total_weights_size": 16,
+            "version_major": 1, "version_minor": 2,
+            "version_patch": 3,
+            "weights_sha256": "a" * 64}))
+        return path
+
+    def test_real_schema_graph_metadata_emitted_whole(self):
+        result = route.semantics_probe(self._real_schema_manifest())
+        graph = result["graph"]
+        self.assertEqual(graph["model_name"], "synthetic")
+        self.assertEqual(graph["source_commit"], "deadbeef")
+        self.assertEqual(graph["version"], {
+            "version_major": 1, "version_minor": 2,
+            "version_patch": 3})
+        self.assertEqual(graph["total_weights_size"], 16)
+        self.assertEqual(graph["max_dispatch_threads"], 256)
+        self.assertEqual(graph["max_intermediate_size"], 4096)
+        self.assertEqual(graph["weights_sha256"], "a" * 64)
+        self.assertEqual(graph["block_count"], 2)
+        self.assertEqual(graph["blocks"][0]["op"], "conv")
+        self.assertEqual(graph["blocks"][0]["attrs"], {"stride": 1})
+        self.assertEqual(graph["blocks"][1]["type"], "transition")
+        self.assertFalse(graph["blocks_truncated"])
+        self.assertEqual(graph["topo_order"], [5, 0])
+        self.assertTrue(
+            graph["topo_order_is_permutation_of_block_ids"])
+        self.assertEqual(graph["tensor_count"], 41)
+        self.assertEqual(graph["tensors"][0], {
+            "name": "w0", "block_id": 0, "shape": [2, 2],
+            "offset": 0, "size": 8, "dtype": "float16",
+            "layout": "nchw", "is_input": False,
+            "is_intermediate": False, "is_output": False,
+            "is_weight": True})
+        self.assertFalse(graph["tensors_truncated"])
+        # Shapes are no longer truncated to 16 distinct values.
+        shapes = result["semantic_field_values"]["shape"]
+        self.assertEqual(len(shapes), 41)
+        self.assertFalse(
+            result["semantic_field_values_truncated"]["shape"])
+        self.assertIn("graph", result["verdict"])
+
+    def test_topo_not_permutation_is_reported_not_hidden(self):
+        result = route.semantics_probe(
+            self._real_schema_manifest(topo=(0, 0)))
+        self.assertFalse(
+            result["graph"]["topo_order_is_permutation_of_block_ids"])
+
+    def test_graph_caps_report_truncation(self):
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps({
+            "blocks": [{"id": i} for i in range(600)],
+            "topo_order": list(range(600)),
+            "tensors": []}))
+        graph = route.semantics_probe(path)["graph"]
+        self.assertEqual(graph["block_count"], 600)
+        self.assertEqual(len(graph["blocks"]),
+                         route.MAX_GRAPH_BLOCKS)
+        self.assertTrue(graph["blocks_truncated"])
+
     def test_semantic_fields_are_surfaced_verbatim(self):
         result = route.semantics_probe(self._manifest(
             {"dtype": "e4m3", "shape": [2, 3], "scale": 0.5}))
