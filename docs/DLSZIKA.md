@@ -36,7 +36,7 @@ peso dentro dele e sem overlap). Nenhum total é fixado no código.
   como permutação exata dos ids de bloco, tensor só referencia
   bloco existente, flags consistentes (peso não é ativação; todo
   tensor tem papel), chaves fora do schema recusadas, perfil
-  67 blocos/157 tensores/`weights_sha256` e tamanho+SHA do
+  106 blocos/157 tensores/`weights_sha256` e tamanho+SHA do
   `weights.bin` conferidos contra a evidência acima.
 - `tools/reference_dump_route.py semantics_probe`/`discover`
   emite o metadata de grafo completo e limitado: `blocks`
@@ -89,3 +89,41 @@ ligado por este trabalho:
   pelo loader, mas ainda não emitidos como evidência).
 
 Sem isso, DLSZIKA não pode ser declarado funcionando no PS4 Pro.
+
+## Grafo real provado (discovery 2026-12-12, artefato lido)
+
+Manifesto reconstruído do artefato `nr-reference-dump-discovery`
+carrega no loader com perfil exigido (`err=none`): **106 blocos**
+(não 67), `topo_order` 0..105, `source_commit 9d08f41` casa o
+grafo pinado, modelo `DLSS-NR` 310.8.3, ops Input×1, Conv×64,
+Attention×16, Linear×16, LayerNorm×8, Output×1. Entradas
+`input_color` [1,3,1080,1920], `input_depth` [1,1,1080,1920],
+`input_motion_vectors` [1,2,1080,1920]; saída `output_color`
+[1,3,2160,3840]; 157 tensores f16 NCHW (153 pesos flat, 3
+entradas, 1 saída). `weights_sha256` é array de 4 uint64 cujo
+hex big-endian é o SHA do `weights.bin`. `total_weights_size`
+147689898 = soma exata dos payloads; offsets são coordenadas
+de stream com header por tensor, extent 147695434 — 24 bytes
+além do arquivo (147695410). Layout de slice não provado.
+
+Correções do loader nesta rodada: `block_id`/`name`/`op_type`/
+`attrs` reais (antes `id`/`op` inventados), sha array, tensor
+`block_id` assinado (-1 entradas, 71 saída, dono 0..70 nos
+pesos), perfil 106, soma de payload = total, slices sem
+overlap, fit slice×arquivo reportado sem falhar o load.
+
+Implementado também: kernels CPU de referência Linear,
+LayerNorm, Attention (scaled dot-product) e Conv2d NCHW,
+parametrizados e testados com matemática sintética rotulada;
+plano de grafo (`ceded_graph_plan`) percorre `topo_order`,
+conta ops e falha fechado em op desconhecida. Log do plugin:
+`dlszika=graph106_plan_gated_dispatch_off`.
+
+Bloqueios restantes, sem chute: `attrs` vazios em 106/106
+(sem kernel/stride/heads/eps/ativação declarados),
+inputs/outputs dos blocos nomeiam tensores de peso (sem wiring
+de ativação nem shapes intermediárias), ordem interna dos
+pesos flat, layout de slice (extent arquivo+24),
+pré/pós-processamento e `transitionScale`. Dispatch GCN8
+segue gated (`dispatch_allowed=false`) até isso ser provado;
+DLSZIKA ainda não é declarado funcionando no PS4 Pro.
