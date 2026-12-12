@@ -486,6 +486,79 @@ typedef struct PneNrOverlayDiag {
 } PneNrOverlayDiag;
 PneNrOverlayDiag pne_nr_runtime_overlay_diag(void);
 
+// --- FG synthesis wiring (fg_synthesis_gate.h) ---
+//
+// The own-flip attempt in main.c calls this before touching
+// the generated surface. Default OFF: without the separate
+// fg_synthesis opt-in the result is
+// fg_synthesis_opt_in_missing, no pixel is read and the
+// generated surface is untouched, so the existing raw-copy
+// own-flip proof path is unchanged. With the opt-in on, the
+// gate (fg_synthesis_gate.h) and then the host executor
+// (frame_generator_executor_execute ->
+// a2r10_synthesize_blocks) re-validate every proof; any
+// missing proof leaves the surface untouched and main.c
+// aborts the attempt instead of presenting a raw copy as
+// generated. Synthesized content is written only into the
+// owned generated surface; may_present_generated stays 0
+// until presentation is proven on device, and pending==0
+// at the submit instant remains the planner's requirement,
+// not this seam's to relax. synthesis_cost_us must be a
+// console-measured cost (0 = uncalibrated, fail closed);
+// measured_synthesis_us reports the actual run time via the
+// caller's clock (0 when synthesis did not run or no clock),
+// which is the calibration evidence a future device run
+// feeds back -- never a host number.
+typedef struct PneNrFgSynthesisInput {
+  const void* previous;   // previous real frame pixels
+  const void* current;    // current real frame pixels
+  void* generated;        // owned generated surface pixels
+  int32_t pixel_format;
+  int32_t tiling_mode;    // synthesis requires 1 (linear)
+  uint32_t width;
+  uint32_t height;
+  uint32_t pitch;         // pixels, >= width
+  int32_t previous_index;
+  int32_t current_index;
+  int32_t generated_index;  // outside the game range
+  uint32_t registered_count;  // game buffers in the range
+  uint64_t generation;    // registration generation
+  uint64_t previous_sequence;
+  uint64_t current_sequence;  // must be previous + 1
+  uint64_t previous_present_us;
+  uint64_t generated_present_us;  // midpoint instant
+  uint64_t current_present_us;
+  uint64_t now_us;
+  uint64_t submit_by_us;  // synthesis must finish by here
+  uint64_t interval_us;
+  uint32_t cadence_intervals;
+  uint64_t cadence_jitter_us;
+  uint64_t synthesis_cost_us;  // console-measured; 0 unknown
+  int opt_in;
+  int generated_owned;
+  int pixels_coherent;
+  int identity_proven;
+  int layout_proven;
+  int layout_neo;  // proven layout: 1 = Neo, 0 = base
+  int decision_authorized;
+  int own_flip_proven;
+  int pacing_proven;
+  int fallback_proven;
+  PneNrClockUsFn clock_us;  // may be NULL
+} PneNrFgSynthesisInput;
+typedef struct PneNrFgSynthesisResult {
+  int synthesized;          // generated surface holds FG frame
+  int may_present_generated;  // always 0 in this revision
+  const char* blocker;      // "none" only when synthesized
+  uint32_t presentation_blockers;  // FrameGenPresentationBlocker
+  uint32_t blocks_total;
+  uint32_t blocks_matched;
+  uint32_t blocks_fallback;
+  uint64_t measured_synthesis_us;
+} PneNrFgSynthesisResult;
+PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
+    const PneNrFgSynthesisInput* input);
+
 #ifdef __cplusplus
 }
 #endif
