@@ -46,6 +46,34 @@ assert "BACKUP_RENAME_FAILED_ACTIVE_PRX_UNTOUCHED" in workflow
 assert "SWAP_FAILED_AND_ROLLBACK_FAILED_MANUAL_RESTORE_FROM_$backup" in workflow
 assert "SWAP_RENAME_FAILED_ROLLED_BACK" in workflow
 
+# Exact-artifact gate: the deploy must resolve the live main
+# HEAD and accept only a successful push build of that exact
+# commit. Selecting the "latest green" run deployed a stale
+# artifact (4d78500) after main moved to efc9506. No green
+# build for the current main HEAD means fail closed before
+# any artifact download; never fall back to an older build.
+assert "DEPLOY_WORKFLOW_NOT_DISPATCHED_FROM_MAIN" in workflow
+assert 'git/ref/heads/main' in workflow
+assert "MAIN_HEAD_SHA_UNREADABLE" in workflow
+assert "head_sha=$mainHeadSha" in workflow
+assert "$_.head_sha -eq $mainHeadSha" in workflow
+assert "NO_SUCCESSFUL_PRX_BUILD_FOR_MAIN_HEAD" in workflow
+assert "BUILD_HEAD_SHA_MISMATCH" in workflow
+assert "if ($run.head_sha -ne $mainHeadSha)" in workflow
+assert "Download latest green" not in workflow
+gate_pos = workflow.index("NO_SUCCESSFUL_PRX_BUILD_FOR_MAIN_HEAD")
+download_pos = workflow.index("archive_download_url")
+assert gate_pos < download_pos, (
+    "main-HEAD artifact gate must fail before any download"
+)
+# The gate is re-checked in the swap step before console
+# contact, so main moving mid-run also fails closed.
+assert "MAIN_MOVED_SINCE_ARTIFACT_SELECTION" in workflow
+assert "ARTIFACT_MAIN_HEAD_RECHECK_OK" in workflow
+recheck_pos = workflow.index("MAIN_MOVED_SINCE_ARTIFACT_SELECTION")
+listing_pos = workflow.index("$listing = Get-Listing")
+assert recheck_pos < listing_pos
+
 # The SHA256SUMS PRX entry must be unambiguous: duplicate
 # entries used to resolve last-wins with no error.
 assert "SHA256SUMS_PRX_ENTRY_AMBIGUOUS" in workflow
