@@ -510,3 +510,97 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertNotIn("Deniz", json.dumps(redacted))
         self.assertIn("%USERPROFILE%", redacted["a"])
         self.assertIn("%USERPROFILE%", redacted["b"])
+
+
+def _ceded_fixture(root: Path, weights: bytes = b"W" * 64,
+                   mutate=None):
+    """Synthetic DLSZIKA pair: 2 blocks / 3 tensors, injected pin."""
+    d = root / "models" / "test"
+    d.mkdir(parents=True)
+    (d / "weights.bin").write_bytes(weights)
+    sha = hashlib.sha256(weights).hexdigest()
+    manifest = {
+        "blocks": [{"id": 0}, {"id": 1}],
+        "max_dispatch_threads": 1, "max_intermediate_size": 1,
+        "model_name": "nr", "source_commit": "synthetic",
+        "tensors": [
+            {"block_id": 0, "dtype": "float16", "is_input": True,
+             "is_intermediate": False, "is_output": False,
+             "is_weight": False, "layout": "nchw", "name": "in",
+             "offset": 0, "shape": [1, 3, 4, 4], "size": 96},
+            {"block_id": 0, "dtype": "float16", "is_input": False,
+             "is_intermediate": False, "is_output": False,
+             "is_weight": True, "layout": "nchw", "name": "w0",
+             "offset": 0, "shape": [16], "size": 32},
+            {"block_id": 1, "dtype": "float16", "is_input": False,
+             "is_intermediate": False, "is_output": True,
+             "is_weight": False, "layout": "nchw", "name": "out",
+             "offset": 0, "shape": [1, 3, 8, 8], "size": 384},
+        ],
+        "topo_order": [0, 1], "total_weights_size": len(weights),
+        "version_major": 1, "version_minor": 0, "version_patch": 0,
+        "weights_sha256": sha,
+    }
+    if mutate:
+        mutate(manifest)
+    (d / "manifest.json").write_text(json.dumps(manifest))
+    return d, len(weights), sha
+
+
+class CededPairTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _locate(self, roots):
+        return stage.locate_ceded_pair(
+            roots, expected_bytes=self.n, expected_sha256=self.h,
+            block_count=2, tensor_count=3)
+
+    def test_locate_real_layout_missing_roots_ok(self):
+        d, self.n, self.h = _ceded_fixture(self.root)
+        verdict = self._locate(
+            [self.root / "models", self.root / "original",
+             self.root / "originals", self.root])
+        self.assertEqual(verdict["kind"], "dlszika_ceded_pair")
+        self.assertEqual(verdict["weights"]["sha256"], self.h)
+        self.assertEqual(len(verdict["search"]["roots_missing"]), 2)
+
+    def test_absent_pair_returns_none(self):
+        self.assertIsNone(stage.locate_ceded_pair([self.root]))
+
+    def test_invalid_pair_fails_closed(self):
+        d, self.n, self.h = _ceded_fixture(
+            self.root,
+            mutate=lambda m: m.update(weights_sha256="0" * 64))
+        with self.assertRaises(stage.StageError) as cm:
+            self._locate([self.root / "models"])
+        self.assertIn("weights_sha256_mismatch", str(cm.exception))
+
+    def test_stage_pair_and_idempotent_and_rollback(self):
+        d, self.n, self.h = _ceded_fixture(self.root)
+        pair = self._locate([self.root / "models"])
+        ftp = FakeFTP()
+        verdict = stage.stage_pair_to_console(ftp, pair, run_id="t1")
+        self.assertEqual(verdict["status"], "staged")
+        self.assertEqual(
+            ftp.files[stage.CEDED_WEIGHTS_DEVICE_NAME], b"W" * 64)
+        self.assertIn(stage.CEDED_MANIFEST_DEVICE_NAME, ftp.files)
+        again = stage.stage_pair_to_console(ftp, pair, run_id="t2")
+        self.assertEqual(again["status"], "already_present")
+        # Corrupt manifest readback on a fresh console with old
+        # finals: both old files must be restored.
+        old = {stage.CEDED_WEIGHTS_DEVICE_NAME: b"old-weights",
+               stage.CEDED_MANIFEST_DEVICE_NAME: b"old-manifest"}
+        ftp2 = FakeFTP(files=dict(old),
+                       corrupt_names={stage.CEDED_MANIFEST_DEVICE_NAME})
+        with self.assertRaises(stage.StageError) as cm:
+            stage.stage_pair_to_console(ftp2, pair, run_id="t3")
+        self.assertIn("backup_restore=", str(cm.exception))
+        self.assertEqual(ftp2.files[stage.CEDED_WEIGHTS_DEVICE_NAME],
+                         b"old-weights")
+        self.assertEqual(ftp2.files[stage.CEDED_MANIFEST_DEVICE_NAME],
+                         b"old-manifest")

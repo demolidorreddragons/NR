@@ -85,6 +85,31 @@ except ImportError:  # pragma: no cover - exercised by CLI use
 
 DEVICE_DIR = "/data/GoldHEN"
 DEVICE_NAME = "ps4_neural_engine_packed_stage.bin"
+# DLSZIKA ceded pair (PR #145 real schema): models/test/manifest.json
+# + weights.bin. The packed-v1 stage above does not exist on the
+# runner PC (staging run 49036278090: wrong roots, 0 candidates);
+# the ceded pair is the real export Deniz provided. Weights pin is
+# the evidenced profile (ceded_neural.h); the manifest is validated
+# against the real schema and its declared weights_sha256 must match
+# the pin. Device names are new: the packed-stage verifier keeps its
+# own path/gate untouched and never reads these files as packed-v1.
+CEDED_WEIGHTS_BYTES = 147695410
+CEDED_WEIGHTS_SHA256 = (
+    "836f445d06ecd2e59bb9f17b84b91c143396fd76ccda1c9dc7fe81d5edd548f4")
+CEDED_MANIFEST_DEVICE_NAME = "ps4_neural_engine_dlszika_manifest.json"
+CEDED_WEIGHTS_DEVICE_NAME = "ps4_neural_engine_dlszika_weights.bin"
+CEDED_BLOCK_COUNT = 67
+CEDED_TENSOR_COUNT = 157
+CEDED_MANIFEST_KEYS = {
+    "blocks", "max_dispatch_threads", "max_intermediate_size",
+    "model_name", "source_commit", "tensors", "topo_order",
+    "total_weights_size", "version_major", "version_minor",
+    "version_patch", "weights_sha256",
+}
+CEDED_TENSOR_KEYS = {
+    "block_id", "dtype", "is_input", "is_intermediate", "is_output",
+    "is_weight", "layout", "name", "offset", "shape", "size",
+}
 DEVICE_PATH = f"{DEVICE_DIR}/{DEVICE_NAME}"
 CHUNK_BYTES = 1024 * 1024
 MAX_SCAN_FILES = 20000
@@ -363,6 +388,160 @@ def locate_and_verify(manifest_path: Path | None = None,
                              expected_sha256)
 
 
+# ------------------------------------------------------- DLSZIKA ceded pair
+def _is_uint(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def validate_ceded_pair(manifest_path: Path, weights_path: Path,
+                        expected_bytes: int = CEDED_WEIGHTS_BYTES,
+                        expected_sha256: str = CEDED_WEIGHTS_SHA256,
+                        block_count: int = CEDED_BLOCK_COUNT,
+                        tensor_count: int = CEDED_TENSOR_COUNT) -> dict:
+    """Validate the ceded DLSZIKA pair fail-closed (real schema).
+
+    Manifest: exact top-level keys, block_count blocks with unique
+    ids, topo_order an exact permutation, tensor_count tensors with
+    exact keys, float16/nchw, block references, consistent flags,
+    weight slices inside the weights file without overlap, and the
+    declared weights_sha256 equal to the evidenced pin. Weights:
+    exact size + streaming SHA-256 against the pin. No payload is
+    returned, only paths/sizes/hashes.
+    """
+    for p, label in ((manifest_path, "manifest"),
+                     (weights_path, "weights")):
+        if p.is_symlink():
+            raise StageError(f"ceded_{label}_is_symlink path={p}")
+        if not p.is_file():
+            raise StageError(f"ceded_{label}_not_found path={p}")
+    weights = verify_stage_file(weights_path, expected_bytes,
+                                expected_sha256)
+    try:
+        manifest = json.loads(
+            manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise StageError(f"ceded_manifest_unreadable: {e}") from e
+    if not isinstance(manifest, dict) \
+            or set(manifest) != CEDED_MANIFEST_KEYS:
+        raise StageError(
+            "ceded_manifest_schema_mismatch keys="
+            f"{sorted(manifest) if isinstance(manifest, dict) else type(manifest).__name__}")
+    if manifest["weights_sha256"] != expected_sha256:
+        raise StageError(
+            "ceded_manifest_weights_sha256_mismatch declared="
+            f"{manifest['weights_sha256']!r} expected={expected_sha256}")
+    total = manifest["total_weights_size"]
+    if not _is_uint(total) or total > expected_bytes:
+        raise StageError(
+            f"ceded_total_weights_size_invalid value={total!r} "
+            f"weights_bytes={expected_bytes}")
+    blocks, topo, tensors = (manifest["blocks"], manifest["topo_order"],
+                             manifest["tensors"])
+    if not isinstance(blocks, list) or len(blocks) != block_count:
+        raise StageError(
+            f"ceded_block_count_mismatch expected={block_count}")
+    block_ids = []
+    for b in blocks:
+        if not isinstance(b, dict) or not _is_uint(b.get("id")):
+            raise StageError("ceded_block_invalid missing uint id")
+        block_ids.append(b["id"])
+    if len(set(block_ids)) != len(block_ids):
+        raise StageError("ceded_block_ids_duplicated")
+    if not isinstance(topo, list) or sorted(
+            [t for t in topo if _is_uint(t)]) != sorted(block_ids) \
+            or len(topo) != len(block_ids):
+        raise StageError("ceded_topo_order_not_permutation")
+    if not isinstance(tensors, list) or len(tensors) != tensor_count:
+        raise StageError(
+            f"ceded_tensor_count_mismatch expected={tensor_count}")
+    slices = []
+    for t in tensors:
+        if not isinstance(t, dict) or set(t) != CEDED_TENSOR_KEYS:
+            raise StageError("ceded_tensor_schema_mismatch")
+        if t["dtype"] != "float16" or t["layout"] != "nchw":
+            raise StageError(
+                f"ceded_tensor_dtype_layout_unproven name={t['name']!r}")
+        if t["block_id"] not in set(block_ids):
+            raise StageError(
+                f"ceded_tensor_block_unknown name={t['name']!r}")
+        flags = [t[k] for k in ("is_input", "is_intermediate",
+                                "is_output", "is_weight")]
+        if not all(isinstance(f, bool) for f in flags) \
+                or not any(flags) \
+                or (t["is_weight"] and any(flags[:3])):
+            raise StageError(
+                f"ceded_tensor_flags_inconsistent name={t['name']!r}")
+        if not _is_uint(t["offset"]) or not _is_uint(t["size"]):
+            raise StageError(
+                f"ceded_tensor_slice_invalid name={t['name']!r}")
+        if t["is_weight"]:
+            if t["offset"] + t["size"] > expected_bytes:
+                raise StageError(
+                    f"ceded_weight_slice_out_of_bounds name={t['name']!r}")
+            if t["size"]:
+                slices.append((t["offset"], t["offset"] + t["size"],
+                               t["name"]))
+    slices.sort()
+    for (_, prev_end, prev), (start, _, name) in zip(slices, slices[1:]):
+        if start < prev_end:
+            raise StageError(
+                f"ceded_weight_slices_overlap {prev!r} {name!r}")
+    manifest_bytes = manifest_path.stat().st_size
+    return {
+        "kind": "dlszika_ceded_pair",
+        "manifest": {"path": str(manifest_path),
+                     "bytes": manifest_bytes,
+                     "sha256": sha256_file(manifest_path),
+                     "device_name": CEDED_MANIFEST_DEVICE_NAME},
+        "weights": {**weights, "device_name": CEDED_WEIGHTS_DEVICE_NAME},
+        "blocks": block_count, "tensors": tensor_count,
+        "total_weights_size": total,
+    }
+
+
+def locate_ceded_pair(search_roots: list[Path] | None = None,
+                      **validate_kwargs) -> dict | None:
+    """Find models/test/manifest.json + weights.bin under the roots.
+
+    Missing roots (the old original/originals) are reported, never
+    fatal by themselves. Returns None only when no candidate pair
+    exists at all; a candidate that fails validation, or several
+    distinct valid pairs, fail closed.
+    """
+    roots = search_roots if search_roots is not None \
+        else default_search_roots()
+    candidates: dict[str, tuple[Path, Path]] = {}
+    roots_missing = []
+    for root in roots:
+        if not root.is_dir() or root.is_symlink():
+            roots_missing.append(str(root))
+            continue
+        for rel in (("test",), (), ("models", "test"), ("models",)):
+            d = root.joinpath(*rel)
+            manifest, weights = d / "manifest.json", d / "weights.bin"
+            if manifest.is_file() and weights.is_file() \
+                    and not manifest.is_symlink() \
+                    and not weights.is_symlink():
+                candidates[str(d.resolve())] = (manifest, weights)
+    if not candidates:
+        return None
+    valid = []
+    for manifest, weights in candidates.values():
+        valid.append(validate_ceded_pair(manifest, weights,
+                                         **validate_kwargs))
+    distinct = {v["weights"]["sha256"] + v["manifest"]["sha256"]
+                for v in valid}
+    if len(distinct) > 1:
+        raise StageError(
+            "ceded_pair_ambiguous: multiple distinct valid pairs "
+            f"{sorted(candidates)}")
+    verdict = valid[0]
+    verdict["search"] = {"roots": [str(r) for r in roots],
+                         "roots_missing": roots_missing,
+                         "candidates": sorted(candidates)}
+    return verdict
+
+
 # --------------------------------------------------------------------- FTP
 def _hash_ftp_download(ftp, remote_name: str) -> tuple[int, str]:
     """Stream a remote file through RETR and hash it; never hold it."""
@@ -574,6 +753,118 @@ def stage_to_console(ftp, local_path: Path, *, run_id: str,
     return verdict
 
 
+def stage_pair_to_console(ftp, pair: dict, *, run_id: str,
+                          remote_dir: str = DEVICE_DIR) -> dict:
+    """Stage the DLSZIKA pair as one unit over an open FTP session.
+
+    Both temps upload and readback-verify before any final is
+    touched; existing finals are backed up, weights rename first
+    and manifest last (a manifest on the console always has its
+    weights beside it), finals readback-verify, and ANY failure
+    restores both backups / removes unbacked finals and deletes
+    temps. Idempotent when both finals already match.
+    """
+    if not RUN_ID_RE.fullmatch(run_id or ""):
+        raise StageError(f"stage_unsafe_run_id run_id={run_id!r}")
+    items = []
+    for key in ("weights", "manifest"):  # manifest lands last
+        info = pair[key]
+        local = Path(info["path"])
+        verified = verify_stage_file(local, info["bytes"], info["sha256"])
+        items.append({**info, **verified,
+                      "temp": f"{info['device_name']}.tmp-{run_id}",
+                      "backup": f"{info['device_name']}"
+                                f".pre-stage-{run_id}.bak"})
+    try:
+        ftp.cwd(remote_dir)
+    except Exception as e:
+        raise StageError(f"stage_ftp_cwd_failed dir={remote_dir}: {e}") \
+            from e
+    listing = _remote_listing(ftp)
+    if listing is None:
+        raise StageError(
+            "stage_remote_existence_unknown: directory listing failed; "
+            "refusing to upload or overwrite without a proven backup")
+    collisions = [i[n] for i in items for n in ("temp", "backup")
+                  if i[n] in listing]
+    if collisions:
+        raise StageError(
+            f"stage_remote_name_collision names={collisions}")
+    for i in items:
+        i["existing"] = _remote_size(ftp, i["device_name"])
+        i["should_back_up"] = i["device_name"] in listing \
+            or i["existing"] is not None
+        i["already"] = False
+        if i["existing"] == i["bytes"]:
+            got, sha = _hash_ftp_download(ftp, i["device_name"])
+            i["already"] = got == i["bytes"] and sha == i["sha256"]
+    if all(i["already"] for i in items):
+        return {**pair, "status": "already_present",
+                "remote_paths": [f"{remote_dir}/{i['device_name']}"
+                                 for i in items]}
+    backed_up, installed, temps = [], [], []
+    try:
+        for i in items:
+            if i["already"]:
+                continue
+            temps.append(i)
+            with Path(i["path"]).open("rb") as f:
+                ftp.storbinary(f"STOR {i['temp']}", f)
+            got, sha = _hash_ftp_download(ftp, i["temp"])
+            if got != i["bytes"] or sha != i["sha256"]:
+                raise StageError(
+                    f"stage_temp_readback_mismatch remote={i['temp']} "
+                    f"bytes={got} sha256={sha}")
+        for i in items:
+            if i["already"]:
+                continue
+            if i["should_back_up"]:
+                ftp.rename(i["device_name"], i["backup"])
+                backed_up.append(i)
+            ftp.rename(i["temp"], i["device_name"])
+            installed.append(i)
+            temps.remove(i)
+            got, sha = _hash_ftp_download(ftp, i["device_name"])
+            if got != i["bytes"] or sha != i["sha256"]:
+                raise StageError(
+                    f"stage_final_readback_mismatch "
+                    f"remote={i['device_name']} bytes={got} sha256={sha}")
+    except BaseException as e:
+        restores = []
+        for i in reversed(items):
+            if i in backed_up:
+                restores.append(
+                    f"{i['device_name']}:"
+                    + _restore_backup(ftp, i["backup"],
+                                      i["device_name"], i["existing"]))
+            elif i in installed:
+                try:
+                    ftp.delete(i["device_name"])
+                    restores.append(
+                        f"{i['device_name']}:removed_unbacked_final")
+                except Exception:
+                    restores.append(
+                        f"{i['device_name']}:remove_unbacked_final_failed")
+        for i in temps:
+            try:
+                ftp.delete(i["temp"])
+            except Exception:
+                pass
+        restore = ",".join(restores) or "restore_not_needed"
+        if isinstance(e, StageError):
+            raise StageError(f"{e} backup_restore={restore}") from e
+        if isinstance(e, Exception):
+            raise StageError(
+                f"stage_ftp_failed: {type(e).__name__}: {e} "
+                f"backup_restore={restore}") from e
+        raise
+    return {**pair, "status": "staged",
+            "remote_paths": [f"{remote_dir}/{i['device_name']}"
+                             for i in items],
+            "backups": [i["backup"] if i in backed_up else None
+                        for i in items]}
+
+
 def connect_ftp(host: str, port: int = 2121, timeout: int = 30) -> ftplib.FTP:
     """Anonymous passive FTP, same convention as the PRX deploy."""
     try:
@@ -613,6 +904,10 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--redact-home", action="store_true",
                        help="accepted for compatibility; home is "
                             "always redacted in verdicts")
+        p.add_argument("--ceded", action="store_true",
+                       help="stage the DLSZIKA ceded pair "
+                            "(models/test/manifest.json + weights.bin); "
+                            "default auto-locate tries it first")
         p.add_argument("--out", type=Path)
         if name == "stage":
             p.add_argument("--ps4-ip", default="192.168.0.17")
@@ -622,20 +917,45 @@ def main(argv: list[str] | None = None) -> int:
                            help="actually FTP-transfer; default is dry-run")
     args = parser.parse_args(argv)
     try:
-        verdict = locate_and_verify(args.manifest, args.stage,
-                                    search_roots=args.search_root)
+        # No explicit source: the ceded DLSZIKA pair is the real
+        # export on the runner PC, so it wins over the packed-v1
+        # scan (whose roots original/originals do not exist and
+        # which found 0 candidates in run 49036278090). An invalid
+        # ceded candidate fails closed inside locate_ceded_pair;
+        # only its total absence falls through to packed-v1.
+        pair = None
+        if args.manifest is None and args.stage is None:
+            pair = locate_ceded_pair(args.search_root)
+            if pair is None and args.ceded:
+                raise StageError(
+                    "ceded_pair_not_found: no models/test/manifest.json"
+                    " + weights.bin under search roots "
+                    f"{args.search_root}")
+        elif args.ceded:
+            raise StageError(
+                "--ceded auto-locates; do not combine with "
+                "--manifest/--stage")
+        verdict = pair if pair is not None else locate_and_verify(
+            args.manifest, args.stage, search_roots=args.search_root)
         if args.command in ("locate", "verify"):
             verdict = {"status": "verified", **verdict}
         elif not args.live:
+            remote = ([f"{DEVICE_DIR}/{CEDED_WEIGHTS_DEVICE_NAME}",
+                       f"{DEVICE_DIR}/{CEDED_MANIFEST_DEVICE_NAME}"]
+                      if pair is not None else DEVICE_PATH)
             verdict = {"status": "dry_run_verified", **verdict,
-                       "remote_path": DEVICE_PATH,
+                       "remote_path": remote,
                        "note": "dry-run: no FTP connection, nothing "
                                "uploaded; rerun with --live to stage"}
         else:
             ftp = connect_ftp(args.ps4_ip, args.ps4_port)
             try:
-                verdict = stage_to_console(
-                    ftp, Path(verdict["path"]), run_id=args.run_id)
+                verdict = (stage_pair_to_console(
+                               ftp, pair, run_id=args.run_id)
+                           if pair is not None else
+                           stage_to_console(
+                               ftp, Path(verdict["path"]),
+                               run_id=args.run_id))
             finally:
                 try:
                     ftp.quit()
