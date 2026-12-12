@@ -1,9 +1,11 @@
 #include "audited_export_verify.h"
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -30,6 +32,41 @@ namespace fs = std::filesystem;
 static const char* kSyntheticStageSha256 =
     "0c886f372e0fefe31e5e571f4cd90a4f7bf64afddf14e21dedd49a1a352953d5";
 static const uint64_t kSyntheticStageBytes = 147683778ull;
+
+// Per-process unique temp directory. The previous fixed paths
+// (/tmp/pne_export_verify_stage.bin etc.) collided between
+// concurrent instances of this test: one instance could remove
+// or truncate the 147 MB fixture while another was streaming
+// it, failing the run intermittently. create_directory() is
+// exclusive, so a name that already exists is never reused;
+// the destructor removes the directory even on a CHECK exit.
+struct UniqueTempDir {
+  fs::path path;
+  ~UniqueTempDir() {
+    if (!path.empty()) {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  }
+};
+
+static bool make_unique_temp_dir(UniqueTempDir* out) {
+  std::random_device rd;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    const auto stamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path candidate =
+        fs::temp_directory_path() /
+        ("pne_export_verify_test_" + std::to_string(stamp) + "_" +
+         std::to_string(rd()) + "_" + std::to_string(attempt));
+    std::error_code ec;
+    if (fs::create_directory(candidate, ec)) {
+      out->path = candidate;
+      return true;
+    }
+  }
+  return false;
+}
 
 static void fill_synthetic(uint8_t* buf, uint64_t off, size_t n) {
   for (size_t i = 0; i < n; ++i)
@@ -129,8 +166,16 @@ int main() {
   // chunks; it is never held in RAM. No real weights are
   // involved: the bytes are a deterministic pattern and the
   // expected digest is the hashlib digest of that pattern.
-  const fs::path tmp =
-      fs::temp_directory_path() / "pne_export_verify_stage.bin";
+  UniqueTempDir temp_dir;
+  CHECK(make_unique_temp_dir(&temp_dir));
+  {
+    // Regression: two live instances must never share a path.
+    UniqueTempDir other_dir;
+    CHECK(make_unique_temp_dir(&other_dir));
+    CHECK(other_dir.path != temp_dir.path);
+    CHECK(fs::is_directory(other_dir.path));
+  }
+  const fs::path tmp = temp_dir.path / "stage.bin";
   static uint8_t chunk[1024 * 1024];
   {
     FILE* f = fopen(tmp.string().c_str(), "wb");
@@ -201,8 +246,7 @@ int main() {
   // Truncated stream (short file) and overlong stream fail
   // closed through the same driver.
   {
-    const fs::path short_path =
-        fs::temp_directory_path() / "pne_export_verify_short.bin";
+    const fs::path short_path = temp_dir.path / "short.bin";
     FILE* w = fopen(short_path.string().c_str(), "wb");
     CHECK(w);
     CHECK(fwrite("abc", 1, 3, w) == 3);
@@ -222,8 +266,7 @@ int main() {
     fs::remove(short_path);
   }
   {
-    const fs::path long_path =
-        fs::temp_directory_path() / "pne_export_verify_long.bin";
+    const fs::path long_path = temp_dir.path / "long.bin";
     FILE* w = fopen(long_path.string().c_str(), "wb");
     CHECK(w);
     CHECK(fwrite("abcd", 1, 4, w) == 4);
