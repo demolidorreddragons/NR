@@ -1,7 +1,9 @@
 name: PS4 PRX and PKG build
 
+# Scope cancellation to the same PR/ref: a global group let a sibling PR's
+# build cancel this one seconds after it started (PR #132, run 48875279433).
 concurrency:
-  group: ps4-prx-pkg-build
+  group: ps4-prx-pkg-build-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 on:

@@ -368,16 +368,27 @@ typedef uint64_t (*PneNrClockUsFn)(void);
 // clear margin on 3 consistent flips, then locks: scoring
 // stops and the bubble draws every flip until the surface
 // signature changes or the overlay is toggled back on.
+// Layout scoring is throttled while unlocked (at most one
+// scoring run per 15 unlocked attempts): a full score costs
+// ~6ms on host, several times that on the PS4 CPU, and
+// content where the layouts tie would otherwise pay it on
+// every flip forever without ever locking.
 // Returns bubble pixels written (0 = no bubble, including
 // overlay toggled off; enhance may still have run, see diag).
 // Returns 0 with DISPLAY_IDENTITY_UNPROVEN until main.c
 // authorizes the write after registration + identity +
 // layout + scanout-event + GPU-fence evidence in one load
 // (bubble_gate.h); authorization defaults off and resets.
+// event_us is the flip-event instant in the now_us clock
+// (0 = unknown): diag.draw_delay_us measures event to
+// draw-start, the scanout-race quantity -- a fast blit that
+// starts milliseconds after the event still tears. draw_us
+// covers the whole bridge-side draw (layout + enhance +
+// raster + blit), not just the blit.
 uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
-    PneNrClockUsFn now_us);
+    uint64_t event_us, PneNrClockUsFn now_us);
 int pne_nr_runtime_overlay_on(void);
 // Compile-time display-write gate shared with main.c so the
 // submit hook and flip thread can be true passthrough /
@@ -465,10 +476,13 @@ typedef struct PneNrOverlayDiag {
   uint32_t written_last;
   uint64_t attempts;
   uint64_t drawn_frames;
-  uint32_t draw_last_us;
+  uint32_t draw_last_us;  // whole bridge-side draw (layout+enhance+raster+blit)
   uint32_t draw_max_us;
   uint32_t blit_cached;  // last draw used precomputed offsets
   uint64_t raster_runs;  // times fps_bubble_rasterize ran
+  uint64_t layout_scores;  // layout-scoring runs (throttled while unlocked)
+  uint32_t draw_delay_last_us;  // flip-event instant to draw start
+  uint32_t draw_delay_max_us;
 } PneNrOverlayDiag;
 PneNrOverlayDiag pne_nr_runtime_overlay_diag(void);
 

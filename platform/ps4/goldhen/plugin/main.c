@@ -532,7 +532,7 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   "score_neo=%llu winner=%d streak=%u locked=%d "
   "enhance_px=%u enhance_us=%u budget=%u cursor=%llu "
   "written=%u attempts=%llu drawn=%llu draw_us=%u/%u blit=%u "
-  "raster=%llu\n",
+  "raster=%llu layout_scores=%llu draw_delay_us=%u/%u\n",
   d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
   displayBufferIndex, disp_start, disp_num,
   (unsigned long long)d.score_base,
@@ -543,7 +543,9 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   (unsigned long long)d.attempts,
   (unsigned long long)d.drawn_frames, d.draw_last_us,
   d.draw_max_us, d.blit_cached,
-  (unsigned long long)d.raster_runs);
+  (unsigned long long)d.raster_runs,
+  (unsigned long long)d.layout_scores,
+  d.draw_delay_last_us, d.draw_delay_max_us);
 }
 
 // Record the flipped buffer for the flip-event thread.
@@ -1400,7 +1402,7 @@ static void *flip_event_thread(void *arg) {
    disp.attr.pixelFormat, disp.attr.tilingMode,
    disp.attr.width, disp.attr.height,
    disp.attr.pitchInPixel,
-   rec.frame_us, pne_now_us);
+   rec.frame_us, event_us, pne_now_us);
   if (written > 0 && !bubble_drawn_logged) {
    bubble_drawn_logged = 1;
    final_printf("bubble_drawn written=%u index=%d gen=%llu\n",
