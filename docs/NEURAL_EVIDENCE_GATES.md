@@ -419,6 +419,23 @@ Fail-closed, unchanged invariants:
   qualified surface, pacing, fallback) and a successful
   synthesis. Midpoint mode and every blocked input keep it
   false; synthesis writes only the owned generated surface.
+  The arm log prints it from the closed-proof predicate, so
+  it is 0 at arm/submit/present and rises only on the DONE
+  proof over synthesized content; the midpoint
+  `own_flip_submit` log prints `may_present_generated=0`
+  for raw-copy and synthesized content alike.
+- Generated means the exact 500/500 midpoint interpolation
+  of the pair: the presentation gate blocks every other
+  weight split (`fg_decision_blocked`), so 1000/0 or 0/1000
+  -- a byte copy of one real frame -- and near-copies such
+  as 999/1 can never synthesize, count, or present as
+  generated. The blend primitives still accept other
+  weights; "generated" is decided at the gate.
+- FPS honesty: the bubble FPS derives from game submit
+  intervals only (game-range indices in the submit hook);
+  own-flip and substitute generated/raw-copy presents are
+  consumed by their observers and never feed cadence or
+  the FPS counter, so a proof frame cannot inflate FPS.
 - `pending==0` and `gpu_pending==0` at the submit instant remain
   the planner/executor-decide requirements, untouched.
 - No proof is fabricated in `main.c`: identity/layout, coherent
