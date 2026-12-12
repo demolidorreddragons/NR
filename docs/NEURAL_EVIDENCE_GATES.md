@@ -140,13 +140,20 @@ reasons, none of which was the hash:
    `tools/stage_audited_export.py` (+ workflow
    `nr-stage-audited-export.yml`, manual dispatch on the ps4-lan
    runner) closes that half: locate from a packed-v1 manifest
-   (`<dir>/model/<file>`) or a direct path, verify exact size +
-   streaming SHA-256, then -- only with `live=true` -- FTP-upload to
-   a temp name, read back + re-hash, and rename onto the device path
-   only on a match (backup + rollback for a pre-existing wrong file;
-   no-op when the correct stage is already there; dry-run by
-   default). Only a metadata-only verdict JSON is uploaded; weights
-   are never copied to the repo or to any artifact.
+   (`<dir>/model/<file>`, path/symlink escapes rejected), a direct
+   path, or auto-locate under `Desktop/NR` search roots when the
+   dispatch inputs are empty (zero/multiple verified stages fail
+   closed), verify exact size + streaming SHA-256, then -- only
+   with `live=true` -- FTP-upload to a temp name, read back +
+   re-hash, and rename onto the device path only on a match. The
+   remote listing must prove existence/absence before any upload
+   (a failed listing aborts, never overwrites without backup);
+   any failure after backup/final rename restores the previous
+   file. No-op when the correct stage is already there; dry-run by
+   default. Workflow inputs travel via env, never interpolated
+   into PowerShell. Only a metadata-only, home-redacted verdict
+   JSON is uploaded (also on failure); weights are never copied
+   to the repo or to any artifact.
 
 `verified=1` on device still needs all three, in order: (a) a PRX
 built from v15 (or later) actually deployed — no PRX built from
