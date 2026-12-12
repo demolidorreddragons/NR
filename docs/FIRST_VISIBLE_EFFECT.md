@@ -1,9 +1,26 @@
 # First visible effect: exact blocker and read-only probe
 
+> **Status at main `6bfd061` (merge of PR #129) — read this first.**
+> The sections "What the repo evidences today" and "Exact blocker"
+> below are a **historical snapshot from 2026-12-08** and are no
+> longer true as written. Do not quote them as the current state.
+> Current state (see `docs/NEURAL_EVIDENCE_GATES.md` for the
+> authoritative gate list): the `sceVideoOutRegisterBuffers` hook
+> installs at `plugin_load` and retains registration
+> (base/pitch/format/tiling/generation); the bubble draws behind
+> the `bubble_gate` (coherent registration + flip identity +
+> layout + flip-event pairing + GPU fence proof) and was seen
+> deformed on device in the v13 test; the GPU fence probe has
+> passed on device (`allowed=1`, build `1f741ae`) and the
+> `image_enhance` self-test runs behind its gate; CPU enhance
+> write is disabled until GPU dispatch proves. None of the
+> neural/FG dispatch, own-flip execution, or bubble tear-free
+> proof is device-proven yet.
+
 Goal order: FPS bubble in the title frame, then Frame
 Generator / neural dispatch altering the image.
 
-## What the repo evidences today
+## Historical snapshot, 2026-12-08 (superseded — see banner above)
 - GoldHEN plugin loads in-game; `main.c` hooks
   `sceGnmSubmitAndFlipCommandBuffers(count, dcbGpuAddrs,
   dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes,
@@ -14,7 +31,7 @@ Generator / neural dispatch altering the image.
 - GNM CS register/dispatch/arena/fence/submit plans exist
   host-side; nothing allocates, submits or dispatches.
 
-## Exact blocker (no evidenced path to write pixels)
+## Exact blocker as understood on 2026-12-08 (superseded)
 The hook gives a display buffer *index*, not its base
 address, pitch, pixel format, tiling/checkerboard layout or
 coherency rules. No `sceVideoOut*` registration hook, display

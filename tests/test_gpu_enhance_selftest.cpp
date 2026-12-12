@@ -190,7 +190,7 @@ int main() {
     // order, fixed self-test params.
     assert(selftest.user_data_dcb[0] ==
            ((3u << 30) | (8u << 16) | (0x76u << 8)));
-    assert(selftest.user_data_dcb[1] == 0x3a2u);
+    assert(selftest.user_data_dcb[1] == 0x242u);  // USER_DATA_2
     assert(selftest.user_data_dcb[2] ==
            static_cast<std::uint32_t>(kArena +
                                       kEnhanceSelfTestTableOffset));
