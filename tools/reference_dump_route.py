@@ -471,6 +471,110 @@ def _bounded(value):
     return value
 
 
+# Graph metadata caps: generous enough for the real ceded manifest
+# (67 blocks / 157 tensors evidenced 2026-12-12) to be emitted
+# whole, finite so a stray huge manifest cannot flood the artifact.
+# Every cap that bites is reported with a *_truncated flag; a
+# truncated list must never be read as the complete graph.
+MAX_GRAPH_BLOCKS = 512
+MAX_GRAPH_TENSORS = 1024
+MAX_GRAPH_LIST = 1024
+MAX_SEMANTIC_VALUES = 1024
+GRAPH_TENSOR_KEYS = ("name", "block_id", "shape", "offset", "size",
+                     "dtype", "layout", "is_input", "is_intermediate",
+                     "is_output", "is_weight")
+
+
+def _bounded_graph(value, depth=0):
+    """Declared graph metadata verbatim under graph caps (strings
+    512, lists MAX_GRAPH_LIST, dicts 64 keys, depth 8). Returns
+    (value, truncated)."""
+    if isinstance(value, str):
+        return value[:512], len(value) > 512
+    if isinstance(value, list):
+        if depth >= 8:
+            return [], bool(value)
+        out, truncated = [], len(value) > MAX_GRAPH_LIST
+        for item in value[:MAX_GRAPH_LIST]:
+            bounded, cut = _bounded_graph(item, depth + 1)
+            out.append(bounded)
+            truncated = truncated or cut
+        return out, truncated
+    if isinstance(value, dict):
+        if depth >= 8:
+            return {}, bool(value)
+        out, truncated = {}, len(value) > 64
+        for key, item in list(value.items())[:64]:
+            bounded, cut = _bounded_graph(item, depth + 1)
+            out[key] = bounded
+            truncated = truncated or cut
+        return out, truncated
+    return value, False
+
+
+def _graph_metadata(m: dict, tensors: list) -> dict:
+    """Complete-but-bounded graph metadata exactly as declared:
+    blocks verbatim, topo_order, version, source_commit, totals
+    and the tensor inventory (metadata only, never payload).
+    Absent fields stay absent (None), never invented."""
+    blocks = m.get("blocks") if isinstance(m.get("blocks"), list) else []
+    bounded_blocks, blocks_truncated = _bounded_graph(
+        blocks[:MAX_GRAPH_BLOCKS])
+    blocks_truncated = blocks_truncated or len(blocks) > MAX_GRAPH_BLOCKS
+    topo = m.get("topo_order")
+    topo_list = topo if isinstance(topo, list) else None
+    block_ids = [b.get("id") for b in blocks if isinstance(b, dict)]
+    topo_is_permutation = None
+    if topo_list is not None and len(block_ids) == len(blocks) and all(
+            isinstance(i, int) and not isinstance(i, bool)
+            for i in block_ids):
+        topo_is_permutation = (
+            len(topo_list) == len(block_ids)
+            and sorted(topo_list, key=repr)
+            == sorted(block_ids, key=repr)
+            and len(set(map(repr, topo_list))) == len(topo_list))
+    tensor_rows = []
+    for t in tensors[:MAX_GRAPH_TENSORS]:
+        if not isinstance(t, dict):
+            continue
+        # Shape verbatim (no 16-value cap): it is a short dim list.
+        tensor_rows.append({k: _bounded_graph(t[k])[0]
+                            for k in GRAPH_TENSOR_KEYS if k in t})
+    version = None
+    if any(k in m for k in ("version_major", "version_minor",
+                            "version_patch")):
+        version = {k: _bounded_graph(m.get(k))[0] for k in
+                   ("version_major", "version_minor", "version_patch")}
+    return {
+        "model_name": _bounded_graph(m.get("model_name"))[0],
+        "source_commit": _bounded_graph(m.get("source_commit"))[0],
+        "version": version,
+        "total_weights_size": _bounded_graph(
+            m.get("total_weights_size"))[0],
+        "max_dispatch_threads": _bounded_graph(
+            m.get("max_dispatch_threads"))[0],
+        "max_intermediate_size": _bounded_graph(
+            m.get("max_intermediate_size"))[0],
+        "weights_sha256": _bounded_graph(m.get("weights_sha256"))[0],
+        "block_count": len(blocks),
+        "block_key_sets": [
+            {"keys": list(keys), "count": count}
+            for keys, count in sorted(Counter(
+                tuple(sorted(b.keys())) for b in blocks
+                if isinstance(b, dict)).items())],
+        "blocks": bounded_blocks,
+        "blocks_truncated": blocks_truncated,
+        "topo_order": (topo_list[:MAX_GRAPH_LIST]
+                       if topo_list is not None else None),
+        "topo_order_truncated": bool(
+            topo_list is not None and len(topo_list) > MAX_GRAPH_LIST),
+        "topo_order_is_permutation_of_block_ids": topo_is_permutation,
+        "tensor_count": len(tensors),
+        "tensors": tensor_rows,
+        "tensors_truncated": len(tensors) > MAX_GRAPH_TENSORS,
+    }
+
+
 def semantics_probe(manifest_path: Path) -> dict:
     try:
         m = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -498,7 +602,11 @@ def semantics_probe(manifest_path: Path) -> dict:
             transition_records.append(
                 {k: _bounded(v) for k, v in t.items()})
     stages = m.get("stages") if isinstance(m.get("stages"), list) else []
+    graph = _graph_metadata(m, tensors)
+    has_graph = bool(graph["block_count"] or graph["topo_order"])
     has_semantics = bool(semantic_values)
+    semantic_sorted = {k: sorted(v)
+                       for k, v in sorted(semantic_values.items())}
     return {
         "path": str(manifest_path),
         "bytes": manifest_path.stat().st_size,
@@ -514,15 +622,32 @@ def semantics_probe(manifest_path: Path) -> dict:
             {"keys": list(keys), "count": count}
             for keys, count in sorted(key_sets.items())],
         "extra_tensor_keys": dict(sorted(extra_keys.items())),
+        # All distinct declared values (shapes included), capped
+        # only at MAX_SEMANTIC_VALUES with truncation reported --
+        # the old [:16] cap hid most real shapes.
         "semantic_field_values": {
-            k: sorted(v)[:16] for k, v in sorted(semantic_values.items())},
+            k: v[:MAX_SEMANTIC_VALUES]
+            for k, v in semantic_sorted.items()},
+        "semantic_field_values_truncated": {
+            k: len(v) > MAX_SEMANTIC_VALUES
+            for k, v in semantic_sorted.items()},
+        "graph": graph,
         "transition_records": sorted(
             transition_records, key=lambda r: r.get("block", 0)),
         "intra_record_semantics_evidenced": has_semantics,
         "verdict": (
             "manifest carries semantic fields (see "
+            "semantic_field_values) and declared graph metadata "
+            "(see graph: blocks/topo_order verbatim); review both "
+            "before claiming dtype/shape/scale/op/order"
+            if has_semantics and has_graph else
+            "manifest carries semantic fields (see "
             "semantic_field_values); review them before claiming "
             "dtype/shape/scale" if has_semantics else
+            "manifest declares graph metadata (see graph: "
+            "blocks/topo_order verbatim) but NO dtype/shape/scale/"
+            "layout tensor fields; intra-record semantics are NOT "
+            "evidenced by this manifest" if has_graph else
             "manifest carries NO dtype/shape/scale/layout fields "
             "beyond container keys; intra-record semantics are NOT "
             "evidenced by this manifest"),
