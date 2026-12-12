@@ -1,27 +1,17 @@
 name: NR reference dump route (read-only discovery)
-
-# Read-only: locates the audited packed export / ceded NGX DLLs on the
-# owner's PC, probes manifest semantics + NVIDIA GPU evidence, and
-# uploads ONLY the verdict JSON. Weights/DLLs are hashed in place,
-# never copied or uploaded; no DLL is loaded or executed. See
-# docs/REFERENCE_DUMP_ROUTE.md. Manual dispatch only.
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   discover:
     runs-on: [self-hosted, Windows, X64, ps4-lan]
     steps:
       - uses: actions/checkout@v4
-
       - name: Discover reference-dump route (read-only)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          # Use only an already-installed Python; never install one.
           $python = $null
           foreach ($candidate in @('py', 'python', 'python3')) {
             $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
@@ -36,7 +26,8 @@ jobs:
           $roots = @(
             "$env:USERPROFILE\Desktop\NR\models",
             "$env:USERPROFILE\Desktop\NR\original",
-            "$env:USERPROFILE\Desktop\NR\originals"
+            "$env:USERPROFILE\Desktop\NR\originals",
+            "$env:USERPROFILE\Desktop\NR"
           )
           $args = @('tools/reference_dump_route.py', 'discover',
                     '--redact-home',
@@ -44,8 +35,8 @@ jobs:
           foreach ($root in $roots) { $args += @('--root', $root) }
           & $python @args
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Upload verdict JSON only (no weights, no DLLs)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nr-reference-dump-discovery
