@@ -223,6 +223,9 @@ if(PNE_PYTHON3)
   add_test(NAME bubble_proof_contract
     COMMAND ${PNE_PYTHON3} tests/test_bubble_proof_contract.py
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  add_test(NAME component_status_contract
+    COMMAND ${PNE_PYTHON3} tests/test_component_status_contract.py
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
 
 # block_final monolithic vs staged decomposition equivalence (host QA)

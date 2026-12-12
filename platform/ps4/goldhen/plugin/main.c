@@ -3091,6 +3091,16 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // load the PRX (registration/loader/imports), not a combo bug.
  final_printf("plugin_load entered build=%s\n",
   pne_nr_runtime_build_id());
+ // Component inventory for the device test: every component
+ // names itself in klog at load, present or blocked, so a
+ // capture can never silently miss one. Honest states only:
+ // DLSZIKA dispatch and FG presentation stay gated off until
+ // their device proofs exist; menu is a separate package.
+ final_printf("component_status bubble=simple_code "
+  "pixels=probe shader_gpu=selftest_gated "
+  "dlszika=loader_only_dispatch_off fg=substitute_opt_in_off "
+  "export=verify_thread menu=separate_pkg_unproven "
+  "flicker=no_load_toast deploy=head_pinned\n");
  // No visual loading notification: device 2026-12-09 the
  // screen flickered 10-15 s at plugin loading during the
  // HDR10 transition, with no hooks/display writes at load.
