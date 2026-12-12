@@ -74,7 +74,7 @@ import json
 import math
 import struct
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 try:  # package import (tests) and direct script execution both work
     from tools.validate_model_manifest import (
@@ -262,6 +262,11 @@ def parse_pnebv(data: bytes) -> dict:
     result["blocks"] = 4
     result["min_samples"] = min_samples or 0
     result["max_abs_err_milli"] = max_err
+    if max_err > tolerance:
+        # Structurally exact but the candidate samples themselves
+        # exceed the declared milli tolerance: not a usable proof.
+        result["blocker"] = "boundary_vectors_tolerance_exceeded"
+        return result
     # Pin in boundary_vectors.h is all-zero today.
     result["blocker"] = "boundary_vectors_unpinned"
     return result
@@ -302,8 +307,9 @@ def build_pnebv(dump: dict) -> bytes:
             "export_sha256 must equal the audited stage SHA-256")
     tolerance = dump.get("tolerance_milli")
     if (isinstance(tolerance, bool) or not isinstance(tolerance, int)
-            or tolerance <= 0):
-        raise BoundaryVectorError("tolerance_milli must be an integer > 0")
+            or not 0 < tolerance <= 2**31 - 1):
+        raise BoundaryVectorError(
+            "tolerance_milli must be an integer in 1..2**31-1")
     records = dump.get("records")
     if not isinstance(records, list) or len(records) != 4:
         raise BoundaryVectorError("records must list exactly 4 blocks")
@@ -349,10 +355,23 @@ def build_pnebv(dump: dict) -> bytes:
             if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                 raise BoundaryVectorError(
                     f"block {block} sample {i} must be [expected, candidate]")
-            out += struct.pack(
-                "<ii",
-                _milli(pair[0], f"block {block} sample {i} expected"),
-                _milli(pair[1], f"block {block} sample {i} candidate"))
+            expected_milli = _milli(
+                pair[0], f"block {block} sample {i} expected")
+            candidate_milli = _milli(
+                pair[1], f"block {block} sample {i} candidate")
+            # Tolerance is enforced in the stored milli units, not
+            # on the float difference: rounding each side to milli
+            # can push |expected-candidate| past tolerance_milli
+            # even when the float error is within it (e.g. tol=1,
+            # 0.0015 -> 2 milli vs 0.0005 -> 0 milli). Emitting
+            # such a file would hand the device gate a proof that
+            # fails its own declared tolerance.
+            if abs(expected_milli - candidate_milli) > tolerance:
+                raise BoundaryVectorError(
+                    f"block {block} sample {i}: milli error "
+                    f"{abs(expected_milli - candidate_milli)} exceeds "
+                    f"tolerance_milli={tolerance}")
+            out += struct.pack("<ii", expected_milli, candidate_milli)
     if len(out) > PNEBV_MAX_BYTES:
         raise BoundaryVectorError("encoded vectors exceed the 4 MiB cap")
     return bytes(out)
@@ -411,12 +430,40 @@ def probe_manifest(path: Path) -> dict:
     }
 
 
+def _safe_stage_path(manifest_path: Path, rel) -> Path:
+    """<manifest-dir>/model/<rel> with validate_model_manifest's
+    protections, re-checked here so inventory never follows a
+    manifest path escape or symlink even if validation changes."""
+    if not isinstance(rel, str) or not rel:
+        raise BoundaryVectorError(f"unsafe stage path {rel!r}")
+    pure = PurePosixPath(rel)
+    if (pure.is_absolute() or "\\" in rel or ":" in rel
+            or rel != pure.as_posix()
+            or any(part in ("", ".", "..") for part in pure.parts)):
+        raise BoundaryVectorError(f"unsafe stage path {rel!r}")
+    root = manifest_path.parent.resolve()
+    model_dir = root / "model"
+    if model_dir.is_symlink():
+        raise BoundaryVectorError("model directory is a symlink")
+    stage = model_dir.joinpath(*pure.parts)
+    cursor = model_dir
+    for part in pure.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise BoundaryVectorError(
+                f"stage path symlink component {cursor}")
+    model_base = model_dir.resolve()
+    resolved = stage.resolve(strict=False)
+    if resolved != model_base and model_base not in resolved.parents:
+        raise BoundaryVectorError("stage path escapes model directory")
+    return stage
+
+
 def inventory_manifest(manifest_path: Path) -> dict:
     """Generic validation + audited profile + transition records."""
     generic = validate(manifest_path)  # raises ValidationError
     m = json.loads(manifest_path.read_text(encoding="utf-8"))
-    root = manifest_path.parent.resolve()
-    stage_files = {s["id"]: root / "model" / Path(*Path(s["file"]).parts)
+    stage_files = {s["id"]: _safe_stage_path(manifest_path, s["file"])
                    for s in m["stages"]}
     reference = reference_layout_sizes()
     records = []
@@ -567,6 +614,9 @@ def _generate(args) -> int:
         raise BoundaryVectorError(f"cannot read reference dump: {e}") from e
     encoded = build_pnebv(dump)
     parsed = parse_pnebv(encoded)
+    if parsed["max_abs_err_milli"] > parsed["tolerance_milli"]:
+        raise BoundaryVectorError(
+            "milli error exceeds tolerance_milli; refusing to emit")
     if parsed["blocks"] != 4:  # encoder/parser disagreement: never emit
         raise BoundaryVectorError(
             f"internal check failed: {parsed['blocker']}")

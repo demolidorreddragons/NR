@@ -77,7 +77,14 @@ present and verified, is `models/test/manifest.json` that manifest,
 does it carry semantic fields, is `nvngx_dlssnr.dll` present and
 what does it export/import, is an NVIDIA GPU evidenced, and is a
 reference implementation (`nr_graph.cpp`) present. Every missing
-piece is named as a blocker with the next step.
+piece is named as a blocker with the next step. An incomplete scan
+(file cap hit, unreadable entries, skipped symlinks, missing roots)
+reports absence as inconclusive, never as proof, and a truncated
+PE export list likewise cannot prove a boundary export absent. GPU
+evidence is per requirement: `nvidia-smi` compute capability
+>= 8.9 (Ada-or-newer) and `vulkaninfo` cooperative-matrix + FP8
+(`VK_EXT_shader_float8`/`VK_KHR_shader_float8`) extensions; a GPU
+name/driver alone evidences none of those.
 
 Plan the capture first — exact geometry/dims/file spec for one
 valid frame size, replicating the pinned `Geometry::fromValid`

@@ -343,3 +343,127 @@ class AssembleDumpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuditRegressionTests(unittest.TestCase):
+    """Deep-audit regressions: scan truncation/false negatives and
+    GPU Ada+/Vulkan-FP8 evidence."""
+
+    def test_truncated_scan_absence_is_inconclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(12):
+                (root / f"f{i}.bin").write_bytes(b"x")
+            with mock.patch.object(route, "MAX_SCAN_FILES", 5):
+                result = route.discover(
+                    [root], gpu={"nvidia_gpu_evidenced": False,
+                                 "gpus": []})
+            self.assertTrue(result["scan_truncated_at_cap"])
+            self.assertFalse(result["scan_complete"])
+            joined = "\n".join(result["blockers"])
+            self.assertIn("scan incomplete", joined)
+            self.assertIn("absence is NOT proven", joined)
+            self.assertIn("inconclusive", joined)
+
+    def test_missing_root_and_overlap_dedup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "models").mkdir()
+            (root / "models" / "manifest.json").write_text(
+                json.dumps({"format": "x", "tensors": []}))
+            result = route.discover(
+                [root / "models", root, root / "missing"],
+                gpu={"nvidia_gpu_evidenced": False, "gpus": []})
+            # Overlapping roots scan models/ once: one manifest.
+            self.assertEqual(len(result["manifests"]), 1)
+            self.assertEqual(len(result["roots_missing"]), 1)
+            self.assertFalse(result["scan_complete"])
+
+    def test_pe_export_truncation_flagged(self):
+        exports = [f"Export{i}" for i in range(600)]
+        pe = route.parse_pe_names(synthetic_pe(exports, []))
+        self.assertEqual(pe["exports_total"], 600)
+        self.assertTrue(pe["exports_truncated"])
+        self.assertLessEqual(len(pe["exports"]), route.MAX_PE_NAMES)
+
+    def _gpu(self, smi_stdout, vulkan_stdout=None, smi_rc=0):
+        def run(cmd, **kwargs):
+            class Proc:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+            proc = Proc()
+            if "vulkaninfo" in cmd[0]:
+                proc.stdout = vulkan_stdout or ""
+            else:
+                proc.returncode = smi_rc
+                proc.stdout = smi_stdout
+                proc.stderr = "field not supported" if smi_rc else ""
+            return proc
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(route.shutil, "which",
+                                  side_effect=lambda name: name):
+            return route.gpu_probe(system32=Path(tmp), run=run,
+                                   vulkaninfo="vulkaninfo")
+
+    def test_pre_ada_gpu_is_not_reference_evidence(self):
+        gpu = self._gpu("NVIDIA GeForce RTX 3060, 560.94, 8.6\n")
+        self.assertTrue(gpu["nvidia_gpu_evidenced"])
+        self.assertFalse(gpu["ada_or_newer_evidenced"])
+        self.assertFalse(gpu["reference_gpu_requirements_evidenced"])
+        with tempfile.TemporaryDirectory() as tmp:
+            result = route.discover([Path(tmp)], gpu=gpu)
+        self.assertIn("Ada-or-newer is NOT evidenced",
+                      "\n".join(result["blockers"]))
+
+    def test_ada_without_vulkan_fp8_is_not_evidence(self):
+        gpu = self._gpu(
+            "NVIDIA GeForce RTX 4070, 560.94, 8.9\n",
+            vulkan_stdout="VK_KHR_cooperative_matrix : extension\n")
+        self.assertTrue(gpu["ada_or_newer_evidenced"])
+        self.assertTrue(gpu["vulkan_cooperative_matrix_evidenced"])
+        self.assertFalse(gpu["vulkan_fp8_evidenced"])
+        self.assertFalse(gpu["reference_gpu_requirements_evidenced"])
+        with tempfile.TemporaryDirectory() as tmp:
+            result = route.discover([Path(tmp)], gpu=gpu)
+        self.assertIn("Vulkan cooperative-matrix/FP8 extensions "
+                      "are NOT evidenced",
+                      "\n".join(result["blockers"]))
+
+    def test_ada_with_vulkan_coop_and_fp8_evidenced(self):
+        gpu = self._gpu(
+            "NVIDIA GeForce RTX 4070, 560.94, 8.9\n",
+            vulkan_stdout=("VK_KHR_cooperative_matrix\n"
+                           "VK_EXT_shader_float8\n"))
+        self.assertTrue(gpu["reference_gpu_requirements_evidenced"])
+        self.assertEqual(gpu["gpus_detail"][0]["compute_cap"], 8.9)
+
+    def test_old_driver_without_compute_cap_stays_unevidenced(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            class Proc:
+                returncode = 1 if "compute_cap" in cmd[1] else 0
+                stdout = "NVIDIA GeForce RTX 4070, 470.00\n"
+                stderr = "unknown field"
+            return Proc()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(route.shutil, "which",
+                                  return_value="nvidia-smi"):
+            gpu = route.gpu_probe(system32=Path(tmp), run=run,
+                                  vulkaninfo="")
+        self.assertTrue(gpu["nvidia_gpu_evidenced"])
+        self.assertIsNone(gpu["gpus_detail"][0]["compute_cap"])
+        self.assertFalse(gpu["ada_or_newer_evidenced"])
+
+    def test_redact_home_windows_variants(self):
+        import os
+        with mock.patch.dict(os.environ,
+                             {"USERPROFILE": r"C:\Users\Deniz"}):
+            out = route._redact(
+                {"a": r"C:\Users\Deniz\Desktop\NR",
+                 "b": "c:/users/deniz/Desktop/NR"},
+                r"C:\Users\Deniz")
+        self.assertNotIn("Deniz", json.dumps(out))
+        self.assertNotIn("deniz", json.dumps(out))

@@ -221,3 +221,42 @@ class ManifestFixture(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MilliToleranceTests(unittest.TestCase):
+    def test_generate_enforces_tolerance_in_milli_not_float(self):
+        # Float error 0.001 == tolerance 1 milli, but rounding each
+        # side (0.0015 -> 2, 0.0005 -> 0) makes the stored milli
+        # error 2 > 1: build/generate must refuse, not emit a file
+        # that fails its own declared tolerance on device.
+        dump = synthetic_dump()
+        dump["tolerance_milli"] = 1
+        for record in dump["records"]:
+            record["samples"] = [[0.0015, 0.0005]] * 16
+        with self.assertRaises(BoundaryVectorError) as cm:
+            build_pnebv(dump)
+        self.assertIn("milli error 2 exceeds tolerance_milli=1",
+                      str(cm.exception))
+
+    def test_parse_reports_tolerance_exceeded_not_unpinned(self):
+        dump = synthetic_dump()  # tolerance 2, milli error 1
+        encoded = bytearray(build_pnebv(dump))
+        # Rewrite header tolerance to 0 is malformed; instead craft
+        # via a dump whose samples pass tol=2 then patch tolerance
+        # field (offset 16) down to... error is 1, so use samples
+        # with milli error 2 under tol 2, patch tol to 1.
+        dump["records"] = [
+            {**r, "samples": [[0.002, 0.0]] * 16}
+            for r in dump["records"]]
+        encoded = bytearray(build_pnebv(dump))
+        struct.pack_into("<I", encoded, 16, 1)
+        parsed = parse_pnebv(bytes(encoded))
+        self.assertEqual(parsed["max_abs_err_milli"], 2)
+        self.assertEqual(parsed["blocker"],
+                         "boundary_vectors_tolerance_exceeded")
+
+    def test_tolerance_out_of_range_rejected(self):
+        dump = synthetic_dump()
+        dump["tolerance_milli"] = 2**32
+        with self.assertRaises(BoundaryVectorError):
+            build_pnebv(dump)

@@ -57,6 +57,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -347,7 +348,7 @@ def _cstr(data: bytes, off: int, limit: int = 512) -> str | None:
         return None
     end = data.find(b"\0", off, min(len(data), off + limit))
     if end < 0:
-        return None
+        return None  # overlong/unterminated: caller flags truncation
     try:
         return data[off:end].decode("ascii")
     except UnicodeDecodeError:
@@ -361,7 +362,10 @@ def parse_pe_names(data: bytes) -> dict:
     not an exception, so discovery can inventory unknown binaries.
     """
     out: dict = {"exports": [], "imports": [], "machine": None,
-                 "error": None}
+                 "error": None, "exports_total": None,
+                 "exports_truncated": False,
+                 "imports_truncated": False,
+                 "names_truncated": False}
     try:
         if len(data) < 0x40 or data[:2] != b"MZ":
             out["error"] = "not a PE (no MZ header)"
@@ -406,6 +410,10 @@ def parse_pe_names(data: bytes) -> dict:
             off = rva_to_off(exp_rva)
             if off is not None and off + 40 <= len(data):
                 n_names = struct.unpack_from("<I", data, off + 24)[0]
+                out["exports_total"] = n_names
+                # A capped name list must never be read as "no
+                # boundary export": the hint could sit past the cap.
+                out["exports_truncated"] = n_names > MAX_PE_NAMES
                 names_rva = struct.unpack_from("<I", data, off + 32)[0]
                 names_off = rva_to_off(names_rva)
                 if names_off is not None:
@@ -419,22 +427,32 @@ def parse_pe_names(data: bytes) -> dict:
                                 if name_off is not None else None)
                         if name:
                             out["exports"].append(name)
+                        elif name_rva:
+                            out["names_truncated"] = True
         imp_rva, _ = directory(1)
         if imp_rva:
             off = rva_to_off(imp_rva)
+            out["imports_truncated"] = True
             for i in range(256):
                 if off is None or off + i * 20 + 20 > len(data):
                     break
                 desc = data[off + i * 20: off + i * 20 + 20]
                 if desc == b"\0" * 20:
+                    out["imports_truncated"] = False
                     break
                 name_rva = struct.unpack_from("<I", desc, 12)[0]
                 name_off = rva_to_off(name_rva)
                 name = _cstr(data, name_off) if name_off is not None else None
                 if name:
                     out["imports"].append(name)
+                elif name_rva:
+                    out["names_truncated"] = True
     except (struct.error, IndexError) as e:  # fail-soft inventory
         out["error"] = f"PE parse failed: {e}"
+    if len(set(out["exports"])) > MAX_PE_NAMES:
+        out["exports_truncated"] = True
+    if len(set(out["imports"])) > MAX_PE_NAMES:
+        out["imports_truncated"] = True
     out["exports"] = sorted(set(out["exports"]))[:MAX_PE_NAMES]
     out["imports"] = sorted(set(out["imports"]))[:MAX_PE_NAMES]
     return out
@@ -513,36 +531,126 @@ def semantics_probe(manifest_path: Path) -> dict:
 
 
 # ------------------------------------------------------------------ GPU
-def gpu_probe(system32: Path | None = None, run=subprocess.run) -> dict:
-    """Read-only NVIDIA evidence. Runs only nvidia-smi's query mode;
-    never loads a ceded DLL."""
+# The pinned reference graph needs Ada-or-newer (compute capability
+# >= 8.9; Hopper 9.0 and Blackwell 10.x/12.x also qualify) plus
+# Vulkan cooperative-matrix and FP8 shader extensions
+# (docs/REFERENCE_DUMP_ROUTE.md). "An NVIDIA GPU exists" evidences
+# none of that, so gpu_probe reports each requirement separately
+# and only from tool output: nvidia-smi compute_cap and the
+# vulkaninfo extension list. Absent tools mean "not evidenced",
+# never "hardware lacks it".
+ADA_MIN_COMPUTE_CAP = 8.9
+VULKAN_COOP_MATRIX_EXTENSIONS = ("VK_KHR_cooperative_matrix",
+                                 "VK_NV_cooperative_matrix2")
+VULKAN_FP8_EXTENSIONS = ("VK_EXT_shader_float8",
+                         "VK_KHR_shader_float8")
+
+
+def _parse_compute_cap(value: str):
+    try:
+        return float(value.strip())
+    except (ValueError, AttributeError):
+        return None
+
+
+def gpu_probe(system32: Path | None = None, run=subprocess.run,
+              vulkaninfo: str | None = None) -> dict:
+    """Read-only NVIDIA evidence. Runs only nvidia-smi's query mode
+    and vulkaninfo --summary; never loads a ceded DLL."""
     result: dict = {"platform": platform.platform(),
-                    "nvidia_smi": None, "gpus": [],
-                    "system32_nvcuda": None, "system32_nvngx_dlls": []}
+                    "nvidia_smi": None, "gpus": [], "gpus_detail": [],
+                    "system32_nvcuda": None, "system32_nvngx_dlls": [],
+                    "vulkaninfo": None,
+                    "vulkan_cooperative_matrix_extensions": [],
+                    "vulkan_fp8_extensions": []}
     smi = shutil.which("nvidia-smi")
     if smi:
         result["nvidia_smi"] = smi
-        try:
-            proc = run([smi, "--query-gpu=name,driver_version",
-                        "--format=csv,noheader"],
-                       capture_output=True, text=True, timeout=30)
-            if proc.returncode == 0:
-                result["gpus"] = [line.strip() for line in
-                                  proc.stdout.splitlines() if line.strip()]
-            else:
+        # compute_cap first; older drivers reject the field, then
+        # fall back to name/driver with compute_cap unknown (Ada+
+        # stays unevidenced rather than guessed from the name).
+        for query, with_cap in (
+                ("name,driver_version,compute_cap", True),
+                ("name,driver_version", False)):
+            try:
+                proc = run([smi, f"--query-gpu={query}",
+                            "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                result["nvidia_smi_error"] = str(e)
+                break
+            if proc.returncode != 0:
                 result["nvidia_smi_error"] = (
                     f"exit {proc.returncode}: "
                     f"{(proc.stderr or proc.stdout).strip()[:256]}")
+                continue
+            result.pop("nvidia_smi_error", None)
+            for line in proc.stdout.splitlines():
+                if not line.strip():
+                    continue
+                parts = [part.strip() for part in line.rsplit(",", 2)]
+                if with_cap and len(parts) == 3:
+                    name, driver, cap = parts
+                    compute_cap = _parse_compute_cap(cap)
+                elif len(parts) >= 2:
+                    name, driver = parts[0], parts[-1]
+                    compute_cap = None
+                else:
+                    name, driver, compute_cap = line.strip(), None, None
+                result["gpus"].append(
+                    f"{name}, {driver}" if driver else name)
+                result["gpus_detail"].append({
+                    "name": name, "driver_version": driver,
+                    "compute_cap": compute_cap,
+                    "ada_or_newer": bool(
+                        compute_cap is not None
+                        and compute_cap >= ADA_MIN_COMPUTE_CAP)})
+            break
+    if vulkaninfo is None:
+        vulkaninfo = shutil.which("vulkaninfo")
+    if vulkaninfo:
+        result["vulkaninfo"] = vulkaninfo
+        try:
+            proc = run([vulkaninfo, "--summary"],
+                       capture_output=True, text=True, timeout=30)
+            if proc.returncode == 0:
+                extensions = sorted({
+                    token.strip(" :\t")
+                    for line in proc.stdout.splitlines()
+                    for token in line.split()
+                    if token.strip(" :\t").startswith("VK_")})
+                result["vulkan_extensions_evidenced"] = extensions
+                result["vulkan_cooperative_matrix_extensions"] = [
+                    e for e in VULKAN_COOP_MATRIX_EXTENSIONS
+                    if e in extensions]
+                result["vulkan_fp8_extensions"] = [
+                    e for e in VULKAN_FP8_EXTENSIONS
+                    if e in extensions]
+            else:
+                result["vulkaninfo_error"] = (
+                    f"exit {proc.returncode}: "
+                    f"{(proc.stderr or proc.stdout).strip()[:256]}")
         except (OSError, subprocess.TimeoutExpired) as e:
-            result["nvidia_smi_error"] = str(e)
+            result["vulkaninfo_error"] = str(e)
     if system32 is None and os.name == "nt":
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) \
             / "System32"
     if system32 is not None and system32.is_dir():
         result["system32_nvcuda"] = (system32 / "nvcuda.dll").is_file()
-        result["system32_nvngx_dlls"] = sorted(
-            p.name for p in system32.glob("nvngx*.dll"))[:64]
+        dlls = sorted(p.name for p in system32.glob("nvngx*.dll"))
+        result["system32_nvngx_dlls"] = dlls[:64]
+        result["system32_nvngx_dlls_truncated"] = len(dlls) > 64
     result["nvidia_gpu_evidenced"] = bool(result["gpus"])
+    result["ada_or_newer_evidenced"] = any(
+        g["ada_or_newer"] for g in result["gpus_detail"])
+    result["vulkan_cooperative_matrix_evidenced"] = bool(
+        result["vulkan_cooperative_matrix_extensions"])
+    result["vulkan_fp8_evidenced"] = bool(
+        result["vulkan_fp8_extensions"])
+    result["reference_gpu_requirements_evidenced"] = bool(
+        result["ada_or_newer_evidenced"]
+        and result["vulkan_cooperative_matrix_evidenced"]
+        and result["vulkan_fp8_evidenced"])
     return result
 
 
@@ -567,65 +675,104 @@ def discover(roots: list[Path], gpu: dict | None = None) -> dict:
     manifests, dlls, weights, reference_impl = [], [], [], []
     scanned = 0
     truncated = False
+    skipped_symlinks = 0
+    scan_errors: list[str] = []
     root_reports = []
+    visited_dirs: set[str] = set()
     for root in roots:
-        root_reports.append({"root": str(root), "exists": root.is_dir()})
-        if not root.is_dir():
+        exists = root.is_dir() and not root.is_symlink()
+        root_reports.append({"root": str(root), "exists": exists})
+        if not exists:
             continue
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames
-                           if d not in (".git", "__pycache__")
-                           and not Path(dirpath, d).is_symlink()]
-            for filename in filenames:
-                scanned += 1
-                if scanned > MAX_SCAN_FILES:
+        for dirpath, dirnames, filenames in os.walk(
+                root, onerror=lambda e: scan_errors.append(str(e))):
+            # Overlapping roots (models + NR) scan each dir once.
+            resolved_dir = str(Path(dirpath).resolve())
+            if resolved_dir in visited_dirs:
+                dirnames[:] = []
+                continue
+            visited_dirs.add(resolved_dir)
+            kept = []
+            for d in sorted(dirnames):
+                if d in (".git", "__pycache__"):
+                    continue
+                if Path(dirpath, d).is_symlink():
+                    skipped_symlinks += 1
+                    continue
+                kept.append(d)
+            dirnames[:] = kept
+            for filename in sorted(filenames):
+                if scanned >= MAX_SCAN_FILES:
                     truncated = True
                     break
+                scanned += 1
                 path = Path(dirpath, filename)
-                if path.is_symlink() or not path.is_file():
+                if path.is_symlink():
+                    skipped_symlinks += 1
+                    continue
+                if not path.is_file():
                     continue
                 try:
                     size = path.stat().st_size
-                except OSError:
+                except OSError as e:
+                    scan_errors.append(f"{path}: {e}")
                     continue
                 kind = _interesting(path, size)
                 if kind is None:
                     continue
-                if kind == "manifest":
-                    entry: dict = {"path": str(path)}
-                    try:
-                        entry["probe"] = probe_manifest(path)
-                        entry["semantics"] = semantics_probe(path)
-                    except (RouteError, BoundaryVectorError, OSError) as e:
-                        entry["probe_error"] = str(e)
-                    if entry.get("probe", {}).get("is_packed_v1"):
+                try:
+                    if kind == "manifest":
+                        entry: dict = {"path": str(path)}
                         try:
-                            inv = inventory_manifest(path)
-                            entry["audited_export"] = inv["audited_export"]
-                            entry["transition_blocks_present"] = inv[
-                                "transition_blocks_present"]
-                            entry["transition_records"] = [
-                                {k: r[k] for k in
-                                 ("name", "stage_offset", "byte_length",
-                                  "reference_size_match", "slice_sha256")}
-                                for r in inv["transition_records"]]
-                        except Exception as e:  # inventory is evidence,
-                            # a failure is a finding, not a crash
-                            entry["inventory_error"] = str(e)
-                    manifests.append(entry)
-                elif kind in ("ngx_dll", "dll"):
-                    entry = classify_file(path)
-                    entry["kind"] = kind
-                    if kind == "ngx_dll":
-                        # Names only; DLL is parsed, never loaded.
-                        entry["pe"] = parse_pe_names(path.read_bytes())
-                    dlls.append(entry)
-                elif kind == "weights_or_stage":
-                    weights.append(classify_file(path))
-                elif kind == "reference_impl":
-                    reference_impl.append(
-                        {"path": str(path), "bytes": size,
-                         "sha256": sha256_file(path)})
+                            entry["probe"] = probe_manifest(path)
+                            entry["semantics"] = semantics_probe(path)
+                        except (RouteError, BoundaryVectorError,
+                                OSError) as e:
+                            entry["probe_error"] = str(e)
+                        if entry.get("probe", {}).get("is_packed_v1"):
+                            try:
+                                inv = inventory_manifest(path)
+                                entry["audited_export"] = inv[
+                                    "audited_export"]
+                                entry["transition_blocks_present"] = inv[
+                                    "transition_blocks_present"]
+                                entry["transition_records"] = [
+                                    {k: r[k] for k in
+                                     ("name", "stage_offset",
+                                      "byte_length",
+                                      "reference_size_match",
+                                      "slice_sha256")}
+                                    for r in inv["transition_records"]]
+                            except Exception as e:  # inventory is
+                                # evidence, a failure is a finding
+                                entry["inventory_error"] = str(e)
+                        manifests.append(entry)
+                    elif kind in ("ngx_dll", "dll"):
+                        entry = classify_file(path)
+                        entry["kind"] = kind
+                        if kind == "ngx_dll":
+                            # Names only; DLL is parsed, never loaded.
+                            # A huge file is not read whole into RAM.
+                            if size > 512 * 1024 * 1024:
+                                entry["pe"] = {
+                                    "exports": [], "imports": [],
+                                    "machine": None,
+                                    "error": "dll too large to parse "
+                                             "in memory; PE names "
+                                             "not evidenced",
+                                    "exports_truncated": True}
+                            else:
+                                entry["pe"] = parse_pe_names(
+                                    path.read_bytes())
+                        dlls.append(entry)
+                    elif kind == "weights_or_stage":
+                        weights.append(classify_file(path))
+                    elif kind == "reference_impl":
+                        reference_impl.append(
+                            {"path": str(path), "bytes": size,
+                             "sha256": sha256_file(path)})
+                except OSError as e:
+                    scan_errors.append(f"{path}: {e}")
             if truncated:
                 break
         if truncated:
@@ -642,11 +789,41 @@ def discover(roots: list[Path], gpu: dict | None = None) -> dict:
         name for d in dlssnr
         for name in d.get("pe", {}).get("exports", [])
         if any(h in name.lower() for h in BOUNDARY_EXPORT_HINTS)})
+    pe_incomplete = any(
+        d.get("pe", {}).get("error")
+        or d.get("pe", {}).get("exports_truncated")
+        or d.get("pe", {}).get("names_truncated")
+        for d in dlssnr)
+    roots_missing = [r["root"] for r in root_reports if not r["exists"]]
+    # An incomplete scan (cap hit, unreadable dirs/files, skipped
+    # symlinks, missing roots) cannot prove absence: every
+    # "not found" below becomes "not found in the scanned portion".
+    scan_complete = not (truncated or scan_errors or skipped_symlinks
+                         or roots_missing)
+    absence = ("" if scan_complete else
+               " in the scanned portion; the scan was incomplete "
+               f"(truncated={truncated}, scan_errors="
+               f"{len(scan_errors)}, skipped_symlinks="
+               f"{skipped_symlinks}, roots_missing={roots_missing}), "
+               "so absence is NOT proven")
 
     blockers: list[str] = []
     next_steps: list[str] = []
+    if not scan_complete:
+        blockers.append(
+            "discovery scan incomplete: "
+            f"files_scanned={scanned} truncated_at_cap={truncated} "
+            f"scan_errors={scan_errors[:4]} "
+            f"skipped_symlinks={skipped_symlinks} "
+            f"roots_missing={roots_missing}; absence findings below "
+            "are inconclusive, not proof")
+        next_steps.append(
+            "narrow --root to the model/original folders (or fix the "
+            "unreadable/missing roots) and rerun discover so the scan "
+            "completes under the cap")
     if not manifests:
-        blockers.append("no manifest.json found under scanned roots")
+        blockers.append(
+            f"no manifest.json found under scanned roots{absence}")
         next_steps.append(
             "point --root at Desktop\\NR\\models (and the folder "
             "holding the packed export) and rerun discover")
@@ -655,7 +832,7 @@ def discover(roots: list[Path], gpu: dict | None = None) -> dict:
             "audited packed export not located/verified: no manifest "
             "passed the audited profile (71 blocks / 153 tensors / "
             f"stage {AUDITED_STAGE_BYTES} bytes / SHA-256 "
-            f"{AUDITED_STAGE_SHA256})")
+            f"{AUDITED_STAGE_SHA256})" + absence)
         next_steps.append(
             "read each manifest probe/semantics verdict above; if "
             "models\\test\\manifest.json is not packed-v1, locate the "
@@ -666,9 +843,10 @@ def discover(roots: list[Path], gpu: dict | None = None) -> dict:
             "intra_record_semantics_evidenced") for m in manifests):
         blockers.append(
             "intra-record tensor semantics not evidenced: no scanned "
-            "manifest carries dtype/shape/scale/layout fields")
+            "manifest carries dtype/shape/scale/layout fields" + absence)
     if not dlssnr:
-        blockers.append("nvngx_dlssnr.dll not found under scanned roots")
+        blockers.append(
+            f"nvngx_dlssnr.dll not found under scanned roots{absence}")
         next_steps.append(
             "rerun with --root Desktop\\NR\\models\\original (where "
             "the ceded DLLs live) if that folder was not scanned")
@@ -677,20 +855,44 @@ def discover(roots: list[Path], gpu: dict | None = None) -> dict:
             "no NVIDIA GPU evidenced on this PC (nvidia-smi absent/"
             "failed or no GPU listed): the NGX DLL cannot execute "
             "here at all")
+    elif not gpu.get("ada_or_newer_evidenced"):
+        blockers.append(
+            "NVIDIA GPU evidenced but Ada-or-newer is NOT evidenced "
+            f"(gpus_detail={gpu.get('gpus_detail')}): the pinned "
+            "reference graph requires compute capability >= 8.9; a "
+            "GPU name/driver alone does not prove it")
+    elif not (gpu.get("vulkan_cooperative_matrix_evidenced")
+              and gpu.get("vulkan_fp8_evidenced")):
+        blockers.append(
+            "Ada-or-newer GPU evidenced but Vulkan cooperative-matrix"
+            "/FP8 extensions are NOT evidenced "
+            f"(cooperative_matrix={gpu.get('vulkan_cooperative_matrix_extensions')}, "
+            f"fp8={gpu.get('vulkan_fp8_extensions')}, "
+            f"vulkaninfo={gpu.get('vulkaninfo')!r}): the pinned "
+            "reference graph cannot be claimed runnable until "
+            "vulkaninfo evidences both extension classes")
+    if boundary_exports:
+        boundary_note = (
+            f"exports hinting at boundary access: {boundary_exports} "
+            "(review required)")
+    elif pe_incomplete:
+        boundary_note = (
+            "PE export list incomplete (parse error or truncation), "
+            "so absence of a boundary-access export is NOT proven")
+    else:
+        boundary_note = \
+            "no export name evidences intermediate-activation access"
     blockers.append(
         "NGX boundary capture unavailable: nvngx_dlssnr.dll is a "
-        "black-box NGX feature (final frame only); "
-        + (f"exports hinting at boundary access: {boundary_exports} "
-           "(review required)" if boundary_exports else
-           "no export name evidences intermediate-activation access")
+        "black-box NGX feature (final frame only); " + boundary_note
         + ", so executing it cannot yield block 48/56/62/66 samples")
     if not reference_impl:
         blockers.append(
             "no instrumented reference implementation found "
-            "(nr_graph.cpp absent under scanned roots): the only "
-            "route to boundary samples -- executing a reference "
-            "graph proven against the ceded model with per-block "
-            "capture -- is not present on this PC yet")
+            "(nr_graph.cpp absent under scanned roots" + absence +
+            "): the only route to boundary samples -- executing a "
+            "reference graph proven against the ceded model with "
+            "per-block capture -- is not present on this PC yet")
         next_steps.append(
             "on the PC, obtain/build the OpenDLSS-NR reference graph "
             "pinned in docs/DLSSNR_310_8_3_LAYOUT_AUDIT.md "
@@ -707,8 +909,12 @@ def discover(roots: list[Path], gpu: dict | None = None) -> dict:
     return {
         "format": "pne-reference-dump-discovery-v1",
         "roots": root_reports,
+        "roots_missing": roots_missing,
         "files_scanned": scanned,
         "scan_truncated_at_cap": truncated,
+        "scan_complete": scan_complete,
+        "scan_errors": scan_errors[:16],
+        "skipped_symlinks": skipped_symlinks,
         "manifests": manifests,
         "dlls": dlls,
         "weights_or_stage_files": weights,
@@ -717,6 +923,8 @@ def discover(roots: list[Path], gpu: dict | None = None) -> dict:
         "audited_export_located": bool(audited),
         "nvngx_dlssnr_located": bool(dlssnr),
         "boundary_export_hints": boundary_exports,
+        "boundary_export_absence_proven": bool(
+            dlssnr and not pe_incomplete and not boundary_exports),
         "dump_possible_now": False,
         "dump_possible_reason": (
             "discovery is read-only evidence; a dump additionally "
@@ -863,7 +1071,11 @@ def assemble_dump(capture_path: Path, manifest_path: Path,
             raise RouteError(
                 f"block {block}: candidate exactly equals expected "
                 "everywhere; refusing trivially-identical proof")
-        if round(max(errors) * 1000) > tolerance:
+        max_milli_err = max(
+            abs(round(a * 1000) - round(b * 1000))
+            for a, b in zip(exp, cand))
+        if max_milli_err > tolerance or \
+                round(max(errors) * 1000) > tolerance:
             raise RouteError(
                 f"block {block}: max |expected-candidate| "
                 f"{max(errors)} exceeds tolerance_milli={tolerance}; "
@@ -926,7 +1138,19 @@ def _emit(payload: dict, stream=None) -> None:
 
 def _redact(obj, home: str):
     if isinstance(obj, str):
-        return obj.replace(home, "%USERPROFILE%") if home else obj
+        out = obj
+        homes = {home, os.environ.get("USERPROFILE", ""),
+                 os.environ.get("HOME", "")}
+        variants = set()
+        for h in homes:
+            h = (h or "").rstrip("\\/")
+            if len(h) >= 3:
+                variants.update({h, h.replace("\\", "/"),
+                                 h.replace("/", "\\")})
+        for variant in sorted(variants, key=len, reverse=True):
+            out = re.sub(re.escape(variant), "%USERPROFILE%", out,
+                         flags=re.IGNORECASE)
+        return out
     if isinstance(obj, list):
         return [_redact(v, home) for v in obj]
     if isinstance(obj, dict):
