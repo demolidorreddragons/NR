@@ -236,19 +236,19 @@ int main() {
     assert(v.pending.temperature_alert_c == 90);
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::left);
     assert(v.pending.temperature_alert_c == 85);
-    // Bubble style row cycles all 10 styles and wraps.
+    // Bubble style row cycles all 11 styles and wraps.
     render_menu_update(&menu, &menu_store, RenderMenuAction::down);
     assert(menu.row == RenderMenuRow::bubble_style);
     assert(v.pending.bubble_style == BubbleStyle::deep_lens);
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
     assert(v.pending.bubble_style == BubbleStyle::inclined);
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 10; ++i) {
         v = render_menu_update(&menu, &menu_store,
                                RenderMenuAction::right);
     }
     assert(v.pending.bubble_style == BubbleStyle::deep_lens);
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::left);
-    assert(v.pending.bubble_style == BubbleStyle::strong_frame);
+    assert(v.pending.bubble_style == BubbleStyle::simple);
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
     assert(v.pending.bubble_style == BubbleStyle::deep_lens);
     // Bubble size row cycles all 10 sizes and wraps.
@@ -498,7 +498,7 @@ int main() {
                kBubbleSizeDefaultIndex);
         const char bad_style[] =
             "PNE_RENDER_CONFIG_V6\n"
-            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 10 4\n";
+            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 11 4\n";
         assert(!render_config_store_deserialize(
             &fg_loaded, bad_style, sizeof(bad_style) - 1));
         assert(fg_loaded.count == 0);

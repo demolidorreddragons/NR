@@ -612,6 +612,14 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
   TitleRenderConfig config =
       render_config_for_title(&g_state.configs, kUniversalTitleKey);
   config.fps_counter = true;
+  // Simple bubble on device (Deniz, 2026-12-12: the lens
+  // bubble deformed in gameplay; "make it simple"): force
+  // the solid style at the smallest size regardless of the
+  // saved style/size, so the blit writes ~4x fewer pixels
+  // (d=77 vs 155 at 2160p) and finishes earlier in the
+  // scanout race. Toggle/gates are unchanged.
+  config.bubble_style = BubbleStyle::simple;
+  config.bubble_size_index = 0;
   const FpsOverlay overlay =
       fps_counter_update(&g_state.fps, config, frame_time_us);
   std::uint32_t extent = height * (overlay.margin_permille +
