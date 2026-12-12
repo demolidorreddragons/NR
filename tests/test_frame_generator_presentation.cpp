@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "frame_generator_presentation.h"
@@ -377,6 +378,19 @@ int main() {
             in.own_flip.generated_present_us + 1;  // too late
         expect_only_blocker(
             in, FrameGenPresentationBlocker::fallback_unproven);
+    }
+    // Copy weights never count as generated: 1000/0 and
+    // 0/1000 reproduce one real frame exactly, 999/1 is a
+    // near-copy, and any non-midpoint split mislabels the
+    // presented phase. Only exact 500/500 closes.
+    for (const auto weights :
+         {std::pair{1000u, 0u}, std::pair{0u, 1000u},
+          std::pair{999u, 1u}, std::pair{250u, 750u}}) {
+        auto in = complete_input();
+        in.decision.previous_weight_permille = weights.first;
+        in.decision.current_weight_permille = weights.second;
+        expect_only_blocker(
+            in, FrameGenPresentationBlocker::fg_decision_blocked);
     }
     {
         auto in = complete_input();

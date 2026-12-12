@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 namespace {
 bool eq(const char* a, const char* b) { return std::strcmp(a, b) == 0; }
 PneOwnFlipExecInput good_input() {
@@ -198,5 +199,22 @@ int main() {
   assert(v.state == PNE_OWN_FLIP_LATCHED);
   assert(eq(pne_own_flip_exec_blocker(&v),
             "own_flip_fallback_timeout"));
+  // Content honesty: midpoint own-flip never authorizes
+  // generated presentation, raw-copy or synthesized; the
+  // content label is recorded, nothing more.
+  for (const int synthesized : {0, 1}) {
+    PneOwnFlipExec w; pne_own_flip_exec_init(&w);
+    pne_own_flip_exec_set_content(&w, synthesized);
+    assert(w.content_synthesized == synthesized);
+    pne_own_flip_exec_record_submit(&w, 2, 3, 1, 4, 0, 3,
+                                    33332, 100000, 108333, 0);
+    assert(!pne_own_flip_may_present_generated(&w));
+    assert(pne_own_flip_exec_observe(&w, 2, 0, 3, 0, 3,
+                                     116666));
+    assert(pne_own_flip_exec_observe(&w, 2, 0, 2, 0, 3,
+                                     133332));
+    assert(w.state == PNE_OWN_FLIP_DONE);
+    assert(!pne_own_flip_may_present_generated(&w));
+  }
   return 0;
 }

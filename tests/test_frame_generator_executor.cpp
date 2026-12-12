@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "frame_generator_executor.h"
@@ -104,6 +105,27 @@ int main() {
     assert(out.stats.blocks_total == 32 &&
            out.stats.blocks_matched == 0 &&
            out.stats.blocks_fallback == 32);
+
+    // Copy weights (1000/0) with otherwise complete
+    // evidence: a byte copy of the previous frame must
+    // never synthesize, count, or present as generated.
+    for (const auto weights :
+         {std::pair{1000u, 0u}, std::pair{0u, 1000u}}) {
+        gen.assign(kW * kH, 0xdeadbeefu);
+        auto copy = complete_input(prev, curr, gen);
+        copy.presentation.decision.previous_weight_permille =
+            weights.first;
+        copy.presentation.decision.current_weight_permille =
+            weights.second;
+        FrameGenExecutorState fresh;
+        const auto o =
+            frame_generator_executor_execute(&fresh, copy);
+        assert(o.result ==
+               FrameGenExecutorResult::fallback_blocked);
+        assert(!o.synthesized && !o.may_present_generated);
+        assert(fresh.synthesized_count == 0);
+        assert(gen[0] == 0xdeadbeefu);
+    }
 
     // Substitute mode, complete evidence + opt-in + executed
     // proof: synthesis authorized to present via the plugin

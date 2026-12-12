@@ -301,10 +301,19 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
         (substitute && !sub.real_flip_after_proven))
         add(FrameGenPresentationBlocker::fallback_unproven);
 
+    // Exact midpoint weights only: the generated frame is
+    // presented halfway between the pair (midpoint) or as
+    // gen(N-2,N-1) at submit N (substitute), so its content
+    // must be the 500/500 interpolation. Any other split --
+    // 1000/0 or 0/1000 above all, which reproduce one real
+    // frame byte-for-byte at zero offset -- is a copy or a
+    // near-copy, never a generated frame, and must not count
+    // as synthesized or presented-generated. The blend
+    // primitives keep accepting other weights; this gate is
+    // where "generated" is decided.
     if (!in.decision.generate || in.decision.plain_flip ||
-        in.decision.previous_weight_permille +
-                in.decision.current_weight_permille !=
-            1000u)
+        in.decision.previous_weight_permille != 500u ||
+        in.decision.current_weight_permille != 500u)
         add(FrameGenPresentationBlocker::fg_decision_blocked);
 
     FrameGenPresentationVerdict verdict;
