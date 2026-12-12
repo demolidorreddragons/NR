@@ -327,6 +327,70 @@ int main() {
         }
     }
 
+    // 7. Coarse-to-fine search finds a motion the global
+    // predictor does not name: smooth pattern, +6 px content
+    // motion, offset 0 (predictor v=0, exact v=12). Spatial
+    // predictors propagate it after the first blocks.
+    {
+        std::vector<std::uint32_t> prev(kW * kH), curr(kW * kH),
+            out(kW * kH, 0xdeadbeefu);
+        const auto smooth = [](std::int32_t x, std::int32_t y) {
+            return pack10(
+                static_cast<std::uint32_t>((x * 8 + y * 2) & 1023),
+                static_cast<std::uint32_t>((x * 4 + y * 6) & 1023),
+                static_cast<std::uint32_t>((x * 2 + y * 10) & 1023));
+        };
+        for (std::uint32_t y = 0; y < kH; ++y)
+            for (std::uint32_t x = 0; x < kW; ++x) {
+                prev[y * kW + x] = smooth(
+                    static_cast<std::int32_t>(x),
+                    static_cast<std::int32_t>(y));
+                curr[y * kW + x] = smooth(
+                    static_cast<std::int32_t>(x) - 6,
+                    static_cast<std::int32_t>(y));
+            }
+        A2R10BlockStats stats;
+        auto req = base_request(prev, curr, out);
+        req.offset_x_pixels = 0;
+        req.stats = &stats;
+        assert(a2r10_synthesize_blocks(req) == A2R10Result::ok);
+        assert(stats.blocks_matched >= 12);
+        // Interior pixel is the midway smooth(x-3,y).
+        const A2R10Pixel got = a2r10_unpack(out[32 * kW + 32]);
+        const A2R10Pixel want = a2r10_unpack(smooth(29, 32));
+        assert(got.r10 == want.r10 && got.g10 == want.g10 &&
+               got.b10 == want.b10);
+    }
+
+    // 8. Non-500 permille weights blend exactly (reciprocal
+    // division path, no per-pixel divide).
+    {
+        std::vector<std::uint32_t> prev(kW * kH), curr(kW * kH),
+            out(kW * kH, 0xdeadbeefu);
+        fill_pattern(prev, 0);
+        fill_pattern(curr, -8);
+        auto req = base_request(prev, curr, out);
+        req.previous_weight_permille = 250;
+        req.current_weight_permille = 750;
+        assert(a2r10_synthesize_blocks(req) == A2R10Result::ok);
+        std::uint32_t rgb[3];
+        pattern(16, 20, rgb);  // prev sample at x-4 == curr
+        const A2R10Pixel got = a2r10_unpack(out[20 * kW + 20]);
+        assert(got.r10 == rgb[0] && got.g10 == rgb[1] &&
+               got.b10 == rgb[2]);
+        // Global path with the same weights on a fade.
+        std::vector<std::uint32_t> black(kW * kH, pack10(0, 0, 0)),
+            white(kW * kH, pack10(1023, 1023, 1023)),
+            fade(kW * kH, 0);
+        assert(a2r10_synthesize(
+                   {black.data(), kW, kH, kW},
+                   {white.data(), kW, kH, kW},
+                   {fade.data(), kW, kH, kW}, 0, 0, 250, 750) ==
+               A2R10Result::ok);
+        const A2R10Pixel f = a2r10_unpack(fade[0]);
+        assert(f.r10 == (1023u * 750u + 500u) / 1000u);
+    }
+
     std::printf("fg_block_synthesis ok\n");
     return 0;
 }

@@ -21,11 +21,19 @@ extern "C" {
 //   blocked synthesis into a raw copy presented as generated
 //   (main.c aborts the attempt instead when this opt-in is on
 //   and synthesis does not close).
-// - may_present_generated is not decided here and stays false
-//   in the executor outcome until presentation is proven on
-//   device; this gate only decides whether synthesis may run
-//   into the owned generated surface. pending==0 /
-//   gpu_pending==0 at the submit instant remain the planner /
+// - may_present_generated is decided by the presentation
+//   gate in the executor, not here: midpoint mode never
+//   authorizes it; substitute mode authorizes arming the
+//   synthesized frame only with the complete executed
+//   substitution proof (stage-1 raw-copy proof) plus every
+//   evidence below. This gate decides whether synthesis may
+//   run into the owned generated surface, per mode: midpoint
+//   requires own-flip + midpoint pacing + fallback proofs;
+//   substitute requires the executed substitution + real-
+//   flip-after + substitute pacing + fallback proofs (the
+//   midpoint proofs are not demanded of a queue that never
+//   drains, and vice versa). pending==0 / gpu_pending==0 at
+//   the submit instant remain the midpoint planner /
 //   executor-decide requirements in own_flip_*.h, untouched.
 // - The synthesis is logical row-major A2R10G10B10
 //   (frame_generator_presentation.h). Device evidence is a
@@ -44,14 +52,15 @@ extern "C" {
 //   decision, executed own-flip + midpoint pacing + plain-
 //   flip fallback proofs, stable cadence, and a calibrated
 //   synthesis cost measured on the console (0 = uncalibrated).
-//   Host-measured cost (2026-12-12, this repo's bench on a
-//   1.40 GHz Xeon VM, -O2, gradient pair): block synthesis
-//   ~1.11 s at 1920x1080 and ~3.29 s at 3840x2160, global
-//   blend ~93 ms / ~886 ms -- orders of magnitude over a
-//   half-interval midpoint budget, and the PS4 CPU is weaker.
-//   That host number is evidence the CPU path cannot be
-//   enabled blind; it is NOT a console cost and is never fed
-//   in as synthesis_cost_us. See docs/NEURAL_EVIDENCE_GATES.md
+//   Host-measured cost (2026-12-12, shared VM, -O2, gradient
+//   pair, after the integer/coarse-to-fine optimization):
+//   block synthesis ~10 ms at 1920x1080 and ~39 ms at
+//   3840x2160 with an exact predictor, ~15 ms / ~67 ms with
+//   a wrong predictor -- inside a 16.7 ms budget at 1080p on
+//   this host, over it at 4K, and the PS4 CPU is weaker.
+//   Host numbers are never fed in as synthesis_cost_us; only
+//   a console measurement calibrates this gate. See
+//   docs/NEURAL_EVIDENCE_GATES.md
 //   ("FG synthesis wiring") for exactly what must be measured
 //   on device before this opt-in can close.
 
@@ -94,8 +103,12 @@ typedef struct PneFgSynthesisGateInput {
   int layout_proven;        // base/Neo layout proven
   int decision_authorized;  // frame_generator_evaluate said yes
   int own_flip_proven;      // executed own flip proven
-  int pacing_proven;        // midpoint pacing proven
+  int pacing_proven;        // pacing proven (per mode)
   int fallback_proven;      // plain-flip fallback proven
+  int mode_substitute;      // 0 midpoint, 1 substitute-next-flip
+  int substitute_opt_in;
+  int substitute_executed_proven;   // stage-1 proof closed
+  int substitute_real_flip_after_proven;
   uint32_t cadence_intervals;
   uint64_t cadence_jitter_us;
   uint64_t interval_us;
@@ -125,8 +138,15 @@ static inline const char* pne_fg_synthesis_gate_blocker(
     return "fg_synthesis_pixels_unproven";
   if (!in->decision_authorized)
     return "fg_synthesis_decision_unproven";
-  if (!in->own_flip_proven)
+  if (in->mode_substitute) {
+    if (!in->substitute_opt_in)
+      return "fg_synthesis_substitute_opt_in_missing";
+    if (!in->substitute_executed_proven ||
+        !in->substitute_real_flip_after_proven)
+      return "fg_synthesis_substitute_unproven";
+  } else if (!in->own_flip_proven) {
     return "fg_synthesis_own_flip_unproven";
+  }
   if (!in->pacing_proven)
     return "fg_synthesis_pacing_unproven";
   if (!in->fallback_proven)
