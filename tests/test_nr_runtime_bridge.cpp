@@ -38,6 +38,13 @@ extern "C" std::uint64_t fake_now_slow() {
 // Settable fake clock for the event-to-draw delay test.
 static std::uint64_t g_fake_set_t = 0;
 extern "C" std::uint64_t fake_now_set() { return g_fake_set_t; }
+// Stepping clock: +7us per call, so one draw attempt (t0 +
+// finish stamp, no other clock reads on the disabled-enhance
+// paths) measures exactly 7us on every return path.
+static std::uint64_t g_fake_step_t = 1000000;
+extern "C" std::uint64_t fake_now_step() {
+  return g_fake_step_t += 7;
+}
 namespace {
 }  // namespace
 
@@ -405,6 +412,86 @@ int main() {
       0, fake_now_set) > 0);
   diag = pne_nr_runtime_overlay_diag();
   assert(diag.draw_delay_max_us == 100);
+  // draw_us on EVERY return path + partial write is a
+  // failure (bubble proof audit): the expensive flips
+  // (layout scoring, lock wait) and the early exits used to
+  // leave draw_last_us showing the last successful blit,
+  // and a blit truncated mid-bubble counted as a drawn
+  // frame. Stepping clock: each attempt measures 7us.
+  pne_nr_runtime_reset();
+  // Overlay off (early exit).
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      0, fake_now_step) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == PNE_NR_REASON_OVERLAY_OFF);
+  assert(diag.draw_last_us == 7 && diag.draw_max_us == 7);
+  pne_nr_runtime_combo_sample(1, 1000000);
+  pne_nr_runtime_combo_sample(0, 1200000);
+  // Unauthorized (identity unproven early exit).
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      0, fake_now_step) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == PNE_NR_REASON_DISPLAY_IDENTITY_UNPROVEN);
+  assert(diag.draw_last_us == 7);
+  pne_nr_runtime_set_bubble_write_authorized(1);
+  // Bad buffer (early exit).
+  assert(pne_nr_runtime_draw_bubble(nullptr, 0,
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      0, fake_now_step) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == PNE_NR_REASON_BAD_BUFFER);
+  assert(diag.draw_last_us == 7);
+  // Layout-blocked flip (uniform tiled frame, scoring
+  // attempt): draw_us still stamped, nothing drawn.
+  assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
+      (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
+      0, fake_now_step) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == PNE_NR_REASON_LAYOUT_AMBIGUOUS);
+  assert(diag.draw_last_us == 7 && diag.drawn_frames == 0);
+  // Complete draw: written>0, drawn_frames increments.
+  const std::uint32_t full_written = pne_nr_runtime_draw_bubble(
+      frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+      1920, 1080, 1920, 16667, 0, fake_now_step);
+  assert(full_written > 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == PNE_NR_REASON_DRAWN);
+  assert(diag.written_last == full_written);
+  assert(diag.drawn_frames == 1 && diag.draw_last_us == 7);
+  // Partial write: buffer_bytes truncates inside the bubble
+  // rows (linear pitch 1920*4; bubble spans roughly rows
+  // 17..55 at 1080p), so some pixels land and then the
+  // blit stops. That is a failure: return 0, reason
+  // DRAW_PARTIAL, drawn_frames unchanged, written_last
+  // keeps the partial count as evidence.
+  assert(pne_nr_runtime_draw_bubble(frame, 1920u * 4u * 30u,
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      0, fake_now_step) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == PNE_NR_REASON_DRAW_PARTIAL);
+  assert(diag.written_last > 0 &&
+         diag.written_last < full_written);
+  assert(diag.drawn_frames == 1 && diag.draw_last_us == 7);
+  // Zero-byte buffer: nothing lands, DRAW_WROTE_NOTHING.
+  assert(pne_nr_runtime_draw_bubble(frame, 0,
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      0, fake_now_step) == 0);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == PNE_NR_REASON_DRAW_WROTE_NOTHING);
+  assert(diag.written_last == 0 && diag.drawn_frames == 1);
+  // A complete draw after the partial still succeeds with
+  // the same written count (raster/expected cache intact).
+  assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
+      (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
+      0, fake_now_step) == full_written);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.reason == PNE_NR_REASON_DRAWN &&
+         diag.drawn_frames == 2);
+  pne_nr_runtime_reset();
+  assert(pne_nr_runtime_display_write_enabled() == 0);
+
   pne_nr_runtime_reset();
   assert(pne_nr_runtime_display_write_enabled() == 0);
 
