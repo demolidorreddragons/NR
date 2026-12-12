@@ -39,6 +39,18 @@ PneFgSubstituteArmInput arm_input() {
   in.synthesis_opt_in = 0;
   in.content_synthesized = 0;
   in.now_us = 1000000;
+  in.phase_coverage_proven = 1;
+  in.phase_never_zero_proven = 1;
+  in.max_pending = 2;
+  in.pending_now = 1;
+  in.vsync_period_us = 0;  // raw stage: pacing probe
+  in.prior_substitute_proven = 0;
+  in.previous_sequence = 10;
+  in.current_sequence = 11;
+  in.submit_sequence = 12;
+  in.previous_present_us = 1000000 - 33332;
+  in.current_present_us = 1000000;
+  in.synthesized_at_us = 0;
   return in;
 }
 
@@ -53,7 +65,7 @@ PneFgSubstituteExec armed() {
 
 PneFgSubstituteExec submitted() {
   PneFgSubstituteExec x = armed();
-  const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+  const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
   assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
   assert(x.real_index == 2);
   pne_fg_substitute_record_submit(&x, 1010000, 0, 0);
@@ -142,11 +154,60 @@ int main() {
            i->measured_copy_us = 20000;  // over half interval
          },
          "fg_substitute_copy_budget_unproven"},
-        // Synthesis on + raw copy: never as generated.
+        // After the prior proof, raw copy may not re-arm.
         {[](PneFgSubstituteArmInput* i) {
            i->synthesis_opt_in = 1;
+           i->prior_substitute_proven = 1;
          },
          "fg_substitute_synthesis_blocked"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->phase_coverage_proven = 0;
+         },
+         "fg_substitute_phase_evidence_unproven"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->phase_never_zero_proven = 0;
+         },
+         "fg_substitute_phase_evidence_unproven"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->max_pending = 0;
+         },
+         "fg_substitute_pending_depth_unproven"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->pending_now = 3;  // beyond observed max
+         },
+         "fg_substitute_pending_depth_unproven"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->vsync_period_us = 11111;  // half off-grid
+         },
+         "fg_substitute_between_vsyncs"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->submit_sequence = 13;  // not current+1
+         },
+         "fg_substitute_content_stale"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->current_present_us -= 20000;  // pair not cadence
+         },
+         "fg_substitute_content_stale"},
+        // Synthesized without prior proof / opt-in / freshness.
+        {[](PneFgSubstituteArmInput* i) {
+           i->synthesis_opt_in = 1;
+           i->content_synthesized = 1;
+           i->synthesized_at_us = i->now_us;
+         },
+         "fg_substitute_prior_proof_unproven"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->content_synthesized = 1;
+           i->prior_substitute_proven = 1;
+           i->synthesized_at_us = i->now_us;
+         },
+         "fg_substitute_synthesis_opt_in_missing"},
+        {[](PneFgSubstituteArmInput* i) {
+           i->synthesis_opt_in = 1;
+           i->content_synthesized = 1;
+           i->prior_substitute_proven = 1;
+           i->synthesized_at_us = i->now_us - 40000;
+         },
+         "fg_substitute_content_stale"},
         {[](PneFgSubstituteArmInput* i) { i->now_us = 0; },
          "fg_substitute_clock_unproven"},
     };
@@ -167,6 +228,9 @@ int main() {
     auto in = arm_input();
     in.synthesis_opt_in = 1;
     in.content_synthesized = 1;
+    in.prior_substitute_proven = 1;
+    in.synthesized_at_us = in.now_us;
+    in.vsync_period_us = 16666;
     assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
     // One-shot: a second arm is refused.
     assert(eq(pne_fg_substitute_arm(&x, &in),
@@ -179,15 +243,19 @@ int main() {
       PneFgSubstituteHookInput hook;
       const char* blocker;
     } cases[] = {
-        {{3, 2, 1, 1000000 + 3 * 33332},
+        {{3, 2, 1, 1000000 + 3 * 33332, 12},
          "fg_substitute_arm_expired"},
-        {{4, 2, 1, 1010000}, "fg_substitute_handle_mismatch"},
-        {{3, 3, 1, 1010000},
+        {{4, 2, 1, 1010000, 12},
+         "fg_substitute_handle_mismatch"},
+        {{3, 3, 1, 1010000, 12},
          "fg_substitute_index_out_of_range"},
-        {{3, -1, 1, 1010000},
+        {{3, -1, 1, 1010000, 12},
          "fg_substitute_index_out_of_range"},
-        {{3, 2, 0, 1010000},
+        {{3, 2, 0, 1010000, 12},
          "fg_substitute_flip_mode_unproven"},
+        // Wrong submit slot: content pair is stale for it.
+        {{3, 2, 1, 1010000, 13},
+         "fg_substitute_submit_sequence_mismatch"},
     };
     for (const auto& c : cases) {
       PneFgSubstituteExec x = armed();
@@ -201,27 +269,48 @@ int main() {
   // Submission outcomes: only both-ok reaches SUBMITTED.
   {
     PneFgSubstituteExec x = armed();
-    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
     assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
     pne_fg_substitute_record_submit(&x, 1010000, -1, 0);
     assert(eq(pne_fg_substitute_proof_blocker(&x),
               "fg_substitute_generated_flip_failed"));
   }
+  // Real flip failure: bounded retry, never drop the frame.
   {
     PneFgSubstituteExec x = armed();
-    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
     assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
     pne_fg_substitute_record_submit(&x, 1010000, 0, -1);
+    assert(x.state == PNE_FG_SUB_REAL_RETRY);
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_real_retry_pending"));
+    pne_fg_substitute_record_real_retry(&x, -1);
+    assert(x.state == PNE_FG_SUB_REAL_RETRY);
+    pne_fg_substitute_record_real_retry(&x, 0);
+    assert(x.state == PNE_FG_SUB_SUBMITTED);
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
+    assert(pne_fg_substitute_proven(&x));
+  }
+  {
+    PneFgSubstituteExec x = armed();
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+    pne_fg_substitute_record_submit(&x, 1010000, 0, -1);
+    for (int i = 0; i < 3; ++i)
+      pne_fg_substitute_record_real_retry(&x, -1);
     assert(eq(pne_fg_substitute_proof_blocker(&x),
               "fg_substitute_real_flip_failed"));
   }
   {
     PneFgSubstituteExec x = armed();
-    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
     assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
     pne_fg_substitute_record_submit(&x, 1010000, -1, -1);
+    assert(x.state == PNE_FG_SUB_REAL_RETRY);
+    pne_fg_substitute_record_real_retry(&x, 0);
     assert(eq(pne_fg_substitute_proof_blocker(&x),
-              "fg_substitute_both_flips_failed"));
+              "fg_substitute_generated_flip_failed"));
   }
 
   // Full proof: queued game present ahead is ignored, then
@@ -247,8 +336,11 @@ int main() {
     auto in = arm_input();
     in.synthesis_opt_in = 1;
     in.content_synthesized = 1;
+    in.prior_substitute_proven = 1;
+    in.synthesized_at_us = in.now_us;
+    in.vsync_period_us = 16666;
     assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
-    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
     assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
     pne_fg_substitute_record_submit(&x, 1010000, 0, 0);
     assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
@@ -303,7 +395,7 @@ int main() {
   // present observed before record_submit still records.
   {
     PneFgSubstituteExec x = armed();
-    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000};
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
     assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
     assert(x.state == PNE_FG_SUB_SUBMITTED);
     assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
@@ -311,6 +403,36 @@ int main() {
     assert(x.state == PNE_FG_SUB_PRESENTED);
     assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
     assert(pne_fg_substitute_proven(&x));
+  }
+
+  // Stage 2 re-arm: raw-copy proof DONE, then synthesized
+  // content arms once in the same load/generation and its
+  // proof authorizes generated presentation. A third arm
+  // (or a synthesized re-arm) is refused.
+  {
+    PneFgSubstituteExec x = submitted();
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
+    assert(pne_fg_substitute_proven(&x));
+    assert(!pne_fg_substitute_may_present_generated(&x));
+    auto in = arm_input();
+    in.synthesis_opt_in = 1;
+    in.content_synthesized = 1;
+    in.prior_substitute_proven = 1;
+    in.synthesized_at_us = in.now_us;
+    in.previous_sequence = 20;
+    in.current_sequence = 21;
+    in.submit_sequence = 22;
+    assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
+    assert(x.prior_substitute_proven && x.attempts == 2);
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 22};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+    pne_fg_substitute_record_submit(&x, 1010000, 0, 0);
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
+    assert(pne_fg_substitute_may_present_generated(&x));
+    assert(eq(pne_fg_substitute_arm(&x, &in),
+              "fg_substitute_already_attempted"));
   }
 
   // Midpoint path untouched: its pending==0 requirement is

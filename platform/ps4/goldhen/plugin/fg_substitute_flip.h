@@ -48,7 +48,25 @@ extern "C" {
 //   the armed content is the raw-copy proof frame and
 //   may_present_generated stays 0 even when the substitution
 //   proof closes -- the proof then covers queue order and
-//   pacing only, not generated content.
+//   pacing only, not generated content. Synthesized content
+//   additionally requires that prior raw-copy proof in the
+//   same load/generation (stage 2 below): synthesis without
+//   a proven queue-order/pacing/fallback path never arms,
+//   and the one-shot rule is per stage, not per load, so the
+//   proof is reachable instead of circular (previously
+//   may_present_generated required a proof the one-shot arm
+//   could never produce twice).
+// - Arm evidence includes the phase-bucketed pending verdict
+//   (coverage proven across all phases and never-zero, not
+//   just flip-instant samples), max/current pending depth
+//   (room in the queue for the extra flip), vsync class when
+//   a display period is evidenced (synthesized stage: period
+//   class or the prior proof's observed half-interval
+//   pacing), and sequence/freshness of the content pair
+//   (gen(N-2,N-1) at submit N, fg_pipeline.h).
+// - A failed real flip behind the generated one is retried
+//   (bounded) instead of dropping the real frame; only
+//   exhausting the retries latches.
 // - The arm expires after two intervals. Any mismatch at the
 //   hook (handle, index range, flip mode, expiry) passes the
 //   game's flip through untouched and latches: at most one
@@ -93,6 +111,7 @@ typedef enum PneFgSubstituteState {
   PNE_FG_SUB_PRESENTED = 3,  // generated seen, awaiting real
   PNE_FG_SUB_DONE = 4,       // proof assembled (judge below)
   PNE_FG_SUB_LATCHED = 5,    // failed/aborted: never again
+  PNE_FG_SUB_REAL_RETRY = 6,  // real flip failed: retry it
 } PneFgSubstituteState;
 
 typedef struct PneFgSubstituteExec {
@@ -114,7 +133,19 @@ typedef struct PneFgSubstituteExec {
   int generated_flip_result;
   int real_flip_result;
   int content_synthesized;
+  // Stage bookkeeping: a completed raw-copy proof (stage 1)
+  // is retained across the synthesized re-arm (stage 2).
+  int prior_substitute_proven;
+  uint32_t attempts;
+  uint32_t real_retry_count;
+  int generated_present_seen;  // during REAL_RETRY
+  // Content pair identity (fg_pipeline.h): gen(prev,current)
+  // presented at submit_sequence.
+  uint64_t previous_sequence;
+  uint64_t current_sequence;
+  uint64_t submit_sequence;
 } PneFgSubstituteExec;
+#define PNE_FG_SUBSTITUTE_MAX_REAL_RETRIES 3u
 
 static inline void pne_fg_substitute_init(
     PneFgSubstituteExec* x) {
@@ -153,6 +184,24 @@ typedef struct PneFgSubstituteArmInput {
   int synthesis_opt_in;
   int content_synthesized;
   uint64_t now_us;
+  // Phase/depth evidence (fg_pending_diag.h verdict computed
+  // by the caller; zero is the honest default and blocks).
+  int phase_coverage_proven;
+  int phase_never_zero_proven;
+  int32_t max_pending;
+  int32_t pending_now;
+  // Evidenced display period; 0 = unproven. Raw-copy stage
+  // may arm without it (its proof is what evidences pacing);
+  // synthesized stage requires period class or prior proof.
+  uint64_t vsync_period_us;
+  int prior_substitute_proven;
+  // Content pair identity/freshness (fg_pipeline.h).
+  uint64_t previous_sequence;
+  uint64_t current_sequence;
+  uint64_t submit_sequence;
+  uint64_t previous_present_us;
+  uint64_t current_present_us;
+  uint64_t synthesized_at_us;  // synthesized content only
 } PneFgSubstituteArmInput;
 
 // "none" only when the next game flip may be substituted.
@@ -163,7 +212,13 @@ static inline const char* pne_fg_substitute_arm_decide(
     const PneFgSubstituteArmInput* in) {
   if (!x || !in) return "fg_substitute_input_missing";
   if (x->state == PNE_FG_SUB_LATCHED) return x->latch_blocker;
-  if (x->state != PNE_FG_SUB_IDLE)
+  // One shot per stage: IDLE arms the raw-copy proof; DONE
+  // with a raw-copy proof re-arms exactly once with
+  // synthesized content. Every other state is spent.
+  const int stage2_rearm =
+      x->state == PNE_FG_SUB_DONE && !x->content_synthesized &&
+      in->content_synthesized;
+  if (x->state != PNE_FG_SUB_IDLE && !stage2_rearm)
     return "fg_substitute_already_attempted";
   if (!in->opt_in) return "fg_substitute_opt_in_missing";
   if (!in->submit_flip_resolved)
@@ -184,6 +239,19 @@ static inline const char* pne_fg_substitute_arm_decide(
           PNE_FG_SUBSTITUTE_MIN_PENDING_SAMPLES ||
       in->min_pending < 1 || in->max_zero_streak != 0)
     return "fg_substitute_pending_evidence_unproven";
+  // Flip-instant samples alone cannot prove the queue never
+  // drains (phase bias): require full phase coverage with a
+  // never-zero verdict, and consistent depth evidence: the
+  // observed max bounds the current depth, and an unbounded
+  // queue (max beyond any buffer ring) is not evidence the
+  // generated flip can present paced behind it.
+  if (!in->phase_coverage_proven ||
+      !in->phase_never_zero_proven)
+    return "fg_substitute_phase_evidence_unproven";
+  if (in->max_pending < in->min_pending ||
+      in->max_pending > 16 || in->pending_now < 1 ||
+      in->pending_now > in->max_pending)
+    return "fg_substitute_pending_depth_unproven";
   if (!in->surface_qualified)
     return "fg_substitute_generated_surface_missing";
   if (in->game_start < 0 || in->game_num < 2 ||
@@ -195,9 +263,68 @@ static inline const char* pne_fg_substitute_arm_decide(
   if (!pne_own_flip_copy_budget_ok(in->measured_copy_us,
                                    in->interval_us))
     return "fg_substitute_copy_budget_unproven";
-  if (in->synthesis_opt_in && !in->content_synthesized)
+  // Raw-copy content is the stage-1 proof frame, labelled as
+  // such with may_present_generated=0; it may arm even with
+  // the synthesis opt-in on (otherwise enabling both opt-ins
+  // could never produce the prior proof stage 2 requires).
+  // After that proof, only synthesized content may arm.
+  if (in->synthesis_opt_in && !in->content_synthesized &&
+      in->prior_substitute_proven)
     return "fg_substitute_synthesis_blocked";
+  if (in->content_synthesized && !in->synthesis_opt_in)
+    return "fg_substitute_synthesis_opt_in_missing";
   if (!in->now_us) return "fg_substitute_clock_unproven";
+  // Sequence/freshness: content is gen(N-2,N-1) for submit
+  // N (fg_pipeline.h). Raw-copy proof content carries the
+  // same pair identity so its proof is temporally labelled;
+  // synthesized content additionally must be fresh.
+  if (!in->previous_sequence ||
+      in->current_sequence != in->previous_sequence + 1 ||
+      in->submit_sequence != in->current_sequence + 1 ||
+      !in->previous_present_us ||
+      in->current_present_us <= in->previous_present_us ||
+      in->current_present_us - in->previous_present_us >
+          in->interval_us + in->interval_us / 8 ||
+      in->current_present_us - in->previous_present_us <
+          in->interval_us - in->interval_us / 8 ||
+      (in->now_us > in->current_present_us &&
+       in->now_us - in->current_present_us >
+           2 * in->interval_us) ||
+      (in->current_present_us > in->now_us &&
+       in->current_present_us - in->now_us > in->interval_us))
+    return "fg_substitute_content_stale";
+  if (in->content_synthesized) {
+    // Stage 2 only after the stage-1 proof, same generation.
+    if (!in->prior_substitute_proven ||
+        (x->state == PNE_FG_SUB_DONE &&
+         x->generation != in->generation))
+      return "fg_substitute_prior_proof_unproven";
+    if (!in->synthesized_at_us ||
+        in->synthesized_at_us < in->previous_present_us ||
+        in->now_us < in->synthesized_at_us ||
+        in->now_us - in->synthesized_at_us > in->interval_us)
+      return "fg_substitute_content_stale";
+  }
+  // Vsync class: half the interval must land on the display
+  // grid. With an evidenced period, check it directly; the
+  // synthesized stage may instead rely on the prior proof's
+  // observed half-interval pacing. Raw stage with no period
+  // arms as the pacing probe and claims no vsync class.
+  if (in->vsync_period_us) {
+    const uint64_t half = in->interval_us / 2;
+    const uint64_t rem = half % in->vsync_period_us;
+    const uint64_t skew =
+        rem > in->vsync_period_us / 2
+            ? in->vsync_period_us - rem
+            : rem;
+    if (in->interval_us < 2 * in->vsync_period_us -
+                              in->vsync_period_us / 8 ||
+        skew > in->interval_us / 8)
+      return "fg_substitute_between_vsyncs";
+  } else if (in->content_synthesized &&
+             !in->prior_substitute_proven) {
+    return "fg_substitute_vsync_unproven";
+  }
   return "none";
 }
 
@@ -208,6 +335,12 @@ static inline const char* pne_fg_substitute_arm(
     const PneFgSubstituteArmInput* in) {
   const char* blocker = pne_fg_substitute_arm_decide(x, in);
   if (strcmp(blocker, "none") != 0) return blocker;
+  const int prior_proven =
+      x->state == PNE_FG_SUB_DONE && !x->content_synthesized;
+  const uint32_t attempts = x->attempts;
+  pne_fg_substitute_init(x);
+  x->prior_substitute_proven = prior_proven;
+  x->attempts = attempts + 1;
   x->state = PNE_FG_SUB_ARMED;
   x->generation = in->generation;
   x->handle = in->handle;
@@ -220,6 +353,9 @@ static inline const char* pne_fg_substitute_arm(
   x->expires_us = in->now_us +
       PNE_FG_SUBSTITUTE_ARM_EXPIRY_INTERVALS * in->interval_us;
   x->content_synthesized = in->content_synthesized;
+  x->previous_sequence = in->previous_sequence;
+  x->current_sequence = in->current_sequence;
+  x->submit_sequence = in->submit_sequence;
   return "none";
 }
 
@@ -228,6 +364,7 @@ typedef struct PneFgSubstituteHookInput {
   int32_t display_index;   // game's index for this flip
   int flip_mode_is_vsync;  // caller compares the constant
   uint64_t now_us;
+  uint64_t submit_sequence;  // this submit's sequence (N)
 } PneFgSubstituteHookInput;
 
 // Decide at the SubmitAndFlip hook. "none" = substitute this
@@ -253,6 +390,10 @@ static inline const char* pne_fg_substitute_hook_decide(
     blocker = "fg_substitute_index_out_of_range";
   else if (!in->flip_mode_is_vsync)
     blocker = "fg_substitute_flip_mode_unproven";
+  else if (in->submit_sequence != x->submit_sequence)
+    // A different submit than the armed N: the content pair
+    // is stale for this slot, never substitute it anyway.
+    blocker = "fg_substitute_submit_sequence_mismatch";
   if (blocker) {
     pne_fg_substitute_latch(x, blocker);
     return blocker;
@@ -284,14 +425,44 @@ static inline void pne_fg_substitute_record_submit(
   x->real_flip_result = real_flip_result;
   if (generated_flip_result == 0 && real_flip_result == 0) {
     // Keep SUBMITTED or PRESENTED, whichever observe reached.
-  } else if (generated_flip_result != 0 &&
-             real_flip_result == 0) {
+  } else if (real_flip_result != 0) {
+    // The real frame must not be dropped: enter bounded
+    // retry; the caller re-submits the real index as a plain
+    // flip and records each attempt below. Generated failure
+    // is judged once the real frame is safe.
+    x->generated_present_seen =
+        x->state == PNE_FG_SUB_PRESENTED;
+    x->state = PNE_FG_SUB_REAL_RETRY;
+  } else {
     pne_fg_substitute_latch(
         x, "fg_substitute_generated_flip_failed");
-  } else if (generated_flip_result == 0) {
-    pne_fg_substitute_latch(x, "fg_substitute_real_flip_failed");
-  } else {
-    pne_fg_substitute_latch(x, "fg_substitute_both_flips_failed");
+  }
+}
+
+// Record one real-flip retry attempt. Success returns to the
+// proof path (pacing is still judged on observed presents,
+// so a late retry honestly fails pacing); exhausting the
+// bounded retries latches with the dropped-frame blocker.
+static inline void pne_fg_substitute_record_real_retry(
+    PneFgSubstituteExec* x, int real_flip_result) {
+  if (!x || x->state != PNE_FG_SUB_REAL_RETRY) return;
+  ++x->real_retry_count;
+  x->real_flip_result = real_flip_result;
+  if (real_flip_result == 0) {
+    if (x->generated_flip_result != 0) {
+      pne_fg_substitute_latch(
+          x, "fg_substitute_generated_flip_failed");
+    } else {
+      x->state = x->generated_present_seen
+                     ? PNE_FG_SUB_PRESENTED
+                     : PNE_FG_SUB_SUBMITTED;
+    }
+  } else if (x->real_retry_count >=
+             PNE_FG_SUBSTITUTE_MAX_REAL_RETRIES) {
+    pne_fg_substitute_latch(
+        x, x->generated_flip_result != 0
+               ? "fg_substitute_both_flips_failed"
+               : "fg_substitute_real_flip_failed");
   }
 }
 
@@ -306,13 +477,26 @@ static inline int pne_fg_substitute_observe(
     int32_t status_result, int32_t current_buffer,
     uint64_t event_us) {
   if (!x || (x->state != PNE_FG_SUB_SUBMITTED &&
-             x->state != PNE_FG_SUB_PRESENTED))
+             x->state != PNE_FG_SUB_PRESENTED &&
+             x->state != PNE_FG_SUB_REAL_RETRY))
     return 0;
   if (!generation || generation != x->generation) {
     pne_fg_substitute_latch(x, "fg_substitute_stale_generation");
     return 1;
   }
   if (!event_us) return 0;
+  if (x->state == PNE_FG_SUB_REAL_RETRY) {
+    // Record the generated present if it lands while the
+    // real flip is being retried; proof resumes after.
+    if (status_result == 0 &&
+        current_buffer == x->generated_index &&
+        !x->generated_present_seen) {
+      x->generated_present_us = event_us;
+      x->generated_present_seen = 1;
+      return 1;
+    }
+    return 0;
+  }
   if (x->state == PNE_FG_SUB_SUBMITTED) {
     if (status_result == 0 &&
         current_buffer == x->generated_index) {
@@ -365,6 +549,8 @@ static inline const char* pne_fg_substitute_proof_blocker(
     return "fg_substitute_awaiting_present";
   if (x->state == PNE_FG_SUB_PRESENTED)
     return "fg_substitute_awaiting_real";
+  if (x->state == PNE_FG_SUB_REAL_RETRY)
+    return "fg_substitute_real_retry_pending";
   if (!x->interval_us || !x->generated_present_us ||
       x->real_present_us <= x->generated_present_us)
     return "fg_substitute_pacing_invalid";
