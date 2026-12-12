@@ -27,6 +27,7 @@
 #include "own_flip_probe.h"
 #include "own_flip_exec.h"
 #include "fg_pending_diag.h"
+#include "fg_synthesis_gate.h"
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -704,6 +705,31 @@ static int own_flip_read_opt_in(void) {
  return opt_in;
 }
 
+// FG synthesis opt-in: separate exact-token file, absent by
+// default (fg_synthesis_gate.h). Enabling the raw-copy
+// own-flip proof never enables synthesis; enabling synthesis
+// makes a blocked synthesis abort the attempt instead of
+// presenting a raw copy as a generated frame.
+#define PNE_FG_SYNTHESIS_OPT_IN_PATH \
+ "/data/GoldHEN/ps4_neural_engine_fg_synthesis.txt"
+static int fg_synthesis_read_opt_in(void) {
+ char text[64];
+ FILE *f = fopen(PNE_FG_SYNTHESIS_OPT_IN_PATH, "rb");
+ if (!f) {
+  final_printf("fg_synthesis_opt_in=0 source=absent\n");
+  return 0;
+ }
+ size_t n = fread(text, 1, sizeof(text), f);
+ const int oversize = n == sizeof(text) && fgetc(f) != EOF;
+ const int read_error = ferror(f) != 0;
+ fclose(f);
+ const int opt_in = !oversize && !read_error &&
+     pne_fg_synthesis_opt_in_parse(text, (uint32_t)n);
+ final_printf("fg_synthesis_opt_in=%d source=file bytes=%u\n",
+  opt_in, (unsigned)n);
+ return opt_in;
+}
+
 typedef struct PneOwnFlipSurface {
  int prepared;
  int32_t index;
@@ -792,19 +818,72 @@ static const char *own_flip_prepare_surface(
 // event and the pre-midpoint phase sample (fg_pending_diag.h).
 // Caller already closed planner+executor decide (pending==0
 // and gpu_pending==0 at this instant, qualified surface,
-// opt-in, copy budget). Refresh content from the displayed
-// buffer, then submit only if still inside the planner
-// deadline; aborting (no flip) beats stale/off-pace content.
+// opt-in, copy budget). Content: FG synthesis into the
+// generated surface when its separate opt-in is on and every
+// proof closes (fg_synthesis_gate.h, default off); a blocked
+// synthesis with the opt-in on aborts -- a raw copy is never
+// presented as a generated frame. With the opt-in off
+// (default) content is the raw copy of the displayed buffer,
+// the own-flip/pacing proof frame, exactly as before. Then
+// submit only if still inside the planner deadline; aborting
+// (no flip) beats stale/off-pace content.
 static void own_flip_attempt_submit(
  PneOwnFlipExec *exec, PneOwnFlipSurface *surface,
  const PneDispSnapshot *disp, int32_t rel, int32_t current,
  const PneOwnFlipPlan *plan, int32_t handle, int *aborts,
- uint64_t previous_present_us) {
+ uint64_t previous_present_us, int fg_synthesis_opt_in,
+ uint32_t cadence_intervals) {
  const uint64_t need = pne_own_flip_surface_bytes(
   disp->attr.pitchInPixel, disp->attr.height);
- const uint64_t copy_begin = pne_now_us();
- memcpy(surface->address, disp->buffers[rel], (size_t)need);
- surface->measured_copy_us = pne_now_us() - copy_begin;
+ const int32_t prev_rel = disp->num >= 2
+     ? (rel + disp->num - 1) % disp->num : -1;
+ const PneOwnFlipProofInput proof =
+     pne_own_flip_exec_proof(exec);
+ // Honest evidence only: identity/layout/coherent-capture/
+ // FG-decision/pacing/fallback proofs and a console-measured
+ // synthesis cost do not exist on device yet, so they cross
+ // as 0 and the gate names the first missing proof. Nothing
+ // here fabricates a proof to make synthesis run.
+ const PneNrFgSynthesisInput fg_in = {
+  prev_rel >= 0 ? disp->buffers[prev_rel] : NULL,
+  disp->buffers[rel], surface->address,
+  disp->attr.pixelFormat, disp->attr.tilingMode,
+  disp->attr.width, disp->attr.height, disp->attr.pitchInPixel,
+  prev_rel >= 0 ? disp->start + prev_rel : -1,
+  current, surface->index, (uint32_t)disp->num,
+  disp->generation, 0, 0,
+  previous_present_us,
+  previous_present_us + plan->interval_us / 2,
+  previous_present_us + plan->interval_us,
+  pne_now_us(), plan->submit_by_us, plan->interval_us,
+  cadence_intervals, plan->jitter_us, 0,
+  fg_synthesis_opt_in, 1, 0, 0, 0, 0, 0,
+  pne_own_flip_proven(&proof), 0, 0, pne_now_us};
+ const PneNrFgSynthesisResult fg =
+     pne_nr_runtime_fg_synthesize(&fg_in);
+ final_printf("fg_synthesis blocker=%s synthesized=%d "
+  "may_present_generated=%d blocks=%u/%u/%u "
+  "measured_us=%llu gen=%llu\n",
+  fg.blocker, fg.synthesized, fg.may_present_generated,
+  fg.blocks_total, fg.blocks_matched, fg.blocks_fallback,
+  (unsigned long long)fg.measured_synthesis_us,
+  (unsigned long long)disp->generation);
+ const char *content = "raw_copy";
+ if (fg.synthesized) {
+  content = "fg_synthesis";
+  surface->measured_copy_us = fg.measured_synthesis_us;
+ } else if (fg_synthesis_opt_in) {
+  ++*aborts;
+  final_printf("own_flip abort reason=fg_synthesis_blocked "
+   "blocker=%s aborts=%d gen=%llu\n", fg.blocker, *aborts,
+   (unsigned long long)disp->generation);
+  pne_own_flip_exec_latch(exec, fg.blocker);
+  return;
+ } else {
+  const uint64_t copy_begin = pne_now_us();
+  memcpy(surface->address, disp->buffers[rel], (size_t)need);
+  surface->measured_copy_us = pne_now_us() - copy_begin;
+ }
  const uint64_t submit_us = pne_now_us();
  if (!need || submit_us > plan->submit_by_us) {
   ++*aborts;
@@ -825,8 +904,9 @@ static void own_flip_attempt_submit(
   plan->interval_us, previous_present_us, submit_us,
   flip_result);
  final_printf("own_flip_submit result=%d index=%d "
-  "previous=%d interval_us=%llu blocker=%s gen=%llu\n",
-  flip_result, surface->index, current,
+  "previous=%d content=%s interval_us=%llu blocker=%s "
+  "gen=%llu\n",
+  flip_result, surface->index, current, content,
   (unsigned long long)plan->interval_us,
   pne_own_flip_exec_blocker(exec),
   (unsigned long long)disp->generation);
@@ -953,6 +1033,7 @@ static void *flip_event_thread(void *arg) {
  uint64_t pending_logged_generation = 0;
  int32_t pending_logged_min = -2;
  int own_flip_opt_in = -1;
+ int fg_synthesis_opt_in = -1;
  int own_flip_aborts = 0;
  const char *last_own_flip_blocker = NULL;
  // Phase-bucketed pending evidence (fg_pending_diag.h):
@@ -1147,7 +1228,8 @@ static void *flip_event_thread(void *arg) {
          own_flip_attempt_submit(&own_flip_exec,
           &own_surface, &disp, mrel, pst.currentBuffer,
           &mplan, registered_handle, &own_flip_aborts,
-          cadence.last_event_us);
+          cadence.last_event_us, fg_synthesis_opt_in == 1,
+          cadence.intervals);
        } else if (mdecide != last_own_flip_blocker) {
         last_own_flip_blocker = mdecide;
         final_printf("fg_midpoint decide blocker=%s "
@@ -1478,6 +1560,8 @@ static void *flip_event_thread(void *arg) {
    // ever submitted blind; any doubt keeps the plain flip.
    if (own_flip_opt_in < 0)
     own_flip_opt_in = own_flip_read_opt_in();
+   if (fg_synthesis_opt_in < 0)
+    fg_synthesis_opt_in = fg_synthesis_read_opt_in();
    if (own_surface.prepared &&
        own_surface.generation != disp.generation &&
        own_flip_exec.state == PNE_OWN_FLIP_IDLE) {
@@ -1541,7 +1625,8 @@ static void *flip_event_thread(void *arg) {
     } else {
      own_flip_attempt_submit(&own_flip_exec, &own_surface,
       &disp, rel, st.currentBuffer, &plan, registered_handle,
-      &own_flip_aborts, cadence.last_event_us);
+      &own_flip_aborts, cadence.last_event_us,
+      fg_synthesis_opt_in == 1, cadence.intervals);
     }
    }
    const PneOwnFlipProofInput fproof =

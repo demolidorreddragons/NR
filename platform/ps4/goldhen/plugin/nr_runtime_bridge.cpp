@@ -9,7 +9,9 @@
 #include "display_overlay.h"
 #include "flip_pacing_calibration.h"
 #include "flip_probe.h"
+#include "fg_synthesis_gate.h"
 #include "fps_bubble_raster.h"
+#include "frame_generator_executor.h"
 #include "framebuffer_adapter.h"
 #include "gnm_cs_backend.h"
 #include "gnm_enhance_dispatch.h"
@@ -177,6 +179,11 @@ struct BridgeState {
   // every flip, so this counter is the klog proof the
   // displayed-values key below really hits.
   std::uint64_t diag_raster_runs = 0;
+  // FG synthesis executor replay/metrics state
+  // (frame_generator_executor.h): persists across attempts
+  // within a load so the same pair cannot synthesize twice;
+  // reset (plugin_load) starts it empty with the rest.
+  FrameGenExecutorState fg_executor{};
 };
 
 BridgeState g_state{};
@@ -1386,6 +1393,151 @@ PneNrEnhanceStats pne_nr_runtime_enhance_stats(void) {
   out.last_pass_us = g_state.enhance_last_us;
   out.cap_us = kEnhanceCapUs;
   out.cursor = g_state.enhance_cursor;
+  return out;
+}
+PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
+    const PneNrFgSynthesisInput* input) {
+  PneNrFgSynthesisResult out{};
+  out.blocker = "fg_synthesis_input_missing";
+  if (!input) return out;
+  // Gate first, before any pixel is read: default-off and
+  // every unproven input stop here with the generated
+  // surface untouched (fg_synthesis_gate.h).
+  const PneFgSynthesisGateInput gate{
+      input->opt_in,
+      input->pixel_format,
+      input->tiling_mode,
+      input->width,
+      input->height,
+      input->pitch,
+      input->previous != nullptr &&
+          input->previous != input->current &&
+          input->previous_index != input->current_index,
+      input->pixels_coherent,
+      input->identity_proven,
+      input->layout_proven,
+      input->decision_authorized,
+      input->own_flip_proven,
+      input->pacing_proven,
+      input->fallback_proven,
+      input->cadence_intervals,
+      input->cadence_jitter_us,
+      input->interval_us,
+      input->now_us,
+      input->submit_by_us,
+      input->synthesis_cost_us};
+  const char* gate_blocker = pne_fg_synthesis_gate_blocker(&gate);
+  if (gate_blocker[0] != 'n' || gate_blocker[1] != 'o' ||
+      gate_blocker[2] != 'n' || gate_blocker[3] != 'e') {
+    out.blocker = gate_blocker;
+    return out;
+  }
+  if (!input->current || !input->generated ||
+      !input->generated_owned) {
+    out.blocker = "fg_synthesis_generated_surface_missing";
+    return out;
+  }
+  // Assemble the presentation evidence exactly as supplied;
+  // the executor re-runs the presentation gate and never
+  // trusts this assembly. Offset stays 0: no motion estimate
+  // crosses this seam yet, so block matching searches around
+  // the zero predictor and poor blocks take the global blend.
+  const DisplaySurface surface{input->pixel_format,
+                               input->tiling_mode,
+                               input->width,
+                               input->height,
+                               input->pitch};
+  FrameGenExecutorInput exec{};
+  auto& pres = exec.presentation;
+  pres.decision.generate = from_c_bool(input->decision_authorized);
+  pres.decision.plain_flip = !pres.decision.generate;
+  pres.decision.previous_weight_permille = 500;
+  pres.decision.current_weight_permille = 500;
+  pres.decision.frame_interval_us =
+      static_cast<std::uint32_t>(input->interval_us);
+  pres.decision.presentation_interval_us =
+      static_cast<std::uint32_t>(input->interval_us / 2);
+  pres.identity.scanout_identity_proven =
+      from_c_bool(input->identity_proven);
+  pres.identity.layout_proven = from_c_bool(input->layout_proven);
+  pres.identity.layout = input->layout_neo ? DisplayGpuMode::neo
+                                           : DisplayGpuMode::base;
+  pres.identity.registration_generation = input->generation;
+  pres.identity.registered_buffer_count = input->registered_count;
+  pres.identity.display_buffer_index = input->current_index;
+  pres.identity.surface = surface;
+  pres.capture.previous = {from_c_bool(input->pixels_coherent),
+                           from_c_bool(input->pixels_coherent),
+                           input->previous_sequence,
+                           input->previous_present_us,
+                           input->previous_index,
+                           input->generation,
+                           surface};
+  pres.capture.current = {from_c_bool(input->pixels_coherent),
+                          from_c_bool(input->pixels_coherent),
+                          input->current_sequence,
+                          input->previous_present_us +
+                              input->interval_us,
+                          input->current_index,
+                          input->generation,
+                          surface};
+  pres.generated_surface.owned =
+      from_c_bool(input->generated_owned);
+  pres.generated_surface.buffer_index = input->generated_index;
+  pres.generated_surface.registration_generation =
+      input->generation;
+  pres.generated_surface.surface = surface;
+  pres.own_flip.flip_proven = from_c_bool(input->own_flip_proven);
+  pres.own_flip.pacing_proven = from_c_bool(input->pacing_proven);
+  pres.own_flip.proof_generation = input->generation;
+  pres.own_flip.now_us = input->now_us;
+  pres.own_flip.previous_present_us = input->previous_present_us;
+  pres.own_flip.generated_present_us =
+      input->generated_present_us;
+  pres.own_flip.current_present_us = input->current_present_us;
+  pres.fallback.plain_flip_fallback_proven =
+      from_c_bool(input->fallback_proven);
+  pres.fallback.proof_generation = input->generation;
+  pres.fallback.fallback_decision_by_us = input->submit_by_us;
+  exec.pixels_coherent = from_c_bool(input->pixels_coherent);
+  exec.previous = {static_cast<const std::uint32_t*>(
+                       input->previous),
+                   input->width, input->height, input->pitch};
+  exec.current = {static_cast<const std::uint32_t*>(
+                      input->current),
+                  input->width, input->height, input->pitch};
+  exec.generated = {static_cast<std::uint32_t*>(input->generated),
+                    input->width, input->height, input->pitch};
+  exec.now_us = input->now_us;
+  exec.synthesis_cost_us = input->synthesis_cost_us;
+  exec.cadence_intervals = input->cadence_intervals;
+  exec.cadence_jitter_us = input->cadence_jitter_us;
+  // The gate already proved the calibrated cost fits before
+  // submit_by, so holding the bridge lock across synthesis
+  // is bounded by that same half-interval budget; flip-hook
+  // entries try-lock and fail closed meanwhile.
+  const std::uint64_t begin_us =
+      input->clock_us ? input->clock_us() : 0;
+  FrameGenExecutorOutcome outcome;
+  {
+    StateLock lock;
+    outcome = frame_generator_executor_execute(
+        &g_state.fg_executor, exec);
+  }
+  const std::uint64_t end_us =
+      input->clock_us ? input->clock_us() : 0;
+  out.synthesized = to_c_bool(outcome.synthesized);
+  // Presentation is never authorized by synthesis.
+  out.may_present_generated = 0;
+  out.presentation_blockers = outcome.blockers;
+  out.blocks_total = outcome.stats.blocks_total;
+  out.blocks_matched = outcome.stats.blocks_matched;
+  out.blocks_fallback = outcome.stats.blocks_fallback;
+  if (outcome.synthesized && begin_us && end_us > begin_us)
+    out.measured_synthesis_us = end_us - begin_us;
+  out.blocker = outcome.synthesized
+      ? "none"
+      : frame_gen_executor_result_string(outcome.result);
   return out;
 }
 }  // extern "C"

@@ -371,3 +371,84 @@ read-only and still run while off; only drawing/gating stop. This
 is a host-unverifiable thread-ordering change (PS4-only file):
 it needs the PRX build + a device run, and no deploy is part of
 this front.
+
+## FG synthesis wiring (host-proven, OFF by default, not device proof)
+
+Before this change `main.c` never called
+`frame_generator_executor_execute` / `a2r10_synthesize_blocks`:
+the own-flip attempt only submitted a raw byte copy of the
+displayed buffer. That copy is the own-flip/pacing proof frame,
+but it is not a generated frame, and the synthesis executor was
+not even linked into the PRX.
+
+Wiring now: `own_flip_attempt_submit` calls
+`pne_nr_runtime_fg_synthesize` (bridge) before refreshing the
+generated surface; the bridge runs `fg_synthesis_gate.h` first
+and only then `frame_generator_executor_execute` ->
+`a2r10_synthesize_blocks` into the owned generated surface.
+`frame_generator_presentation.o` and
+`frame_generator_executor.o` are linked into the PRX. The submit
+log now names the content (`content=raw_copy|fg_synthesis`) and
+every attempt logs `fg_synthesis blocker=... synthesized=...
+may_present_generated=0 ...`.
+
+Fail-closed, unchanged invariants:
+
+- Synthesis has its own exact-token opt-in file
+  (`/data/GoldHEN/ps4_neural_engine_fg_synthesis.txt`,
+  `fg_synthesis_opt_in=1`), absent by default. Default behavior
+  is byte-for-byte the previous raw-copy proof path. With the
+  synthesis opt-in ON and synthesis blocked, the attempt aborts
+  and latches with the named blocker: a raw copy is never
+  presented as a generated frame.
+- `may_present_generated` stays false; synthesis writes only the
+  owned generated surface and authorizes no presentation.
+- `pending==0` and `gpu_pending==0` at the submit instant remain
+  the planner/executor-decide requirements, untouched.
+- No proof is fabricated in `main.c`: identity/layout, coherent
+  two-frame capture, FG decision, pacing/fallback proofs and the
+  console synthesis cost cross as 0 today, so the gate names the
+  first missing proof (`fg_synthesis_tiled_surface_unproven` on
+  the evidenced tiled 3840x2160 surface, before any pixel read).
+
+Why it cannot simply be enabled: host-measured synthesis cost
+(2026-12-12, gradient pair, -O2, 1.40 GHz Xeon VM; host numbers
+only, never fed in as a console cost) is ~1.11 s (block) / ~93 ms
+(global) at 1920x1080 and ~3.29 s / ~886 ms at 3840x2160 --
+orders of magnitude over a half-interval midpoint budget, on a
+CPU stronger than the console's. The synthesis is also logical
+row-major while the device surface is tiled (tilingMode 0), so
+block matching on raw storage would sample scrambled neighbours.
+
+Exactly what must be measured/proven on device before the opt-in
+can close, in order:
+
+1. Own-flip + midpoint pacing + plain-flip fallback proof closed
+   on device (the raw-copy chain above; still
+   `own_flip_not_executed` in the last klog, queue never observed
+   at pending==0).
+2. Scanout identity + base/Neo layout proven for the same
+   registration generation, and a coherent two-consecutive-frame
+   capture (distinct buffers, consecutive sequences) -- the
+   pixels probe's 64x64 tile checksum is not a full-frame
+   coherent capture.
+3. A de-tile/re-tile path (or GPU dispatch) proven against the
+   layout, so synthesis samples logical neighbours; or a title
+   surface that is genuinely linear A2R10.
+4. Synthesis cost measured on the console at the title geometry
+   (a no-present calibration run behind the opt-in, timing via
+   `measured_synthesis_us`), fitting `now + cost <= submit_by`
+   with margin; the CPU numbers above say this almost certainly
+   requires the GPU path, not a calibration tweak.
+5. An authorized FG decision for the pair
+   (`frame_generator_evaluate` fed with real motion/pacing
+   evidence), replacing the honest 0 `main.c` passes today.
+
+Host tests: `test_nr_runtime_bridge` covers default-off, tiled,
+uncalibrated-cost, identity/pixels/decision/own-flip/previous
+blockers, executor refusal of a non-consecutive pair, complete-
+evidence synthesis into the generated surface (blocks=32,
+`may_present_generated=0`), and replay refusal -- surface
+untouched on every blocked path. `main.c` itself is PS4-only and
+host-unverifiable; it needs the PRX build + a device run, and no
+deploy is part of this front.
