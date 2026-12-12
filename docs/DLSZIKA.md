@@ -48,6 +48,19 @@ peso dentro dele e sem overlap). Nenhum total é fixado no código.
 - Referência CPU da transição evidenciada no grafo pinado:
   GEMM 2c→c f16, nearest 2×, `+skip*scale` FMA f16, E4M3,
   token-major NHWC. Custo medido no teste host.
+- Staging do par cedido (`tools/stage_audited_export.py`): o
+  workflow `nr-stage-audited-export` falhou na run 49036278090
+  porque só procurava o stage packed-v1 em roots
+  `original`/`originals` inexistentes (0 candidatos, nada enviado).
+  Agora o auto-locate acha `models/test/manifest.json` +
+  `weights.bin`, valida schema real + tamanho/SHA dos pesos contra
+  o pin evidenciado e o `weights_sha256` declarado, e envia os
+  dois como unidade para
+  `/data/GoldHEN/ps4_neural_engine_dlszika_weights.bin` e
+  `/data/GoldHEN/ps4_neural_engine_dlszika_manifest.json`
+  (temp + readback hash + backup + rollback dos dois; manifesto
+  por último). O caminho packed-v1 e seu gate no plugin seguem
+  intactos e separados; nenhum peso vai pro repo público.
 
 ## O que a próxima discovery pode provar
 
