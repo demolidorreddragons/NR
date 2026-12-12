@@ -4,11 +4,11 @@ namespace pne::gcn8 {
 namespace {
 // PKT3 SET_SH_REG (0x76); count = dwords after the header
 // minus one, so 10 dwords total carry count 8. Register
-// offset (0x00B908 - 0x00B000) >> 2 = 0x3A2
+// offset (0x00B908 - 0x00B000) >> 2 = 0x908 >> 2 = 0x242
 // (COMPUTE_USER_DATA_2). Mirrors gnm_enhance_dispatch.cpp.
 constexpr std::uint32_t kSetShRegHeader =
     (3u << 30) | (8u << 16) | (0x76u << 8);
-constexpr std::uint32_t kUserData2Offset = 0x3a2u;
+constexpr std::uint32_t kUserData2Offset = 0x242u;
 // SQ_BUF_RSRC word3 (amdgfxregs.h): DST_SEL_X/Y/Z/W at
 // 0/3/6/9 (X=4,Y=5,Z=6,W=7), NUM_FORMAT at 12 (UINT=4),
 // DATA_FORMAT at 15 (32=4). Mirrors gnm_enhance_dispatch.cpp.
