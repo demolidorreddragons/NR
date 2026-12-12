@@ -208,7 +208,7 @@ class DiscoverTests(unittest.TestCase):
             joined = "\n".join(result["blockers"])
             for needle in ("audited packed export not located",
                            "intra-record tensor semantics not evidenced",
-                           "no NVIDIA GPU evidenced",
+                           "no external GPU evidenced",
                            "NGX boundary capture unavailable",
                            "no instrumented reference implementation"):
                 self.assertIn(needle, joined)

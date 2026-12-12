@@ -347,7 +347,7 @@ add_executable(test_block_upsample_reference tests/test_block_upsample_reference
 target_include_directories(test_block_upsample_reference PRIVATE platform/ps4/gcn8/host)
 add_test(NAME block_upsample_reference COMMAND test_block_upsample_reference)
 
-# DLSZIKA: neural cedido sem NVIDIA, loader 67/157 + transicao
+# DLSZIKA: neural cedido DLSZIKA, loader 67/157 + transicao
 add_executable(test_ceded_neural tests/test_ceded_neural.cpp platform/ps4/gcn8/host/ceded_neural.cpp platform/ps4/gcn8/host/packed_model_loader.cpp)
 target_include_directories(test_ceded_neural PRIVATE platform/ps4/gcn8/host)
 add_test(NAME ceded_neural COMMAND test_ceded_neural)

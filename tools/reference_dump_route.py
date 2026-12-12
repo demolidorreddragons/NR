@@ -8,7 +8,7 @@ docs/REFERENCE_DUMP_ROUTE.md):
   export (probe-manifest + inventory via tools/boundary_vectors.py),
   the ceded NGX DLLs (size/SHA-256 + PE export/import *names* parsed
   from bytes; the DLL is never loaded or executed), any reference
-  implementation checkout (``nr_graph.cpp``), and NVIDIA GPU/NGX
+  implementation checkout (``nr_graph.cpp``), and external GPU/NGX
   runtime evidence (``nvidia-smi`` query, System32 ``nvcuda.dll`` /
   ``nvngx*.dll`` names). Emits a verdict JSON naming every concrete
   blocker and the next executable step. Weights/DLL payloads are
@@ -41,9 +41,9 @@ docs/REFERENCE_DUMP_ROUTE.md):
 
 Why discovery alone cannot produce the dump: the ceded
 ``nvngx_dlssnr.dll`` is an NGX feature DLL. Even on a PC with an
-NVIDIA GPU + driver + NGX runtime it exposes a black-box feature
+External GPU + driver + NGX runtime it exposes a black-box feature
 (final frame out), not intermediate activations at blocks
-48/56/62/66, and it does not run at all without NVIDIA hardware.
+48/56/62/66, and it does not run at all without that hardware.
 Boundary samples therefore need an instrumented reference execution
 (e.g. the OpenDLSS-NR graph pinned in the layout audit) proven
 against the ceded model, or manifest semantics evidenced well
@@ -672,7 +672,7 @@ def semantics_probe(manifest_path: Path) -> dict:
 # The pinned reference graph needs Ada-or-newer (compute capability
 # >= 8.9; Hopper 9.0 and Blackwell 10.x/12.x also qualify) plus
 # Vulkan cooperative-matrix and FP8 shader extensions
-# (docs/REFERENCE_DUMP_ROUTE.md). "An NVIDIA GPU exists" evidences
+# (docs/REFERENCE_DUMP_ROUTE.md). "An external GPU exists" evidences
 # none of that, so gpu_probe reports each requirement separately
 # and only from tool output: nvidia-smi compute_cap and the
 # vulkaninfo extension list. Absent tools mean "not evidenced",
@@ -693,7 +693,7 @@ def _parse_compute_cap(value: str):
 
 def gpu_probe(system32: Path | None = None, run=subprocess.run,
               vulkaninfo: str | None = None) -> dict:
-    """Read-only NVIDIA evidence. Runs only nvidia-smi's query mode
+    """Read-only external-GPU evidence. Runs only nvidia-smi's query mode
     and vulkaninfo --summary; never loads a ceded DLL."""
     result: dict = {"platform": platform.platform(),
                     "nvidia_smi": None, "gpus": [], "gpus_detail": [],
@@ -990,12 +990,12 @@ def discover(roots: list[Path], gpu: dict | None = None) -> dict:
             "the ceded DLLs live) if that folder was not scanned")
     if not gpu.get("nvidia_gpu_evidenced"):
         blockers.append(
-            "no NVIDIA GPU evidenced on this PC (nvidia-smi absent/"
+            "no external GPU evidenced on this PC (nvidia-smi absent/"
             "failed or no GPU listed): the NGX DLL cannot execute "
             "here at all")
     elif not gpu.get("ada_or_newer_evidenced"):
         blockers.append(
-            "NVIDIA GPU evidenced but Ada-or-newer is NOT evidenced "
+            "External GPU evidenced but Ada-or-newer is NOT evidenced "
             f"(gpus_detail={gpu.get('gpus_detail')}): the pinned "
             "reference graph requires compute capability >= 8.9; a "
             "GPU name/driver alone does not prove it")

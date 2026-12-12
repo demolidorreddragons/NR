@@ -4,7 +4,7 @@
 #include <map>
 #include <string>
 #include <vector>
-// DLSZIKA — neural cedido por Deniz, rota sem NVIDIA (alvo PS4 Pro).
+// DLSZIKA — neural cedido por Deniz, rota DLSZIKA (alvo PS4 Pro).
 // Schema real evidenciado pela discovery 2026-12-12
 // (reference-dump-discovery.json, models/test/manifest.json,
 // 82095 bytes): chaves top-level blocks, max_dispatch_threads,
