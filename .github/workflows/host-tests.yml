@@ -43,6 +43,10 @@ jobs:
           Write-Host "PS4 control-plane collector PowerShell syntax: PASS"
       - name: Validate installed package offline inspector contract
         run: python3 tests/test_ps4_installed_package_inspector_contract.py
+      - name: Validate NR PRX deploy (observe-only) contract
+        run: python3 tests/test_nr_prx_deploy_observeonly_contract.py
+      - name: Validate NR stage audited export workflow contract
+        run: python3 tests/test_nr_stage_audited_export_workflow_contract.py
       - name: Parse installed package inspector with PowerShell AST parser
         shell: pwsh
         run: |
