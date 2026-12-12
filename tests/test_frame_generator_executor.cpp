@@ -58,10 +58,16 @@ FrameGenExecutorInput complete_input(
     in.current = {curr.data(), kW, kH, kW};
     in.generated = {gen.data(), kW, kH, kW};
     in.now_us = 1034000;
-    // v15 gates: calibrated synthesis cost that fits before
-    // the midpoint instant, and stable cadence evidence
-    // (>= 30 intervals, jitter within 1/8 of the interval
-    // and <= 2000 us, mirroring the own-flip planner).
+    // v15 gates: arbitrary fixture values, NOT measured on any
+    // device. synthesis_cost_us=1000, cadence_intervals=40 and
+    // cadence_jitter_us=100 exist only to satisfy the gate
+    // thresholds in this host test (>= 30 intervals, jitter
+    // within 1/8 of the interval and <= 2000 us, mirroring the
+    // own-flip planner). Never copy these numbers into
+    // production or quote them as measured cost/cadence:
+    // production defaults are 0/0/0 and fail closed
+    // (fallback_cost_unproven / fallback_cadence_unstable)
+    // until real on-device measurements are recorded.
     in.synthesis_cost_us = 1000;
     in.cadence_intervals = 40;
     in.cadence_jitter_us = 100;
