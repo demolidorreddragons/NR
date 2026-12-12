@@ -1,4 +1,5 @@
-// FG synthesis executor: fail-closed, never presents.
+// FG synthesis executor: fail-closed; presents only via
+// substitute-mode gate authorization (zero blockers).
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -103,6 +104,69 @@ int main() {
     assert(out.stats.blocks_total == 32 &&
            out.stats.blocks_matched == 0 &&
            out.stats.blocks_fallback == 32);
+
+    // Substitute mode, complete evidence + opt-in + executed
+    // proof: synthesis authorized to present via the plugin
+    // substitute-next-flip hook. Host-fabricated proof only.
+    {
+        gen.assign(kW * kH, 0xdeadbeefu);
+        auto sub = complete_input(prev, curr, gen);
+        auto& p = sub.presentation;
+        p.mode = FrameGenPresentationMode::substitute_next_flip;
+        p.own_flip.generated_present_us =
+            p.own_flip.previous_present_us + 33332;
+        p.own_flip.current_present_us =
+            p.own_flip.generated_present_us + 16666;
+        p.fallback.fallback_decision_by_us =
+            p.own_flip.generated_present_us;
+        p.substitute.opt_in = true;
+        p.substitute.executed_proven = true;
+        p.substitute.pacing_proven = true;
+        p.substitute.real_flip_after_proven = true;
+        p.substitute.proof_generation = 7;
+        p.substitute.substituted_real_index = 1;
+        FrameGenExecutorState fresh;
+        const auto o = frame_generator_executor_execute(&fresh, sub);
+        assert(o.synthesized && o.may_present_generated);
+        assert(!o.fallback_plain_flip && o.blockers == 0);
+
+        // Opt-in off: blocked, surface untouched.
+        gen.assign(kW * kH, 0xdeadbeefu);
+        sub.generated.pixels = gen.data();
+        sub.presentation.substitute.opt_in = false;
+        FrameGenExecutorState fresh2;
+        const auto o2 =
+            frame_generator_executor_execute(&fresh2, sub);
+        assert(o2.result ==
+               FrameGenExecutorResult::fallback_blocked);
+        assert(!o2.synthesized && !o2.may_present_generated);
+        assert(gen[0] == 0xdeadbeefu);
+
+        // Synthesis finishing after the arm deadline
+        // (fallback_decision_by) but before the generated
+        // present instant is a deadline miss in substitute mode.
+        gen.assign(kW * kH, 0xdeadbeefu);
+        auto late = complete_input(prev, curr, gen);
+        auto& lp = late.presentation;
+        lp.mode = FrameGenPresentationMode::substitute_next_flip;
+        lp.own_flip.generated_present_us =
+            lp.own_flip.previous_present_us + 33332;
+        lp.own_flip.current_present_us =
+            lp.own_flip.generated_present_us + 16666;
+        lp.fallback.fallback_decision_by_us = late.now_us + 500;
+        lp.substitute.opt_in = true;
+        lp.substitute.executed_proven = true;
+        lp.substitute.pacing_proven = true;
+        lp.substitute.real_flip_after_proven = true;
+        lp.substitute.proof_generation = 7;
+        lp.substitute.substituted_real_index = 1;
+        FrameGenExecutorState fresh3;
+        const auto o3 =
+            frame_generator_executor_execute(&fresh3, late);
+        assert(o3.result ==
+               FrameGenExecutorResult::fallback_deadline);
+        assert(!o3.synthesized && gen[0] == 0xdeadbeefu);
+    }
 
     // Replay of the same pair: fallback, surface untouched.
     gen.assign(kW * kH, 0xdeadbeefu);

@@ -140,13 +140,20 @@ reasons, none of which was the hash:
    `tools/stage_audited_export.py` (+ workflow
    `nr-stage-audited-export.yml`, manual dispatch on the ps4-lan
    runner) closes that half: locate from a packed-v1 manifest
-   (`<dir>/model/<file>`) or a direct path, verify exact size +
-   streaming SHA-256, then -- only with `live=true` -- FTP-upload to
-   a temp name, read back + re-hash, and rename onto the device path
-   only on a match (backup + rollback for a pre-existing wrong file;
-   no-op when the correct stage is already there; dry-run by
-   default). Only a metadata-only verdict JSON is uploaded; weights
-   are never copied to the repo or to any artifact.
+   (`<dir>/model/<file>`, path/symlink escapes rejected), a direct
+   path, or auto-locate under `Desktop/NR` search roots when the
+   dispatch inputs are empty (zero/multiple verified stages fail
+   closed), verify exact size + streaming SHA-256, then -- only
+   with `live=true` -- FTP-upload to a temp name, read back +
+   re-hash, and rename onto the device path only on a match. The
+   remote listing must prove existence/absence before any upload
+   (a failed listing aborts, never overwrites without backup);
+   any failure after backup/final rename restores the previous
+   file. No-op when the correct stage is already there; dry-run by
+   default. Workflow inputs travel via env, never interpolated
+   into PowerShell. Only a metadata-only, home-redacted verdict
+   JSON is uploaded (also on failure); weights are never copied
+   to the repo or to any artifact.
 
 `verified=1` on device still needs all three, in order: (a) a PRX
 built from v15 (or later) actually deployed — no PRX built from
@@ -455,3 +462,90 @@ evidence synthesis into the generated surface (blocks=32,
 untouched on every blocked path. `main.c` itself is PS4-only and
 host-unverifiable; it needs the PRX build + a device run, and no
 deploy is part of this front.
+
+## FG substitute-next-flip presentation (host-proven, OFF by default, not device proof)
+
+Device state: the flip queue never drains
+(`fg_pending_never_zero_queue_blocks_midpoint`, `min_pending=1`,
+`max_zero_streak=0`), so inserting an own flip at the midpoint
+always queues behind the game's flips. The midpoint planner's
+`pending==0` requirement is unchanged and not relaxed.
+
+New path (`fg_substitute_flip.h`, wired in `main.c`): the
+generated surface takes the queue slot of the game's next flip.
+The `sceGnmSubmitAndFlipCommandBuffers` hook passes the
+generated index in place of the game's `displayBufferIndex`
+(the game's command buffers still execute first), then queues
+the game's real index immediately behind it with
+`sceVideoOutSubmitFlip`. Queue order is generated -> real
+regardless of depth; the generated frame presents in the slot
+the real frame would have taken and the real frame one vsync
+later (constant half-interval delay). The host presentation
+contract gains a matching `substitute_next_flip` mode:
+`may_present_generated` is no longer structural, but is true
+only with zero blockers (complete evidence + explicit opt-in +
+executed substitution proof); midpoint mode still never
+authorizes, and the synthesis executor propagates the gate
+verdict only on synthesis success, with synthesis required to
+finish by the arm deadline in substitute mode.
+
+Fail-closed, unchanged invariants:
+
+- Own exact-token opt-in file
+  (`/data/GoldHEN/ps4_neural_engine_fg_substitute.txt`,
+  `fg_substitute_flip_opt_in=1`), absent by default, separate
+  from the own-flip and FG-synthesis opt-ins. Default behavior
+  is the exact previous passthrough (one atomic load in the
+  hook). One substitution attempt per load; any hook mismatch
+  (handle/index/flip mode/expiry) passes the game's flip
+  through untouched and latches.
+- Arming requires SubmitFlip resolved, >=30 stable cadence
+  intervals, queue-never-zero evidence (>=30 pending samples,
+  `min_pending>=1`, no zero streak -- if the queue drains the
+  midpoint path owns presentation), a qualified owned surface
+  outside the game range, a measured content-refresh copy
+  inside half the interval, and interval >=25 ms.
+- Content honesty: armed content today is the raw-copy proof
+  frame (`content=raw_copy_proof`, `may_present_generated=0`).
+  With the FG-synthesis opt-in on, arming blocks with
+  `fg_substitute_synthesis_blocked` until synthesized content
+  actually exists; a raw copy is never presented as generated.
+- Proof is observed flip events only: generated present, then
+  the substituted real index as the very next present, spaced
+  half an interval +-1/8. `fg_substitute_real_flip_failed`
+  (generated queued, real flip behind it failed) is the one
+  outcome that can drop a real frame and is named in the log.
+
+Host synthesis cost, re-measured 2026-12-12 on this VM
+(AMD EPYC, -O2, gradient pair): block synthesis ~52 ms at
+1920x1080 and ~181 ms at 3840x2160, global blend ~24 ms /
+~74 ms. Faster than the earlier 1.40 GHz Xeon VM numbers
+(~1.11 s / ~3.29 s block) and still far over a half-interval
+budget (~16.7 ms at 30 fps) on a CPU stronger than the
+console's: CPU synthesis cannot feed this path; it needs the
+GPU dispatch / proven de-tile path. Host numbers are never fed
+in as a console cost.
+
+Exactly what must be proven on device, in order:
+
+1. One opted-in substitution: `fg_substitute armed` ->
+   `fg_substitute_submit generated_result=0 real_result=0` ->
+   `fg_substitute_observe` PRESENTED then DONE with
+   `blocker=none` (queue order + half-interval pacing), no
+   flicker, game continues normally after the real present.
+2. Only then: synthesized content into the generated surface
+   (identity/layout, coherent capture, de-tile or GPU
+   dispatch, console-measured cost fitting the arm deadline),
+   after which `may_present_generated=1` becomes reachable.
+3. Repeated (non-one-shot) substitution pacing over minutes,
+   including cadence/queue behavior of the title under the
+   constant half-interval delay, before any default-on claim.
+
+Host tests: `test_fg_substitute_flip` (opt-in parsing, every
+arm blocker, hook passthrough+latch, submission outcomes,
+proof/pacing/queue-order/timeouts, midpoint `pending==0`
+regression), substitute-mode cases in
+`test_frame_generator_presentation` and
+`test_frame_generator_executor`. `main.c` itself is PS4-only;
+it needs the PRX build + a device run, and no deploy is part
+of this front.

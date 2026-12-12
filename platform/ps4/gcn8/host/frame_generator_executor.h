@@ -10,18 +10,22 @@ namespace pne::gcn8 {
 // Frame Generator synthesis executor: the step between the
 // presentation gate and a generated frame existing in an owned
 // surface. It executes ONLY the evidenced host synthesis
-// (a2r10_synthesize) and only when every gate input is
+// (a2r10_synthesize_blocks) and only when every gate input is
 // re-validated here -- a caller-supplied verdict is never
-// trusted. It contains no flip/submit ABI and never presents:
-// may_present_generated stays false and the plain-flip fallback
-// stays in force until an own-flip executor is proven on
-// device. Any doubt is a fallback with the generated surface
-// untouched (synthesis itself is all-or-nothing).
+// trusted. It contains no flip/submit ABI itself: presentation
+// is the plugin's substitute-next-flip hook
+// (fg_substitute_flip.h). may_present_generated is true only
+// when the gate authorized substitute mode with zero blockers
+// (opt-in + executed substitution proof + complete evidence);
+// midpoint mode and every blocked input keep the plain-flip
+// fallback. Any doubt is a fallback with the generated
+// surface untouched (synthesis itself is all-or-nothing).
 //
 // Fail-closed checks, in order:
 // - presentation evidence re-evaluated: evidence_complete
-//   required (only presentation_executor_unimplemented may
-//   remain, which this executor does not clear);
+//   required (midpoint: only
+//   presentation_executor_unimplemented may remain, which this
+//   executor does not clear; substitute: zero blockers);
 // - coherent pixels for this pair (pixels_coherent, from
 //   frame_capture_coherent_two_frames);
 // - deadline: now must not be before the evidence clock, must
@@ -101,10 +105,9 @@ struct FrameGenExecutorInput {
 
 enum class FrameGenExecutorResult : std::uint8_t {
     // Generated frame synthesized into the owned surface.
-    // NOT presented: this executor never submits a flip;
-    // presentation is the plugin own-flip executor's job
-    // (own_flip_exec.h, wired in main.c) and only after its
-    // executed-flip proof closes on device.
+    // NOT presented by this executor (it never submits a
+    // flip); may_present_generated in the outcome says whether
+    // the plugin may arm the substitute-next-flip hook.
     synthesized_not_presented,
     fallback_blocked,           // gate evidence incomplete
     fallback_pixels_unproven,   // no coherent pixel capture
@@ -122,7 +125,7 @@ struct FrameGenExecutorOutcome {
         FrameGenExecutorResult::fallback_blocked;
     std::uint32_t blockers = 0;  // presentation blocker bits
     bool synthesized = false;
-    // Always false / true in this revision (see header).
+    // Gate verdict, propagated only on synthesis success.
     bool may_present_generated = false;
     bool fallback_plain_flip = true;
     // Block synthesis diagnostics (0/0/0 when the global

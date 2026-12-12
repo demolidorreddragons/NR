@@ -11,16 +11,25 @@ namespace pne::gcn8 {
 
 // Frame Generator presentation contract: fail-closed gate
 // between "a generated frame was synthesized" and "a generated
-// frame may be shown". It deliberately defines NO flip/submit
-// ABI and contains no executor: no sceVideoOut/GNM call shape
-// is invented here. Consequently this revision can never
-// authorize presenting a generated frame -- the strongest
-// verdict is evidence_complete=true with the single remaining
-// blocker presentation_executor_unimplemented, and the action
-// is always the plain-flip fallback (present real frames only,
-// exactly as the game would without NR). A future executor may
-// only be wired behind this gate once every named blocker
-// below is cleared by on-device evidence, not by assumption.
+// frame may be shown". Two presentation modes:
+// - midpoint (default): insert an own flip halfway between
+//   real frames. No executor exists for it and on device the
+//   flip queue never drains (min_pending=1), so this mode can
+//   never authorize presentation: the strongest verdict is
+//   evidence_complete=true with the single remaining blocker
+//   presentation_executor_unimplemented, action always the
+//   plain-flip fallback. Its pending==0 requirement (plugin
+//   planner) is not relaxed by the other mode.
+// - substitute_next_flip: the generated surface takes the
+//   queue slot of the game's next flip and the real frame is
+//   queued immediately behind it (plugin fg_substitute_flip.h,
+//   opt-in off by default, one-shot proof). This mode may
+//   authorize presentation -- may_present_generated is not
+//   structural -- but only when every blocker below is
+//   cleared by consistent evidence including an executed
+//   substitution proof and explicit opt-in. No such proof
+//   exists on device yet, so today every real input still
+//   falls back.
 //
 // Named blockers (bitmask: all that apply are reported, so a
 // log line shows every missing proof at once):
@@ -50,8 +59,14 @@ namespace pne::gcn8 {
 //   before the generated frame's presentation deadline.
 // - fg_decision_blocked: frame_generator_evaluate did not
 //   authorize generation for this pair.
-// - presentation_executor_unimplemented: always set in this
-//   revision (see above); no ABI is invented to clear it.
+// - presentation_executor_unimplemented: always set in
+//   midpoint mode; cleared in substitute mode only by the
+//   executed substitution proof below.
+// - substitute_opt_in_missing / substitute_unproven:
+//   substitute mode only -- explicit opt-in absent, or the
+//   executed substitution (generated present, substituted
+//   real present immediately after, half-interval spacing)
+//   not proven for this generation.
 //
 // Evidence structs are claims supplied by a future device
 // layer; this contract cross-checks their mutual consistency
@@ -70,6 +85,13 @@ enum class FrameGenPresentationBlocker : std::uint32_t {
     fallback_unproven = 1u << 6,
     fg_decision_blocked = 1u << 7,
     presentation_executor_unimplemented = 1u << 8,
+    substitute_opt_in_missing = 1u << 9,
+    substitute_unproven = 1u << 10,
+};
+
+enum class FrameGenPresentationMode : std::uint8_t {
+    midpoint = 0,             // default; never authorizes
+    substitute_next_flip = 1, // fg_substitute_flip.h path
 };
 
 constexpr std::uint32_t frame_gen_presentation_blocker_bit(
@@ -121,11 +143,11 @@ struct FrameGenOwnFlipEvidence {
     bool flip_proven = false;
     bool pacing_proven = false;
     std::uint64_t proof_generation = 0;
-    // Planned presentation timeline (hook-clock microseconds):
-    // generated exactly halfway between previous and current,
-    // i.e. the current real frame is delayed by half an
-    // interval; without that delay the midpoint is already
-    // past when the current frame exists.
+    // Planned presentation timeline (hook-clock microseconds).
+    // Midpoint: generated exactly halfway between previous and
+    // current. Substitute: generated takes the current frame's
+    // slot (previous + one frame interval) and the current
+    // real frame follows half an interval later.
     std::uint64_t now_us = 0;
     std::uint64_t previous_present_us = 0;
     std::uint64_t generated_present_us = 0;
@@ -140,7 +162,22 @@ struct FrameGenFallbackEvidence {
     std::uint64_t fallback_decision_by_us = 0;
 };
 
+struct FrameGenSubstituteEvidence {
+    // Executed substitution proof (fg_substitute_flip.h):
+    // generated presented in the next game flip's slot, the
+    // substituted real index presented immediately after it.
+    bool opt_in = false;
+    bool executed_proven = false;
+    bool pacing_proven = false;
+    bool real_flip_after_proven = false;
+    std::uint64_t proof_generation = 0;
+    std::int32_t substituted_real_index = -1;
+};
+
 struct FrameGenPresentationInput {
+    FrameGenPresentationMode mode =
+        FrameGenPresentationMode::midpoint;
+    FrameGenSubstituteEvidence substitute;
     FrameGeneratorDecision decision;
     FrameGenDisplayIdentityEvidence identity;
     FrameGenCaptureEvidence capture;
@@ -150,19 +187,20 @@ struct FrameGenPresentationInput {
 };
 
 enum class FrameGenPresentationAction : std::uint8_t {
-    // Only action this revision can return.
     fallback_plain_flip,
+    // Substitute mode with zero blockers only.
+    present_generated_substitute_next_flip,
 };
 
 struct FrameGenPresentationVerdict {
     FrameGenPresentationAction action =
         FrameGenPresentationAction::fallback_plain_flip;
-    // Always false in this revision (no executor/ABI).
+    // True only in substitute mode with zero blockers.
     bool may_present_generated = false;
-    // Always true: real frames only, game pacing untouched.
+    // False only when may_present_generated is true.
     bool fallback_plain_flip = true;
-    // True when every evidence blocker except the always-set
-    // executor blocker is cleared by consistent evidence.
+    // Midpoint: every blocker except the executor blocker
+    // cleared. Substitute: zero blockers.
     bool evidence_complete = false;
     std::uint32_t blockers = 0;  // FrameGenPresentationBlocker bits
     // Lowest set blocker bit, for one-line logging.
