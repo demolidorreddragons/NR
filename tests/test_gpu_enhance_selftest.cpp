@@ -94,6 +94,39 @@ int main() {
     (void)pne_nr_runtime_combo_sample(1, 1000000);
     assert(pne_nr_runtime_overlay_on() == 1);
 
+    // ---- 0. Pre-probe plan: the device blockers=111 ----
+    // Before any probe report, the plan is exactly the
+    // 2026-12-12 klog line (ready=0 blockers=111
+    // groups=480x270 pixels=8294400 at 3840x2160): bits
+    // 0..3 probe-unproven + bit 5 display descriptor +
+    // bit 6 hook submit. Bit 4 is clear (image_enhance
+    // embedded), bits 7/8 clear (overlay on, surface
+    // qualified). 111 is the toggle-ON snapshot, not a
+    // shader/arena failure; section 1 proves the probe
+    // clears bits 0..3, leaving 96 (0x60).
+    {
+        PneNrGpuEnhancePlan pre{};
+        assert(pne_nr_runtime_gpu_enhance_plan(
+                   (std::int32_t)0x88000000u, 0, 3840, 2160,
+                   3840, &pre) == 0);
+        assert(pre.ready == 0);
+        assert(pre.blockers == 111u);
+        assert(pre.blockers ==
+               (PNE_NR_GPU_BLOCK_SYMBOLS |
+                PNE_NR_GPU_BLOCK_SUBMITS |
+                PNE_NR_GPU_BLOCK_ARENA |
+                PNE_NR_GPU_BLOCK_FENCE |
+                PNE_NR_GPU_BLOCK_DESCRIPTOR |
+                PNE_NR_GPU_BLOCK_HOOK_SUBMIT));
+        assert((pre.blockers &
+                PNE_NR_GPU_BLOCK_SHADER_ABSENT) == 0);
+        assert((pre.blockers &
+                PNE_NR_GPU_BLOCK_OVERLAY_OFF) == 0);
+        assert((pre.blockers & PNE_NR_GPU_BLOCK_SURFACE) == 0);
+        assert(pre.groups_x == 480 && pre.groups_y == 270);
+        assert(pre.pixel_count == 8294400ull);
+    }
+
     // ---- 1. Fully-proven fence probe at the low arena ----
     assert(pne_nr_runtime_gpu_probe_begin() == 1);
     PneNrGpuProbeResult probe{};
