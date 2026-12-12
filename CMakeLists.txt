@@ -165,6 +165,11 @@ add_test(NAME flip_status_probe COMMAND test_flip_status_probe)
 add_executable(test_gpu_hook_submit tests/test_gpu_hook_submit.cpp)
 target_include_directories(test_gpu_hook_submit PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME gpu_hook_submit COMMAND test_gpu_hook_submit)
+# Enhance DCB encode verification (header shared with
+# plugin main.c; sentinel extents, exact budgets or no arm)
+add_executable(test_gpu_enhance_encode tests/test_gpu_enhance_encode.cpp)
+target_include_directories(test_gpu_enhance_encode PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME gpu_enhance_encode COMMAND test_gpu_enhance_encode)
 # Bubble write gate: registration+identity+layout+scanout
 # event evidence+GPU fence, all in one load/generation
 add_executable(test_bubble_gate tests/test_bubble_gate.cpp)
