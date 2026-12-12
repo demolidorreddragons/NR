@@ -3,7 +3,7 @@
 Transfer rule (Deniz, 2026-12-12): every component present in
 the transferred version, and every component logs in the test.
 
-| Component | In main bd2e6be | Expected klog | Missing before transfer |
+| Component | In main f9cda8c | Expected klog | Missing before transfer |
 |---|---|---|---|
 | Bubble (simple) | yes, PR #138/#141 | `bubble_gate ready`, `bubble_drawn ... draw_delay_us= draw_us=`, `overlay_diag` | screen proof round/not deformed |
 | Pixels | yes, proven on device | `pixels_probe cur_ok=1 prev_ok=1` | nothing |

@@ -3253,17 +3253,19 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // load the PRX (registration/loader/imports), not a combo bug.
  final_printf("plugin_load entered build=%s\n",
   pne_nr_runtime_build_id());
- // Component inventory for the device test: every component
- // names itself in klog at load, present or blocked, so a
- // capture can never silently miss one. Honest states only:
- // DLSZIKA dispatch and FG presentation stay gated off until
- // their device proofs exist (FG content today is at most
- // the raw-copy proof frame, never a generated frame);
- // menu is a separate package.
+ // Component inventory: every component names itself in klog
+ // at load, present or blocked (Deniz: log all components).
+ // Honest states only: DLSZIKA graph106/plan proven on host,
+ // dispatch gated; FG presentation gated off until its
+ // device proofs exist (content today is at most the
+ // raw-copy proof frame, never a generated frame); menu is
+ // a separate package.
  final_printf("component_status bubble=simple_code "
   "pixels=probe shader_gpu=selftest_gated "
-  "dlszika=loader_only_dispatch_off "
+  "dlszika=graph106_plan_gated_dispatch_off "
   "fg=substitute_synthesis_opt_in_off_raw_copy_proof_only "
+  "export=verify_thread menu=separate_pkg_unproven "
+  "flicker=no_load_toast deploy=head_pinned\n");
   "export=verify_thread menu=separate_pkg_unproven "
   "flicker=no_load_toast deploy=head_pinned\n");
  // No visual loading notification: device 2026-12-09 the
