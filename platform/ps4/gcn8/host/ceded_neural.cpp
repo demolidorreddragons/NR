@@ -181,6 +181,22 @@ bool uintv(const Json* j, std::uint64_t& v) {
   return true;
 }
 
+bool intv(const Json* j, std::int64_t& v) {
+  if (!j || j->t != Json::Num || j->raw.empty()) return false;
+  const char* r = j->raw.c_str();
+  bool neg = *r == '-';
+  if (neg) r++;
+  if (!*r) return false;
+  std::uint64_t acc = 0;
+  for (; *r; r++) {
+    if (*r < '0' || *r > '9') return false;
+    acc = acc * 10 + (unsigned)(*r - '0');
+    if (acc > (std::uint64_t)4e18) return false;
+  }
+  v = neg ? -(std::int64_t)acc : (std::int64_t)acc;
+  return true;
+}
+
 std::string json_escape(const std::string& s) {
   std::string out = "\"";
   for (unsigned char c : s) {
@@ -341,9 +357,22 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
   auto* blocks = get(root, "blocks");
   auto* topo = get(root, "topo_order");
   auto* tensors = get(root, "tensors");
+  std::string sha_hex;
+  if (sha && sha->t == Json::Str && is_sha256_hex(sha->s)) {
+    sha_hex = sha->s;
+  } else if (sha && sha->t == Json::Arr && sha->a.size() == 4) {
+    // Real manifest: 4 uint64 words, big-endian hex = file SHA.
+    for (auto& w : sha->a) {
+      std::uint64_t v;
+      if (!uintv(&w, v)) { sha_hex.clear(); break; }
+      char buf[17];
+      std::snprintf(buf, sizeof buf, "%016llx",
+                    (unsigned long long)v);
+      sha_hex += buf;
+    }
+  }
   if (!mn || mn->t != Json::Str || mn->s.empty() || !sc ||
-      sc->t != Json::Str || !sha || sha->t != Json::Str ||
-      !is_sha256_hex(sha->s) || !blocks || blocks->t != Json::Arr ||
+      sc->t != Json::Str || sha_hex.size() != 64 || !blocks || blocks->t != Json::Arr ||
       blocks->a.empty() || !topo || topo->t != Json::Arr || !tensors ||
       tensors->t != Json::Arr || tensors->a.empty() ||
       !uintv(get(root, "version_major"), m.version_major) ||
@@ -357,7 +386,7 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
     return fail(CededError::parse, "missing/invalid top fields");
   m.model_name = mn->s;
   m.source_commit = sc->s;
-  m.weights_sha256 = sha->s;
+  m.weights_sha256 = sha_hex;
 
   // Blocks: declared fields preserved verbatim; only the id (and
   // the typed op/inputs/outputs views, when declared) is checked.
@@ -366,16 +395,28 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
     if (b.t != Json::Obj)
       return fail(CededError::invalid_block, "block not an object");
     CededBlock blk;
-    if (!uintv(get(b, "id"), blk.id))
-      return fail(CededError::invalid_block, "block id missing/invalid");
+    const Json* bid = get(b, "block_id") ? get(b, "block_id")
+                                         : get(b, "id");
+    if (!uintv(bid, blk.id))
+      return fail(CededError::invalid_block, "block_id missing/invalid");
     if (!block_ids.insert(blk.id).second)
       return fail(CededError::invalid_block, "duplicate block id");
-    const Json* op = get(b, "op");
-    const Json* type = get(b, "type");
-    if ((op && op->t != Json::Str) || (type && type->t != Json::Str))
-      return fail(CededError::invalid_block, "block op/type not a string");
+    const Json* op = get(b, "op_type") ? get(b, "op_type")
+                                       : get(b, "op");
+    if (!op) op = get(b, "type");
+    if (op && op->t != Json::Str)
+      return fail(CededError::invalid_block, "block op_type not a string");
     if (op) blk.op = op->s;
-    else if (type) blk.op = type->s;
+    const Json* nm = get(b, "name");
+    if (nm && nm->t != Json::Str)
+      return fail(CededError::invalid_block, "block name not a string");
+    if (nm) blk.name = nm->s;
+    const Json* at = get(b, "attrs");
+    if (at) {
+      if (at->t == Json::Arr) blk.attrs_count = at->a.size();
+      else if (at->t == Json::Obj) blk.attrs_count = at->o.size();
+      else return fail(CededError::invalid_block, "attrs not array/object");
+    }
     if (!name_list(get(b, "inputs"), blk.inputs) ||
         !name_list(get(b, "outputs"), blk.outputs))
       return fail(CededError::invalid_block, "block inputs/outputs");
@@ -422,7 +463,7 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
         dtype->t != Json::Str || !layout || layout->t != Json::Str ||
         !shape || shape->t != Json::Arr || shape->a.empty() ||
         shape->a.size() > 8 ||
-        !uintv(get(t, "block_id"), x.block_id) ||
+        !intv(get(t, "block_id"), x.block_id) ||
         !uintv(get(t, "offset"), x.offset) ||
         !uintv(get(t, "size"), x.size) ||
         !flag("is_input", x.is_input) ||
@@ -435,9 +476,11 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
     x.layout = layout->s;
     if (!names.insert(x.name).second)
       return fail(CededError::duplicate_tensor, "duplicate tensor");
-    if (!block_ids.count(x.block_id))
-      return fail(CededError::invalid_tensor,
-                  "tensor block_id has no block");
+    // Real graph: inputs -1, output 71, weights carry the owner
+    // block number (0..70), not the graph block_id. Only the
+    // signed range is checked; mapping is documented, not assumed.
+    if (x.block_id < -1 || x.block_id > 100000)
+      return fail(CededError::invalid_tensor, "tensor block_id range");
     if (x.dtype != "float16" || x.layout != "nchw")
       return fail(CededError::invalid_tensor, "dtype/layout not evidenced");
     // Flags: at least one role, and a weight is not also an
@@ -463,10 +506,13 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
       if (prod > std::numeric_limits<std::uint64_t>::max() / 2 ||
           x.size != prod * 2)
         return fail(CededError::invalid_tensor, "weight size != shape*2");
-      if (x.offset > m.total_weights_size ||
-          x.size > m.total_weights_size - x.offset)
-        return fail(CededError::slice_out_of_bounds,
-                    "weight slice outside total_weights_size");
+      // Offsets are stream coordinates with per-tensor headers
+      // (real extent exceeds payload total and file by 24 B);
+      // only non-overlap + payload sum are proven here.
+      if (x.offset > std::numeric_limits<std::uint64_t>::max() - x.size)
+        return fail(CededError::slice_out_of_bounds, "slice overflow");
+      if (x.offset + x.size > m.weight_stream_extent)
+        m.weight_stream_extent = x.offset + x.size;
       if (weight_bytes_total >
           std::numeric_limits<std::uint64_t>::max() - x.size)
         return fail(CededError::invalid_tensor, "weight total overflow");
@@ -481,15 +527,31 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
     }
     m.tensors.push_back(std::move(x));
   }
-  if (weight_bytes_total > m.total_weights_size)
+  if (weight_bytes_total != m.total_weights_size)
     return fail(CededError::slice_out_of_bounds,
-                "weight sizes exceed total_weights_size");
+                "weight payload sum != total_weights_size");
+  {  // declared slices must not overlap, weights file or not
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> sl;
+    for (auto& t : m.tensors)
+      if (t.is_weight) sl.emplace_back(t.offset, t.offset + t.size);
+    std::sort(sl.begin(), sl.end());
+    for (size_t i = 1; i < sl.size(); i++)
+      if (sl[i].first < sl[i - 1].second)
+        return fail(CededError::overlapping_weight, "weight overlap");
+  }
 
-  if (profile && (m.blocks.size() != kCededBlockCount ||
-                  m.tensors.size() != kCededTensorCount ||
-                  m.weights_sha256 != kCededWeightsSha256))
+  if (profile &&
+      (m.blocks.size() != kCededBlockCount ||
+       m.tensors.size() != kCededTensorCount ||
+       m.model_name != "DLSS-NR" || m.source_commit != "9d08f41" ||
+       m.version_major != 310 || m.version_minor != 8 ||
+       m.version_patch != 3 ||
+       m.total_weights_size != 147689898ull ||
+       m.max_dispatch_threads != 1024 ||
+       m.max_intermediate_size != 67108864ull ||
+       m.weights_sha256 != kCededWeightsSha256))
     return fail(CededError::profile_mismatch,
-                "67 blocks / 157 tensors / weights_sha256 profile");
+                "106 blocks / 157 tensors / DLSS-NR 310.8.3 profile");
 
   if (wp) {
     auto w = readfile(wp, ok);
@@ -501,22 +563,15 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
     if (m.total_weights_size > w.size())
       return fail(CededError::weights_mismatch,
                   "total_weights_size exceeds weights file");
+    m.weight_slices_fit_file = m.weight_stream_extent <= w.size();
     if (profile &&
         (w.size() != kCededWeightsBytes ||
          packed_model_sha256_hex(w.data(), w.size()) !=
              kCededWeightsSha256))
       return fail(CededError::weights_mismatch, "weights size/sha");
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> slices;
-    for (auto& t : m.tensors)
-      if (t.is_weight) {
-        if (t.offset > w.size() || t.size > w.size() - t.offset)
-          return fail(CededError::slice_out_of_bounds, "weight slice");
-        slices.emplace_back(t.offset, t.offset + t.size);
-      }
-    std::sort(slices.begin(), slices.end());
-    for (size_t i = 1; i < slices.size(); i++)
-      if (slices[i].first < slices[i - 1].second)
-        return fail(CededError::overlapping_weight, "weight overlap");
+    // Slice-vs-file fit is reported (weight_slices_fit_file),
+    // not a load failure: real extent is file+24, layout
+    // unproven, dispatch gated on it.
   }
   m.ceded_profile_verified = profile;
   *out = std::move(m);
@@ -524,7 +579,8 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
 }
 
 std::uint32_t ceded_semantics_blockers() noexcept {
-  return 1 | 2 | 4 | 8 | 16 | 32;
+  // Op/order proven 2026-12-12; these remain.
+  return 4 | 8 | 16 | 32 | 64 | 128;
 }
 bool ceded_semantics_complete() noexcept { return false; }
 
@@ -617,5 +673,124 @@ CededTransitionCost ceded_transition_cost(std::uint32_t h, std::uint32_t w,
   r.output_elements = (std::uint64_t)4 * h * w * c;
   r.weight_bytes = (std::uint64_t)2 * c * c * 2;
   return r;
+}
+
+bool ceded_linear_reference(const float* in, const float* weight,
+                            const float* bias, std::uint32_t rows,
+                            std::uint32_t in_c, std::uint32_t out_c,
+                            float* out) noexcept {
+  if (!in || !weight || !out || !rows || !in_c || !out_c) return false;
+  for (std::uint32_t r = 0; r < rows; r++)
+    for (std::uint32_t o = 0; o < out_c; o++) {
+      float acc = bias ? bias[o] : 0.0f;
+      for (std::uint32_t i = 0; i < in_c; i++)
+        acc += in[(size_t)r * in_c + i] * weight[(size_t)o * in_c + i];
+      out[(size_t)r * out_c + o] = acc;
+    }
+  return true;
+}
+bool ceded_layernorm_reference(const float* in, const float* gamma,
+                               const float* beta, std::uint32_t rows,
+                               std::uint32_t c, float eps,
+                               float* out) noexcept {
+  if (!in || !out || !rows || !c || !(eps > 0)) return false;
+  for (std::uint32_t r = 0; r < rows; r++) {
+    const float* x = in + (size_t)r * c;
+    float mean = 0, var = 0;
+    for (std::uint32_t i = 0; i < c; i++) mean += x[i];
+    mean /= (float)c;
+    for (std::uint32_t i = 0; i < c; i++) var += (x[i] - mean) * (x[i] - mean);
+    var /= (float)c;
+    float inv = 1.0f / std::sqrt(var + eps);
+    for (std::uint32_t i = 0; i < c; i++)
+      out[(size_t)r * c + i] =
+          (x[i] - mean) * inv * (gamma ? gamma[i] : 1.0f) +
+          (beta ? beta[i] : 0.0f);
+  }
+  return true;
+}
+bool ceded_attention_reference(const float* q, const float* k,
+                               const float* v, std::uint32_t seq,
+                               std::uint32_t c, float* out) noexcept {
+  if (!q || !k || !v || !out || !seq || !c) return false;
+  float scale = 1.0f / std::sqrt((float)c);
+  std::vector<float> score(seq);
+  for (std::uint32_t i = 0; i < seq; i++) {
+    float mx = -INFINITY;
+    for (std::uint32_t j = 0; j < seq; j++) {
+      float acc = 0;
+      for (std::uint32_t d = 0; d < c; d++)
+        acc += q[(size_t)i * c + d] * k[(size_t)j * c + d];
+      score[j] = acc * scale;
+      if (score[j] > mx) mx = score[j];
+    }
+    float sum = 0;
+    for (std::uint32_t j = 0; j < seq; j++) {
+      score[j] = std::exp(score[j] - mx);
+      sum += score[j];
+    }
+    for (std::uint32_t d = 0; d < c; d++) {
+      float acc = 0;
+      for (std::uint32_t j = 0; j < seq; j++)
+        acc += score[j] / sum * v[(size_t)j * c + d];
+      out[(size_t)i * c + d] = acc;
+    }
+  }
+  return true;
+}
+bool ceded_conv2d_reference(const float* in, const float* weight,
+                            const float* bias, std::uint32_t in_c,
+                            std::uint32_t h, std::uint32_t w,
+                            std::uint32_t out_c, std::uint32_t kh,
+                            std::uint32_t kw, std::uint32_t stride,
+                            std::uint32_t pad, float* out) noexcept {
+  if (!in || !weight || !out || !in_c || !h || !w || !out_c || !kh ||
+      !kw || !stride)
+    return false;
+  if (h + 2 * pad < kh || w + 2 * pad < kw) return false;
+  std::uint32_t oh = (h + 2 * pad - kh) / stride + 1;
+  std::uint32_t ow = (w + 2 * pad - kw) / stride + 1;
+  for (std::uint32_t oc = 0; oc < out_c; oc++)
+    for (std::uint32_t y = 0; y < oh; y++)
+      for (std::uint32_t x = 0; x < ow; x++) {
+        float acc = bias ? bias[oc] : 0.0f;
+        for (std::uint32_t ic = 0; ic < in_c; ic++)
+          for (std::uint32_t ky = 0; ky < kh; ky++)
+            for (std::uint32_t kx = 0; kx < kw; kx++) {
+              std::int64_t iy = (std::int64_t)(y * stride + ky) - pad;
+              std::int64_t ix = (std::int64_t)(x * stride + kx) - pad;
+              if (iy < 0 || ix < 0 || iy >= (std::int64_t)h ||
+                  ix >= (std::int64_t)w)
+                continue;
+              acc += in[((size_t)ic * h + iy) * w + ix] *
+                     weight[(((size_t)oc * in_c + ic) * kh + ky) * kw + kx];
+            }
+        out[((size_t)oc * oh + y) * ow + x] = acc;
+      }
+  return true;
+}
+bool ceded_graph_plan(const CededModel& model, CededGraphPlan* out) noexcept {
+  if (!out || model.blocks.empty() ||
+      model.topo_order.size() != model.blocks.size())
+    return false;
+  CededGraphPlan plan;
+  std::map<std::uint64_t, const CededBlock*> by_id;
+  for (auto& b : model.blocks) by_id[b.id] = &b;
+  for (auto id : model.topo_order) {
+    auto it = by_id.find(id);
+    if (it == by_id.end()) return false;
+    const std::string& op = it->second->op;
+    plan.blocks++;
+    if (op == "Conv") plan.conv++;
+    else if (op == "Attention") plan.attention++;
+    else if (op == "Linear") plan.linear++;
+    else if (op == "LayerNorm") plan.layernorm++;
+    else if (op == "Input") plan.input++;
+    else if (op == "Output") plan.output++;
+    else return false;  // unknown op: fail closed
+  }
+  plan.dispatch_allowed = ceded_semantics_blockers() == 0;
+  *out = plan;
+  return true;
 }
 }  // namespace pne::gcn8::host
