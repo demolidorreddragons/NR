@@ -121,7 +121,7 @@ class SemanticsProbeTests(unittest.TestCase):
             "total_weights_size": 16,
             "version_major": 1, "version_minor": 2,
             "version_patch": 3,
-            "weights_sha256": "a" * 64}))
+            "weights_sha256": [12297829382473034410] * 4}))
         return path
 
     def test_real_schema_graph_metadata_emitted_whole(self):

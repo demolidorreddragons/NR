@@ -393,6 +393,24 @@ def _is_uint(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
+def decode_weights_sha256(value) -> str | None:
+    """Real ceded schema: weights_sha256 is a list of 4 uint64.
+
+    Staging run 49037045959 declared
+    [9470863707722273509, 11221265459380296724,
+     3717437229125737629, 14411098613450361076], which is the
+    evidenced pin 836f445d...edd548f4 read as four big-endian
+    uint64 words (each word formatted as 16 hex digits, in
+    order). Anything else -- hex string, wrong length, bool,
+    negative, >= 2**64, float -- is refused (None), fail-closed.
+    """
+    if not isinstance(value, list) or len(value) != 4:
+        return None
+    if any(not _is_uint(v) or v >= 1 << 64 for v in value):
+        return None
+    return "".join(f"{v:016x}" for v in value)
+
+
 def validate_ceded_pair(manifest_path: Path, weights_path: Path,
                         expected_bytes: int = CEDED_WEIGHTS_BYTES,
                         expected_sha256: str = CEDED_WEIGHTS_SHA256,
@@ -426,10 +444,12 @@ def validate_ceded_pair(manifest_path: Path, weights_path: Path,
         raise StageError(
             "ceded_manifest_schema_mismatch keys="
             f"{sorted(manifest) if isinstance(manifest, dict) else type(manifest).__name__}")
-    if manifest["weights_sha256"] != expected_sha256:
+    declared_sha256 = decode_weights_sha256(manifest["weights_sha256"])
+    if declared_sha256 != expected_sha256:
         raise StageError(
             "ceded_manifest_weights_sha256_mismatch declared="
-            f"{manifest['weights_sha256']!r} expected={expected_sha256}")
+            f"{manifest['weights_sha256']!r} "
+            f"decoded={declared_sha256!r} expected={expected_sha256}")
     total = manifest["total_weights_size"]
     if not _is_uint(total) or total > expected_bytes:
         raise StageError(

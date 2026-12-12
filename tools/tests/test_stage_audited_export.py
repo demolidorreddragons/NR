@@ -539,7 +539,7 @@ def _ceded_fixture(root: Path, weights: bytes = b"W" * 64,
         ],
         "topo_order": [0, 1], "total_weights_size": len(weights),
         "version_major": 1, "version_minor": 0, "version_patch": 0,
-        "weights_sha256": sha,
+        "weights_sha256": [int(sha[i:i+16], 16) for i in range(0, 64, 16)],
     }
     if mutate:
         mutate(manifest)
@@ -569,13 +569,26 @@ class CededPairTests(unittest.TestCase):
         self.assertEqual(verdict["weights"]["sha256"], self.h)
         self.assertEqual(len(verdict["search"]["roots_missing"]), 2)
 
+    def test_decode_weights_sha256_real_declared_words(self):
+        # Staging run 49037045959: declared words are the pin
+        # as four big-endian uint64.
+        self.assertEqual(
+            stage.decode_weights_sha256(
+                [9470863707722273509, 11221265459380296724,
+                 3717437229125737629, 14411098613450361076]),
+            stage.CEDED_WEIGHTS_SHA256)
+        for bad in ("836f445d" * 8, [0, 0, 0], [0, 0, 0, 0, 0],
+                    [0, 0, 0, -1], [0, 0, 0, 1 << 64],
+                    [0, 0, 0, True], [0, 0, 0, 1.5], None):
+            self.assertIsNone(stage.decode_weights_sha256(bad), bad)
+
     def test_absent_pair_returns_none(self):
         self.assertIsNone(stage.locate_ceded_pair([self.root]))
 
     def test_invalid_pair_fails_closed(self):
         d, self.n, self.h = _ceded_fixture(
             self.root,
-            mutate=lambda m: m.update(weights_sha256="0" * 64))
+            mutate=lambda m: m.update(weights_sha256=[0, 0, 0, 0]))
         with self.assertRaises(stage.StageError) as cm:
             self._locate([self.root / "models"])
         self.assertIn("weights_sha256_mismatch", str(cm.exception))
