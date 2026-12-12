@@ -10,7 +10,7 @@
 namespace pne::gcn8 {
 
 // Host-side Frame Generator contract (requested by Deniz,
-// AMD/NVIDIA-style frame generation adapted to the NR): given
+// DLSZIKA-style frame generation adapted to the NR): given
 // two consecutive real frames, estimate the motion between
 // them, and decide whether one interpolated frame may be
 // inserted midway (e.g. a 30 FPS title presented at 60 with
@@ -19,7 +19,7 @@ namespace pne::gcn8 {
 // Honest limits, by design:
 // - This contract has NO access to the game's motion vectors,
 //   depth or any other internal title data (unlike AMD FSR FG /
-//   NVIDIA DLSS FG, which run inside the game). Motion is only
+//   commercial FG, which run inside the game). Motion is only
 //   estimated from caller-supplied frame metadata history with
 //   the prediction contract's semantics (flip timestamps +
 //   camera-position estimates derived from

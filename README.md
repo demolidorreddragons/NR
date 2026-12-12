@@ -1,7 +1,7 @@
 # NR — PS4 Neural Engine 🎮✨
 
 > Renderização neural, frame generation e uma bolinha de FPS/temperatura
-> rodando direto no **PS4 Pro (GoldHEN)** — sem PC, sem nuvem, sem NVIDIA.
+> rodando direto no **PS4 Pro (GoldHEN)** — sem PC, sem nuvem — DLSZIKA direto no console.
 
 Bem-vindo(a)! Este é o projeto do **Deniz** para espremer o máximo do
 PS4 Pro: pegar o frame que o jogo já desenhou, melhorar a imagem com uma
@@ -23,7 +23,7 @@ gerado.
 | **Bolinha** | Círculo simples no canto superior esquerdo com FPS (e temperatura quando houver sensor qualificado; sem sensor mostra `--`). Liga/desliga no jogo com **Cima + X**. |
 | **Pixels** | Captura coerente de frames do buffer de tela do console (genérico, via registro de display buffers — não é por jogo). |
 | **Shader GPU** | Realce de imagem em compute GCN8 (`.comp` → SPIR-V → `.sb` validado fail-closed). |
-| **DLSZIKA** | A rede neural do projeto, portada dos arquivos cedidos pelo Deniz (manifesto + pesos). Grafo provado de **106 blocos**, entrada cor + profundidade + vetores de movimento em 1080p, saída 4K. Roda no PS4 Pro, sem NVIDIA. |
+| **DLSZIKA** | A rede neural do projeto, portada dos arquivos cedidos pelo Deniz (manifesto + pesos). Grafo provado de **106 blocos**, entrada cor + profundidade + vetores de movimento em 1080p, saída 4K. Roda no PS4 Pro como DLSZIKA. |
 | **FG (Frame Generator)** | Estima movimento entre frames, sintetiza o frame do meio e apresenta substituindo um flip, com fallback honesto. |
 | **Export** | Leva manifesto + pesos do DLSZIKA pro console com tamanho/SHA verificados e readback. |
 | **Deploy** | Só instala artefato do HEAD exato da `main` (`BUILD_HEAD_SHA == MAIN_HEAD_SHA`), nunca "o último verde". |
@@ -67,7 +67,7 @@ Resumo do que entrou recentemente — detalhe por PR no GitHub:
   que só aceita artefato do HEAD certo da `main`.
 - **#144/#145/#150 — DLSZIKA loader**: manifesto real lido como ele é
   (schema de verdade, SHA como 4×uint64), fail-closed em qualquer
-  divergência. A rota NVIDIA foi descartada: não tem e não precisa.
+  divergência. A rota externa foi descartada: o DLSZIKA roda no próprio PS4 Pro.
 - **#146 — Export**: staging acha o par real `manifest.json` + `weights.bin`
   e envia como unidade com readback e rollback.
 - **#147 — Auditoria da próxima versão**: checklist por componente com o
@@ -140,12 +140,6 @@ shader, relaxar validador ou aceitar placeholder pra ficar verde.
 
 Índice completo da documentação: [`docs/README.md`](docs/README.md).
 
-## ☕ Cafezinho
-
-Se o projeto te ajudou ou você curtiu a ideia, um cafezinho é muito
-bem-vindo! O botão **Sponsor** aparece no topo do repositório quando o
-GitHub Sponsors estiver habilitado na conta do Deniz — o passo a passo
-está em [`docs/SPONSORS.md`](docs/SPONSORS.md). Obrigado! ❤️
 
 ## Avisos honestos
 

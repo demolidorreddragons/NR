@@ -55,7 +55,6 @@ e pelo [`../CONTRIBUTING.md`](../CONTRIBUTING.md).
   [`PS4_CONTROL_PLANE_AUTOMATION.md`](PS4_CONTROL_PLANE_AUTOMATION.md) —
   ponte/automação com o console na rede local.
 - [`UPLOAD.md`](UPLOAD.md) — upload manual revisado de diagnósticos.
-- [`SPONSORS.md`](SPONSORS.md) — cafezinho ☕ (GitHub Sponsors).
 
 > Achou doc desatualizada ou afirmando o que não foi provado? Abra um PR
 > corrigindo — honestidade aqui é feature, não defeito.

@@ -1,7 +1,7 @@
-# DLSZIKA — neural cedido, sem NVIDIA, alvo PS4 Pro
+# DLSZIKA — neural cedido, alvo PS4 Pro
 
-Nome dado por Deniz em 2026-12-12. Rota NVIDIA está morta e não é
-necessária: discovery provou sem GPU NVIDIA no PC, NGX black-box,
+Nome dado por Deniz em 2026-12-12. A rota externa está morta e não é
+necessária: discovery provou sem GPU externa no PC, NGX black-box,
 sem referência instrumentada.
 
 ## Schema real evidenciado (discovery 2026-12-12)

@@ -7,8 +7,8 @@ from weights; see `docs/NEURAL_EVIDENCE_GATES.md`.
 
 ## The three candidate routes, honestly
 
-1. **Execute the ceded `nvngx_dlssnr.dll` (NGX).** Requires an NVIDIA
-   GPU + driver + NGX runtime on the PC; without NVIDIA hardware the
+1. **Execute the ceded `nvngx_dlssnr.dll` (NGX).** Requires an external
+   GPU + driver + NGX runtime on the PC; without that hardware the
    DLL does not run at all. Even with one, NGX is a black-box feature
    API (frame in, enhanced frame out): it exposes no intermediate
    activations, so it **cannot** yield block 48/56/62/66 boundary
@@ -38,7 +38,7 @@ from weights; see `docs/NEURAL_EVIDENCE_GATES.md`.
    `expected` would silently be the wrong tensor. The pinned graph
    must be instrumented to also dump, per decoder stage, the stage
    input, the skip and the merged activation. The reference also
-   requires Windows + an NVIDIA Ada-or-newer GPU with Vulkan
+   requires Windows + an Ada-or-newer external GPU with Vulkan
    cooperative-matrix/FP8 extensions and a model directory in its
    own layout (eleven stage files; our audited export is a
    one-stage repack of the same 153 records), so the run belongs
@@ -75,7 +75,7 @@ Discovery answers, with hashes: is the audited packed export
 (71 blocks / 153 tensors / 147,683,778-byte stage / pinned SHA-256)
 present and verified, is `models/test/manifest.json` that manifest,
 does it carry semantic fields, is `nvngx_dlssnr.dll` present and
-what does it export/import, is an NVIDIA GPU evidenced, and is a
+what does it export/import, is an external GPU evidenced, and is a
 reference implementation (`nr_graph.cpp`) present. Every missing
 piece is named as a blocker with the next step. An incomplete scan
 (file cap hit, unreadable entries, skipped symlinks, missing roots)
@@ -134,7 +134,7 @@ still unpinned: pinning the vector SHA-256 into
 - Real `models/test/manifest.json` content unknown: whether it is
   the packed-v1 audited manifest, and whether it carries semantic
   fields, is unproven (blocker 1/2).
-- NVIDIA GPU presence on the PC unknown; NGX route cannot produce
+- External GPU presence on the PC unknown; NGX route cannot produce
   boundary samples regardless (black-box feature). The reference
   route additionally needs Ada-or-newer + Vulkan cooperative
   matrix/FP8, and a model directory in the reference's eleven-

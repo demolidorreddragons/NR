@@ -78,7 +78,7 @@ temporal cache.
 
 - **Frame Generator** (`frame_generator.h`): Off / 2x / Auto.
   Estimates motion from frame metadata history only (no game
-  motion vectors/depth -- unlike AMD/NVIDIA FG inside the
+  motion vectors/depth -- unlike in-game FG inside the
   game) and decides whether one interpolated frame may be
   inserted midway (30 real -> 60 presented). Fail-closed on
   toggle OFF, menu open, invalid frame pair, geometry change,

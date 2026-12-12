@@ -64,6 +64,3 @@ git commit -m "Fix bubble scanout timing proof"
 - Docs: achou algo desatualizado ou enganoso? PR de doc é muito
   bem-vindo — foi assim que este arquivo nasceu. 🙂
 
-## Cafezinho ☕
-
-Curtiu o projeto? Veja [`docs/SPONSORS.md`](docs/SPONSORS.md).
