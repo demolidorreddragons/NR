@@ -294,6 +294,12 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
                         px = Rgba{0, 0, 0, 190};
                     break;
                 }
+                case BubbleStyle::simple:
+                    // Solid opaque badge: no alpha glass, no
+                    // highlight, no gradient.
+                    px = rim ? Rgba{255, 255, 255, 255}
+                             : Rgba{16, 16, 20, 255};
+                    break;
                 case BubbleStyle::count:
                     break;
             }

@@ -158,6 +158,32 @@ int main() {
         assert(small.second < normal.second &&
                normal.second < large.second);
     }
+    // Simple style (Deniz, 2026-12-12): solid opaque badge
+    // at the smallest size. At 2160p height that is d=77
+    // (36 permille), ~4.6k pixels vs ~18.6k for the default
+    // lens diameter -- the per-flip blit the scanout race
+    // is run against. Every drawn pixel is fully opaque.
+    {
+        std::vector<std::uint8_t> big(3840 * 2160 * 4, 0);
+        Rgba8Staging bs{big.data(), 3840, 2160, 3840 * 4};
+        FpsOverlay so;
+        so.visible = true;
+        so.fps_x10 = 600;
+        so.temperature_display = true;
+        so.temperature_known = false;  // draws "--"
+        so.bubble_style = BubbleStyle::simple;
+        so.diameter_permille = bubble_diameter_permille(0);
+        const std::uint32_t written =
+            fps_bubble_rasterize(so, &bs);
+        assert(written > 1000 && written < 6000);
+        for (std::size_t i = 3; i < big.size(); i += 4)
+            assert(big[i] == 0 || big[i] == 255);
+        const std::uint32_t margin = 2160 * 16 / 1000;
+        const std::uint32_t d = 2160 * 36 / 1000;
+        const std::uint8_t* c =
+            &big[((margin + d / 2) * 3840 + margin + d / 2) * 4];
+        assert(c[3] == 255);
+    }
     // Displayed-values key (raster-cache fix): overlays that
     // differ only in the tenths the raster never draws share
     // a key AND rasterize byte-identically; overlays that
