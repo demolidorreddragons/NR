@@ -27,7 +27,7 @@ namespace {
 std::string manifest(const std::string& blocks,
                      const std::string& topo,
                      const std::string& tensors,
-                     std::uint64_t total_weights_size = 16,
+                     std::uint64_t total_weights_size = 8,
                      const std::string& sha = std::string(64, 'a'),
                      const std::string& extra_top = "") {
   return "{\"blocks\":" + blocks +
@@ -44,16 +44,21 @@ std::string manifest(const std::string& blocks,
          sha + "\"" + extra_top + "}";
 }
 const char* kBlocks =
-    "[{\"id\":0,\"op\":\"conv\",\"inputs\":[\"in\"],"
-    "\"outputs\":[\"a0\"],\"attrs\":{\"stride\":1,\"act\":\"gelu\"}},"
-    "{\"id\":5,\"type\":\"transition\",\"inputs\":[0],"
-    "\"outputs\":[\"out\"]}]";
+    "[{\"name\":\"input_block\",\"op_type\":\"Input\","
+    "\"block_id\":0,\"inputs\":[],\"outputs\":[\"input_color\"],"
+    "\"attrs\":[]},"
+    "{\"name\":\"block0\",\"op_type\":\"Conv\",\"block_id\":2,"
+    "\"inputs\":[\"block0.layer0.layer\"],"
+    "\"outputs\":[\"block0.layer0.layer\"],\"attrs\":[]},"
+    "{\"name\":\"output_block\",\"op_type\":\"Output\","
+    "\"block_id\":5,\"inputs\":[\"block0\"],"
+    "\"outputs\":[\"output_color\"],\"attrs\":[]}]";
 const char* kTensors =
     "[{\"block_id\":0,\"dtype\":\"float16\",\"is_input\":false,"
     "\"is_intermediate\":false,\"is_output\":false,\"is_weight\":true,"
     "\"layout\":\"nchw\",\"name\":\"w0\",\"offset\":0,"
     "\"shape\":[2,2],\"size\":8},"
-    "{\"block_id\":5,\"dtype\":\"float16\",\"is_input\":true,"
+    "{\"block_id\":-1,\"dtype\":\"float16\",\"is_input\":true,"
     "\"is_intermediate\":true,\"is_output\":false,\"is_weight\":false,"
     "\"layout\":\"nchw\",\"name\":\"a0\",\"offset\":0,"
     "\"shape\":[1,4,2,2],\"size\":32}]";
@@ -80,25 +85,29 @@ int main() {
                             profile, &m, &d);
   };
 
-  write_manifest(manifest(kBlocks, "[5,0]", kTensors));
+  write_manifest(manifest(kBlocks, "[0,2,5]", kTensors));
   CHECK(load(false) == CededError::none);
   CHECK(m.model_name == "synthetic" && m.source_commit == "deadbeef");
   CHECK(m.version_major == 1 && m.version_minor == 2 &&
         m.version_patch == 3);
-  CHECK(m.total_weights_size == 16 && m.max_dispatch_threads == 256 &&
+  CHECK(m.total_weights_size == 8 && m.max_dispatch_threads == 256 &&
         m.max_intermediate_size == 4096);
-  CHECK(m.blocks.size() == 2 && m.tensors.size() == 2 &&
+  CHECK(m.blocks.size() == 3 && m.tensors.size() == 2 &&
         m.weights_bytes == 64);
-  CHECK(m.topo_order.size() == 2 && m.topo_order[0] == 5 &&
-        m.topo_order[1] == 0);
+  CHECK(m.topo_order.size() == 3 && m.topo_order[0] == 0 &&
+        m.topo_order[2] == 5);
   // Declared block fields preserved verbatim, typed views filled.
-  CHECK(m.blocks[0].id == 0 && m.blocks[0].op == "conv");
-  CHECK(m.blocks[0].inputs.size() == 1 &&
-        m.blocks[0].inputs[0] == "in");
-  CHECK(m.blocks[0].fields.at("attrs") ==
-        "{\"act\":\"gelu\",\"stride\":1}");
-  CHECK(m.blocks[1].op == "transition" &&
-        m.blocks[1].inputs[0] == "0");
+  CHECK(m.blocks[0].id == 0 && m.blocks[0].op == "Input" &&
+        m.blocks[0].name == "input_block" &&
+        m.blocks[0].attrs_count == 0);
+  CHECK(m.blocks[1].op == "Conv" &&
+        m.blocks[1].inputs[0] == "block0.layer0.layer");
+  CHECK(m.tensors[1].block_id == -1);
+  CHECK(m.weight_stream_extent == 8 && m.weight_slices_fit_file);
+  CededGraphPlan plan;
+  CHECK(ceded_graph_plan(m, &plan) && plan.blocks == 3 &&
+        plan.conv == 1 && plan.input == 1 && plan.output == 1 &&
+        !plan.dispatch_allowed);
   CHECK(load(true) == CededError::profile_mismatch);
   CHECK(!ceded_semantics_complete() && ceded_semantics_blockers() != 0);
 
@@ -109,23 +118,23 @@ int main() {
   CHECK(load(false) == CededError::unknown_field);
 
   // topo_order must permute the block ids exactly.
-  write_manifest(manifest(kBlocks, "[0,0]", kTensors));
+  write_manifest(manifest(kBlocks, "[0,0,5]", kTensors));
   CHECK(load(false) == CededError::invalid_graph);
-  write_manifest(manifest(kBlocks, "[0,9]", kTensors));
+  write_manifest(manifest(kBlocks, "[0,2,9]", kTensors));
   CHECK(load(false) == CededError::invalid_graph);
-  write_manifest(manifest(kBlocks, "[0]", kTensors));
+  write_manifest(manifest(kBlocks, "[0,2]", kTensors));
   CHECK(load(false) == CededError::invalid_graph);
 
   // Duplicate / id-less blocks refuse.
-  write_manifest(manifest("[{\"id\":0},{\"id\":0}]", "[0,0]", kTensors));
+  write_manifest(manifest("[{\"block_id\":0},{\"block_id\":0}]", "[0,0]", kTensors));
   CHECK(load(false) == CededError::invalid_block);
-  write_manifest(manifest("[{\"op\":\"conv\"}]", "[0]", kTensors));
+  write_manifest(manifest("[{\"op_type\":\"Conv\"}]", "[0]", kTensors));
   CHECK(load(false) == CededError::invalid_block);
 
-  // Tensor referencing a missing block refuses.
+  // Tensor block_id out of signed range refuses.
   write_manifest(manifest(
-      kBlocks, "[0,5]",
-      "[{\"block_id\":7,\"dtype\":\"float16\",\"is_input\":true,"
+      kBlocks, "[0,2,5]",
+      "[{\"block_id\":-2,\"dtype\":\"float16\",\"is_input\":true,"
       "\"is_intermediate\":false,\"is_output\":false,"
       "\"is_weight\":false,\"layout\":\"nchw\",\"name\":\"x\","
       "\"offset\":0,\"shape\":[1],\"size\":2}]"));
@@ -133,40 +142,40 @@ int main() {
 
   // Inconsistent flags refuse (weight + activation; no role).
   write_manifest(manifest(
-      kBlocks, "[0,5]",
+      kBlocks, "[0,2,5]",
       "[{\"block_id\":0,\"dtype\":\"float16\",\"is_input\":true,"
       "\"is_intermediate\":false,\"is_output\":false,"
       "\"is_weight\":true,\"layout\":\"nchw\",\"name\":\"x\","
       "\"offset\":0,\"shape\":[2,2],\"size\":8}]"));
   CHECK(load(false) == CededError::invalid_tensor);
   write_manifest(manifest(
-      kBlocks, "[0,5]",
+      kBlocks, "[0,2,5]",
       "[{\"block_id\":0,\"dtype\":\"float16\",\"is_input\":false,"
       "\"is_intermediate\":false,\"is_output\":false,"
       "\"is_weight\":false,\"layout\":\"nchw\",\"name\":\"x\","
       "\"offset\":0,\"shape\":[1],\"size\":2}]"));
   CHECK(load(false) == CededError::invalid_tensor);
 
-  // Weight slice outside declared total_weights_size refuses;
-  // total larger than the weights file refuses too.
-  write_manifest(manifest(kBlocks, "[0,5]", kTensors, 4));
+  // Payload sum != total_weights_size refuses; total larger
+  // than the weights file refuses too.
+  write_manifest(manifest(kBlocks, "[0,2,5]", kTensors, 4));
   CHECK(load(false) == CededError::slice_out_of_bounds);
-  write_manifest(manifest(kBlocks, "[0,5]", kTensors, 128));
-  CHECK(load(false) == CededError::weights_mismatch);
+  write_manifest(manifest(kBlocks, "[0,2,5]", kTensors, 128));
+  CHECK(load(false) == CededError::slice_out_of_bounds);
 
   // Unknown tensor key and bad weights_sha256 refuse.
   write_manifest(manifest(
-      kBlocks, "[0,5]",
+      kBlocks, "[0,2,5]",
       "[{\"block_id\":0,\"dtype\":\"float16\",\"is_input\":true,"
       "\"is_intermediate\":false,\"is_output\":false,"
       "\"is_weight\":false,\"layout\":\"nchw\",\"name\":\"x\","
       "\"offset\":0,\"shape\":[1],\"size\":2,\"scale\":0.5}]"));
   CHECK(load(false) == CededError::unknown_field);
-  write_manifest(manifest(kBlocks, "[0,5]", kTensors, 16, "xyz"));
+  write_manifest(manifest(kBlocks, "[0,2,5]", kTensors, 16, "xyz"));
   CHECK(load(false) == CededError::parse);
 
   // Manifest-only load (no weights file) works.
-  write_manifest(manifest(kBlocks, "[0,5]", kTensors));
+  write_manifest(manifest(kBlocks, "[0,2,5]", kTensors));
   CHECK(load_ceded_model(mp.string().c_str(), nullptr, false, &m, &d) ==
         CededError::none);
   CHECK(m.weights_bytes == 0 && !m.ceded_profile_verified);
@@ -204,6 +213,26 @@ int main() {
   auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0)
                 .count();
+  {  // CPU reference kernels, synthetic math only
+    float in2[4] = {1, 2, 3, 4}, w2[4] = {1, 0, 0, 1}, b2[2] = {10, 20};
+    float o2[2] = {};
+    CHECK(ceded_linear_reference(in2, w2, b2, 1, 2, 2, o2));
+    // rows=1 uses first row only via in_c=2: [1,2] -> [11,22]
+    CHECK(o2[0] == 11 && o2[1] == 22);
+    float ln[2] = {};
+    CHECK(ceded_layernorm_reference(in2, nullptr, nullptr, 1, 2,
+                                    1e-5f, ln));
+    CHECK(std::fabs(ln[0] + 1) < 1e-3 && std::fabs(ln[1] - 1) < 1e-3);
+    float att[2] = {};
+    float q[2] = {1, 0}, kk[2] = {1, 0}, vv[2] = {5, 7};
+    CHECK(ceded_attention_reference(q, kk, vv, 1, 2, att));
+    CHECK(att[0] == 5 && att[1] == 7);
+    float cin[4] = {1, 2, 3, 4}, cw[1] = {1}, cout[4] = {};
+    CHECK(ceded_conv2d_reference(cin, cw, nullptr, 1, 2, 2, 1, 1, 1,
+                                 1, 0, cout));
+    CHECK(cout[0] == 1 && cout[3] == 4);
+    CHECK(!ceded_linear_reference(nullptr, w2, b2, 1, 2, 2, o2));
+  }
   printf("ceded_neural: %d checks PASSED transition48_cpu_us=%lld "
          "macs=%llu\n",
          checks, (long long)us, (unsigned long long)cost.macs);

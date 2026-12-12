@@ -3094,11 +3094,12 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // Component inventory for the device test: every component
  // names itself in klog at load, present or blocked, so a
  // capture can never silently miss one. Honest states only:
- // DLSZIKA dispatch and FG presentation stay gated off until
- // their device proofs exist; menu is a separate package.
+ // DLSZIKA graph (106 blocks) and plan are proven on host;
+ // dispatch stays gated (attrs/activation/weight layout
+ // unproven). FG gated likewise; menu is a separate package.
  final_printf("component_status bubble=simple_code "
   "pixels=probe shader_gpu=selftest_gated "
-  "dlszika=loader_only_dispatch_off fg=substitute_opt_in_off "
+  "dlszika=graph106_plan_gated_dispatch_off fg=substitute_opt_in_off "
   "export=verify_thread menu=separate_pkg_unproven "
   "flicker=no_load_toast deploy=head_pinned\n");
  // No visual loading notification: device 2026-12-09 the
