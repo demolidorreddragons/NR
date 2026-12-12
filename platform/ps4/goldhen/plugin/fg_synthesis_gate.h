@@ -1,0 +1,151 @@
+#pragma once
+#include <stdint.h>
+#include <string.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+// FG synthesis wiring gate: the seam between the own-flip
+// executor in main.c and the host synthesis executor
+// (frame_generator_executor_execute -> a2r10_synthesize_blocks,
+// reached through nr_runtime_bridge). Before this wiring the
+// own-flip attempt only ever submitted a raw byte copy of the
+// displayed buffer: a valid own-flip/pacing proof frame, but
+// never a generated frame, and nothing in main.c called the
+// synthesis executor at all.
+//
+// Fail-closed by construction, OFF by default:
+// - Synthesis is opt-in via its own exact-token file, absent
+//   by default, separate from the own-flip opt-in: enabling
+//   the raw-copy proof flip must never silently enable
+//   synthesis, and enabling synthesis must never turn a
+//   blocked synthesis into a raw copy presented as generated
+//   (main.c aborts the attempt instead when this opt-in is on
+//   and synthesis does not close).
+// - may_present_generated is not decided here and stays false
+//   in the executor outcome until presentation is proven on
+//   device; this gate only decides whether synthesis may run
+//   into the owned generated surface. pending==0 /
+//   gpu_pending==0 at the submit instant remain the planner /
+//   executor-decide requirements in own_flip_*.h, untouched.
+// - The synthesis is logical row-major A2R10G10B10
+//   (frame_generator_presentation.h). Device evidence is a
+//   tiled surface (tilingMode 0, 3840x2160 pitch 3840,
+//   fmt 0x88000000), and block matching samples spatial
+//   neighbours, so running it directly on tiled storage would
+//   synthesize from scrambled neighbours. Until a proven
+//   de-tile/re-tile (base vs Neo layout proven on device) or
+//   a GPU dispatch exists, only a linear (tilingMode 1)
+//   A2R10 surface may synthesize; tiled blocks here with
+//   fg_synthesis_tiled_surface_unproven, before any pixel is
+//   read.
+// - Every proof the presentation gate requires must be
+//   supplied as evidence, never assumed: scanout identity,
+//   layout, coherent two-frame capture, an authorized FG
+//   decision, executed own-flip + midpoint pacing + plain-
+//   flip fallback proofs, stable cadence, and a calibrated
+//   synthesis cost measured on the console (0 = uncalibrated).
+//   Host-measured cost (2026-12-12, this repo's bench on a
+//   1.40 GHz Xeon VM, -O2, gradient pair): block synthesis
+//   ~1.11 s at 1920x1080 and ~3.29 s at 3840x2160, global
+//   blend ~93 ms / ~886 ms -- orders of magnitude over a
+//   half-interval midpoint budget, and the PS4 CPU is weaker.
+//   That host number is evidence the CPU path cannot be
+//   enabled blind; it is NOT a console cost and is never fed
+//   in as synthesis_cost_us. See docs/NEURAL_EVIDENCE_GATES.md
+//   ("FG synthesis wiring") for exactly what must be measured
+//   on device before this opt-in can close.
+
+#define PNE_FG_SYNTHESIS_OPT_IN_TOKEN "fg_synthesis_opt_in=1"
+// A2R10G10B10 pixel format (display_overlay.h evidence).
+#define PNE_FG_SYNTHESIS_FORMAT_A2R10 0x88000000u
+// Cadence bounds mirror the own-flip planner / host executor:
+// >= 30 intervals, jitter within 1/8 of the interval and
+// <= 2000 us.
+#define PNE_FG_SYNTHESIS_MIN_CADENCE_INTERVALS 30u
+#define PNE_FG_SYNTHESIS_MAX_CADENCE_JITTER_US 2000ull
+
+// Exact token only, optional single trailing newline. Any
+// other content is not opt-in (same rule as own-flip).
+static inline int pne_fg_synthesis_opt_in_parse(const char* text,
+                                                uint32_t length) {
+  if (!text || !length) return 0;
+  const uint32_t token_len =
+      (uint32_t)(sizeof(PNE_FG_SYNTHESIS_OPT_IN_TOKEN) - 1);
+  if (length == token_len + 1 && text[token_len] == '\n')
+    length = token_len;
+  if (length != token_len) return 0;
+  return memcmp(text, PNE_FG_SYNTHESIS_OPT_IN_TOKEN,
+                token_len) == 0;
+}
+
+// Evidence for one synthesis attempt. Every int is a proof
+// claim the caller must have actually established; zero is
+// the honest default for anything not yet proven on device.
+typedef struct PneFgSynthesisGateInput {
+  int opt_in;               // exact-token file present
+  int32_t pixel_format;     // must be A2R10G10B10
+  int32_t tiling_mode;      // must be 1 (linear); 0 = tiled
+  uint32_t width;
+  uint32_t height;
+  uint32_t pitch;           // pixels, >= width
+  int previous_present;     // distinct previous buffer exists
+  int pixels_coherent;      // coherent two-frame capture proven
+  int identity_proven;      // scanout identity proven
+  int layout_proven;        // base/Neo layout proven
+  int decision_authorized;  // frame_generator_evaluate said yes
+  int own_flip_proven;      // executed own flip proven
+  int pacing_proven;        // midpoint pacing proven
+  int fallback_proven;      // plain-flip fallback proven
+  uint32_t cadence_intervals;
+  uint64_t cadence_jitter_us;
+  uint64_t interval_us;
+  uint64_t now_us;
+  uint64_t submit_by_us;    // synthesis must finish by here
+  uint64_t synthesis_cost_us;  // console-measured; 0 = unknown
+} PneFgSynthesisGateInput;
+
+// "none" only when synthesis may run into the generated
+// surface. This never authorizes presenting the result.
+static inline const char* pne_fg_synthesis_gate_blocker(
+    const PneFgSynthesisGateInput* in) {
+  if (!in) return "fg_synthesis_input_missing";
+  if (!in->opt_in) return "fg_synthesis_opt_in_missing";
+  if ((uint32_t)in->pixel_format !=
+      PNE_FG_SYNTHESIS_FORMAT_A2R10)
+    return "fg_synthesis_format_unqualified";
+  if (in->tiling_mode != 1)
+    return "fg_synthesis_tiled_surface_unproven";
+  if (!in->width || !in->height || in->pitch < in->width)
+    return "fg_synthesis_geometry_invalid";
+  if (!in->previous_present)
+    return "fg_synthesis_previous_frame_missing";
+  if (!in->identity_proven || !in->layout_proven)
+    return "fg_synthesis_identity_unproven";
+  if (!in->pixels_coherent)
+    return "fg_synthesis_pixels_unproven";
+  if (!in->decision_authorized)
+    return "fg_synthesis_decision_unproven";
+  if (!in->own_flip_proven)
+    return "fg_synthesis_own_flip_unproven";
+  if (!in->pacing_proven)
+    return "fg_synthesis_pacing_unproven";
+  if (!in->fallback_proven)
+    return "fg_synthesis_fallback_unproven";
+  if (!in->interval_us ||
+      in->cadence_intervals <
+          PNE_FG_SYNTHESIS_MIN_CADENCE_INTERVALS ||
+      in->cadence_jitter_us > in->interval_us / 8 ||
+      in->cadence_jitter_us >
+          PNE_FG_SYNTHESIS_MAX_CADENCE_JITTER_US)
+    return "fg_synthesis_cadence_unstable";
+  if (!in->synthesis_cost_us)
+    return "fg_synthesis_cost_unproven";
+  if (!in->now_us || !in->submit_by_us ||
+      in->now_us > in->submit_by_us ||
+      in->synthesis_cost_us > in->submit_by_us - in->now_us)
+    return "fg_synthesis_deadline_missed";
+  return "none";
+}
+#ifdef __cplusplus
+}
+#endif

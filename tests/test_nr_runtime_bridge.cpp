@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "display_overlay.h"
+#include "fg_synthesis_gate.h"
 #include "nr_runtime_bridge.h"
 
 namespace {
@@ -604,6 +605,118 @@ int main() {
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);
   assert(pne_nr_runtime_overlay_on() == 1);
+
+  // FG synthesis wiring (fg_synthesis_gate.h): default off,
+  // fail-closed on every missing proof, and only complete
+  // evidence synthesizes into the generated surface -- still
+  // never may_present_generated.
+  {
+    assert(pne_fg_synthesis_opt_in_parse(
+               "fg_synthesis_opt_in=1", 21) == 1);
+    assert(pne_fg_synthesis_opt_in_parse(
+               "fg_synthesis_opt_in=1\n", 22) == 1);
+    assert(pne_fg_synthesis_opt_in_parse(
+               "fg_synthesis_opt_in=0", 21) == 0);
+    assert(pne_fg_synthesis_opt_in_parse(
+               "own_flip_opt_in=1", 17) == 0);
+    constexpr std::uint32_t kW = 128, kH = 64;
+    std::vector<std::uint32_t> prev(kW * kH, 0u);
+    std::vector<std::uint32_t> curr(
+        kW * kH, 3u << 30 | 1023u << 20 | 1023u << 10 | 1023u);
+    std::vector<std::uint32_t> gen(kW * kH, 0xdeadbeefu);
+    PneNrFgSynthesisInput in{};
+    in.previous = prev.data();
+    in.current = curr.data();
+    in.generated = gen.data();
+    in.pixel_format = (std::int32_t)0x88000000u;
+    in.tiling_mode = 1;  // linear: row-major synthesis
+    in.width = kW;
+    in.height = kH;
+    in.pitch = kW;
+    in.previous_index = 0;
+    in.current_index = 1;
+    in.generated_index = 3;
+    in.registered_count = 3;
+    in.generation = 7;
+    in.previous_sequence = 41;
+    in.current_sequence = 42;
+    in.previous_present_us = 1000000;
+    in.generated_present_us = 1000000 + 16666;
+    in.current_present_us = 1000000 + 33332;
+    in.now_us = 1001000;
+    in.submit_by_us = in.generated_present_us - 1000;
+    in.interval_us = 33332;
+    in.cadence_intervals = 40;
+    in.cadence_jitter_us = 100;
+    in.synthesis_cost_us = 1000;
+    in.opt_in = 1;
+    in.generated_owned = 1;
+    in.pixels_coherent = 1;
+    in.identity_proven = 1;
+    in.layout_proven = 1;
+    in.layout_neo = 1;
+    in.decision_authorized = 1;
+    in.own_flip_proven = 1;
+    in.pacing_proven = 1;
+    in.fallback_proven = 1;
+    in.clock_us = fake_now_fast;
+    const auto expect_blocked = [&](PneNrFgSynthesisInput bad,
+                                    const char* blocker) {
+      gen.assign(kW * kH, 0xdeadbeefu);
+      bad.generated = gen.data();
+      const PneNrFgSynthesisResult r =
+          pne_nr_runtime_fg_synthesize(&bad);
+      assert(!r.synthesized && !r.may_present_generated);
+      assert(std::strcmp(r.blocker, blocker) == 0);
+      assert(gen[0] == 0xdeadbeefu);  // surface untouched
+    };
+    pne_nr_runtime_reset();
+    { auto bad = in; bad.opt_in = 0;
+      expect_blocked(bad, "fg_synthesis_opt_in_missing"); }
+    { auto bad = in; bad.tiling_mode = 0;  // device surface
+      expect_blocked(bad,
+                     "fg_synthesis_tiled_surface_unproven"); }
+    { auto bad = in; bad.synthesis_cost_us = 0;
+      expect_blocked(bad, "fg_synthesis_cost_unproven"); }
+    { auto bad = in; bad.identity_proven = 0;
+      expect_blocked(bad, "fg_synthesis_identity_unproven"); }
+    { auto bad = in; bad.pixels_coherent = 0;
+      expect_blocked(bad, "fg_synthesis_pixels_unproven"); }
+    { auto bad = in; bad.decision_authorized = 0;
+      expect_blocked(bad, "fg_synthesis_decision_unproven"); }
+    { auto bad = in; bad.own_flip_proven = 0;
+      expect_blocked(bad, "fg_synthesis_own_flip_unproven"); }
+    { auto bad = in; bad.previous = curr.data();
+      bad.previous_index = 1;
+      expect_blocked(bad,
+                     "fg_synthesis_previous_frame_missing"); }
+    { auto bad = in; bad.current_sequence = 99;
+      // Gate passes, executor presentation gate refuses the
+      // non-consecutive pair: surface still untouched.
+      gen.assign(kW * kH, 0xdeadbeefu);
+      bad.generated = gen.data();
+      const PneNrFgSynthesisResult r =
+          pne_nr_runtime_fg_synthesize(&bad);
+      assert(!r.synthesized && !r.may_present_generated);
+      assert(std::strcmp(r.blocker, "fallback_blocked") == 0);
+      assert(r.presentation_blockers != 0);
+      assert(gen[0] == 0xdeadbeefu); }
+    // Complete evidence: block synthesis runs into the
+    // generated surface (50/50 fade blend, r10 == 512),
+    // presentation still not authorized.
+    gen.assign(kW * kH, 0xdeadbeefu);
+    in.generated = gen.data();
+    const PneNrFgSynthesisResult ok =
+        pne_nr_runtime_fg_synthesize(&in);
+    assert(ok.synthesized && !ok.may_present_generated);
+    assert(std::strcmp(ok.blocker, "none") == 0);
+    assert(ok.blocks_total == 32);
+    assert(((gen[0] >> 20) & 1023u) == 512u);
+    assert(ok.measured_synthesis_us > 0);
+    // Replay of the same pair: refused, surface untouched.
+    expect_blocked(in, "fallback_replay");
+    pne_nr_runtime_reset();
+  }
 
   std::printf("nr_runtime_bridge ok\n");
   return 0;
