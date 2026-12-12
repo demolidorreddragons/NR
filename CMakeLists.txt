@@ -165,6 +165,11 @@ add_test(NAME flip_status_probe COMMAND test_flip_status_probe)
 add_executable(test_gpu_hook_submit tests/test_gpu_hook_submit.cpp)
 target_include_directories(test_gpu_hook_submit PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME gpu_hook_submit COMMAND test_gpu_hook_submit)
+# Enhance DCB encode verification (header shared with
+# plugin main.c; sentinel extents, exact budgets or no arm)
+add_executable(test_gpu_enhance_encode tests/test_gpu_enhance_encode.cpp)
+target_include_directories(test_gpu_enhance_encode PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME gpu_enhance_encode COMMAND test_gpu_enhance_encode)
 # Bubble write gate: registration+identity+layout+scanout
 # event evidence+GPU fence, all in one load/generation
 add_executable(test_bubble_gate tests/test_bubble_gate.cpp)
@@ -211,6 +216,14 @@ add_test(NAME menu_input COMMAND test_menu_input)
 add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator_executor.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
 target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/gcn8/ps4 platform/ps4/goldhen/plugin)
 add_test(NAME nr_runtime_bridge COMMAND test_nr_runtime_bridge)
+# Bubble proof source-order contract (main.c flip thread has
+# no host executable; behavioral half is nr_runtime_bridge).
+find_program(PNE_PYTHON3 python3)
+if(PNE_PYTHON3)
+  add_test(NAME bubble_proof_contract
+    COMMAND ${PNE_PYTHON3} tests/test_bubble_proof_contract.py
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+endif()
 
 # block_final monolithic vs staged decomposition equivalence (host QA)
 add_executable(test_block_final_stage_equivalence tests/test_block_final_stage_equivalence.cpp platform/ps4/gcn8/host/block_final_reference.cpp)
