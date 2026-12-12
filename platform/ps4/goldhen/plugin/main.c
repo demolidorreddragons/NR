@@ -3266,8 +3266,6 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   "fg=substitute_synthesis_opt_in_off_raw_copy_proof_only "
   "export=verify_thread menu=separate_pkg_unproven "
   "flicker=no_load_toast deploy=head_pinned\n");
-  "export=verify_thread menu=separate_pkg_unproven "
-  "flicker=no_load_toast deploy=head_pinned\n");
  // No visual loading notification: device 2026-12-09 the
  // screen flickered 10-15 s at plugin loading during the
  // HDR10 transition, with no hooks/display writes at load.
