@@ -3,8 +3,17 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
 #include <filesystem>
+#include <random>
 #include <string>
+#ifndef _WIN32
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#else
+#include <process.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -57,7 +66,111 @@ static long peak_rss_kib() {
   return v;
 }
 
+
+// Unique per-process temp directory. A fixed name under the
+// shared temp dir collides when test processes run in
+// parallel (one process truncates/removes the 147 MB stage
+// file while another streams it), so every call creates a
+// fresh directory named with the PID, a random suffix and a
+// per-process counter, retrying while the name is taken.
+// create_directory() fails if the path already exists, which
+// makes the claim atomic across processes.
+static long current_pid() {
+#ifndef _WIN32
+  return (long)getpid();
+#else
+  return (long)_getpid();
+#endif
+}
+
+static fs::path make_unique_temp_dir() {
+  static std::atomic<unsigned long> counter{0};
+  std::random_device rd;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    const std::string name =
+        "pne_export_verify_" + std::to_string(current_pid()) + "_" +
+        std::to_string(counter.fetch_add(1)) + "_" +
+        std::to_string(((uint64_t)rd() << 32) | (uint64_t)rd());
+    const fs::path dir = fs::temp_directory_path() / name;
+    std::error_code ec;
+    if (fs::create_directory(dir, ec)) return dir;
+  }
+  return fs::path();
+}
+
+// Removes the unique temp directory (and its files) on scope
+// exit, including CHECK() early returns.
+struct UniqueTempDir {
+  fs::path path;
+  ~UniqueTempDir() {
+    if (!path.empty()) {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  }
+};
+
 int main() {
+
+  // Regression: parallel test processes must not share temp
+  // paths. Two directories claimed in this process differ and
+  // hold same-named files with independent contents, and a
+  // forked child process claims a third, distinct directory.
+  UniqueTempDir temp_dir;
+  temp_dir.path = make_unique_temp_dir();
+  CHECK(!temp_dir.path.empty());
+  {
+    UniqueTempDir other_dir;
+    other_dir.path = make_unique_temp_dir();
+    CHECK(!other_dir.path.empty());
+    CHECK(other_dir.path != temp_dir.path);
+    const fs::path a = temp_dir.path / "stage.bin";
+    const fs::path b = other_dir.path / "stage.bin";
+    FILE* fa = fopen(a.string().c_str(), "wb");
+    CHECK(fa);
+    CHECK(fwrite("aaaa", 1, 4, fa) == 4);
+    CHECK(fclose(fa) == 0);
+    FILE* fb = fopen(b.string().c_str(), "wb");
+    CHECK(fb);
+    CHECK(fwrite("bb", 1, 2, fb) == 2);
+    CHECK(fclose(fb) == 0);
+    CHECK(fs::file_size(a) == 4);
+    CHECK(fs::file_size(b) == 2);
+    fs::remove(a);
+#ifndef _WIN32
+    int pipe_fds[2];
+    CHECK(pipe(pipe_fds) == 0);
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+      close(pipe_fds[0]);
+      const fs::path child_dir = make_unique_temp_dir();
+      const std::string text = child_dir.string();
+      const ssize_t written =
+          text.empty() ? -1
+                       : write(pipe_fds[1], text.data(), text.size());
+      close(pipe_fds[1]);
+      _exit(written == (ssize_t)text.size() && !text.empty() ? 0 : 1);
+    }
+    close(pipe_fds[1]);
+    std::string child_text;
+    char buf[256];
+    ssize_t n;
+    while ((n = read(pipe_fds[0], buf, sizeof(buf))) > 0)
+      child_text.append(buf, (size_t)n);
+    close(pipe_fds[0]);
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    const fs::path child_dir(child_text);
+    CHECK(!child_dir.empty());
+    CHECK(child_dir != temp_dir.path);
+    CHECK(child_dir != other_dir.path);
+    CHECK(fs::is_directory(child_dir));
+    std::error_code ec;
+    fs::remove_all(child_dir, ec);
+#endif
+  }
   // SHA-256 known vectors, chunked feeding.
   PneExportVerifier v;
   CHECK(pne_export_verifier_init(
@@ -129,8 +242,7 @@ int main() {
   // chunks; it is never held in RAM. No real weights are
   // involved: the bytes are a deterministic pattern and the
   // expected digest is the hashlib digest of that pattern.
-  const fs::path tmp =
-      fs::temp_directory_path() / "pne_export_verify_stage.bin";
+  const fs::path tmp = temp_dir.path / "pne_export_verify_stage.bin";
   static uint8_t chunk[1024 * 1024];
   {
     FILE* f = fopen(tmp.string().c_str(), "wb");
@@ -202,7 +314,7 @@ int main() {
   // closed through the same driver.
   {
     const fs::path short_path =
-        fs::temp_directory_path() / "pne_export_verify_short.bin";
+        temp_dir.path / "pne_export_verify_short.bin";
     FILE* w = fopen(short_path.string().c_str(), "wb");
     CHECK(w);
     CHECK(fwrite("abc", 1, 3, w) == 3);
@@ -223,7 +335,7 @@ int main() {
   }
   {
     const fs::path long_path =
-        fs::temp_directory_path() / "pne_export_verify_long.bin";
+        temp_dir.path / "pne_export_verify_long.bin";
     FILE* w = fopen(long_path.string().c_str(), "wb");
     CHECK(w);
     CHECK(fwrite("abcd", 1, 4, w) == 4);
