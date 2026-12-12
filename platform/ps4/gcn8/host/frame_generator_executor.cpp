@@ -98,8 +98,16 @@ FrameGenExecutorOutcome frame_generator_executor_execute(
             state,
             FrameGenExecutorResult::fallback_cost_unproven,
             verdict.blockers);
-    if (input.now_us + input.synthesis_cost_us >
-        in.own_flip.generated_present_us)
+    // Substitute mode must finish synthesis by the arm
+    // deadline (fallback_decision_by_us): content armed after
+    // the next game flip has passed cannot take its slot, even
+    // if it would finish before the generated present instant.
+    const std::uint64_t synthesis_deadline =
+        in.mode == FrameGenPresentationMode::substitute_next_flip
+            ? in.fallback.fallback_decision_by_us
+            : in.own_flip.generated_present_us;
+    if (input.synthesis_cost_us >
+        synthesis_deadline - input.now_us)
         return fallback(state,
                         FrameGenExecutorResult::fallback_deadline,
                         verdict.blockers);
@@ -181,12 +189,14 @@ FrameGenExecutorOutcome frame_generator_executor_execute(
     outcome.blockers = verdict.blockers;
     outcome.synthesized = true;
     outcome.stats = stats;
-    // Presentation is still not authorized here: only the
-    // plugin own-flip executor (own_flip_exec.h, wired in
-    // main.c) may submit a flip, and only after its
-    // executed-flip proof closes on device.
-    outcome.may_present_generated = false;
-    outcome.fallback_plain_flip = true;
+    // Presentation authorization comes only from the gate:
+    // substitute mode with zero blockers (opt-in + executed
+    // substitution proof + complete evidence). Midpoint and
+    // every blocked input keep the plain-flip fallback. The
+    // plugin still performs the actual substitution at the
+    // next game flip; this outcome authorizes arming it.
+    outcome.may_present_generated = verdict.may_present_generated;
+    outcome.fallback_plain_flip = verdict.fallback_plain_flip;
     return outcome;
 }
 

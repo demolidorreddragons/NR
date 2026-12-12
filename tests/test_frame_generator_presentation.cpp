@@ -1,6 +1,8 @@
 // Frame Generator presentation contract: fail-closed gate
-// (named blockers, plain-flip fallback, no executor/ABI) plus
-// the A2R10G10B10 reference conversion/synthesis.
+// (named blockers, plain-flip fallback; midpoint never
+// authorizes, substitute-next-flip only with opt-in +
+// executed proof + complete evidence) plus the A2R10G10B10
+// reference conversion/synthesis.
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -19,7 +21,8 @@ constexpr std::uint32_t bit(FrameGenPresentationBlocker b) {
 
 // Fully consistent (hypothetical, host-fabricated) evidence:
 // proves the gate's arithmetic, NOT that any of this exists on
-// device. Even this must not authorize presentation.
+// device. In midpoint mode even this must not authorize
+// presentation.
 FrameGenPresentationInput complete_input() {
     FrameGenPresentationInput in;
     in.decision.generate = true;
@@ -130,6 +133,86 @@ int main() {
         assert(v.primary_blocker ==
                FrameGenPresentationBlocker::
                    presentation_executor_unimplemented);
+    }
+
+    // Substitute-next-flip mode: complete evidence + opt-in +
+    // executed substitution proof authorizes presentation
+    // (may_present_generated is not structural). Timeline:
+    // generated takes the current slot, real half an interval
+    // later. Host-fabricated proof: arithmetic only, no such
+    // proof exists on device yet.
+    {
+        auto in = complete_input();
+        in.mode = FrameGenPresentationMode::substitute_next_flip;
+        in.own_flip.generated_present_us =
+            in.own_flip.previous_present_us + 33332;
+        in.own_flip.current_present_us =
+            in.own_flip.generated_present_us + 16666;
+        in.fallback.fallback_decision_by_us =
+            in.own_flip.generated_present_us;
+        in.substitute.opt_in = true;
+        in.substitute.executed_proven = true;
+        in.substitute.pacing_proven = true;
+        in.substitute.real_flip_after_proven = true;
+        in.substitute.proof_generation = 7;
+        in.substitute.substituted_real_index = 1;
+        const auto v = frame_generator_presentation_evaluate(in);
+        assert(v.evidence_complete && v.blockers == 0);
+        assert(v.may_present_generated && !v.fallback_plain_flip);
+        assert(v.action == FrameGenPresentationAction::
+                               present_generated_substitute_next_flip);
+        assert(v.primary_blocker ==
+               FrameGenPresentationBlocker::none);
+
+        // Opt-in off (the default) blocks by name.
+        auto no_opt = in;
+        no_opt.substitute.opt_in = false;
+        const auto v2 =
+            frame_generator_presentation_evaluate(no_opt);
+        assert(!v2.may_present_generated && v2.fallback_plain_flip);
+        assert(v2.blockers ==
+               bit(FrameGenPresentationBlocker::
+                       substitute_opt_in_missing));
+
+        // No executed proof blocks by name.
+        auto no_proof = in;
+        no_proof.substitute.executed_proven = false;
+        const auto v3 =
+            frame_generator_presentation_evaluate(no_proof);
+        assert(!v3.may_present_generated);
+        assert(v3.blockers ==
+               bit(FrameGenPresentationBlocker::substitute_unproven));
+
+        // Stale-generation proof cannot combine into a pass.
+        auto stale = in;
+        stale.substitute.proof_generation = 6;
+        const auto v4 =
+            frame_generator_presentation_evaluate(stale);
+        assert(!v4.may_present_generated);
+        assert(v4.blockers &
+               bit(FrameGenPresentationBlocker::substitute_unproven));
+
+        // Midpoint timeline in substitute mode fails pacing:
+        // generated halfway is not the substituted slot.
+        auto midpoint_timeline = in;
+        midpoint_timeline.own_flip.generated_present_us =
+            midpoint_timeline.own_flip.previous_present_us + 16666;
+        midpoint_timeline.own_flip.current_present_us =
+            midpoint_timeline.own_flip.generated_present_us + 16666;
+        midpoint_timeline.fallback.fallback_decision_by_us =
+            midpoint_timeline.own_flip.generated_present_us;
+        const auto v5 = frame_generator_presentation_evaluate(
+            midpoint_timeline);
+        assert(!v5.may_present_generated);
+        assert(v5.blockers ==
+               bit(FrameGenPresentationBlocker::own_pacing_unproven));
+
+        // Same evidence in midpoint mode still never presents.
+        auto midpoint = in;
+        midpoint.mode = FrameGenPresentationMode::midpoint;
+        const auto v6 =
+            frame_generator_presentation_evaluate(midpoint);
+        assert(!v6.may_present_generated && v6.fallback_plain_flip);
     }
 
     // Each named blocker, isolated from complete evidence.
@@ -290,6 +373,8 @@ int main() {
             FrameGenPresentationBlocker::fg_decision_blocked,
             FrameGenPresentationBlocker::
                 presentation_executor_unimplemented,
+            FrameGenPresentationBlocker::substitute_opt_in_missing,
+            FrameGenPresentationBlocker::substitute_unproven,
         };
         for (const auto b : all) {
             const char* s = frame_gen_presentation_blocker_string(b);

@@ -60,9 +60,17 @@ std::uint32_t clamp_coord(std::int64_t v,
 
 FrameGenPresentationVerdict frame_generator_presentation_evaluate(
     const FrameGenPresentationInput& in) noexcept {
-    std::uint32_t blockers = frame_gen_presentation_blocker_bit(
-        FrameGenPresentationBlocker::
-            presentation_executor_unimplemented);
+    const bool substitute =
+        in.mode ==
+        FrameGenPresentationMode::substitute_next_flip;
+    // Midpoint has no executor and never authorizes. Substitute
+    // mode's executor is the plugin hook substitution; its
+    // blocker is cleared only by the executed proof below.
+    std::uint32_t blockers =
+        substitute ? 0u
+                   : frame_gen_presentation_blocker_bit(
+                         FrameGenPresentationBlocker::
+                             presentation_executor_unimplemented);
     const auto add = [&blockers](FrameGenPresentationBlocker b) {
         blockers |= frame_gen_presentation_blocker_bit(b);
     };
@@ -134,48 +142,73 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
         gen.buffer_index == curr.buffer_index)
         add(FrameGenPresentationBlocker::generated_surface_missing);
 
-    // Own flip + midpoint pacing arithmetic.
+    // Own flip + pacing arithmetic, per mode. Midpoint:
+    // generated halfway, current delayed half an interval.
+    // Substitute: generated takes the current slot (one full
+    // frame interval after previous), current follows half an
+    // interval later. Both require the decision's presentation
+    // interval to be half the frame interval (1 us rounding).
     const FrameGenOwnFlipEvidence& flip = in.own_flip;
-    if (!flip.flip_proven || generation == 0 ||
-        flip.proof_generation != generation)
+    const FrameGenSubstituteEvidence& sub = in.substitute;
+    const bool half_interval =
+        in.decision.presentation_interval_us != 0 &&
+        (in.decision.frame_interval_us ==
+             2u * in.decision.presentation_interval_us ||
+         in.decision.frame_interval_us ==
+             2u * in.decision.presentation_interval_us + 1u);
+    if (substitute) {
+        if (!sub.opt_in)
+            add(FrameGenPresentationBlocker::
+                    substitute_opt_in_missing);
+        const bool sub_ok =
+            sub.executed_proven && sub.real_flip_after_proven &&
+            generation != 0 &&
+            sub.proof_generation == generation &&
+            index_in_range(sub.substituted_real_index,
+                           id.registered_buffer_count) &&
+            sub.substituted_real_index != gen.buffer_index;
+        if (!sub_ok)
+            add(FrameGenPresentationBlocker::substitute_unproven);
+    } else if (!flip.flip_proven || generation == 0 ||
+               flip.proof_generation != generation) {
         add(FrameGenPresentationBlocker::own_flip_unproven);
+    }
 
-    bool pacing_ok = flip.pacing_proven && generation != 0 &&
-                     flip.proof_generation == generation &&
-                     in.decision.presentation_interval_us != 0 &&
-                     flip.previous_present_us <
-                         flip.generated_present_us &&
-                     flip.generated_present_us <
-                         flip.current_present_us &&
-                     flip.generated_present_us > flip.now_us;
+    bool pacing_ok =
+        (substitute ? sub.pacing_proven : flip.pacing_proven) &&
+        generation != 0 &&
+        (substitute ? sub.proof_generation
+                    : flip.proof_generation) == generation &&
+        half_interval &&
+        flip.previous_present_us < flip.generated_present_us &&
+        flip.generated_present_us < flip.current_present_us &&
+        flip.generated_present_us > flip.now_us;
     if (pacing_ok) {
-        const std::uint64_t first_half =
+        const std::uint64_t first =
             flip.generated_present_us - flip.previous_present_us;
-        const std::uint64_t second_half =
+        const std::uint64_t second =
             flip.current_present_us - flip.generated_present_us;
-        // Equal halves (1 us rounding tolerance) matching the
-        // decision's presentation interval.
-        const std::uint64_t diff = first_half > second_half
-                                       ? first_half - second_half
-                                       : second_half - first_half;
         pacing_ok =
-            diff <= 1 &&
-            first_half == in.decision.presentation_interval_us &&
-            (in.decision.frame_interval_us ==
-                 2u * in.decision.presentation_interval_us ||
-             in.decision.frame_interval_us ==
-                 2u * in.decision.presentation_interval_us + 1u);
+            second == in.decision.presentation_interval_us &&
+            (substitute
+                 ? first == in.decision.frame_interval_us
+                 : first ==
+                       in.decision.presentation_interval_us);
     }
     if (!pacing_ok)
         add(FrameGenPresentationBlocker::own_pacing_unproven);
 
     // Fallback must remain decidable before the generated
-    // frame would be presented, and not already be past.
+    // frame would be presented, and not already be past. In
+    // substitute mode the fallback is not arming (the game
+    // flip passes through untouched) plus the proven real
+    // flip queued behind the generated one.
     const FrameGenFallbackEvidence& fb = in.fallback;
     if (!fb.plain_flip_fallback_proven || generation == 0 ||
         fb.proof_generation != generation ||
         fb.fallback_decision_by_us < flip.now_us ||
-        fb.fallback_decision_by_us > flip.generated_present_us)
+        fb.fallback_decision_by_us > flip.generated_present_us ||
+        (substitute && !sub.real_flip_after_proven))
         add(FrameGenPresentationBlocker::fallback_unproven);
 
     if (!in.decision.generate || in.decision.plain_flip ||
@@ -187,17 +220,24 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
     FrameGenPresentationVerdict verdict;
     verdict.blockers = blockers;
     verdict.evidence_complete =
-        blockers ==
-        frame_gen_presentation_blocker_bit(
-            FrameGenPresentationBlocker::
-                presentation_executor_unimplemented);
-    // Fail-closed by construction: no executor exists in this
-    // revision, so presentation is never authorized and the
-    // plain-flip fallback always applies, evidence or not.
-    verdict.may_present_generated = false;
-    verdict.fallback_plain_flip = true;
+        substitute
+            ? blockers == 0
+            : blockers ==
+                  frame_gen_presentation_blocker_bit(
+                      FrameGenPresentationBlocker::
+                          presentation_executor_unimplemented);
+    // Fail-closed: presentation is authorized only by
+    // substitute mode with zero blockers (complete consistent
+    // evidence + opt-in + executed substitution proof). Every
+    // other input, midpoint included, plain-flips real frames.
+    verdict.may_present_generated = substitute && blockers == 0;
+    verdict.fallback_plain_flip = !verdict.may_present_generated;
     verdict.action =
-        FrameGenPresentationAction::fallback_plain_flip;
+        verdict.may_present_generated
+            ? FrameGenPresentationAction::
+                  present_generated_substitute_next_flip
+            : FrameGenPresentationAction::fallback_plain_flip;
+    verdict.primary_blocker = FrameGenPresentationBlocker::none;
     for (std::uint32_t bit = 0; bit < 32; ++bit) {
         if (blockers & (1u << bit)) {
             verdict.primary_blocker =
@@ -233,6 +273,11 @@ const char* frame_gen_presentation_blocker_string(
         case FrameGenPresentationBlocker::
             presentation_executor_unimplemented:
             return "presentation_executor_unimplemented";
+        case FrameGenPresentationBlocker::
+            substitute_opt_in_missing:
+            return "substitute_opt_in_missing";
+        case FrameGenPresentationBlocker::substitute_unproven:
+            return "substitute_unproven";
     }
     return "unknown";
 }

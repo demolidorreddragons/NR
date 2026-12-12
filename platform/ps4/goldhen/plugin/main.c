@@ -29,6 +29,7 @@
 #include "own_flip_exec.h"
 #include "fg_pending_diag.h"
 #include "fg_synthesis_gate.h"
+#include "fg_substitute_flip.h"
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -151,6 +152,25 @@ static PneVideoOutGetFlipStatusFn g_get_flip_status = NULL;
 typedef int32_t (*PneVideoOutSubmitFlipFn)(int32_t handle,
     int32_t buffer_index, int32_t flip_mode, int64_t flip_arg);
 static PneVideoOutSubmitFlipFn g_submit_flip = NULL;
+// Substitute-next-flip presentation (fg_substitute_flip.h):
+// the generated surface takes the next game flip's queue slot
+// and the real index is queued behind it, for titles whose
+// flip queue never drains to pending==0 (midpoint insertion
+// impossible; that requirement is not relaxed). OFF by
+// default: with no opt-in file nothing is ever armed and the
+// submit hook's only added work is one atomic load. The flip
+// thread arms (under the lock, then publishes the atomic);
+// the hook consumes via CAS so exactly one flip can ever be
+// substituted per load.
+static PneFgSubstituteExec g_fg_substitute;
+static pthread_mutex_t g_fg_substitute_lock =
+    PTHREAD_MUTEX_INITIALIZER;
+static atomic_bool g_fg_substitute_armed =
+    ATOMIC_VAR_INIT(false);
+// Armed or submitted: flip-thread observe runs only while set,
+// so the default-off path adds no per-event lock either.
+static atomic_bool g_fg_substitute_active =
+    ATOMIC_VAR_INIT(false);
 // Own generated-surface registration (own_flip_exec.h):
 // calling the resolved RegisterBuffers address re-enters our
 // detour, so the hook recognizes the one in-flight own
@@ -739,6 +759,94 @@ static int fg_synthesis_read_opt_in(void) {
  return opt_in;
 }
 
+// FG substitute-next-flip opt-in: separate exact-token file,
+// absent by default (fg_substitute_flip.h). Enabling it arms
+// at most one substitution attempt per load, and only behind
+// every arm gate (stable cadence, queue-never-zero evidence,
+// qualified surface, copy budget); it never enables synthesis
+// or the midpoint own flip.
+#define PNE_FG_SUBSTITUTE_OPT_IN_PATH \
+ "/data/GoldHEN/ps4_neural_engine_fg_substitute.txt"
+static int fg_substitute_read_opt_in(void) {
+ char text[64];
+ FILE *f = fopen(PNE_FG_SUBSTITUTE_OPT_IN_PATH, "rb");
+ if (!f) {
+  final_printf("fg_substitute_opt_in=0 source=absent\n");
+  return 0;
+ }
+ size_t n = fread(text, 1, sizeof(text), f);
+ const int oversize = n == sizeof(text) && fgetc(f) != EOF;
+ const int read_error = ferror(f) != 0;
+ fclose(f);
+ const int opt_in = !oversize && !read_error &&
+     pne_fg_substitute_opt_in_parse(text, (uint32_t)n);
+ final_printf("fg_substitute_opt_in=%d source=file bytes=%u\n",
+  opt_in, (unsigned)n);
+ return opt_in;
+}
+
+// Hook side, begin: 1 = substitute this flip (pass
+// *effective_index to the game submit, then finish() queues
+// the real index behind it). 0 = passthrough, game flip
+// untouched. The CAS makes the arm single-consumer even if
+// submits race; a decide mismatch latches and passes through.
+static int fg_substitute_begin(uint32_t handle,
+ uint32_t display_index, uint32_t flip_mode,
+ uint32_t *effective_index, int32_t *real_index) {
+ if (!atomic_load_explicit(&g_fg_substitute_armed,
+      memory_order_relaxed))
+  return 0;
+ bool expected = true;
+ if (!atomic_compare_exchange_strong_explicit(
+      &g_fg_substitute_armed, &expected, false,
+      memory_order_acq_rel, memory_order_relaxed))
+  return 0;
+ pthread_mutex_lock(&g_fg_substitute_lock);
+ const PneFgSubstituteHookInput in = {
+  (int32_t)handle, (int32_t)display_index,
+  flip_mode == ORBIS_VIDEO_OUT_FLIP_VSYNC, pne_now_us()};
+ const char *decide =
+     pne_fg_substitute_hook_decide(&g_fg_substitute, &in);
+ const int substitute = !strcmp(decide, "none");
+ if (substitute) {
+  *effective_index = (uint32_t)g_fg_substitute.generated_index;
+  *real_index = g_fg_substitute.real_index;
+ } else {
+  final_printf("fg_substitute hook blocker=%s "
+   "passthrough=1\n", decide);
+ }
+ pthread_mutex_unlock(&g_fg_substitute_lock);
+ return substitute;
+}
+
+// Hook side, finish: queue the real index immediately behind
+// the generated flip (or as the plain-flip fallback when the
+// substituted flip failed), record both results, and return
+// the result the game should see: success when its real frame
+// is queued either way, else the substituted flip's error.
+static int32_t fg_substitute_finish(uint32_t handle,
+ int32_t real_index, int32_t generated_result) {
+ const int32_t real_result = g_submit_flip
+     ? g_submit_flip((int32_t)handle, real_index,
+         ORBIS_VIDEO_OUT_FLIP_VSYNC,
+         PNE_FG_SUBSTITUTE_REAL_ARG)
+     : -1;
+ pthread_mutex_lock(&g_fg_substitute_lock);
+ pne_fg_substitute_record_submit(&g_fg_substitute,
+  pne_now_us(), generated_result, real_result);
+ const char *blocker =
+     pne_fg_substitute_proof_blocker(&g_fg_substitute);
+ const int may_present =
+     pne_fg_substitute_may_present_generated(&g_fg_substitute);
+ pthread_mutex_unlock(&g_fg_substitute_lock);
+ final_printf("fg_substitute_submit generated_result=%d "
+  "real_result=%d real_index=%d blocker=%s "
+  "may_present_generated=%d\n", generated_result,
+  real_result, real_index, blocker, may_present);
+ if (real_result == 0) return 0;
+ return generated_result;
+}
+
 typedef struct PneOwnFlipSurface {
  int prepared;
  int32_t index;
@@ -1148,6 +1256,11 @@ static void *flip_event_thread(void *arg) {
  int32_t pending_logged_min = -2;
  int own_flip_opt_in = -1;
  int fg_synthesis_opt_in = -1;
+ int fg_substitute_opt_in = -1;
+ const char *last_fg_substitute_blocker = NULL;
+ pthread_mutex_lock(&g_fg_substitute_lock);
+ pne_fg_substitute_init(&g_fg_substitute);
+ pthread_mutex_unlock(&g_fg_substitute_lock);
  int own_flip_aborts = 0;
  const char *last_own_flip_blocker = NULL;
  // Phase-bucketed pending evidence (fg_pending_diag.h):
@@ -1317,6 +1430,7 @@ static void *flip_event_thread(void *arg) {
       // requires pending==0/gpu_pending==0 at this instant.
       if (bucket == 1 &&
           own_flip_exec.state == PNE_OWN_FLIP_IDLE &&
+          !atomic_load(&g_fg_substitute_armed) &&
           own_flip_opt_in == 1 && own_surface.prepared) {
        const PneOwnFlipSurfaceInput psurface_in = {
         own_surface.index, disp.start, disp.num, 1,
@@ -1418,6 +1532,47 @@ static void *flip_event_thread(void *arg) {
     "current=%d gen=%llu\n", (int)own_flip_exec.state,
     pne_own_flip_exec_blocker(&own_flip_exec),
     st.currentBuffer, (unsigned long long)disp.generation);
+  // Substitute-next-flip observe, same discipline: generated
+  // and substituted-real presents are consumed here and must
+  // not feed cadence/scanout evidence (they would halve the
+  // measured interval). An armed-but-expired substitution is
+  // latched here so it can never fire on a later flip.
+  if (atomic_load(&g_fg_substitute_active)) {
+   pthread_mutex_lock(&g_fg_substitute_lock);
+   if (g_fg_substitute.state == PNE_FG_SUB_ARMED &&
+       (disp.generation != g_fg_substitute.generation ||
+        event_us > g_fg_substitute.expires_us)) {
+    pne_fg_substitute_latch(&g_fg_substitute,
+     disp.generation != g_fg_substitute.generation
+         ? "fg_substitute_stale_generation"
+         : "fg_substitute_arm_expired");
+    atomic_store(&g_fg_substitute_armed, false);
+    final_printf("fg_substitute latch blocker=%s gen=%llu\n",
+     pne_fg_substitute_proof_blocker(&g_fg_substitute),
+     (unsigned long long)disp.generation);
+   }
+   const int sub_changed = pne_fg_substitute_observe(
+       &g_fg_substitute, disp.generation, st_result,
+       st.currentBuffer, event_us);
+   const PneFgSubstituteState sub_state = g_fg_substitute.state;
+   const char *sub_blocker =
+       pne_fg_substitute_proof_blocker(&g_fg_substitute);
+   const int sub_may_present =
+       pne_fg_substitute_may_present_generated(&g_fg_substitute);
+   if (sub_state == PNE_FG_SUB_DONE ||
+       sub_state == PNE_FG_SUB_LATCHED)
+    atomic_store(&g_fg_substitute_active, false);
+   pthread_mutex_unlock(&g_fg_substitute_lock);
+   if (sub_changed) {
+    final_printf("fg_substitute_observe state=%d blocker=%s "
+     "current=%d may_present_generated=%d gen=%llu\n",
+     (int)sub_state, sub_blocker, st.currentBuffer,
+     sub_may_present, (unsigned long long)disp.generation);
+    if (sub_state == PNE_FG_SUB_PRESENTED ||
+        sub_state == PNE_FG_SUB_DONE)
+     continue;
+   }
+  }
   // Overlay off must not drop the one-shot observation: a
   // toggle-off between submit and present would otherwise
   // consume the generated-present/fallback events without
@@ -1436,7 +1591,8 @@ static void *flip_event_thread(void *arg) {
   if (own_surface.prepared &&
       st_result == 0 &&
       st.currentBuffer == own_surface.index &&
-      own_flip_exec.state != PNE_OWN_FLIP_IDLE) {
+      (own_flip_exec.state != PNE_OWN_FLIP_IDLE ||
+       atomic_load(&g_fg_substitute_armed))) {
    // Generated surface on scanout: no bubble draw, no
    // scanout/cadence evidence from this event.
    continue;
@@ -1654,6 +1810,8 @@ static void *flip_event_thread(void *arg) {
     own_flip_opt_in = own_flip_read_opt_in();
    if (fg_synthesis_opt_in < 0)
     fg_synthesis_opt_in = fg_synthesis_read_opt_in();
+   if (fg_substitute_opt_in < 0)
+    fg_substitute_opt_in = fg_substitute_read_opt_in();
    if (own_surface.prepared &&
        own_surface.generation != disp.generation &&
        own_flip_exec.state == PNE_OWN_FLIP_IDLE) {
@@ -1682,13 +1840,17 @@ static void *flip_event_thread(void *arg) {
    // already implied by these planner blockers; submission
    // still requires pending==0 at the submit instant.
    if (pne_fg_surface_prep_allowed(plan.blocker,
-        own_flip_opt_in,
+        own_flip_opt_in == 1 || fg_substitute_opt_in == 1,
         own_flip_exec.state == PNE_OWN_FLIP_IDLE,
         own_surface.prepared)) {
     const char *prep = own_flip_prepare_surface(
      &own_surface, &disp, disp.buffers[rel]);
     if (strcmp(prep, "none")) {
      pne_own_flip_exec_latch(&own_flip_exec, prep);
+     pthread_mutex_lock(&g_fg_substitute_lock);
+     if (g_fg_substitute.state == PNE_FG_SUB_IDLE)
+      pne_fg_substitute_latch(&g_fg_substitute, prep);
+     pthread_mutex_unlock(&g_fg_substitute_lock);
      final_printf("own_flip latch blocker=%s gen=%llu\n",
       pne_own_flip_exec_blocker(&own_flip_exec),
       (unsigned long long)disp.generation);
@@ -1699,7 +1861,72 @@ static void *flip_event_thread(void *arg) {
      plan = pne_own_flip_plan(&plan_in);
     }
    }
+   // Substitute-next-flip arm (fg_substitute_flip.h): only
+   // behind its own opt-in, a qualified surface, stable
+   // cadence and queue-never-zero evidence. Content is the
+   // raw-copy proof frame refreshed now; with the synthesis
+   // opt-in on the arm decide blocks (synthesis content does
+   // not exist yet) instead of presenting a raw copy as
+   // generated. may_present_generated stays 0 for raw copy.
+   if (fg_substitute_opt_in == 1 && surface_qualified &&
+       own_flip_exec.state == PNE_OWN_FLIP_IDLE) {
+    PneFgSubstituteArmInput arm_in = {
+     fg_substitute_opt_in, g_submit_flip != NULL,
+     surface_qualified, disp.generation, registered_handle,
+     disp.start, disp.num, own_surface.index,
+     st.currentBuffer,
+     cadence.generation == disp.generation
+         ? cadence.intervals : 0,
+     plan.interval_us, plan.jitter_us,
+     pending_evidence.generation == disp.generation
+         ? pending_evidence.samples : 0,
+     pending_evidence.min_pending,
+     pending_evidence.max_zero_streak,
+     own_surface.measured_copy_us,
+     fg_synthesis_opt_in == 1, 0, pne_now_us()};
+    pthread_mutex_lock(&g_fg_substitute_lock);
+    const char *arm_blocker =
+        pne_fg_substitute_arm_decide(&g_fg_substitute, &arm_in);
+    pthread_mutex_unlock(&g_fg_substitute_lock);
+    if (!strcmp(arm_blocker, "none")) {
+     const uint64_t need = pne_own_flip_surface_bytes(
+      disp.attr.pitchInPixel, disp.attr.height);
+     const uint64_t copy_begin = pne_now_us();
+     memcpy(own_surface.address, disp.buffers[rel],
+      (size_t)need);
+     own_surface.measured_copy_us =
+         pne_now_us() - copy_begin;
+     arm_in.measured_copy_us = own_surface.measured_copy_us;
+     arm_in.now_us = pne_now_us();
+     pthread_mutex_lock(&g_fg_substitute_lock);
+     arm_blocker =
+         pne_fg_substitute_arm(&g_fg_substitute, &arm_in);
+     if (!strcmp(arm_blocker, "none")) {
+      atomic_store(&g_fg_substitute_active, true);
+      atomic_store(&g_fg_substitute_armed, true);
+     }
+     pthread_mutex_unlock(&g_fg_substitute_lock);
+     if (!strcmp(arm_blocker, "none"))
+      final_printf("fg_substitute armed index=%d "
+       "interval_us=%llu min_pending=%d copy_us=%llu "
+       "content=raw_copy_proof may_present_generated=0 "
+       "gen=%llu\n", own_surface.index,
+       (unsigned long long)plan.interval_us,
+       pending_evidence.min_pending,
+       (unsigned long long)own_surface.measured_copy_us,
+       (unsigned long long)disp.generation);
+    }
+    if (strcmp(arm_blocker, "none") &&
+        arm_blocker != last_fg_substitute_blocker) {
+     last_fg_substitute_blocker = arm_blocker;
+     final_printf("fg_substitute arm blocker=%s "
+      "min_pending=%d samples=%u gen=%llu\n", arm_blocker,
+      pending_evidence.min_pending, pending_evidence.samples,
+      (unsigned long long)disp.generation);
+    }
+   }
    if (own_flip_exec.state == PNE_OWN_FLIP_IDLE &&
+       !atomic_load(&g_fg_substitute_armed) &&
        !strcmp(plan.blocker, "none")) {
     const PneOwnFlipExecInput exec_in = {
      plan, surface_qualified, own_flip_opt_in,
@@ -2475,9 +2702,20 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  // walk, no display access, nothing before the submit.
  if (!PNE_NR_CPU_DISPLAY_WRITE_ENABLED &&
      !atomic_load_explicit(&g_recording, memory_order_relaxed)) {
+  // Substitute-next-flip: armed only behind its opt-in and
+  // every arm gate; otherwise begin() is one atomic load and
+  // this stays the exact passthrough below.
+  uint32_t effective_index = displayBufferIndex;
+  int32_t substitute_real = -1;
+  const int substituting = fg_substitute_begin(videoOutHandle,
+   displayBufferIndex, flipMode, &effective_index,
+   &substitute_real);
   int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
    int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
-   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
+   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,effective_index,flipMode,flipArg);
+  if (substituting)
+   flip_result = fg_substitute_finish(videoOutHandle,
+    substitute_real, flip_result);
   // Hook-context GPU self-test submit: post-flip only,
   // single-flight, pre-staged DCB (gpu_hook_submit.h).
   gpu_hook_submit_after_flip(flip_result);
@@ -2516,9 +2754,17 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  probe_flip_submits(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs,
   ccbSizesInBytes, videoOutHandle, displayBufferIndex, flipMode,
   flipArg);
+ uint32_t effective_index = displayBufferIndex;
+ int32_t substitute_real = -1;
+ const int substituting = fg_substitute_begin(videoOutHandle,
+  displayBufferIndex, flipMode, &effective_index,
+  &substitute_real);
  int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
-  count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,displayBufferIndex,flipMode,flipArg);
+  count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,effective_index,flipMode,flipArg);
+ if (substituting)
+  flip_result = fg_substitute_finish(videoOutHandle,
+   substitute_real, flip_result);
  gpu_hook_submit_after_flip(flip_result);
  record_flip_for_overlay(flip_result, videoOutHandle,
   displayBufferIndex, flipMode, flipArg);
