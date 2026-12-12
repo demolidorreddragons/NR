@@ -383,8 +383,13 @@ typedef uint64_t (*PneNrClockUsFn)(void);
 // (0 = unknown): diag.draw_delay_us measures event to
 // draw-start, the scanout-race quantity -- a fast blit that
 // starts milliseconds after the event still tears. draw_us
-// covers the whole bridge-side draw (layout + enhance +
-// raster + blit), not just the blit.
+// covers the whole bridge-side draw on EVERY return path
+// (lock wait + layout + enhance + raster + blit, and the
+// early overlay-off/bad-buffer/unauthorized/unqualified/
+// layout-blocked exits), not just a successful blit: the
+// expensive flips are exactly the ones that used to leave
+// draw_last_us stale. A partial blit returns 0 with reason
+// DRAW_PARTIAL and never counts as a drawn frame.
 uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
@@ -453,7 +458,12 @@ enum PneNrOverlayReason {
   // Displayed-buffer identity unproven (flip event carries
   // no evidenced index; FIFO pairing is an assumption):
   // CPU display write gated off, image untouched.
-  PNE_NR_REASON_DISPLAY_IDENTITY_UNPROVEN = 8
+  PNE_NR_REASON_DISPLAY_IDENTITY_UNPROVEN = 8,
+  // Blit stopped mid-bubble (truncated buffer / unpackable
+  // pixel): some pixels landed but the bubble is incomplete,
+  // so the attempt is a failure (returns 0, drawn_frames not
+  // incremented); written_last keeps the partial count.
+  PNE_NR_REASON_DRAW_PARTIAL = 9
 };
 // Layout winner values in the diagnosis below.
 enum PneNrLayoutWinner {
