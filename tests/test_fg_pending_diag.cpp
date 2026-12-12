@@ -232,6 +232,21 @@ int main() {
   bad.measured_copy_us = 0;
   assert(eq(pne_fg_midpoint_decide(&exec, &bad, nullptr),
             "own_flip_copy_budget_unproven"));
+  // Phase-fit: the shared executor budget (copy + guard <
+  // interval/2) passes a 10000 us copy on a 33332 us interval,
+  // but the quarter-phase sample leaves only submit_by - now
+  // = 7333 us before the deadline, so the decide must block
+  // instead of authorizing a submission the refresh copy
+  // cannot finish in time. A copy of exactly the remaining
+  // window still authorizes.
+  bad = in;
+  bad.measured_copy_us = 10000;
+  assert(eq(pne_fg_midpoint_decide(&exec, &bad, nullptr),
+            "own_flip_copy_budget_unproven"));
+  bad = in;
+  bad.measured_copy_us = 7333;
+  assert(eq(pne_fg_midpoint_decide(&exec, &bad, nullptr),
+            "none"));
   bad = in;
   bad.plan.now_us = cadence.last_event_us + kInterval / 2;
   assert(eq(pne_fg_midpoint_decide(&exec, &bad, nullptr),
