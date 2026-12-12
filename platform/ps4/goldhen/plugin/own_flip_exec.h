@@ -45,10 +45,20 @@ extern "C" {
 // - Submission is one-shot per load: after one attempt (or a
 //   generation change) the executor latches and never flips
 //   again, so a wrong queue assumption costs at most one
-//   duplicated frame, never a flicker loop. Content is a raw
-//   copy of the currently displayed buffer (same attribute /
-//   tiling, byte copy), refreshed at the attempt event and
-//   only submitted if the measured copy fits before the
+//   duplicated frame, never a flicker loop. Content is by
+//   default a raw copy of the currently displayed buffer
+//   (same attribute / tiling, byte copy); synthesized
+//   content replaces it only behind the separate FG
+//   synthesis opt-in with every synthesis gate closed
+//   (fg_synthesis_gate.h), and a blocked synthesis aborts
+//   instead of falling back to the copy. Either way this
+//   midpoint attempt is a flip/pacing proof only:
+//   may_present_generated stays 0 for raw-copy and
+//   synthesized content alike (substitute mode is the only
+//   generated-presentation authorization), and the proof
+//   below never counts the copy as a generated frame or
+//   as FPS. Refreshed at the attempt event and only
+//   submitted if the measured refresh fits before the
 //   planner's submit_by deadline. A stale or blank surface
 //   is never flipped.
 // - Proof is assembled only from observed flip events:
@@ -231,6 +241,7 @@ typedef struct PneOwnFlipExec {
   uint64_t generated_present_us;
   uint64_t current_present_us;
   int fallback_observed;
+  int content_synthesized;  // 0 = raw-copy proof frame
 } PneOwnFlipExec;
 
 static inline void pne_own_flip_exec_init(PneOwnFlipExec* x) {
@@ -393,6 +404,25 @@ static inline int pne_own_flip_exec_observe(
   if (status_result != 0 || !event_us) return 0;
   pne_own_flip_exec_latch(x, "own_flip_fallback_unproven");
   return 1;
+}
+
+// Record what the attempt actually flipped, before submit:
+// 1 only for gate-closed FG synthesis, 0 for the raw-copy
+// proof frame. Labelling only; it authorizes nothing.
+static inline void pne_own_flip_exec_set_content(
+    PneOwnFlipExec* x, int content_synthesized) {
+  if (x) x->content_synthesized = content_synthesized != 0;
+}
+// Midpoint own-flip never authorizes generated
+// presentation, whatever the content: raw copy is a proof
+// frame, synthesized content here is still only the
+// one-shot pacing proof. Generated presentation is
+// authorized solely by a closed substitute proof over
+// synthesized content (fg_substitute_flip.h).
+static inline int pne_own_flip_may_present_generated(
+    const PneOwnFlipExec* x) {
+  (void)x;
+  return 0;
 }
 
 // Assemble the v9 proof input from observed evidence only.
