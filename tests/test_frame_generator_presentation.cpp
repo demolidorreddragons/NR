@@ -207,6 +207,34 @@ int main() {
         assert(v5.blockers ==
                bit(FrameGenPresentationBlocker::own_pacing_unproven));
 
+        // Pacing tolerance: vsync-quantised presents within
+        // 1/8 interval of the slot still close; beyond it
+        // blocks. One-frame-delayed pipeline timeline
+        // (gen(N-2,N-1) two intervals after previous) closes.
+        auto jittered = in;
+        jittered.own_flip.generated_present_us += 2000;
+        jittered.own_flip.current_present_us += 2000;
+        jittered.fallback.fallback_decision_by_us =
+            jittered.own_flip.generated_present_us;
+        assert(frame_generator_presentation_evaluate(jittered)
+                   .may_present_generated);
+        auto off_pace = in;
+        off_pace.own_flip.current_present_us += 8000;
+        const auto v_off =
+            frame_generator_presentation_evaluate(off_pace);
+        assert(!v_off.may_present_generated);
+        assert(v_off.blockers ==
+               bit(FrameGenPresentationBlocker::own_pacing_unproven));
+        auto pipeline = in;
+        pipeline.own_flip.generated_present_us =
+            pipeline.own_flip.previous_present_us + 2 * 33332;
+        pipeline.own_flip.current_present_us =
+            pipeline.own_flip.generated_present_us + 16666;
+        pipeline.fallback.fallback_decision_by_us =
+            pipeline.own_flip.previous_present_us + 33332;
+        assert(frame_generator_presentation_evaluate(pipeline)
+                   .may_present_generated);
+
         // Same evidence in midpoint mode still never presents.
         auto midpoint = in;
         midpoint.mode = FrameGenPresentationMode::midpoint;
@@ -321,7 +349,7 @@ int main() {
     {
         auto in = complete_input();
         // Generated not halfway: pacing arithmetic fails.
-        in.own_flip.generated_present_us += 4000;
+        in.own_flip.generated_present_us += 8000;
         in.fallback.fallback_decision_by_us =
             in.own_flip.generated_present_us;
         expect_only_blocker(

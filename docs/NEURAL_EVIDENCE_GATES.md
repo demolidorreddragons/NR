@@ -400,7 +400,9 @@ and only then `frame_generator_executor_execute` ->
 `frame_generator_executor.o` are linked into the PRX. The submit
 log now names the content (`content=raw_copy|fg_synthesis`) and
 every attempt logs `fg_synthesis blocker=... synthesized=...
-may_present_generated=0 ...`.
+may_present_generated=... ...`. The substitute arm (below) also
+calls the bridge, in substitute mode, once its stage-1 proof
+has closed: `fg_synthesis_substitute blocker=...`.
 
 Fail-closed, unchanged invariants:
 
@@ -411,8 +413,12 @@ Fail-closed, unchanged invariants:
   synthesis opt-in ON and synthesis blocked, the attempt aborts
   and latches with the named blocker: a raw copy is never
   presented as a generated frame.
-- `may_present_generated` stays false; synthesis writes only the
-  owned generated surface and authorizes no presentation.
+- `may_present_generated` is propagated from the executor
+  verdict: true only in substitute mode with complete evidence
+  (opt-in, executed stage-1 substitution proof, coherent pair,
+  qualified surface, pacing, fallback) and a successful
+  synthesis. Midpoint mode and every blocked input keep it
+  false; synthesis writes only the owned generated surface.
 - `pending==0` and `gpu_pending==0` at the submit instant remain
   the planner/executor-decide requirements, untouched.
 - No proof is fabricated in `main.c`: identity/layout, coherent
@@ -421,22 +427,26 @@ Fail-closed, unchanged invariants:
   first missing proof (`fg_synthesis_tiled_surface_unproven` on
   the evidenced tiled 3840x2160 surface, before any pixel read).
 
-Why it cannot simply be enabled: host-measured synthesis cost
-(2026-12-12, gradient pair, -O2, 1.40 GHz Xeon VM; host numbers
-only, never fed in as a console cost) is ~1.11 s (block) / ~93 ms
-(global) at 1920x1080 and ~3.29 s / ~886 ms at 3840x2160 --
-orders of magnitude over a half-interval midpoint budget, on a
-CPU stronger than the console's. The synthesis is also logical
+Host synthesis cost after the integer/coarse-to-fine
+optimization (2026-12-12, gradient pair, -O2, shared AMD EPYC
+VM, numbers vary with host contention; host numbers only, never
+fed in as a console cost): block synthesis ~10 ms at 1920x1080
+and ~39 ms at 3840x2160 with an exact predictor (was ~44 ms /
+~182 ms), ~15 ms / ~67 ms with a wrong predictor (was ~262 ms /
+~1122 ms). Inside a 16.7 ms budget at 1080p on this host, over
+it at 4K, and the console CPU is weaker: the console-measured
+cost gate still decides, and 0 still blocks. The synthesis is
+also logical
 row-major while the device surface is tiled (tilingMode 0), so
 block matching on raw storage would sample scrambled neighbours.
 
 Exactly what must be measured/proven on device before the opt-in
 can close, in order:
 
-1. Own-flip + midpoint pacing + plain-flip fallback proof closed
-   on device (the raw-copy chain above; still
-   `own_flip_not_executed` in the last klog, queue never observed
-   at pending==0).
+1. Presentation proof closed on device for the mode in use:
+   midpoint own-flip + pacing + fallback (queue never observed
+   at pending==0), or the substitute stage-1 raw-copy proof
+   (queue order + half-interval pacing + real flip behind).
 2. Scanout identity + base/Neo layout proven for the same
    registration generation, and a coherent two-consecutive-frame
    capture (distinct buffers, consecutive sequences) -- the
@@ -457,9 +467,10 @@ can close, in order:
 Host tests: `test_nr_runtime_bridge` covers default-off, tiled,
 uncalibrated-cost, identity/pixels/decision/own-flip/previous
 blockers, executor refusal of a non-consecutive pair, complete-
-evidence synthesis into the generated surface (blocks=32,
-`may_present_generated=0`), and replay refusal -- surface
-untouched on every blocked path. `main.c` itself is PS4-only and
+evidence midpoint synthesis (`may_present_generated=0`),
+substitute-mode synthesis with complete stage-1 proof
+(`may_present_generated=1`) and its opt-in/proof blockers, and
+replay refusal -- surface untouched on every blocked path. `main.c` itself is PS4-only and
 host-unverifiable; it needs the PRX build + a device run, and no
 deploy is part of this front.
 
@@ -496,35 +507,50 @@ Fail-closed, unchanged invariants:
   `fg_substitute_flip_opt_in=1`), absent by default, separate
   from the own-flip and FG-synthesis opt-ins. Default behavior
   is the exact previous passthrough (one atomic load in the
-  hook). One substitution attempt per load; any hook mismatch
-  (handle/index/flip mode/expiry) passes the game's flip
-  through untouched and latches.
+  hook, plus one atomic submit-sequence increment). One
+  substitution attempt per stage per load (stage 1 raw-copy
+  proof, then stage 2 synthesized content after that proof
+  closes in the same load/generation); any hook mismatch
+  (handle/index/flip mode/expiry/submit sequence) passes the
+  game's flip through untouched and latches.
 - Arming requires SubmitFlip resolved, >=30 stable cadence
   intervals, queue-never-zero evidence (>=30 pending samples,
-  `min_pending>=1`, no zero streak -- if the queue drains the
-  midpoint path owns presentation), a qualified owned surface
-  outside the game range, a measured content-refresh copy
-  inside half the interval, and interval >=25 ms.
-- Content honesty: armed content today is the raw-copy proof
-  frame (`content=raw_copy_proof`, `may_present_generated=0`).
-  With the FG-synthesis opt-in on, arming blocks with
-  `fg_substitute_synthesis_blocked` until synthesized content
-  actually exists; a raw copy is never presented as generated.
+  `min_pending>=1`, no zero streak, full phase coverage with a
+  never-zero verdict -- flip-instant samples alone are phase
+  bias -- and consistent max/current pending depth), a
+  qualified owned surface outside the game range, a measured
+  content-refresh copy inside half the interval, interval
+  >=25 ms, vsync class when a display period is evidenced
+  (synthesized stage: period class or the prior proof's
+  observed pacing), and a fresh content pair identity:
+  gen(N-2,N-1) for submit N (`fg_pipeline.h`, one-frame-delayed
+  interpolation -- display order ..., N-2, N-1, gen(N-2,N-1),
+  N; not a midpoint between N-1 and N).
+- Content honesty: stage 1 is the raw-copy proof frame
+  (`content=raw_copy_proof`, `may_present_generated=0`), which
+  may arm with the synthesis opt-in on so both opt-ins together
+  can still produce the prior proof. Stage 2 arms only
+  actually synthesized content (`content=fg_synthesis`) after
+  that proof, through the bridge in substitute mode; a blocked
+  synthesis logs its exact blocker once and no raw copy is
+  armed as generated. On device today the synthesis gate still
+  blocks (tiled surface, identity/layout/coherent capture/FG
+  decision/console cost all unproven, crossing as 0).
 - Proof is observed flip events only: generated present, then
   the substituted real index as the very next present, spaced
-  half an interval +-1/8. `fg_substitute_real_flip_failed`
-  (generated queued, real flip behind it failed) is the one
-  outcome that can drop a real frame and is named in the log.
+  half an interval +-1/8 (the host pacing gate uses the same
+  1/8 tolerance, not exact microseconds). A failed real flip
+  behind the generated one is retried as a plain flip (bounded,
+  3 attempts, logged `fg_substitute real_retry ...`) instead of
+  dropping the real frame; only exhausting retries latches
+  `fg_substitute_real_flip_failed`.
 
-Host synthesis cost, re-measured 2026-12-12 on this VM
-(AMD EPYC, -O2, gradient pair): block synthesis ~52 ms at
-1920x1080 and ~181 ms at 3840x2160, global blend ~24 ms /
-~74 ms. Faster than the earlier 1.40 GHz Xeon VM numbers
-(~1.11 s / ~3.29 s block) and still far over a half-interval
-budget (~16.7 ms at 30 fps) on a CPU stronger than the
-console's: CPU synthesis cannot feed this path; it needs the
-GPU dispatch / proven de-tile path. Host numbers are never fed
-in as a console cost.
+Host synthesis cost is in the FG synthesis section above
+(~10 ms / ~39 ms block at 1080p/4K exact-predictor after the
+optimization). That is a host number on a stronger CPU; the
+console cost gate, tiled-surface block and coherent-capture
+proof still decide on device, and CPU synthesis at 4K remains
+over a 16.7 ms budget even on this host.
 
 Exactly what must be proven on device, in order:
 
@@ -533,19 +559,24 @@ Exactly what must be proven on device, in order:
    `fg_substitute_observe` PRESENTED then DONE with
    `blocker=none` (queue order + half-interval pacing), no
    flicker, game continues normally after the real present.
-2. Only then: synthesized content into the generated surface
-   (identity/layout, coherent capture, de-tile or GPU
-   dispatch, console-measured cost fitting the arm deadline),
-   after which `may_present_generated=1` becomes reachable.
+2. Only then: stage-2 synthesized content into the generated
+   surface (identity/layout, coherent capture of the queued
+   N-1 frame, de-tile or GPU dispatch, console-measured cost
+   fitting the arm deadline), armed as gen(N-2,N-1) at submit
+   N, after which `may_present_generated=1` is reachable and
+   must be observed in `fg_substitute_observe` DONE.
 3. Repeated (non-one-shot) substitution pacing over minutes,
    including cadence/queue behavior of the title under the
    constant half-interval delay, before any default-on claim.
 
 Host tests: `test_fg_substitute_flip` (opt-in parsing, every
-arm blocker, hook passthrough+latch, submission outcomes,
+arm blocker including phase/depth/vsync/sequence/freshness,
+hook passthrough+latch, real-flip retry, stage-2 re-arm,
 proof/pacing/queue-order/timeouts, midpoint `pending==0`
-regression), substitute-mode cases in
-`test_frame_generator_presentation` and
-`test_frame_generator_executor`. `main.c` itself is PS4-only;
-it needs the PRX build + a device run, and no deploy is part
-of this front.
+regression), `test_fg_pipeline` (temporal order, stale/gap/
+generation reset), substitute-mode and pacing-tolerance cases
+in `test_frame_generator_presentation`,
+`test_frame_generator_executor` and `test_nr_runtime_bridge`.
+`main.c` itself is PS4-only; it needs the PRX build + a device
+run, and no deploy is part of this front. Opt-ins remain OFF by
+default: no default-on without device proof.

@@ -1,5 +1,7 @@
 #include "frame_generator_presentation.h"
 
+#include <new>
+
 namespace pne::gcn8 {
 namespace {
 
@@ -46,7 +48,77 @@ std::uint64_t a2r10_bytes(std::uint32_t pitch,
 std::uint32_t blend10(std::uint32_t prev, std::uint32_t curr,
                       std::uint32_t prev_w,
                       std::uint32_t curr_w) noexcept {
-    return (prev * prev_w + curr * curr_w + 500u) / 1000u;
+    // Exact division by 1000 via reciprocal multiply: the
+    // numerator is at most 1023*1000+500 (10-bit channels,
+    // permille weights summing to 1000), and
+    // (n * 1073742) >> 30 == n / 1000 for every n in that
+    // range (verified exhaustively). No per-pixel division.
+    const std::uint32_t n = prev * prev_w + curr * curr_w + 500u;
+    return static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(n) * 1073742u) >> 30);
+}
+
+// A2R10 channels expanded into 16-bit lanes (B,G,R,A) so a
+// whole pixel blends/samples with a few integer ops instead
+// of per-channel unpack/blend/pack (and no division at all
+// on the 500/500 midpoint path).
+std::uint64_t a2r10_expand(std::uint32_t packed) noexcept {
+    return (packed & 0x3ffu) |
+           (static_cast<std::uint64_t>((packed >> 10) & 0x3ffu)
+            << 16) |
+           (static_cast<std::uint64_t>((packed >> 20) & 0x3ffu)
+            << 32) |
+           (static_cast<std::uint64_t>(packed >> 30) << 48);
+}
+std::uint32_t a2r10_pack_expanded(std::uint64_t e) noexcept {
+    return static_cast<std::uint32_t>(e & 0x3ffu) |
+           (static_cast<std::uint32_t>((e >> 16) & 0x3ffu)
+            << 10) |
+           (static_cast<std::uint32_t>((e >> 32) & 0x3ffu)
+            << 20) |
+           (static_cast<std::uint32_t>((e >> 48) & 0x3u) << 30);
+}
+std::uint64_t a2r10_blend_expanded(std::uint64_t a, std::uint64_t b,
+                                   std::uint32_t prev_w,
+                                   std::uint32_t curr_w) noexcept {
+    if (prev_w == 500u) {
+        // Per-lane (a+b+1)>>1; lane sums fit 16 bits, and the
+        // mask drops cross-lane shift bits.
+        return ((a + b + 0x0001000100010001ull) >> 1) &
+               0x000303ff03ff03ffull;
+    }
+    std::uint64_t out = 0;
+    for (int lane = 0; lane < 4; ++lane) {
+        const std::uint32_t av =
+            static_cast<std::uint32_t>((a >> (lane * 16)) & 0xffffu);
+        const std::uint32_t bv =
+            static_cast<std::uint32_t>((b >> (lane * 16)) & 0xffffu);
+        out |= static_cast<std::uint64_t>(
+                   blend10(av, bv, prev_w, curr_w))
+               << (lane * 16);
+    }
+    return out;
+}
+std::uint32_t a2r10_blend_packed(std::uint32_t a, std::uint32_t b,
+                                 std::uint32_t prev_w,
+                                 std::uint32_t curr_w) noexcept {
+    if (prev_w == 500u) {
+        if (a == b) return a;
+        // SWAR per-field average: B/R and G/A field pairs each
+        // get a 10-bit guard gap, so field sums cannot carry
+        // into a neighbour. (x+y+1)>>1 per field, rounded.
+        const std::uint32_t x1 = a & 0x3ff003ffu;
+        const std::uint32_t x2 = b & 0x3ff003ffu;
+        const std::uint32_t y1 = (a >> 10) & 0x3ff003ffu;
+        const std::uint32_t y2 = (b >> 10) & 0x3ff003ffu;
+        const std::uint32_t xavg =
+            ((x1 + x2 + 0x00100001u) >> 1) & 0x3ff003ffu;
+        const std::uint32_t yavg =
+            ((y1 + y2 + 0x00100001u) >> 1) & 0x3ff003ffu;
+        return xavg | (yavg << 10);
+    }
+    return a2r10_pack_expanded(a2r10_blend_expanded(
+        a2r10_expand(a), a2r10_expand(b), prev_w, curr_w));
 }
 
 std::uint32_t clamp_coord(std::int64_t v,
@@ -188,12 +260,30 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
             flip.generated_present_us - flip.previous_present_us;
         const std::uint64_t second =
             flip.current_present_us - flip.generated_present_us;
+        // Tolerance is the cadence stability bound (1/8 of
+        // the frame interval), matching the substitute proof
+        // judge: exact-microsecond equality rejected real
+        // vsync-quantised presents that landed on the right
+        // grid point. Substitute first spacing is one frame
+        // interval (generated in the current frame's slot) or
+        // two (one-frame-delayed pipeline: gen(N-2,N-1)
+        // presented at submit N, after N-1); anything else is
+        // not a paced substitution.
+        const std::uint64_t tol =
+            in.decision.frame_interval_us / 8;
+        const auto near = [tol](std::uint64_t value,
+                                std::uint64_t target) {
+            return value > target ? value - target <= tol
+                                  : target - value <= tol;
+        };
         pacing_ok =
-            second == in.decision.presentation_interval_us &&
+            near(second, in.decision.presentation_interval_us) &&
             (substitute
-                 ? first == in.decision.frame_interval_us
-                 : first ==
-                       in.decision.presentation_interval_us);
+                 ? near(first, in.decision.frame_interval_us) ||
+                       near(first,
+                            2ull * in.decision.frame_interval_us)
+                 : near(first,
+                        in.decision.presentation_interval_us));
     }
     if (!pacing_ok)
         add(FrameGenPresentationBlocker::own_pacing_unproven);
@@ -526,30 +616,44 @@ A2R10Result a2r10_synthesize(const A2R10ImageView& previous,
         std::uint32_t* dst = output.pixels +
                              static_cast<std::size_t>(y) *
                                  output.pitch_pixels;
-        for (std::uint32_t x = 0; x < output.width; ++x) {
+        // Interior columns need no clamping; edges keep the
+        // exact clamp_coord semantics.
+        const std::int64_t lo64 =
+            ox > 0 ? ox : -ox;
+        const std::int64_t hi64 =
+            static_cast<std::int64_t>(output.width) -
+            (ox > 0 ? ox : -ox);
+        const std::uint32_t lo =
+            lo64 > static_cast<std::int64_t>(output.width)
+                ? output.width
+                : static_cast<std::uint32_t>(lo64);
+        const std::uint32_t hi =
+            hi64 < 0 ? 0 : static_cast<std::uint32_t>(hi64);
+        for (std::uint32_t x = 0; x < lo; ++x) {
             const std::uint32_t prev_x = clamp_coord(
                 static_cast<std::int64_t>(x) + ox, previous.width);
             const std::uint32_t curr_x = clamp_coord(
                 static_cast<std::int64_t>(x) - ox, current.width);
-            const A2R10Pixel p = a2r10_unpack(prev_row[prev_x]);
-            const A2R10Pixel c = a2r10_unpack(curr_row[curr_x]);
-            A2R10Pixel out;
-            out.alpha2 = static_cast<std::uint8_t>(blend10(
-                p.alpha2, c.alpha2, previous_weight_permille,
-                current_weight_permille));
-            out.r10 = static_cast<std::uint16_t>(blend10(
-                p.r10, c.r10, previous_weight_permille,
-                current_weight_permille));
-            out.g10 = static_cast<std::uint16_t>(blend10(
-                p.g10, c.g10, previous_weight_permille,
-                current_weight_permille));
-            out.b10 = static_cast<std::uint16_t>(blend10(
-                p.b10, c.b10, previous_weight_permille,
-                current_weight_permille));
-            std::uint32_t packed = 0;
-            // Channels are blends of in-range values: cannot fail.
-            a2r10_pack(out, &packed);
-            dst[x] = packed;
+            dst[x] = a2r10_blend_packed(
+                prev_row[prev_x], curr_row[curr_x],
+                previous_weight_permille,
+                current_weight_permille);
+        }
+        for (std::uint32_t x = lo; x < hi; ++x)
+            dst[x] = a2r10_blend_packed(
+                prev_row[static_cast<std::int64_t>(x) + ox],
+                curr_row[static_cast<std::int64_t>(x) - ox],
+                previous_weight_permille,
+                current_weight_permille);
+        for (std::uint32_t x = hi; x < output.width; ++x) {
+            const std::uint32_t prev_x = clamp_coord(
+                static_cast<std::int64_t>(x) + ox, previous.width);
+            const std::uint32_t curr_x = clamp_coord(
+                static_cast<std::int64_t>(x) - ox, current.width);
+            dst[x] = a2r10_blend_packed(
+                prev_row[prev_x], curr_row[curr_x],
+                previous_weight_permille,
+                current_weight_permille);
         }
     }
     return A2R10Result::ok;
@@ -575,12 +679,46 @@ const char* a2r10_result_string(A2R10Result result) noexcept {
     return "unknown";
 }
 
-// ---- A2R10 block-motion synthesis (v15) ----------------------
+// ---- A2R10 block-motion synthesis ---------------------------
 //
 // 10-bit mirror of the RGBA block matcher in
 // frame_generator.cpp: half-pixel sampling (bounds-checked
 // for matching, edge-clamped for rendering), symmetric SAD
-// with a deviation penalty, ring search around the predictor.
+// with a deviation penalty, searched coarse-to-fine.
+//
+// Cost discipline (host-measured, see
+// docs/NEURAL_EVIDENCE_GATES.md): the previous exhaustive
+// ring search with float costs and per-channel unpack/blend
+// render measured ~44 ms at 1920x1080 and ~182 ms at
+// 3840x2160 even when the predictor was exact (render
+// dominated), and ~262 ms / ~1122 ms with a wrong predictor
+// -- far over a 16.7 ms frame budget, on a host CPU stronger
+// than the console's. This revision keeps the same contract
+// (same sample grid, same SAD + 0.8/unit deviation penalty,
+// same mean-SAD match gate, same global-blend fallback) and
+// cuts the constant factors:
+// - integer SAD in milli-units, early abort against the
+//   incumbent cost, one division per candidate (never per
+//   pixel; the 500/500 render blend has no division at all);
+// - spatial predictors (left/top block vectors) plus the
+//   global predictor, with early accept of a near-exact
+//   predictor (cost <= 2.0 mean-SAD units: searching further
+//   cannot change the matched/fallback verdict);
+// - coarse-to-fine search instead of the exhaustive ring:
+//   a step-4 grid over the full radius (step 2/1 for small
+//   radii), keeping the four best seeds, each refined at
+//   step 2 then step 1. A subset search can only match
+//   fewer blocks than exhaustive, never invent a match the
+//   exhaustive optimum would reject, so the fallback gate
+//   stays honest; coherent real motion is found by the
+//   predictors/coarse grid, and a block no seed credibly
+//   matches still takes the global blend;
+// - render through 16-bit-lane expanded pixels
+//   (a2r10_expand) with the block's constant half-pixel
+//   phase hoisted out of the pixel loop.
+// None of this makes CPU synthesis realtime at 4K or proven
+// on console: synthesis_cost_us remains a console-measured
+// gate input and 0 still blocks (fg_synthesis_gate.h).
 
 namespace {
 
@@ -588,126 +726,164 @@ std::int32_t a2r10_int_abs(std::int32_t v) noexcept {
     return v < 0 ? -v : v;
 }
 
-// Sample one 10-bit channel set at half-pixel coordinates
-// (x2 = 2*x, y2 = 2*y). False outside the frame: matching
-// never treats replicated border pixels as correspondence.
-bool a2r10_sample_half(const A2R10ImageView& image, std::int32_t x2,
-                       std::int32_t y2,
-                       std::uint32_t out10[4]) noexcept {
-    if (x2 < 0 || y2 < 0 ||
-        x2 > static_cast<std::int32_t>(image.width - 1) * 2 ||
-        y2 > static_cast<std::int32_t>(image.height - 1) * 2)
-        return false;
-    const std::uint32_t x0 = static_cast<std::uint32_t>(x2) >> 1;
-    const std::uint32_t y0 = static_cast<std::uint32_t>(y2) >> 1;
-    const bool fx = (x2 & 1) != 0;
-    const bool fy = (y2 & 1) != 0;
-    const std::uint32_t* px =
-        image.pixels +
-        static_cast<std::size_t>(y0) * image.pitch_pixels + x0;
-    const auto chan = [](std::uint32_t packed, int c) {
-        const A2R10Pixel p = a2r10_unpack(packed);
-        return c == 0 ? static_cast<std::uint32_t>(p.alpha2)
-                      : c == 1 ? static_cast<std::uint32_t>(p.r10)
-                      : c == 2 ? static_cast<std::uint32_t>(p.g10)
-                               : static_cast<std::uint32_t>(p.b10);
-    };
-    if (!fx && !fy) {
-        for (int c = 0; c < 4; ++c) out10[c] = chan(px[0], c);
-    } else if (fx && !fy) {
-        for (int c = 0; c < 4; ++c)
-            out10[c] = (chan(px[0], c) + chan(px[1], c) + 1u) >> 1;
-    } else if (!fx && fy) {
-        const std::uint32_t* below = px + image.pitch_pixels;
-        for (int c = 0; c < 4; ++c)
-            out10[c] = (chan(px[0], c) + chan(below[0], c) + 1u) >> 1;
-    } else {
-        const std::uint32_t* below = px + image.pitch_pixels;
-        for (int c = 0; c < 4; ++c)
-            out10[c] = (chan(px[0], c) + chan(px[1], c) +
-                        chan(below[0], c) + chan(below[1], c) + 2u) >>
-                       2;
-    }
-    return true;
-}
-
-// Edge-clamped variant for rendering a matched block.
-void a2r10_sample_half_clamped(const A2R10ImageView& image,
-                               std::int32_t x2, std::int32_t y2,
-                               std::uint32_t out10[4]) noexcept {
-    const std::int32_t max_x2 =
-        static_cast<std::int32_t>(image.width - 1) * 2;
-    const std::int32_t max_y2 =
-        static_cast<std::int32_t>(image.height - 1) * 2;
-    if (x2 < 0) x2 = 0;
-    if (x2 > max_x2) x2 = max_x2;
-    if (y2 < 0) y2 = 0;
-    if (y2 > max_y2) y2 = max_y2;
-    // In-bounds half coordinates always sample successfully.
-    (void)a2r10_sample_half(image, x2, y2, out10);
+// Expanded-lane sample at half-pixel coordinates; fx/fy are
+// the constant phase for a whole block/candidate. Caller
+// guarantees (x0,y0) and the fx/fy neighbours are in frame.
+std::uint64_t a2r10_sample_expanded(
+    const std::uint32_t* px, std::uint32_t pitch, bool fx,
+    bool fy) noexcept {
+    if (!fx && !fy) return a2r10_expand(px[0]);
+    if (fx && !fy)
+        return ((a2r10_expand(px[0]) + a2r10_expand(px[1]) +
+                 0x0001000100010001ull) >>
+                1) &
+               0x000303ff03ff03ffull;
+    const std::uint32_t* below = px + pitch;
+    if (!fx)
+        return ((a2r10_expand(px[0]) + a2r10_expand(below[0]) +
+                 0x0001000100010001ull) >>
+                1) &
+               0x000303ff03ff03ffull;
+    return ((a2r10_expand(px[0]) + a2r10_expand(px[1]) +
+             a2r10_expand(below[0]) + a2r10_expand(below[1]) +
+             0x0002000200020002ull) >>
+            2) &
+           0x000303ff03ff03ffull;
 }
 
 struct A2R10BlockMatch {
     std::int32_t vx = 0;
     std::int32_t vy = 0;
-    float mean_sad = 0.0f;  // mean abs diff per RGB channel
+    std::uint32_t mean_sad_milli = 0;  // mean abs diff / RGB chan
+    std::uint32_t cost_milli = 0;      // mean + deviation penalty
     bool valid = false;
 };
 
-// Symmetric SAD cost of one candidate vector for one block:
+constexpr std::uint32_t kA2R10CostInvalid = 0xffffffffu;
+// Near-exact predictor: accept without searching.
+constexpr std::uint32_t kA2R10EarlyAcceptCostMilli = 2000u;
+// Predictor already well inside the match gate: refine
+// locally only instead of scanning the full coarse grid.
+constexpr std::uint32_t kA2R10LocalRefineCostMilli = 20000u;
+
+struct A2R10SampleGrid {
+    std::uint32_t xs[8];
+    std::uint32_t ys[8];
+    std::uint32_t count_x = 0;
+    std::uint32_t count_y = 0;
+};
+
+// Symmetric SAD cost (milli-units) of one candidate vector:
 // previous at (x - v/2) vs current at (x + v/2), RGB only
 // (alpha2 is a 2-bit flag, not motion evidence). Samples
 // outside either frame are skipped; under half in frame is
-// not credible. Penalty 0.8 per pixel of deviation from the
-// predictor (10-bit scaling of the RGBA 0.2).
-float a2r10_block_candidate_cost(
+// not credible. Penalty 800 milli per half-pixel unit of
+// deviation from the global predictor (the original 0.8).
+// Early-aborts once the partial SAD proves the candidate
+// cannot beat abort_cost_milli.
+std::uint32_t a2r10_block_candidate_cost(
     const A2R10ImageView& previous, const A2R10ImageView& current,
-    std::uint32_t block_x, std::uint32_t block_y,
-    std::uint32_t block_w, std::uint32_t block_h, std::int32_t vx,
-    std::int32_t vy, std::int32_t predictor_vx,
-    std::int32_t predictor_vy, float abort_cost,
-    float* mean_sad_out) noexcept {
-    const std::uint32_t step_x = (block_w + 3) / 4;
-    const std::uint32_t step_y = (block_h + 3) / 4;
-    const std::uint32_t count_x =
-        (block_w - 1 - step_x / 2) / step_x + 1;
-    const std::uint32_t count_y =
-        (block_h - 1 - step_y / 2) / step_y + 1;
-    const std::uint32_t total = count_x * count_y;
-    const std::int32_t deviation =
-        a2r10_int_abs(vx - predictor_vx) + a2r10_int_abs(vy - predictor_vy);
-    const float penalty = 0.8f * static_cast<float>(deviation);
-    const float sad_abort =
-        (abort_cost - penalty) * static_cast<float>(total) * 3.0f;
+    const A2R10SampleGrid& grid, std::int32_t vx, std::int32_t vy,
+    std::int32_t predictor_vx, std::int32_t predictor_vy,
+    std::uint32_t abort_cost_milli,
+    std::uint32_t* mean_sad_milli_out,
+    std::uint32_t sample_stride = 1) noexcept {
+    const std::uint32_t total =
+        ((grid.count_x + sample_stride - 1) / sample_stride) *
+        ((grid.count_y + sample_stride - 1) / sample_stride);
+    const std::uint32_t penalty_milli =
+        800u * static_cast<std::uint32_t>(
+                   a2r10_int_abs(vx - predictor_vx) +
+                   a2r10_int_abs(vy - predictor_vy));
+    if (penalty_milli >= abort_cost_milli)
+        return kA2R10CostInvalid;
+    // Abort when sad*1000 exceeds this: even crediting every
+    // sample as valid, the mean could not beat the incumbent.
+    const std::uint64_t sad_abort_x1000 =
+        static_cast<std::uint64_t>(abort_cost_milli -
+                                   penalty_milli) *
+        total * 3u;
+    const std::int32_t max_x2 =
+        static_cast<std::int32_t>(previous.width - 1) * 2;
+    const std::int32_t max_y2 =
+        static_cast<std::int32_t>(previous.height - 1) * 2;
     std::uint64_t sad = 0;
     std::uint32_t valid = 0;
-    for (std::uint32_t y = block_y + step_y / 2; y < block_y + block_h;
-         y += step_y) {
-        for (std::uint32_t x = block_x + step_x / 2;
-             x < block_x + block_w; x += step_x) {
-            std::uint32_t prev10[4];
-            std::uint32_t curr10[4];
-            const std::int32_t x2 = static_cast<std::int32_t>(x) * 2;
-            const std::int32_t y2 = static_cast<std::int32_t>(y) * 2;
-            if (!a2r10_sample_half(previous, x2 - vx, y2 - vy,
-                                   prev10) ||
-                !a2r10_sample_half(current, x2 + vx, y2 + vy,
-                                   curr10))
+    for (std::uint32_t yi = 0; yi < grid.count_y;
+         yi += sample_stride) {
+        const std::int32_t y2 =
+            static_cast<std::int32_t>(grid.ys[yi]) * 2;
+        const std::int32_t prev_y2 = y2 - vy;
+        const std::int32_t curr_y2 = y2 + vy;
+        if (prev_y2 < 0 || prev_y2 > max_y2 || curr_y2 < 0 ||
+            curr_y2 > max_y2)
+            continue;
+        const std::uint32_t* prev_row =
+            previous.pixels +
+            static_cast<std::size_t>(
+                static_cast<std::uint32_t>(prev_y2) >> 1) *
+                previous.pitch_pixels;
+        const std::uint32_t* curr_row =
+            current.pixels +
+            static_cast<std::size_t>(
+                static_cast<std::uint32_t>(curr_y2) >> 1) *
+                current.pitch_pixels;
+        const bool prev_fy = (prev_y2 & 1) != 0;
+        const bool curr_fy = (curr_y2 & 1) != 0;
+        for (std::uint32_t xi = 0; xi < grid.count_x;
+             xi += sample_stride) {
+            const std::int32_t x2 =
+                static_cast<std::int32_t>(grid.xs[xi]) * 2;
+            const std::int32_t prev_x2 = x2 - vx;
+            const std::int32_t curr_x2 = x2 + vx;
+            if (prev_x2 < 0 || prev_x2 > max_x2 || curr_x2 < 0 ||
+                curr_x2 > max_x2)
                 continue;
             ++valid;
-            for (int channel = 1; channel < 4; ++channel) {
+            const std::uint32_t* prev_px =
+                prev_row + (static_cast<std::uint32_t>(prev_x2) >> 1);
+            const std::uint32_t* curr_px =
+                curr_row + (static_cast<std::uint32_t>(curr_x2) >> 1);
+            if (!prev_fy && !curr_fy && !(prev_x2 & 1) &&
+                !(curr_x2 & 1)) {
+                // Integer phase: SAD straight from packed fields.
+                const std::uint32_t pp = prev_px[0];
+                const std::uint32_t cc = curr_px[0];
                 sad += static_cast<std::uint32_t>(a2r10_int_abs(
-                    static_cast<std::int32_t>(prev10[channel]) -
-                    static_cast<std::int32_t>(curr10[channel])));
+                    static_cast<std::int32_t>(pp & 0x3ffu) -
+                    static_cast<std::int32_t>(cc & 0x3ffu)));
+                sad += static_cast<std::uint32_t>(a2r10_int_abs(
+                    static_cast<std::int32_t>((pp >> 10) & 0x3ffu) -
+                    static_cast<std::int32_t>((cc >> 10) & 0x3ffu)));
+                sad += static_cast<std::uint32_t>(a2r10_int_abs(
+                    static_cast<std::int32_t>((pp >> 20) & 0x3ffu) -
+                    static_cast<std::int32_t>((cc >> 20) & 0x3ffu)));
+            } else {
+                const std::uint64_t p = a2r10_sample_expanded(
+                    prev_px, previous.pitch_pixels,
+                    (prev_x2 & 1) != 0, prev_fy);
+                const std::uint64_t c = a2r10_sample_expanded(
+                    curr_px, current.pitch_pixels,
+                    (curr_x2 & 1) != 0, curr_fy);
+                for (int lane = 0; lane < 3; ++lane) {
+                    const std::int32_t d =
+                        static_cast<std::int32_t>(
+                            (p >> (lane * 16)) & 0xffffu) -
+                        static_cast<std::int32_t>(
+                            (c >> (lane * 16)) & 0xffffu);
+                    sad +=
+                        static_cast<std::uint32_t>(a2r10_int_abs(d));
+                }
             }
-            if (static_cast<float>(sad) > sad_abort) return 1.0e30f;
+            if (sad * 1000u > sad_abort_x1000)
+                return kA2R10CostInvalid;
         }
     }
-    if (valid * 2 < total) return 1.0e30f;
-    const float mean_sad =
-        static_cast<float>(sad) / (static_cast<float>(valid) * 3.0f);
-    *mean_sad_out = mean_sad;
-    return mean_sad + penalty;
+    if (valid * 2 < total) return kA2R10CostInvalid;
+    const std::uint32_t mean_milli = static_cast<std::uint32_t>(
+        sad * 1000u / (valid * 3u));
+    *mean_sad_milli_out = mean_milli;
+    return mean_milli + penalty_milli;
 }
 
 A2R10BlockMatch a2r10_estimate_block_motion(
@@ -715,44 +891,233 @@ A2R10BlockMatch a2r10_estimate_block_motion(
     std::uint32_t block_x, std::uint32_t block_y,
     std::uint32_t block_w, std::uint32_t block_h,
     std::int32_t predictor_vx, std::int32_t predictor_vy,
-    std::uint32_t search_radius) noexcept {
+    const A2R10BlockMatch* spatial_predictors,
+    std::uint32_t spatial_count, std::uint32_t search_radius) noexcept {
+    A2R10SampleGrid grid;
+    const std::uint32_t step_x = (block_w + 3) / 4;
+    const std::uint32_t step_y = (block_h + 3) / 4;
+    for (std::uint32_t x = block_x + step_x / 2;
+         x < block_x + block_w && grid.count_x < 8; x += step_x)
+        grid.xs[grid.count_x++] = x;
+    for (std::uint32_t y = block_y + step_y / 2;
+         y < block_y + block_h && grid.count_y < 8; y += step_y)
+        grid.ys[grid.count_y++] = y;
+
     A2R10BlockMatch best;
     best.vx = predictor_vx;
     best.vy = predictor_vy;
-    float best_cost = a2r10_block_candidate_cost(
-        previous, current, block_x, block_y, block_w, block_h,
-        best.vx, best.vy, predictor_vx, predictor_vy, 1.0e30f,
-        &best.mean_sad);
-    best.valid = best_cost < 1.0e29f;
+    best.cost_milli = kA2R10CostInvalid;
+    const auto consider = [&](std::int32_t vx, std::int32_t vy) {
+        if (vx == best.vx && vy == best.vy && best.valid) return;
+        std::uint32_t mean_milli = 0;
+        const std::uint32_t cost = a2r10_block_candidate_cost(
+            previous, current, grid, vx, vy, predictor_vx,
+            predictor_vy, best.cost_milli, &mean_milli);
+        if (cost < best.cost_milli) {
+            best.vx = vx;
+            best.vy = vy;
+            best.mean_sad_milli = mean_milli;
+            best.cost_milli = cost;
+            best.valid = true;
+        }
+    };
+    // Predictors first: global, then spatial (left/top). A
+    // near-exact predictor ends the search for this block.
+    consider(predictor_vx, predictor_vy);
+    for (std::uint32_t i = 0; i < spatial_count; ++i) {
+        if (best.valid &&
+            best.cost_milli <= kA2R10EarlyAcceptCostMilli)
+            return best;
+        if (spatial_predictors[i].valid)
+            consider(spatial_predictors[i].vx,
+                     spatial_predictors[i].vy);
+    }
+    if (best.valid &&
+        best.cost_milli <= kA2R10EarlyAcceptCostMilli)
+        return best;
+
     const std::int32_t radius =
         static_cast<std::int32_t>(search_radius);
-    for (std::int32_t ring = 1; ring <= 2 * radius; ++ring) {
-        if (0.8f * static_cast<float>(ring) >= best_cost) break;
-        for (std::int32_t dx = -ring; dx <= ring; ++dx) {
-            if (a2r10_int_abs(dx) > radius) continue;
-            const std::int32_t rem = ring - a2r10_int_abs(dx);
-            for (int sign = 0; sign < 2; ++sign) {
-                const std::int32_t dy = sign == 0 ? rem : -rem;
-                if (sign == 1 && rem == 0) continue;
-                if (a2r10_int_abs(dy) > radius) continue;
-                const std::int32_t vx = predictor_vx + dx;
-                const std::int32_t vy = predictor_vy + dy;
-                float mean_sad = 0.0f;
-                const float cost = a2r10_block_candidate_cost(
-                    previous, current, block_x, block_y, block_w,
-                    block_h, vx, vy, predictor_vx, predictor_vy,
-                    best_cost, &mean_sad);
-                if (cost < best_cost - 1.0e-6f) {
-                    best_cost = cost;
-                    best.vx = vx;
-                    best.vy = vy;
-                    best.mean_sad = mean_sad;
-                    best.valid = true;
+    const auto refine = [&](std::int32_t seed_vx, std::int32_t seed_vy,
+                            std::int32_t first_step) {
+        std::int32_t cx = seed_vx;
+        std::int32_t cy = seed_vy;
+        for (std::int32_t step = first_step; step >= 1; step /= 2) {
+            // Move the centre to the incumbent if it lies in
+            // this seed's neighbourhood, then probe 3x3.
+            if (a2r10_int_abs(best.vx - cx) <= step &&
+                a2r10_int_abs(best.vy - cy) <= step) {
+                cx = best.vx;
+                cy = best.vy;
+            }
+            for (std::int32_t dy = -step; dy <= step; dy += step)
+                for (std::int32_t dx = -step; dx <= step; dx += step) {
+                    if (!dx && !dy) continue;
+                    const std::int32_t vx = cx + dx;
+                    const std::int32_t vy = cy + dy;
+                    if (a2r10_int_abs(vx - predictor_vx) > radius ||
+                        a2r10_int_abs(vy - predictor_vy) > radius)
+                        continue;
+                    consider(vx, vy);
                 }
+            cx = best.vx;
+            cy = best.vy;
+        }
+    };
+    if (best.valid &&
+        best.cost_milli <= kA2R10LocalRefineCostMilli) {
+        refine(best.vx, best.vy, 4);
+        return best;
+    }
+    // Coarse grid over the full radius, four best seeds kept
+    // for refinement (a single seed can sit in a spurious
+    // basin on repetitive texture).
+    const std::int32_t coarse_step =
+        radius >= 16 ? 4 : radius >= 8 ? 2 : 1;
+    struct Seed {
+        std::int32_t vx, vy;
+        std::uint32_t cost;
+    };
+    Seed seeds[4] = {};
+    std::uint32_t seed_count = 0;
+    for (std::int32_t dy = -radius; dy <= radius; dy += coarse_step)
+        for (std::int32_t dx = -radius; dx <= radius;
+             dx += coarse_step) {
+            const std::int32_t vx = predictor_vx + dx;
+            const std::int32_t vy = predictor_vy + dy;
+            std::uint32_t mean_milli = 0;
+            // Seeds are ranked on their own cost, not aborted
+            // against the incumbent: a seed worse than the
+            // predictor can still refine past it.
+            const std::uint32_t seed_abort =
+                seed_count == 4 ? seeds[3].cost
+                                : kA2R10CostInvalid;
+            // Coarse ranking on a stride-2 subsample (4 of 16
+            // samples): approximate, so it only ranks seeds;
+            // the incumbent is updated by full-grid refinement.
+            const std::uint32_t cost = a2r10_block_candidate_cost(
+                previous, current, grid, vx, vy, predictor_vx,
+                predictor_vy, seed_abort, &mean_milli, 2);
+            if (cost == kA2R10CostInvalid) continue;
+            std::uint32_t pos = seed_count;
+            while (pos > 0 && seeds[pos - 1].cost > cost) --pos;
+            if (pos < 4) {
+                const std::uint32_t last =
+                    seed_count < 4 ? seed_count : 3;
+                for (std::uint32_t i = last; i > pos; --i)
+                    seeds[i] = seeds[i - 1];
+                seeds[pos] = {vx, vy, cost};
+                if (seed_count < 4) ++seed_count;
             }
         }
+    // Refining every seed is the worst-case cost when nothing
+    // matches (occlusion everywhere). Seeds already far past
+    // the match gate refine only the best one; credible seeds
+    // keep the full four-seed refinement.
+    const std::uint32_t refine_count =
+        seed_count && seeds[0].cost > 160000u ? 1 : seed_count;
+    for (std::uint32_t i = 0; i < refine_count; ++i) {
+        consider(seeds[i].vx, seeds[i].vy);
+        refine(seeds[i].vx, seeds[i].vy, coarse_step / 2);
     }
     return best;
+}
+
+// Render one matched block: previous at (x - v/2), current at
+// (x + v/2), edge-clamped, blended by permille weights. The
+// half-pixel phase is constant across the block; rows whose
+// sample rect is fully in frame take the unclamped path.
+void a2r10_render_block(const A2R10ImageView& previous,
+                        const A2R10ImageView& current,
+                        const A2R10ImageMutableView& output,
+                        std::uint32_t block_x, std::uint32_t block_y,
+                        std::uint32_t block_w, std::uint32_t block_h,
+                        std::int32_t vx, std::int32_t vy,
+                        std::uint32_t prev_w,
+                        std::uint32_t curr_w) noexcept {
+    if ((vx & 1) == 0 && (vy & 1) == 0) {
+        // Integer-pixel motion: direct packed blend, no
+        // half-pixel sampling, clamping only at frame edges.
+        const std::int32_t hx = vx / 2;
+        const std::int32_t hy = vy / 2;
+        for (std::uint32_t y = block_y; y < block_y + block_h;
+             ++y) {
+            const std::uint32_t prev_y = clamp_coord(
+                static_cast<std::int64_t>(y) - hy, previous.height);
+            const std::uint32_t curr_y = clamp_coord(
+                static_cast<std::int64_t>(y) + hy, current.height);
+            const std::uint32_t* prev_row =
+                previous.pixels +
+                static_cast<std::size_t>(prev_y) *
+                    previous.pitch_pixels;
+            const std::uint32_t* curr_row =
+                current.pixels +
+                static_cast<std::size_t>(curr_y) *
+                    current.pitch_pixels;
+            std::uint32_t* dst = output.pixels +
+                                 static_cast<std::size_t>(y) *
+                                     output.pitch_pixels;
+            for (std::uint32_t x = block_x;
+                 x < block_x + block_w; ++x) {
+                const std::uint32_t prev_x = clamp_coord(
+                    static_cast<std::int64_t>(x) - hx,
+                    previous.width);
+                const std::uint32_t curr_x = clamp_coord(
+                    static_cast<std::int64_t>(x) + hx,
+                    current.width);
+                dst[x] = a2r10_blend_packed(prev_row[prev_x],
+                                            curr_row[curr_x],
+                                            prev_w, curr_w);
+            }
+        }
+        return;
+    }
+    const std::int32_t max_x2 =
+        static_cast<std::int32_t>(previous.width - 1) * 2;
+    const std::int32_t max_y2 =
+        static_cast<std::int32_t>(previous.height - 1) * 2;
+    for (std::uint32_t y = block_y; y < block_y + block_h; ++y) {
+        const std::int32_t y2 = static_cast<std::int32_t>(y) * 2;
+        std::int32_t prev_y2 = y2 - vy;
+        std::int32_t curr_y2 = y2 + vy;
+        if (prev_y2 < 0) prev_y2 = 0;
+        if (prev_y2 > max_y2) prev_y2 = max_y2;
+        if (curr_y2 < 0) curr_y2 = 0;
+        if (curr_y2 > max_y2) curr_y2 = max_y2;
+        const std::uint32_t* prev_row =
+            previous.pixels +
+            static_cast<std::size_t>(
+                static_cast<std::uint32_t>(prev_y2) >> 1) *
+                previous.pitch_pixels;
+        const std::uint32_t* curr_row =
+            current.pixels +
+            static_cast<std::size_t>(
+                static_cast<std::uint32_t>(curr_y2) >> 1) *
+                current.pitch_pixels;
+        const bool prev_fy = (prev_y2 & 1) != 0;
+        const bool curr_fy = (curr_y2 & 1) != 0;
+        std::uint32_t* dst = output.pixels +
+                             static_cast<std::size_t>(y) *
+                                 output.pitch_pixels;
+        for (std::uint32_t x = block_x; x < block_x + block_w; ++x) {
+            const std::int32_t x2 =
+                static_cast<std::int32_t>(x) * 2;
+            std::int32_t prev_x2 = x2 - vx;
+            std::int32_t curr_x2 = x2 + vx;
+            if (prev_x2 < 0) prev_x2 = 0;
+            if (prev_x2 > max_x2) prev_x2 = max_x2;
+            if (curr_x2 < 0) curr_x2 = 0;
+            if (curr_x2 > max_x2) curr_x2 = max_x2;
+            const std::uint64_t p = a2r10_sample_expanded(
+                prev_row + (static_cast<std::uint32_t>(prev_x2) >> 1),
+                previous.pitch_pixels, (prev_x2 & 1) != 0, prev_fy);
+            const std::uint64_t c = a2r10_sample_expanded(
+                curr_row + (static_cast<std::uint32_t>(curr_x2) >> 1),
+                current.pitch_pixels, (curr_x2 & 1) != 0, curr_fy);
+            dst[x] = a2r10_pack_expanded(
+                a2r10_blend_expanded(p, c, prev_w, curr_w));
+        }
+    }
 }
 
 }  // namespace
@@ -857,72 +1222,52 @@ A2R10Result a2r10_synthesize_blocks(
             -2 * request.offset_x_pixels;
         const std::int32_t predictor_vy =
             -2 * request.offset_y_pixels;
+        const std::uint32_t blocks_x =
+            (output.width + block_size - 1) / block_size;
+        // Previous block row's vectors as spatial predictors.
+        // Allocation failure only loses the top predictor;
+        // synthesis itself never depends on it.
+        A2R10BlockMatch* top_row = new (std::nothrow)
+            A2R10BlockMatch[blocks_x];
         for (std::uint32_t block_y = 0; block_y < output.height;
              block_y += block_size) {
             const std::uint32_t block_h =
                 block_y + block_size <= output.height
                     ? block_size
                     : output.height - block_y;
-            for (std::uint32_t block_x = 0;
-                 block_x < output.width; block_x += block_size) {
+            A2R10BlockMatch left;
+            for (std::uint32_t block_x = 0, bx = 0;
+                 block_x < output.width;
+                 block_x += block_size, ++bx) {
                 const std::uint32_t block_w =
                     block_x + block_size <= output.width
                         ? block_size
                         : output.width - block_x;
+                A2R10BlockMatch spatial[2];
+                std::uint32_t spatial_count = 0;
+                if (left.valid) spatial[spatial_count++] = left;
+                if (top_row && block_y && top_row[bx].valid)
+                    spatial[spatial_count++] = top_row[bx];
                 const A2R10BlockMatch match =
                     a2r10_estimate_block_motion(
                         previous, current, block_x, block_y, block_w,
-                        block_h, predictor_vx, predictor_vy,
-                        search_radius);
+                        block_h, predictor_vx, predictor_vy, spatial,
+                        spatial_count, search_radius);
+                left = match;
+                if (top_row) top_row[bx] = match;
                 ++stats.blocks_total;
                 const bool matched =
                     match.valid &&
-                    match.mean_sad <= kA2R10BlockMatchMaxMeanSad;
+                    match.mean_sad_milli <=
+                        static_cast<std::uint32_t>(
+                            kA2R10BlockMatchMaxMeanSad * 1000.0f);
                 if (matched) {
                     ++stats.blocks_matched;
-                    for (std::uint32_t y = block_y;
-                         y < block_y + block_h; ++y) {
-                        std::uint32_t* dst =
-                            output.pixels +
-                            static_cast<std::size_t>(y) *
-                                output.pitch_pixels;
-                        for (std::uint32_t x = block_x;
-                             x < block_x + block_w; ++x) {
-                            std::uint32_t prev10[4];
-                            std::uint32_t curr10[4];
-                            const std::int32_t x2 =
-                                static_cast<std::int32_t>(x) * 2;
-                            const std::int32_t y2 =
-                                static_cast<std::int32_t>(y) * 2;
-                            a2r10_sample_half_clamped(
-                                previous, x2 - match.vx, y2 - match.vy,
-                                prev10);
-                            a2r10_sample_half_clamped(
-                                current, x2 + match.vx, y2 + match.vy,
-                                curr10);
-                            A2R10Pixel out;
-                            out.alpha2 =
-                                static_cast<std::uint8_t>(blend10(
-                                    prev10[0], curr10[0],
-                                    request.previous_weight_permille,
-                                    request.current_weight_permille));
-                            out.r10 = static_cast<std::uint16_t>(
-                                blend10(prev10[1], curr10[1],
-                                        request.previous_weight_permille,
-                                        request.current_weight_permille));
-                            out.g10 = static_cast<std::uint16_t>(
-                                blend10(prev10[2], curr10[2],
-                                        request.previous_weight_permille,
-                                        request.current_weight_permille));
-                            out.b10 = static_cast<std::uint16_t>(
-                                blend10(prev10[3], curr10[3],
-                                        request.previous_weight_permille,
-                                        request.current_weight_permille));
-                            std::uint32_t packed = 0;
-                            a2r10_pack(out, &packed);
-                            dst[x] = packed;
-                        }
-                    }
+                    a2r10_render_block(
+                        previous, current, output, block_x, block_y,
+                        block_w, block_h, match.vx, match.vy,
+                        request.previous_weight_permille,
+                        request.current_weight_permille);
                 } else {
                     // No credible correspondence: plain global
                     // blend for this block, never a guessed warp.
@@ -947,44 +1292,48 @@ A2R10Result a2r10_synthesize_blocks(
                             output.pixels +
                             static_cast<std::size_t>(y) *
                                 output.pitch_pixels;
+                        const std::int64_t bx0 = block_x;
+                        const std::int64_t bx1 =
+                            static_cast<std::int64_t>(block_x) +
+                            block_w - 1;
+                        const bool interior =
+                            bx0 + ox >= 0 && bx0 - ox >= 0 &&
+                            bx1 + ox <
+                                static_cast<std::int64_t>(
+                                    previous.width) &&
+                            bx1 - ox <
+                                static_cast<std::int64_t>(
+                                    current.width);
                         for (std::uint32_t x = block_x;
                              x < block_x + block_w; ++x) {
+                            if (interior) {
+                                dst[x] = a2r10_blend_packed(
+                                    prev_row[static_cast<std::int64_t>(
+                                                 x) +
+                                             ox],
+                                    curr_row[static_cast<std::int64_t>(
+                                                 x) -
+                                             ox],
+                                    request.previous_weight_permille,
+                                    request.current_weight_permille);
+                                continue;
+                            }
                             const std::uint32_t prev_x = clamp_coord(
                                 static_cast<std::int64_t>(x) + ox,
                                 previous.width);
                             const std::uint32_t curr_x = clamp_coord(
                                 static_cast<std::int64_t>(x) - ox,
                                 current.width);
-                            const A2R10Pixel p =
-                                a2r10_unpack(prev_row[prev_x]);
-                            const A2R10Pixel c =
-                                a2r10_unpack(curr_row[curr_x]);
-                            A2R10Pixel out;
-                            out.alpha2 =
-                                static_cast<std::uint8_t>(blend10(
-                                    p.alpha2, c.alpha2,
-                                    request.previous_weight_permille,
-                                    request.current_weight_permille));
-                            out.r10 = static_cast<std::uint16_t>(
-                                blend10(p.r10, c.r10,
-                                        request.previous_weight_permille,
-                                        request.current_weight_permille));
-                            out.g10 = static_cast<std::uint16_t>(
-                                blend10(p.g10, c.g10,
-                                        request.previous_weight_permille,
-                                        request.current_weight_permille));
-                            out.b10 = static_cast<std::uint16_t>(
-                                blend10(p.b10, c.b10,
-                                        request.previous_weight_permille,
-                                        request.current_weight_permille));
-                            std::uint32_t packed = 0;
-                            a2r10_pack(out, &packed);
-                            dst[x] = packed;
+                            dst[x] = a2r10_blend_packed(
+                                prev_row[prev_x], curr_row[curr_x],
+                                request.previous_weight_permille,
+                                request.current_weight_permille);
                         }
                     }
                 }
             }
         }
+        delete[] top_row;
     }
     if (request.stats != nullptr) *request.stats = stats;
     return A2R10Result::ok;

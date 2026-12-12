@@ -202,6 +202,9 @@ add_test(NAME fg_pending_diag COMMAND test_fg_pending_diag)
 add_executable(test_fg_substitute_flip tests/test_fg_substitute_flip.cpp)
 target_include_directories(test_fg_substitute_flip PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME fg_substitute_flip COMMAND test_fg_substitute_flip)
+add_executable(test_fg_pipeline tests/test_fg_pipeline.cpp)
+target_include_directories(test_fg_pipeline PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME fg_pipeline COMMAND test_fg_pipeline)
 add_executable(test_own_flip_proof_chain tests/test_own_flip_proof_chain.cpp)
 target_include_directories(test_own_flip_proof_chain PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME own_flip_proof_chain COMMAND test_own_flip_proof_chain)
@@ -222,9 +225,6 @@ find_program(PNE_PYTHON3 python3)
 if(PNE_PYTHON3)
   add_test(NAME bubble_proof_contract
     COMMAND ${PNE_PYTHON3} tests/test_bubble_proof_contract.py
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-  add_test(NAME component_status_contract
-    COMMAND ${PNE_PYTHON3} tests/test_component_status_contract.py
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
 

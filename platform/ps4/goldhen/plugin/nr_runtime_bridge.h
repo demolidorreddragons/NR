@@ -510,10 +510,20 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void);
 // missing proof leaves the surface untouched and main.c
 // aborts the attempt instead of presenting a raw copy as
 // generated. Synthesized content is written only into the
-// owned generated surface; may_present_generated stays 0
-// until presentation is proven on device, and pending==0
-// at the submit instant remains the planner's requirement,
-// not this seam's to relax. synthesis_cost_us must be a
+// owned generated surface. may_present_generated is
+// propagated from the executor verdict: 1 only in substitute
+// mode with complete evidence (opt-in, executed stage-1
+// substitution proof, coherent pair, qualified surface,
+// pacing, fallback) and a successful synthesis; midpoint
+// mode and every blocked input keep it 0, and pending==0
+// at the midpoint submit instant remains the planner's
+// requirement, not this seam's to relax. In substitute mode
+// the pair is the one-frame-delayed pipeline pair
+// gen(N-2,N-1) for submit N (fg_pipeline.h):
+// previous_present_us/current pair timestamps are N-2/N-1,
+// generated_present_us is the substituted slot, and
+// current_present_us is the real N half an interval later.
+// synthesis_cost_us must be a
 // console-measured cost (0 = uncalibrated, fail closed);
 // measured_synthesis_us reports the actual run time via the
 // caller's clock (0 when synthesis did not run or no clock),
@@ -554,11 +564,16 @@ typedef struct PneNrFgSynthesisInput {
   int own_flip_proven;
   int pacing_proven;
   int fallback_proven;
+  int mode_substitute;  // 0 midpoint, 1 substitute-next-flip
+  int substitute_opt_in;
+  int substitute_executed_proven;
+  int substitute_real_flip_after_proven;
+  int32_t substituted_real_index;  // stage-1 proof real index
   PneNrClockUsFn clock_us;  // may be NULL
 } PneNrFgSynthesisInput;
 typedef struct PneNrFgSynthesisResult {
   int synthesized;          // generated surface holds FG frame
-  int may_present_generated;  // always 0 in this revision
+  int may_present_generated;  // substitute + complete proof only
   const char* blocker;      // "none" only when synthesized
   uint32_t presentation_blockers;  // FrameGenPresentationBlocker
   uint32_t blocks_total;

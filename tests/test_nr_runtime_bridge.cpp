@@ -803,6 +803,43 @@ int main() {
     // Replay of the same pair: refused, surface untouched.
     expect_blocked(in, "fallback_replay");
     pne_nr_runtime_reset();
+    // Substitute mode, one-frame-delayed pipeline pair
+    // gen(41,42) for submit 43: complete stage-1 proof
+    // propagates may_present_generated=1; without the
+    // executed proof it blocks by name and stays 0.
+    {
+      auto sub = in;
+      sub.mode_substitute = 1;
+      sub.substitute_opt_in = 1;
+      sub.substitute_executed_proven = 1;
+      sub.substitute_real_flip_after_proven = 1;
+      sub.substituted_real_index = 1;
+      sub.own_flip_proven = 0;  // midpoint proof not demanded
+      sub.generated_present_us =
+          sub.previous_present_us + 2 * 33332;
+      sub.current_present_us =
+          sub.generated_present_us + 16666;
+      sub.now_us = sub.previous_present_us + 1000;
+      sub.submit_by_us = sub.previous_present_us + 33332;
+      auto no_proof = sub;
+      no_proof.substitute_executed_proven = 0;
+      expect_blocked(no_proof,
+                     "fg_synthesis_substitute_unproven");
+      auto no_opt = sub;
+      no_opt.substitute_opt_in = 0;
+      expect_blocked(no_opt,
+                     "fg_synthesis_substitute_opt_in_missing");
+      gen.assign(kW * kH, 0xdeadbeefu);
+      sub.generated = gen.data();
+      const PneNrFgSynthesisResult r =
+          pne_nr_runtime_fg_synthesize(&sub);
+      assert(r.synthesized && r.may_present_generated);
+      assert(std::strcmp(r.blocker, "none") == 0);
+      assert(((gen[0] >> 20) & 1023u) == 512u);
+      // Replay in substitute mode also refuses.
+      expect_blocked(sub, "fallback_replay");
+      pne_nr_runtime_reset();
+    }
   }
 
   std::printf("nr_runtime_bridge ok\n");

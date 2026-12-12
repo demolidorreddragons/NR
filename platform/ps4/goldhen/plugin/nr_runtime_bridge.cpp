@@ -1534,6 +1534,10 @@ PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
       input->own_flip_proven,
       input->pacing_proven,
       input->fallback_proven,
+      input->mode_substitute,
+      input->substitute_opt_in,
+      input->substitute_executed_proven,
+      input->substitute_real_flip_after_proven,
       input->cadence_intervals,
       input->cadence_jitter_us,
       input->interval_us,
@@ -1563,6 +1567,19 @@ PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
                                input->pitch};
   FrameGenExecutorInput exec{};
   auto& pres = exec.presentation;
+  pres.mode = input->mode_substitute
+                  ? FrameGenPresentationMode::substitute_next_flip
+                  : FrameGenPresentationMode::midpoint;
+  pres.substitute.opt_in = from_c_bool(input->substitute_opt_in);
+  pres.substitute.executed_proven =
+      from_c_bool(input->substitute_executed_proven);
+  pres.substitute.pacing_proven =
+      from_c_bool(input->pacing_proven);
+  pres.substitute.real_flip_after_proven =
+      from_c_bool(input->substitute_real_flip_after_proven);
+  pres.substitute.proof_generation = input->generation;
+  pres.substitute.substituted_real_index =
+      input->substituted_real_index;
   pres.decision.generate = from_c_bool(input->decision_authorized);
   pres.decision.plain_flip = !pres.decision.generate;
   pres.decision.previous_weight_permille = 500;
@@ -1641,8 +1658,12 @@ PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
   const std::uint64_t end_us =
       input->clock_us ? input->clock_us() : 0;
   out.synthesized = to_c_bool(outcome.synthesized);
-  // Presentation is never authorized by synthesis.
-  out.may_present_generated = 0;
+  // Propagate the executor verdict only: substitute mode
+  // with zero presentation blockers and a successful
+  // synthesis. Midpoint/blocked/raw paths stay 0.
+  out.may_present_generated =
+      to_c_bool(outcome.synthesized &&
+                outcome.may_present_generated);
   out.presentation_blockers = outcome.blockers;
   out.blocks_total = outcome.stats.blocks_total;
   out.blocks_matched = outcome.stats.blocks_matched;
