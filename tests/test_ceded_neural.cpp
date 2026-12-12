@@ -28,7 +28,9 @@ std::string manifest(const std::string& blocks,
                      const std::string& topo,
                      const std::string& tensors,
                      std::uint64_t total_weights_size = 16,
-                     const std::string& sha = std::string(64, 'a'),
+                     const std::string& sha =
+                         "[12297829382473034410,12297829382473034410,"
+                         "12297829382473034410,12297829382473034410]",
                      const std::string& extra_top = "") {
   return "{\"blocks\":" + blocks +
          ",\"max_dispatch_threads\":256"
@@ -40,8 +42,7 @@ std::string manifest(const std::string& blocks,
          ",\"total_weights_size\":" +
          std::to_string(total_weights_size) +
          ",\"version_major\":1,\"version_minor\":2,\"version_patch\":3"
-         ",\"weights_sha256\":\"" +
-         sha + "\"" + extra_top + "}";
+         ",\"weights_sha256\":" + sha + extra_top + "}";
 }
 const char* kBlocks =
     "[{\"id\":0,\"op\":\"conv\",\"inputs\":[\"in\"],"
@@ -162,8 +163,21 @@ int main() {
       "\"is_weight\":false,\"layout\":\"nchw\",\"name\":\"x\","
       "\"offset\":0,\"shape\":[1],\"size\":2,\"scale\":0.5}]"));
   CHECK(load(false) == CededError::unknown_field);
-  write_manifest(manifest(kBlocks, "[0,5]", kTensors, 16, "xyz"));
+  write_manifest(manifest(kBlocks, "[0,5]", kTensors, 16, "\"xyz\""));
   CHECK(load(false) == CededError::parse);
+  write_manifest(manifest(kBlocks, "[0,5]", kTensors, 16, "[0,0,0]"));
+  CHECK(load(false) == CededError::parse);
+  write_manifest(manifest(kBlocks, "[0,5]", kTensors, 16,
+                          "[0,0,0,18446744073709551616]"));
+  CHECK(load(false) == CededError::parse);
+  // Real declared words (staging run 49037045959) decode
+  // big-endian to the evidenced pin.
+  write_manifest(manifest(
+      kBlocks, "[0,5]", kTensors, 16,
+      "[9470863707722273509,11221265459380296724,"
+      "3717437229125737629,14411098613450361076]"));
+  CHECK(load(false) == CededError::none);
+  CHECK(m.weights_sha256 == kCededWeightsSha256);
 
   // Manifest-only load (no weights file) works.
   write_manifest(manifest(kBlocks, "[0,5]", kTensors));

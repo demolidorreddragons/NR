@@ -238,12 +238,24 @@ std::string dump_json(const Json& j) {
   return "null";
 }
 
-bool is_sha256_hex(const std::string& s) {
-  if (s.size() != 64) return false;
-  for (char c : s)
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
-      return false;
-  return true;
+// Real ceded schema: weights_sha256 is an array of 4 uint64.
+// Staging run 49037045959 declared [9470863707722273509,
+// 11221265459380296724, 3717437229125737629,
+// 14411098613450361076], exactly the evidenced pin
+// 836f445d...edd548f4 as four big-endian uint64 words (each
+// word 16 hex digits, in order). Hex strings and any other
+// shape are refused, fail-closed.
+bool decode_weights_sha256(const Json* j, std::string& out) {
+  if (!j || j->t != Json::Arr || j->a.size() != 4) return false;
+  static const char* kHex = "0123456789abcdef";
+  out.clear();
+  for (auto& v : j->a) {
+    std::uint64_t word;
+    if (!uintv(&v, word)) return false;
+    for (int shift = 60; shift >= 0; shift -= 4)
+      out += kHex[(word >> shift) & 0xf];
+  }
+  return out.size() == 64;
 }
 
 std::vector<std::uint8_t> readfile(const char* path, bool& ok) {
@@ -342,8 +354,8 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
   auto* topo = get(root, "topo_order");
   auto* tensors = get(root, "tensors");
   if (!mn || mn->t != Json::Str || mn->s.empty() || !sc ||
-      sc->t != Json::Str || !sha || sha->t != Json::Str ||
-      !is_sha256_hex(sha->s) || !blocks || blocks->t != Json::Arr ||
+      sc->t != Json::Str ||
+      !decode_weights_sha256(sha, m.weights_sha256) || !blocks || blocks->t != Json::Arr ||
       blocks->a.empty() || !topo || topo->t != Json::Arr || !tensors ||
       tensors->t != Json::Arr || tensors->a.empty() ||
       !uintv(get(root, "version_major"), m.version_major) ||
@@ -357,7 +369,6 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
     return fail(CededError::parse, "missing/invalid top fields");
   m.model_name = mn->s;
   m.source_commit = sc->s;
-  m.weights_sha256 = sha->s;
 
   // Blocks: declared fields preserved verbatim; only the id (and
   // the typed op/inputs/outputs views, when declared) is checked.

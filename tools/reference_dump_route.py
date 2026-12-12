@@ -512,6 +512,19 @@ def _bounded_graph(value, depth=0):
     return value, False
 
 
+def _decode_weights_sha256(value):
+    """Real ceded schema: list of 4 uint64, big-endian words
+    (staging run 49037045959 declared words decode exactly to
+    the evidenced pin 836f445d...edd548f4). Valid list -> hex
+    string; anything else stays verbatim (bounded), never
+    invented."""
+    if (isinstance(value, list) and len(value) == 4 and all(
+            isinstance(v, int) and not isinstance(v, bool)
+            and 0 <= v < 1 << 64 for v in value)):
+        return "".join(f"{v:016x}" for v in value)
+    return _bounded_graph(value)[0]
+
+
 def _graph_metadata(m: dict, tensors: list) -> dict:
     """Complete-but-bounded graph metadata exactly as declared:
     blocks verbatim, topo_order, version, source_commit, totals
@@ -555,7 +568,7 @@ def _graph_metadata(m: dict, tensors: list) -> dict:
             m.get("max_dispatch_threads"))[0],
         "max_intermediate_size": _bounded_graph(
             m.get("max_intermediate_size"))[0],
-        "weights_sha256": _bounded_graph(m.get("weights_sha256"))[0],
+        "weights_sha256": _decode_weights_sha256(m.get("weights_sha256")),
         "block_count": len(blocks),
         "block_key_sets": [
             {"keys": list(keys), "count": count}

@@ -54,7 +54,9 @@ peso dentro dele e sem overlap). Nenhum total é fixado no código.
   `original`/`originals` inexistentes (0 candidatos, nada enviado).
   Agora o auto-locate acha `models/test/manifest.json` +
   `weights.bin`, valida schema real + tamanho/SHA dos pesos contra
-  o pin evidenciado e o `weights_sha256` declarado, e envia os
+  o pin evidenciado e o `weights_sha256` declarado (lista de 4
+  uint64 big-endian; run 49037045959 declarou as palavras que
+  decodificam exato pro pin), e envia os
   dois como unidade para
   `/data/GoldHEN/ps4_neural_engine_dlszika_weights.bin` e
   `/data/GoldHEN/ps4_neural_engine_dlszika_manifest.json`
