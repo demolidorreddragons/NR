@@ -240,8 +240,10 @@ FrameGenPresentationPlan frame_generator_presentation_plan(
 // display format; it does NOT read or write the tiled
 // (tiling=0) scanout buffers and claims no de-tile/re-tile or
 // coherency. Feeding it requires the coherent capture above;
-// presenting its output requires the executor above. Neither
-// exists yet, so nothing here reaches the screen.
+// presenting its output requires the executor above. Both
+// exist only as host references (frame_capture_evidence.h,
+// frame_generator_executor.h) and neither runs on the console,
+// so nothing here reaches the screen.
 //
 // Synthesis is the native-depth counterpart of the RGBA8
 // global-translation warp+blend: previous sampled at

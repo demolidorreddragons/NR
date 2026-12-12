@@ -235,7 +235,19 @@ typedef struct PneFgMidpointInput {
 // Authorize the one-shot submission from a pre-midpoint phase
 // sample. This is the unchanged planner + executor decide,
 // evaluated where a drained queue can actually be observed;
-// every v12 requirement still applies at this instant.
+// every v12 requirement still applies at this instant, plus
+// one phase-fit rule the shared executor budget cannot express:
+// the executor's copy budget (copy + guard < interval/2) is
+// exact for a submit at the flip event, but this decide runs
+// at the quarter phase, where only submit_by - now remains.
+// A copy that fits interval/2 yet not the remaining window
+// would be authorized here and then aborted in
+// own_flip_attempt_submit (and latch after 3 aborts), so the
+// decide must not promise a submission it cannot deliver.
+// The planner already proved now <= submit_by (else
+// own_flip_midpoint_missed), so the subtraction cannot
+// underflow; the submit-time check in main.c stays as the
+// backstop against a slower-than-measured refresh copy.
 static inline const char* pne_fg_midpoint_decide(
     const PneOwnFlipExec* x, const PneFgMidpointInput* in,
     PneOwnFlipPlan* plan_out) {
@@ -251,7 +263,12 @@ static inline const char* pne_fg_midpoint_decide(
       in->status_ok, in->current_buffer, in->game_start,
       in->game_num, in->num_gpu_pending,
       in->measured_copy_us, in->plan.generation};
-  return pne_own_flip_exec_decide(x, &exec_in);
+  const char* decide = pne_own_flip_exec_decide(x, &exec_in);
+  if (strcmp(decide, "none") != 0) return decide;
+  if (in->measured_copy_us >
+      plan.submit_by_us - in->plan.now_us)
+    return "own_flip_copy_budget_unproven";
+  return "none";
 }
 #ifdef __cplusplus
 }
