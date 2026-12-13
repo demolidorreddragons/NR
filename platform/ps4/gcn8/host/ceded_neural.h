@@ -135,9 +135,12 @@ bool ceded_layernorm_reference(const float* in, const float* gamma,
                                std::uint32_t c, float eps,
                                float* out) noexcept;
 // Single-head scaled dot-product attention, row-major [seq][c].
+// Scale is a required caller parameter: attrs are empty in the
+// ceded graph, so no 1/sqrt(c) (or any) default is invented here.
 bool ceded_attention_reference(const float* q, const float* k,
                                const float* v, std::uint32_t seq,
-                               std::uint32_t c, float* out) noexcept;
+                               std::uint32_t c, float scale,
+                               float* out) noexcept;
 // Conv2d NCHW, weight [out_c][in_c][kh][kw], stride/pad explicit.
 bool ceded_conv2d_reference(const float* in, const float* weight,
                             const float* bias, std::uint32_t in_c,
@@ -179,12 +182,16 @@ struct CededWiring {
   std::vector<CededWiringNode> nodes;  // em topo_order
   std::uint64_t resolved_refs = 0, unresolved_refs = 0;
   std::uint64_t weight_refs = 0, input_refs = 0, output_refs = 0;
+  // References naming a declared block (real graph: the single
+  // "block70" input of output_block) resolve as activation
+  // edges, not as unresolved tensor references.
+  std::uint64_t block_refs = 0;
   bool dispatch_allowed = false;
 };
 bool ceded_wiring_plan(const CededModel& model, CededWiring* out) noexcept;
 // Linha de log estavel pro klog/teste, ex.:
-// dlszika_wiring blocks=106 resolved=310 unresolved=1
-// weight_refs=153 dispatch=0
+// dlszika_wiring blocks=106 resolved=311 unresolved=0
+// weight_refs=153 block_refs=1 dispatch=0
 std::string ceded_wiring_log_line(const CededWiring& wiring);
 
 // ---- Derivacao de layout de registro (2026-12-13) ----
@@ -268,13 +275,29 @@ struct CededDerivation {
   // tiver esse nome): aresta de ativacao derivada, nao chute.
   std::uint64_t block_refs_resolved = 0;
   std::uint64_t unresolved_refs = 0;
+  // Container framing, measured on the real manifest
+  // (discovery 2026-12-12): weight slices in lexicographic
+  // name order, first offset 67, and every inter-slice gap
+  // exactly 16 + len(next tensor name) (152/152). That proves
+  // the framing arithmetic only: gap contents, the position
+  // of the +40 bytes inside each slice, and why the declared
+  // extent ends 24 bytes past weights.bin stay unproven.
+  bool lexicographic_order = false;
+  std::uint64_t framing_gap_matches = 0;
+  std::uint64_t framing_gaps_total = 0;
+  std::uint64_t stream_extent = 0;
+  // stream_extent - weights_bytes when weights were read
+  // (real pair: +24); extent_minus_file_valid=false otherwise.
+  std::int64_t extent_minus_file = 0;
+  bool extent_minus_file_valid = false;
   std::uint32_t blockers = 0;
   bool dispatch_allowed = false;
 };
 bool ceded_derive(const CededModel& model, CededDerivation* out) noexcept;
 // Linha de log estavel, ex.:
 // dlszika_derive weights=153 ref=153 plus40=153 other=0
-// contiguous=1 block_refs=1 unresolved=0 dispatch=0
+// contiguous=0 first_offset=67 framing=152/152 lex=1
+// block_refs=1 unresolved=0 dispatch=0
 std::string ceded_derivation_log_line(const CededDerivation& d);
 // Transicao com scale POR CANAL: o segmento transition_scale tem
 // c*2 bytes = c elementos f16, nao um escalar. Mesma matematica
@@ -285,4 +308,23 @@ bool ceded_transition_reference_per_channel(
     const std::uint16_t* skip, const std::uint16_t* scale_c,
     std::uint32_t h, std::uint32_t w, std::uint32_t c,
     std::uint8_t* out_e4m3) noexcept;
+// Transition-stage geometry conditional on the pinned graph
+// (source_commit 9d08f41; docs/REFERENCE_DUMP_ROUTE.md):
+// Geometry::fromValid levels plus decoder stages 48/56/62/66
+// with skip sources 22/14/8/4. This fixes spatial dims for
+// the four transitions only; every other block's spatial
+// dims and all activation wiring stay undeclared, so the
+// spatial_dims blocker and dispatch gate remain.
+struct CededTransitionStage {
+  std::uint32_t block = 0, channels = 0, skip_source_block = 0;
+  std::uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
+};
+struct CededTransitionGeometry {
+  std::uint32_t field_w = 0, field_h = 0;
+  CededTransitionStage stages[4];
+};
+// false for sizes the pinned geometry itself refuses.
+bool ceded_transition_geometry(std::uint32_t valid_w,
+                               std::uint32_t valid_h,
+                               CededTransitionGeometry* out) noexcept;
 }  // namespace pne::gcn8::host

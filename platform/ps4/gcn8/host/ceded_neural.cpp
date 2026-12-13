@@ -711,9 +711,10 @@ bool ceded_layernorm_reference(const float* in, const float* gamma,
 }
 bool ceded_attention_reference(const float* q, const float* k,
                                const float* v, std::uint32_t seq,
-                               std::uint32_t c, float* out) noexcept {
-  if (!q || !k || !v || !out || !seq || !c) return false;
-  float scale = 1.0f / std::sqrt((float)c);
+                               std::uint32_t c, float scale,
+                               float* out) noexcept {
+  if (!q || !k || !v || !out || !seq || !c || !std::isfinite(scale))
+    return false;
   std::vector<float> score(seq);
   for (std::uint32_t i = 0; i < seq; i++) {
     float mx = -INFINITY;
@@ -803,7 +804,11 @@ bool ceded_wiring_plan(const CededModel& model, CededWiring* out) noexcept {
     if (!tensor_by_name.emplace(model.tensors[i].name, i).second)
       return false;  // duplicate tensor name: fail closed
   std::map<std::uint64_t, const CededBlock*> by_id;
-  for (auto& b : model.blocks) by_id[b.id] = &b;
+  std::set<std::string> block_names;
+  for (auto& b : model.blocks) {
+    by_id[b.id] = &b;
+    block_names.insert(b.name);
+  }
   CededWiring wiring;
   for (auto id : model.topo_order) {
     auto it = by_id.find(id);
@@ -834,6 +839,13 @@ bool ceded_wiring_plan(const CededModel& model, CededWiring* out) noexcept {
     auto resolve = [&](const std::string& name) {
       auto t = tensor_by_name.find(name);
       if (t == tensor_by_name.end()) {
+        if (block_names.count(name)) {
+          // Declared block name (real graph: output_block <-
+          // "block70"): an activation edge, resolved.
+          wiring.resolved_refs++;
+          wiring.block_refs++;
+          return;
+        }
         wiring.unresolved_refs++;
         add(B::unresolved_reference);
         return;
@@ -864,6 +876,7 @@ std::string ceded_wiring_log_line(const CededWiring& wiring) {
       " resolved=" + std::to_string(wiring.resolved_refs) +
       " unresolved=" + std::to_string(wiring.unresolved_refs) +
       " weight_refs=" + std::to_string(wiring.weight_refs) +
+      " block_refs=" + std::to_string(wiring.block_refs) +
       " dispatch=" + (wiring.dispatch_allowed ? "1" : "0");
 }
 
@@ -877,19 +890,23 @@ namespace {
 std::uint64_t align_up64(std::uint64_t v, std::uint64_t a) {
   return (v + a - 1) / a * a;
 }
-std::uint64_t ffn_weights_end(std::uint64_t c) {
-  const bool expert = c >= 64;
-  const std::uint64_t count = expert ? c / 32 : 0;
-  const std::uint64_t expand = expert ? count * c * 128 : c * 128;
-  return expand + (expert ? count * 128 * 32 + count * 32 * c
-                          : 128 * c);
-}
+// The two additive terms of the ported weights_end formula,
+// kept as separate segments (names are positional only; the
+// expand/contract reading is conditional on the pinned graph).
+void add_ffn_weights(CededRecordLayout& l, std::uint64_t c);
 void add_seg(CededRecordLayout& l, const char* name,
              std::uint64_t size) {
   std::uint64_t off = 0;
   if (!l.segments.empty())
     off = l.segments.back().offset + l.segments.back().size;
   if (size) l.segments.push_back({name, off, size});
+}
+void add_ffn_weights(CededRecordLayout& l, std::uint64_t c) {
+  const bool expert = c >= 64;
+  const std::uint64_t count = expert ? c / 32 : 0;
+  add_seg(l, "ffn_weights_a", expert ? count * c * 128 : c * 128);
+  add_seg(l, "ffn_weights_b",
+          expert ? count * 128 * 32 + count * 32 * c : 128 * c);
 }
 // Segmentos comuns apos qkv: relative/scale/projection/skip.
 void add_attention_tail(CededRecordLayout& l, std::uint64_t c) {
@@ -962,7 +979,7 @@ bool ceded_record_layout(const std::string& tensor_name,
     add_seg(l, "blend_scale", reference_size);  // 2 B = 1 f16
   } else if (l.transition && c) {
     const std::uint64_t narrow = c == 32 ? 16 : 0;
-    add_seg(l, "ffn_weights", ffn_weights_end(c));
+    add_ffn_weights(l, c);
     // 2c*c bytes: projecao 2c->c a 1 byte/elemento.
     add_seg(l, "transition_projection", 2 * c * c);
     add_seg(l, "pad", narrow);
@@ -974,7 +991,7 @@ bool ceded_record_layout(const std::string& tensor_name,
     add_attention_tail(l, c);
     add_seg(l, "tail_pad", 16);
   } else if (c) {  // fused (encoder/decoder nao-transicao)
-    add_seg(l, "ffn_weights", ffn_weights_end(c));
+    add_ffn_weights(l, c);
     add_seg(l, "pad", 16);
     add_seg(l, "ffn_skip", c * 2);
     add_seg(l, "pad", 16);
@@ -1024,11 +1041,17 @@ const CededSegment* ceded_find_segment(const CededRecordLayout& layout,
 bool ceded_derive(const CededModel& model, CededDerivation* out) noexcept {
   if (!out) return false;
   CededDerivation d;
-  std::vector<std::pair<std::uint64_t, std::uint64_t>> slices;
+  struct Slice { std::uint64_t begin, end; std::string name; };
+  std::vector<Slice> slices;
+  std::string prev_name;
+  d.lexicographic_order = true;
   for (auto& t : model.tensors) {
     if (!t.is_weight) continue;
     d.weight_tensors++;
-    slices.emplace_back(t.offset, t.offset + t.size);
+    if (!prev_name.empty() && !(prev_name < t.name))
+      d.lexicographic_order = false;
+    prev_name = t.name;
+    slices.push_back({t.offset, t.offset + t.size, t.name});
     CededRecordLayout l;
     if (!ceded_record_layout(t.name, &l)) {
       d.delta_other++;
@@ -1042,20 +1065,35 @@ bool ceded_derive(const CededModel& model, CededDerivation* out) noexcept {
     else if (t.size == l.reference_size + 40) d.delta_plus40++;
     else d.delta_other++;
   }
-  std::sort(slices.begin(), slices.end());
+  std::sort(slices.begin(), slices.end(),
+            [](const Slice& a, const Slice& b) {
+              return a.begin < b.begin;
+            });
   if (!slices.empty()) {
-    d.first_offset = slices.front().first;
+    d.first_offset = slices.front().begin;
+    d.stream_extent = slices.back().end;
     d.slices_contiguous = true;
     for (std::size_t i = 1; i < slices.size(); i++) {
-      if (slices[i].first > slices[i - 1].second) {
-        const std::uint64_t gap = slices[i].first - slices[i - 1].second;
+      d.framing_gaps_total++;
+      // Real-manifest framing: gap == 16 + len(next name).
+      if (slices[i].begin >= slices[i - 1].end &&
+          slices[i].begin - slices[i - 1].end ==
+              16 + slices[i].name.size())
+        d.framing_gap_matches++;
+      if (slices[i].begin > slices[i - 1].end) {
+        const std::uint64_t gap = slices[i].begin - slices[i - 1].end;
         d.slice_gaps++;
         if (gap > d.max_gap) d.max_gap = gap;
         d.slices_contiguous = false;
-      } else if (slices[i].first < slices[i - 1].second) {
+      } else if (slices[i].begin < slices[i - 1].end) {
         d.slices_contiguous = false;  // overlap: loader ja recusa
       }
     }
+  }
+  if (model.weights_bytes) {
+    d.extent_minus_file =
+        (std::int64_t)d.stream_extent - (std::int64_t)model.weights_bytes;
+    d.extent_minus_file_valid = true;
   }
   std::set<std::string> tensor_names, block_names;
   for (auto& t : model.tensors) tensor_names.insert(t.name);
@@ -1087,6 +1125,10 @@ std::string ceded_derivation_log_line(const CededDerivation& d) {
       " plus40=" + std::to_string(d.delta_plus40) +
       " other=" + std::to_string(d.delta_other) +
       " contiguous=" + (d.slices_contiguous ? "1" : "0") +
+      " first_offset=" + std::to_string(d.first_offset) +
+      " framing=" + std::to_string(d.framing_gap_matches) + "/" +
+      std::to_string(d.framing_gaps_total) +
+      " lex=" + (d.lexicographic_order ? "1" : "0") +
       " block_refs=" + std::to_string(d.block_refs_resolved) +
       " unresolved=" + std::to_string(d.unresolved_refs) +
       " dispatch=" + (d.dispatch_allowed ? "1" : "0");
@@ -1113,6 +1155,60 @@ bool ceded_transition_reference_per_channel(
                        f16_to_f32(scale_c[oc])));
         out[((size_t)y * 2 * w + x) * c + oc] = f32_to_e4m3(merged);
       }
+  return true;
+}
+namespace {
+std::uint32_t align_up32(std::uint32_t v, std::uint32_t a) {
+  return (v + a - 1) / a * a;
+}
+std::uint32_t field_alignment(std::uint32_t valid) {
+  std::uint32_t reductions = 0, size = valid;
+  for (int level = 0; level < 6; level++) {
+    std::uint32_t half = align_up32((size + 1) / 2, 4);
+    if (half < size) reductions++;
+    if (level == 0 && half % 8) reductions++;
+    size = half;
+  }
+  return 1u << reductions;
+}
+}  // namespace
+bool ceded_transition_geometry(std::uint32_t valid_w,
+                               std::uint32_t valid_h,
+                               CededTransitionGeometry* out) noexcept {
+  if (!out || !valid_w || !valid_h) return false;
+  const std::uint32_t align_w = field_alignment(valid_w);
+  const std::uint32_t align_h = field_alignment(valid_h);
+  std::uint32_t full_w = std::max(320u, align_up32(valid_w, align_w));
+  std::uint32_t full_h = std::max(320u, align_up32(valid_h, align_h));
+  if (full_w % (4 * align_w) == 0 && full_h % (4 * align_h) == 0)
+    full_w += align_w;
+  std::uint32_t level_w[6], level_h[6], w = full_w, h = full_h;
+  for (int i = 0; i < 6; i++) {
+    w = align_up32((w + 1) / 2, 4);
+    h = align_up32((h + 1) / 2, 4);
+    level_w[i] = w;
+    level_h[i] = h;
+  }
+  if (level_w[0] % 8 || level_h[0] % 8) return false;
+  struct Stage { std::uint32_t block, c, low, high, skip; };
+  const Stage stages[4] = {{48, 256, 4, 3, 22},
+                           {56, 128, 3, 2, 14},
+                           {62, 64, 2, 1, 8},
+                           {66, 32, 1, 0, 4}};
+  CededTransitionGeometry g;
+  g.field_w = full_w;
+  g.field_h = full_h;
+  for (int i = 0; i < 4; i++) {
+    auto& st = g.stages[i];
+    st.block = stages[i].block;
+    st.channels = stages[i].c;
+    st.skip_source_block = stages[i].skip;
+    st.in_w = level_w[stages[i].low];
+    st.in_h = level_h[stages[i].low];
+    st.out_w = level_w[stages[i].high];
+    st.out_h = level_h[stages[i].high];
+  }
+  *out = g;
   return true;
 }
 }  // namespace pne::gcn8::host

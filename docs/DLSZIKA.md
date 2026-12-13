@@ -130,16 +130,18 @@ DLSZIKA ainda não é declarado funcionando no PS4 Pro.
 
 Wiring derivado do provado (`ceded_wiring_plan`): nós em
 `topo_order`, nomes inputs/outputs resolvidos contra os 157
-tensores declarados — 310 referências resolvidas, 1 não
-resolvida (entrada `block70` do `output_block`, que não é
-tensor), 153 referências de peso únicas por nó. Blockers
+tensores declarados — 310 referências de tensor mais 1
+referência de bloco (entrada `block70` do `output_block`,
+nome do nó id 104 no manifesto real: aresta de ativação
+final resolvida, não referência perdida), 0 não resolvidas,
+153 referências de peso únicas por nó. Blockers
 exatos por op: Conv = attrs vazios + geometria de kernel +
 shape/fonte de ativação + ordem interna do peso;
 Attention/Linear/LayerNorm = attrs vazios + shape/fonte de
 ativação + ordem interna; Input/Output = pré/pós (+ fonte/
-shape de ativação e referência não resolvida no Output).
-Log: `dlszika_wiring blocks=106 resolved=310 unresolved=1
-weight_refs=153 dispatch=0`. Dispatch segue gated.
+shape de ativação no Output).
+Log: `dlszika_wiring blocks=106 resolved=311 unresolved=0
+weight_refs=153 block_refs=1 dispatch=0`. Dispatch segue gated.
 
 ## Layout de registro derivado (2026-12-13)
 
@@ -152,7 +154,8 @@ fórmulas casam nome+tamanho dos 153 registros packed
 portadas (`packed_reference_layout_sizes`) nomeiam os offsets
 internos, então `ceded_record_layout()` particiona cada
 registro em segmentos nomeados em coordenadas de referência
-(ffn_weights/pad/ffn_skip/qkv/relative/attn_scale/projection/
+(ffn_weights_a/ffn_weights_b/pad/ffn_skip/qkv/relative/
+attn_scale/projection/
 attention_skip/cauda; transições 48/56/62/66 ganham
 `transition_projection` e `transition_scale`), com partição
 contígua e soma exata provadas em teste para os 153 registros.
@@ -171,8 +174,7 @@ nome+tamanho; o uso dele segue não provado.
 sem chutar: delta por registro vs referência (esperado +40 em
 153/153 se a leitura de header por registro estiver certa),
 dono do nome vs `block_id`, contiguidade/gaps dos slices
-declarados (extent evidenciado − total = 5536: se os slices
-forem contíguos, o primeiro offset é 5536) e referências que
+declarados e referências que
 casam nome de bloco em vez de tensor (a entrada `block70` do
 `output_block` vira aresta de ativação derivada se o nó tiver
 esse nome). Log: `dlszika_derive weights=… ref=… plus40=…
@@ -187,3 +189,27 @@ dims espaciais por bloco. Fechar o primeiro exige ler o
 manifesto real com `ceded_derive()` (delta/gaps/primeiro
 offset) e, para a ordem interna, payload ou vetores de
 fronteira — nenhum peso foi copiado para o repo.
+
+## Framing do container medido no manifesto real (2026-12-13)
+
+Conferindo o artefato da discovery (grafo completo, sem
+truncamento) contra as fórmulas: `size = referência + 40` em
+**153/153** registros; slices em ordem lexicográfica de nome;
+primeiro offset **67**; 152 gaps entre slices, cada um
+exatamente `16 + len(nome do próximo tensor)` (142×36, 9×35,
+1×42; soma dos gaps + 67 = 5536); extent declarado
+147695434 = `weights.bin` + 24. `ceded_derive()` agora valida
+esse framing (`framing=152/152 lex=1 first_offset=67`) e
+reporta `owner_mismatch=1` real: `block70.layer0.blend_scale`
+declara `block_id=0` (nó `block-1`, Conv, consome o
+blend_scale), não o dono 70 do nome. Isso prova a aritmética
+do framing, **não** o conteúdo dos gaps, a posição dos +40 B
+dentro de cada slice, nem por que o extent passa 24 B do
+arquivo — fechar isso exige payload: comparar cada slice
+(removidos os 40 B candidatos prefixo/sufixo) por hash contra
+o registro packed auditado, na máquina do dono, emitindo só
+vereditos. A geometria das quatro transições
+(`ceded_transition_geometry`, condicional ao grafo pinado
+`9d08f41`) fixa dims espaciais/skips só de 48/56/62/66; attrs
+seguem vazios, ativação/wiring/pré-pós/ordem interna seguem
+não declarados e o dispatch segue gated.
