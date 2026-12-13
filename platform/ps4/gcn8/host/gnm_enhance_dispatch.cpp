@@ -29,6 +29,10 @@ EnhanceDispatchError build_enhance_buffer_descriptor(
         return EnhanceDispatchError::bad_address;
     if (surface_bytes == 0 || (surface_bytes & 3u) != 0)
         return EnhanceDispatchError::bad_size;
+    // The V# base field is 44 bits: the whole surface must
+    // end inside it, not merely start there.
+    if (surface_addr + surface_bytes > (1ull << 44))
+        return EnhanceDispatchError::bad_address;
     out_dwords[0] = static_cast<std::uint32_t>(surface_addr);
     // base_address_hi (12 bits in GnmBuffer) | stride 0.
     out_dwords[1] =
@@ -42,8 +46,10 @@ EnhanceDispatchError build_enhance_user_data_dcb(
     std::uint64_t table_addr,
     std::uint32_t out_dwords[kEnhanceSelfTestUserDataDwords]) noexcept {
     if (!out_dwords) return EnhanceDispatchError::null_input;
-    // 32-bit user SGPR: the PSBC table must live below 4 GiB.
-    if (table_addr == 0 || table_addr > 0xffffffffull ||
+    // 32-bit user SGPR: the whole 16-byte PSBC descriptor
+    // table must end below 4 GiB, not merely start there
+    // (a table at 0xFFFFFFF8 straddles the bound).
+    if (table_addr == 0 || table_addr + 16u > 0x100000000ull ||
         (table_addr & 3u) != 0)
         return EnhanceDispatchError::bad_address;
     out_dwords[0] = kSetShRegHeader;

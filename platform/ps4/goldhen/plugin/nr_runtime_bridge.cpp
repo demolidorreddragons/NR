@@ -628,12 +628,16 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
   config.fps_counter = true;
   // Simple bubble on device (Deniz, 2026-12-12: the lens
   // bubble deformed in gameplay; "make it simple"): force
-  // the solid style at the smallest size regardless of the
-  // saved style/size, so the blit writes ~4x fewer pixels
-  // (d=77 vs 155 at 2160p) and finishes earlier in the
-  // scanout race. Toggle/gates are unchanged.
+  // the solid style regardless of the saved style. Size is
+  // the default index, not the smallest: at the smallest
+  // size the round bubble's numbers were illegible on
+  // device (2026-12-13, build 77532b8: d=77 at 2160p, font
+  // scale 3). The default diameter (d=155 at 2160p,
+  // ~18.6k px) is affordable now that the blit is sorted
+  // and lands in queued pending buffers, not the scanout
+  // buffer. Toggle/gates are unchanged.
   config.bubble_style = BubbleStyle::simple;
-  config.bubble_size_index = 0;
+  config.bubble_size_index = kBubbleSizeDefaultIndex;
   const FpsOverlay overlay =
       fps_counter_update(&g_state.fps, config, frame_time_us);
   // Bubble bounding box in staging/display pixels (same
@@ -657,8 +661,8 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
     // Clear only the bubble box, not the full staging width
     // down to margin+d: the raster writes nothing outside
     // the box and the blit reads nothing outside it, so the
-    // old 512-wide clear touched ~6x the pixels it needed
-    // to (512x94 vs 77x77 at 2160p simple) inside the
+    // old 512-wide clear touched ~3x the pixels it needed
+    // to (512x189 vs 155x155 at 2160p simple) inside the
     // scanout window.
     for (std::uint32_t row = 0; row < d; ++row)
       std::memset(staging_px +
@@ -1148,6 +1152,23 @@ int pne_nr_runtime_gpu_enhance_selftest_prepare_ex(
       regs.num_thread_z != 1 || !regs.needs_indirect_table ||
       regs.table_start_register != 2 || regs.scratch_bytes != 0)
     return fail("gpu_selftest_shader_shape_unqualified");
+  // Registry metadata must agree with the parsed blob
+  // (trailer CRC verified inside the parser): a registry
+  // row pointing at different bytes than it describes must
+  // not dispatch.
+  if (regs.crc32 != shader->crc32 ||
+      shader->threadgroup_x != regs.num_thread_x ||
+      shader->threadgroup_y != regs.num_thread_y ||
+      shader->threadgroup_z != regs.num_thread_z ||
+      shader->scratch_bytes_per_thread != regs.scratch_bytes)
+    return fail("gpu_selftest_shader_registry_mismatch");
+  // Arena layout bound: code at +4096, descriptor table at
+  // +8192. Code larger than its slot would be memcpy'd over
+  // the table/surface by the caller.
+  if (regs.code_bytes == 0 ||
+      regs.code_bytes > kEnhanceSelfTestTableOffset -
+                            kEnhanceSelfTestCodeOffset)
+    return fail("gpu_selftest_code_too_large");
   // Build into a LOCAL staged struct: every failure path
   // below used to return 0 after *out had already been
   // half-filled (code_data/code_bytes/offsets/groups/

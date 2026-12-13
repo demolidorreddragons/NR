@@ -322,7 +322,12 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
     else { char tmp[3]; int t = 0;
         while (fps) { tmp[t++] = char('0' + fps % 10); fps /= 10; }
         while (t) buf[n++] = tmp[--t]; }
-    const std::uint32_t scale = d / 24 ? d / 24 : 1;
+    // Font scale d/18 (was d/24): at the device default
+    // diameter (d=155 at 2160p) glyphs are 24x40 px instead
+    // of 18x30; the old scale read as illegible on device.
+    // 3 digits + inclined skew need 13*scale <= 13d/18 < d,
+    // so the widest line always fits the bounding box.
+    const std::uint32_t scale = d / 18 ? d / 18 : 1;
     const std::uint32_t tw = (std::uint32_t)n * 4 * scale - scale;
     const std::uint32_t th = 5 * scale;
     if (tw > d || th > d) return written;
@@ -330,11 +335,14 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
     const std::uint32_t skew_w = inclined ? 2 * scale : 0;
     const std::uint32_t x0 =
         margin + (d > tw + skew_w ? (d - tw - skew_w) / 2 : 0);
-    // Lines under the FPS digits: temperature (when enabled)
-    // takes the label slot on small bubbles; large bubbles
-    // show both "FPS" and the temperature line.
+    // Lines under the FPS digits: at most one extra line.
+    // Temperature (when enabled) takes the slot; the "FPS"
+    // label shows only without it. Three lines at the d/18
+    // font scale would push the temperature glyphs past
+    // the circle's chord near the bottom rim, and the
+    // numbers are what must stay legible.
     const bool temp_line = o.temperature_display;
-    const bool label = d >= 56 && (!temp_line || d >= 84);
+    const bool label = d >= 56 && !temp_line;
     const std::uint32_t extra_lines =
         (label ? 1u : 0u) + (temp_line ? 1u : 0u);
     const std::uint32_t stack_h =
