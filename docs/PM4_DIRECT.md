@@ -19,10 +19,19 @@ on device (9/12/13 dwords, see `gpu_enhance_encode.h`).
   fence, nothing after the fence, no trailing dwords.
 - Gate: building/logging a candidate requires opt-in +
   fence proven. `pne_pm4_may_submit` always returns 0.
-- Device log: `component_status ... pm4=encoder_validator_gated_submit_off`
-  at load, and `pm4_direct candidate_dwords=... valid=...
-  packets=... submit=0` beside `gpu_enhance_encode_probe`,
-  built in scratch memory only, never submitted.
+- Device log: `component_status ...
+  pm4=encoder_validator_driver_compare_submit_off` at load,
+  and on every enhance arm (encode success or failure)
+  `pm4_direct candidate_dwords=... valid=... packets=...
+  submit=0 compare=<blocker> driver_packets=...
+  driver_unknown=... regs=<matched>/<mismatched>/<missing>
+  user_data_exact=... fence_exact=... dispatch_groups=...
+  initiator=... first_mismatch=...`, built in scratch
+  memory only, never submitted. The comparison is
+  register-level (`pne_pm4_compare_driver`): the driver
+  SetCsShader packet need not split registers like the
+  candidate, unknown driver opcodes block equivalence, and
+  `compare=none` still authorizes no submit.
 - Host proof: `tests/test_pm4_direct.cpp` (packet shapes,
   register offsets, corruption rejection, gate).
 
