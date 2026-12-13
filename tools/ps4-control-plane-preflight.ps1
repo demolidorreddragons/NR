@@ -25,6 +25,19 @@ function New-FtpRequest([string]$remotePath, [string]$method) {
 # Bounded retries are defined before first use: a single transient FTP
 # failure must not end the run with no usable evidence (failure #139).
 $script:MaxFtpSnapshotAttempts = 3
+# Inspection #268: the required installed app.pkg still came back
+# not_collected/FTP550 after the #139 retry fix. Those retries fired
+# immediately, inside the same refusal window of the single-threaded
+# GoldHEN FTP server, so three attempts behaved like one. Space them
+# out, and give the one required snapshot more attempts than optional
+# evidence. The gate is unchanged: no bytes, no pass.
+$script:MaxRequiredFtpSnapshotAttempts = 5
+$script:FtpRetryBackoffSeconds = @(2,5,10,15)
+function Wait-FtpRetry([int]$attempt) {
+  if($attempt -ge 1 -and $attempt -le $script:FtpRetryBackoffSeconds.Count) {
+    Start-Sleep -Seconds $script:FtpRetryBackoffSeconds[$attempt-1]
+  }
+}
 $script:MaxRemoteFileBytes = 16777216
 function Get-LocalKey([string]$value) {
   $sha=[Security.Cryptography.SHA256]::Create()
@@ -58,15 +71,18 @@ function Save-Listing([string]$remotePath) {
         if(Test-Path -LiteralPath $destination) {
           $partial=$destination+".partial"; Move-Item -LiteralPath $destination -Destination $partial
           $item=Get-Item -LiteralPath $partial; $hash=(Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
-          $evidence.Add([pscustomobject]@{operation="LIST";path=$remotePath;result="partial";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");error=$detail;local_bytes=$item.Length;sha256=$hash;local_file=[IO.Path]::GetFileName($partial)})
+          $evidence.Add([pscustomobject]@{operation="LIST";path=$remotePath;result="partial";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");error=$detail;attempts=$listAttempt;local_bytes=$item.Length;sha256=$hash;local_file=[IO.Path]::GetFileName($partial)})
         } else { $evidence.Add([pscustomobject]@{operation="LIST";path=$remotePath;result="unavailable";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");error=$detail}) }
         return
       }
       if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+      Wait-FtpRetry $listAttempt
     }
   }
 }
-$directories=@("/data/","/data/pkg/","/data/pkg/old/","/data/pkg/old_versions/","/data/GoldHEN/","/data/GoldHEN/plugins/","/user/app/","/user/app/PNEU00004/","/user/app/PNEU00001/")
+# Required app directory first: its listing is the witness that separates
+# "absent on the console" from "GET refused" for the required app.pkg.
+$directories=@("/user/app/PNEU00001/","/data/","/data/pkg/","/data/pkg/old/","/data/pkg/old_versions/","/data/GoldHEN/","/data/GoldHEN/plugins/","/user/app/","/user/app/PNEU00004/")
 foreach($remotePath in $directories){Save-Listing $remotePath}
 
 # Only NR-owned registration/PRX, app metadata and loader log are downloaded.
@@ -99,12 +115,13 @@ function Save-BoundedDownload([string]$remotePath, [string]$destination) {
   $hash=(Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
   return [pscustomobject]@{bytes=$item.Length;sha256=$hash}
 }
-function Save-RemoteFile([string]$remotePath) {
+function Save-RemoteFile([string]$remotePath, [int]$maxAttempts = $script:MaxFtpSnapshotAttempts) {
   $key=Get-LocalKey $remotePath
   $destination=Join-Path $root ("file-"+$key+".raw.bin")
   $started=[DateTime]::UtcNow.ToString("o")
   $attempt=0
-  while($attempt -lt $script:MaxFtpSnapshotAttempts) {
+  $attemptErrors=[System.Collections.Generic.List[string]]::new()
+  while($attempt -lt $maxAttempts) {
     $attempt++
     $remoteBefore=$null
     $remoteAfter=$null
@@ -119,6 +136,7 @@ function Save-RemoteFile([string]$remotePath) {
       } catch {
         $sizeProbe="getsize_unavailable"
         $remoteBefore=$null
+        $attemptErrors.Add("attempt ${attempt}: pre-download SIZE refused: $($_.Exception.GetBaseException().Message)")
       }
       if($null -ne $remoteBefore -and $remoteBefore -gt $script:MaxRemoteFileBytes){$evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="skipped_size_limit";remote_bytes_before=$remoteBefore;started_utc=$started});return}
       if($sizeProbe -eq "getsize_unavailable") {
@@ -132,11 +150,12 @@ function Save-RemoteFile([string]$remotePath) {
         # have changed mid-transfer (or the transfer was transiently
         # corrupt), so retry while attempts remain and only record
         # the mismatch once the bounded retries are exhausted.
-        if(-not $stable -and $attempt -lt $script:MaxFtpSnapshotAttempts) {
+        if(-not $stable -and $attempt -lt $maxAttempts) {
           if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+          Wait-FtpRetry $attempt
           continue
         }
-        $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$first.bytes;size_stable=$stable;size_probe=$sizeProbe;stability_proof="double_get_sha256_match";second_sha256=$second.sha256;sha256=$first.sha256;local_file=[IO.Path]::GetFileName($destination)})
+        $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$first.bytes;size_stable=$stable;size_probe=$sizeProbe;stability_proof="double_get_sha256_match";second_sha256=$second.sha256;attempts=$attempt;attempt_errors=@($attemptErrors);sha256=$first.sha256;local_file=[IO.Path]::GetFileName($destination)})
         return
       }
       # Capped streaming download: the previous CopyTo had no byte
@@ -144,38 +163,70 @@ function Save-RemoteFile([string]$remotePath) {
       # bypassed it. Save-BoundedDownload throws on cap breach and
       # the outer catch records skipped_size_limit.
       $downloaded=Save-BoundedDownload $remotePath $destination
-      $sizeResponse=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::GetFileSize)).GetResponse()
-      try {$remoteAfter=[int64]$sizeResponse.ContentLength} finally {$sizeResponse.Dispose()}
+      try {
+        $sizeResponse=(New-FtpRequest $remotePath ([System.Net.WebRequestMethods+Ftp]::GetFileSize)).GetResponse()
+        try {$remoteAfter=[int64]$sizeResponse.ContentLength} finally {$sizeResponse.Dispose()}
+      } catch {
+        # Inspection #268 class: SIZE refused after a successful GET used
+        # to throw away the downloaded bytes and, on the last attempt,
+        # record the required app.pkg as unavailable/FTP550 even though
+        # the console had just served it. Prove stability with a second
+        # GET of the exact same path instead, as in the pre-SIZE fallback.
+        $sizeProbe="getsize_after_unavailable"
+        $remoteAfter=$null
+        $attemptErrors.Add("attempt ${attempt}: after-download SIZE refused: $($_.Exception.GetBaseException().Message)")
+      }
+      if($sizeProbe -eq "getsize_after_unavailable") {
+        $secondDestination=$destination+".second"
+        try {
+          $second=Save-BoundedDownload $remotePath $secondDestination
+        } finally {if(Test-Path -LiteralPath $secondDestination){Remove-Item -LiteralPath $secondDestination -Force}}
+        $stable=($remoteBefore -eq $downloaded.bytes -and $downloaded.sha256 -eq $second.sha256 -and $downloaded.bytes -eq $second.bytes)
+        if(-not $stable -and $attempt -lt $maxAttempts) {
+          if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+          Wait-FtpRetry $attempt
+          continue
+        }
+        $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$downloaded.bytes;size_stable=$stable;size_probe=$sizeProbe;stability_proof="double_get_sha256_match";second_sha256=$second.sha256;attempts=$attempt;attempt_errors=@($attemptErrors);sha256=$downloaded.sha256;local_file=[IO.Path]::GetFileName($destination)})
+        return
+      }
       $stable=($remoteBefore -eq $remoteAfter -and $remoteAfter -eq $downloaded.bytes)
       # Same retry rule as the double-GET fallback: a mismatch is a
       # failed attempt while retries remain.
-      if(-not $stable -and $attempt -lt $script:MaxFtpSnapshotAttempts) {
+      if(-not $stable -and $attempt -lt $maxAttempts) {
         if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+        Wait-FtpRetry $attempt
         continue
       }
-      $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$downloaded.bytes;size_stable=$stable;size_probe=$sizeProbe;sha256=$downloaded.sha256;local_file=[IO.Path]::GetFileName($destination)})
+      $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result=$(if($stable){"ok"}else{"size_or_mutability_mismatch"});started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;remote_bytes_after=$remoteAfter;local_bytes=$downloaded.bytes;size_stable=$stable;size_probe=$sizeProbe;attempts=$attempt;attempt_errors=@($attemptErrors);sha256=$downloaded.sha256;local_file=[IO.Path]::GetFileName($destination)})
       return
     } catch {
       $detail=$_.Exception.GetBaseException().Message
+      $attemptErrors.Add("attempt ${attempt}: $detail")
       if($detail -match "exceeds the 16777216-byte evidence cap") {
         if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
         $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="skipped_size_limit";remote_bytes_before=$remoteBefore;started_utc=$started;error=$detail})
         return
       }
-      if($attempt -ge $script:MaxFtpSnapshotAttempts) {
+      if($attempt -ge $maxAttempts) {
         if(Test-Path -LiteralPath $destination) {
           $partial=$destination+".partial"; Move-Item -LiteralPath $destination -Destination $partial
           $item=Get-Item -LiteralPath $partial; $hash=(Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
-          $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="partial";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;error=$detail;local_bytes=$item.Length;sha256=$hash;local_file=[IO.Path]::GetFileName($partial)})
-        } else {$evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="unavailable";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;error=$detail})}
+          $evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="partial";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;error=$detail;attempts=$attempt;attempt_errors=@($attemptErrors);local_bytes=$item.Length;sha256=$hash;local_file=[IO.Path]::GetFileName($partial)})
+        } else {$evidence.Add([pscustomobject]@{operation="GET";path=$remotePath;result="unavailable";started_utc=$started;completed_utc=[DateTime]::UtcNow.ToString("o");remote_bytes_before=$remoteBefore;error=$detail;attempts=$attempt;attempt_errors=@($attemptErrors)})}
         return
       }
       if(Test-Path -LiteralPath $destination){Remove-Item -LiteralPath $destination -Force}
+      Wait-FtpRetry $attempt
     }
   }
 }
-$files=@("/data/GoldHEN/plugins.ini","/data/GoldHEN/plugins.ini.pne-tmp","/data/GoldHEN/plugins.ini.pne-backup","/data/GoldHEN/ps4_neural_engine_install.log","/data/GoldHEN/plugins/ps4_neural_engine.prx","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-release.ini","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-tmp","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-backup","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-backup.001","/user/app/PNEU00004/app.json","/user/app/PNEU00004/app.xml","/user/app/PNEU00004/app.pkg","/user/app/PNEU00001/app.json","/user/app/PNEU00001/app.xml","/user/app/PNEU00001/app.pkg","/user/data/pkg/PS4-Neural-Engine-015.pkg","/data/pkg/PS4-Neural-Engine-015.pkg","/data/pkg/PS4-Neural-Engine-015-7609b5d2b536.pkg","/data/pkg/PS4-Neural-Engine-015-089684400316.pkg","/data/pkg/PS4-Neural-Engine-006-dfda3a974df8.pkg","/data/pkg/PS4-Neural-Engine-006-eb68c632848b.pkg","/data/pkg/PS4-Neural-Engine-006-a3c9eb2b185e.pkg","/data/pkg/PS4-Neural-Engine-006-0f0e7060fc3d.pkg","/data/pkg/PS4-Neural-Engine-006-8d95e10d45e9.pkg","/data/Loader_Logs.txt")
-foreach($remotePath in $files){Save-RemoteFile $remotePath}
+# Required installed app.pkg first: optional/legacy/staged snapshots used
+# to churn dozens of FTP connections before it, so a degrading or
+# session-limited GoldHEN FTP server refused the one required GET
+# (Inspection #268). Same allowlist, same exact path, no substitution.
+$files=@("/user/app/PNEU00001/app.pkg","/data/GoldHEN/plugins.ini","/data/GoldHEN/plugins.ini.pne-tmp","/data/GoldHEN/plugins.ini.pne-backup","/data/GoldHEN/ps4_neural_engine_install.log","/data/GoldHEN/plugins/ps4_neural_engine.prx","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-release.ini","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-tmp","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-backup","/data/GoldHEN/plugins/ps4_neural_engine.prx.pne-backup.001","/user/app/PNEU00004/app.json","/user/app/PNEU00004/app.xml","/user/app/PNEU00004/app.pkg","/user/app/PNEU00001/app.json","/user/app/PNEU00001/app.xml","/user/data/pkg/PS4-Neural-Engine-015.pkg","/data/pkg/PS4-Neural-Engine-015.pkg","/data/pkg/PS4-Neural-Engine-015-7609b5d2b536.pkg","/data/pkg/PS4-Neural-Engine-015-089684400316.pkg","/data/pkg/PS4-Neural-Engine-006-dfda3a974df8.pkg","/data/pkg/PS4-Neural-Engine-006-eb68c632848b.pkg","/data/pkg/PS4-Neural-Engine-006-a3c9eb2b185e.pkg","/data/pkg/PS4-Neural-Engine-006-0f0e7060fc3d.pkg","/data/pkg/PS4-Neural-Engine-006-8d95e10d45e9.pkg","/data/Loader_Logs.txt")
+foreach($remotePath in $files){ if($remotePath -eq "/user/app/PNEU00001/app.pkg") { Save-RemoteFile $remotePath $script:MaxRequiredFtpSnapshotAttempts } else { Save-RemoteFile $remotePath } }
 # Read GoldHEN config in memory only. Preserve hash and allowlisted boolean states; never upload raw config.
 function Get-SafeGoldHENConfigSnapshot([string]$remotePath) {
   $key=Get-LocalKey $remotePath

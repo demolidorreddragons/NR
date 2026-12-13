@@ -89,6 +89,8 @@ foreach ($target in $targets) {
         }
       }
       $detail = "collector_result=$collectorResult; listed_in_app_directory=$listed"
+      if ($entry -and $entry.attempts) { $detail += "; collector_attempts=$($entry.attempts)" }
+      if ($entry -and $entry.attempt_errors) { $detail += "; collector_attempt_errors=$($entry.attempt_errors -join ' | ')" }
       if ($collectorError) { $detail += "; collector_error=$collectorError" }
       Write-FailureReport "required_evidence_unavailable" "$($target.path) ($detail)"
       throw "Required installed package evidence is unavailable: $($target.path) ($detail)"
