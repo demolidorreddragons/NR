@@ -460,19 +460,18 @@ int main() {
   assert(diag.reason == PNE_NR_REASON_DRAWN);
   assert(diag.written_last == full_written);
   assert(diag.drawn_frames == 1 && diag.draw_last_us == 7);
-  // Partial write: buffer_bytes truncates inside the bubble
+  // Truncated buffer: buffer_bytes cuts inside the bubble
   // rows (linear pitch 1920*4; bubble spans roughly rows
-  // 17..55 at 1080p), so some pixels land and then the
-  // blit stops. That is a failure: return 0, reason
-  // DRAW_PARTIAL, drawn_frames unchanged, written_last
-  // keeps the partial count as evidence.
+  // 17..55 at 1080p). The sorted blit range-checks every
+  // offset before the first store, so nothing lands:
+  // return 0, DRAW_WROTE_NOTHING, drawn_frames unchanged,
+  // no partial bubble on screen.
   assert(pne_nr_runtime_draw_bubble(frame, 1920u * 4u * 30u,
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,
       0, fake_now_step) == 0);
   diag = pne_nr_runtime_overlay_diag();
-  assert(diag.reason == PNE_NR_REASON_DRAW_PARTIAL);
-  assert(diag.written_last > 0 &&
-         diag.written_last < full_written);
+  assert(diag.reason == PNE_NR_REASON_DRAW_WROTE_NOTHING);
+  assert(diag.written_last == 0);
   assert(diag.drawn_frames == 1 && diag.draw_last_us == 7);
   // Zero-byte buffer: nothing lands, DRAW_WROTE_NOTHING.
   assert(pne_nr_runtime_draw_bubble(frame, 0,
@@ -481,7 +480,7 @@ int main() {
   diag = pne_nr_runtime_overlay_diag();
   assert(diag.reason == PNE_NR_REASON_DRAW_WROTE_NOTHING);
   assert(diag.written_last == 0 && diag.drawn_frames == 1);
-  // A complete draw after the partial still succeeds with
+  // A complete draw after the truncation still succeeds with
   // the same written count (raster/expected cache intact).
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 16667,

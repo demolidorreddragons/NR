@@ -14,9 +14,22 @@ class ComponentStatus(unittest.TestCase):
         # Exactly one component_status line: a duplicate broke
         # the PRX build once (a3e1760); never again.
         self.assertEqual(s.count("component_status bubble="), 1)
-        load = s[s.index("plugin_load("):s.index("plugin_unload(")]
         for name in TOKENS:
-            self.assertIn(name, load)
+            self.assertIn(name, s)
+        # Re-logged beyond load: a load-only line predates
+        # every klog capture (device 2026-12-12 capture had
+        # no component_status at all).
+        for source in ['log_component_status("load")',
+                       'log_component_status("toggle")',
+                       'log_component_status("flip")']:
+            self.assertIn(source, s)
+        # DLSZIKA staged-pair verdict is its own log, never
+        # conflated with the packed export_verify.
+        for token in ["dlszika_export begin blocks=%u",
+                      "dlszika_export done verified=%d",
+                      "dlszika_export status state=2",
+                      "dlszika_export_verified=%d"]:
+            self.assertIn(token, s)
     def test_flicker_guard_logs_at_load(self):
         s = (ROOT/"platform/ps4/goldhen/plugin/main.c").read_text()
         load = s[s.index("plugin_load("):s.index("plugin_unload(")]

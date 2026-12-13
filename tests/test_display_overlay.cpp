@@ -213,6 +213,68 @@ int main() {
                s, buf_cached, sizeof(buf_cached), mstaging, 3800,
                0, bw, bh, offs) == 0);
   }
+  // Sorted opaque writes (device 197644 us row-major blit):
+  // strictly ascending offsets, byte-identical result to
+  // the row-major blit for opaque staging, partial alpha
+  // rejected, invalid list writes nothing, and the hot
+  // store stream is far below 1 ms on host.
+  {
+    static std::uint8_t opaque[512 * 2160 * 4];
+    for (std::uint32_t i = 0; i < 512u * 2160u; ++i) {
+      opaque[i * 4 + 0] = (std::uint8_t)(i * 7);
+      opaque[i * 4 + 1] = (std::uint8_t)(i * 13);
+      opaque[i * 4 + 2] = (std::uint8_t)(i * 29);
+      opaque[i * 4 + 3] = (i % 5 == 0) ? 0 : 255;
+    }
+    Rgba8Staging ostaging{opaque, 512, 2160, 512 * 4};
+    static DisplayOverlayWrite writes[77 * 77];
+    std::uint32_t count = 0;
+    assert(display_overlay_build_sorted_writes(
+        s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
+        writes, 77 * 77, &count));
+    assert(count > 4000 && count <= 77u * 77u);
+    for (std::uint32_t i = 1; i < count; ++i)
+      assert(writes[i].offset > writes[i - 1].offset);
+    static std::uint8_t buf_row[34 * 1024 * 1024];
+    static std::uint8_t buf_sorted[34 * 1024 * 1024];
+    std::memset(buf_row, 0x5a, sizeof(buf_row));
+    std::memcpy(buf_sorted, buf_row, sizeof(buf_row));
+    static std::uint32_t offs77[77 * 77];
+    assert(display_overlay_build_offsets(
+        s, DisplayGpuMode::neo, 17, 17, 77, 77, offs77));
+    assert(display_overlay_draw_offsets(
+               s, buf_row, sizeof(buf_row), ostaging, 17, 17,
+               77, 77, offs77) == count);
+    const auto bt0 = std::chrono::steady_clock::now();
+    assert(display_overlay_draw_sorted_writes(
+               s, buf_sorted, sizeof(buf_sorted), writes,
+               count) == count);
+    const auto bt1 = std::chrono::steady_clock::now();
+    const double blit_ms =
+        std::chrono::duration<double, std::milli>(bt1 - bt0)
+            .count();
+    std::printf("sorted bubble blit %u writes host %.3f ms\n",
+                count, blit_ms);
+    assert(blit_ms < 1.0);
+    assert(std::memcmp(buf_row, buf_sorted, sizeof(buf_row)) ==
+           0);
+    opaque[(17 * 512 + 17) * 4 + 3] = 128;
+    assert(!display_overlay_build_sorted_writes(
+        s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
+        writes, 77 * 77, &count));
+    opaque[(17 * 512 + 17) * 4 + 3] = 255;
+    assert(display_overlay_build_sorted_writes(
+        s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
+        writes, 77 * 77, &count));
+    writes[count - 1].offset =
+        (std::uint32_t)sizeof(buf_sorted);
+    std::memset(buf_sorted, 0x5a, sizeof(buf_sorted));
+    assert(display_overlay_draw_sorted_writes(
+               s, buf_sorted, sizeof(buf_sorted), writes,
+               count) == 0);
+    assert(buf_sorted[0] == 0x5a &&
+           buf_sorted[sizeof(buf_sorted) - 1] == 0x5a);
+  }
   // Bubble raster geometry is round: the non-transparent
   // set has a square bounding box, empty bbox corners (a
   // square fill would set them), and the four cardinal

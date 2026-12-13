@@ -81,6 +81,21 @@ static const uint32_t kPneGpuEnhanceDispatchSizeCandidates[] = {
   (sizeof(kPneGpuEnhanceDispatchSizeCandidates) / \
    sizeof(kPneGpuEnhanceDispatchSizeCandidates[0]))
 
+// Candidate sceGnmSetCsShader size arguments. Device
+// 2026-12-12: size=25 returned 0 but wrote extent=15, so
+// the budgeted 25-dword slot is not the driver's packet.
+// Probe the observed extent (15), the budget (25) and both
+// readings in bytes (60/100) into sentinel scratch, never
+// submitted; the arm verdict above stays exact-25 until a
+// console run proves the real footprint and the DCB layout
+// is rebuilt around it.
+static const uint32_t kPneGpuEnhanceSetSizeCandidates[] = {
+    15u, 25u, 60u, 100u};
+#define PNE_GPU_ENHANCE_SET_SIZE_CANDIDATES \
+  (sizeof(kPneGpuEnhanceSetSizeCandidates) / \
+   sizeof(kPneGpuEnhanceSetSizeCandidates[0]))
+#define PNE_GPU_ENHANCE_SET_PROBE_SCRATCH_DWORDS 64u
+
 static inline void pne_gpu_enhance_encode_fill_sentinel(
     uint32_t* buf, uint32_t dwords) {
   if (!buf) return;
