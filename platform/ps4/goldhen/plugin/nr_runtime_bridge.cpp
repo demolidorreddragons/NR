@@ -3,7 +3,6 @@
 // device calls. See nr_runtime_bridge.h for the contract.
 #include "nr_runtime_bridge.h"
 
-#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <pthread.h>
@@ -274,10 +273,10 @@ pthread_mutex_t g_state_mutex = PTHREAD_MUTEX_INITIALIZER;
 // Every menu.open mutation re-syncs this mirror under the
 // state lock (sync_menu_open_mirror); readers load it
 // atomically and always get the true open state.
-std::atomic<bool> g_menu_open_mirror{false};
+volatile int g_menu_open_mirror = 0;  // __atomic, no <atomic> (STL threading breaks PRX)
 void sync_menu_open_mirror() {
-  g_menu_open_mirror.store(g_state.menu.open,
-                           std::memory_order_release);
+  __atomic_store_n(&g_menu_open_mirror,
+                   g_state.menu.open ? 1 : 0, __ATOMIC_RELEASE);
 }
 
 struct StateLock {
@@ -1798,7 +1797,7 @@ int pne_nr_runtime_menu_is_open(void) {
   // try-lock reported "closed" under flip-thread contention
   // and starved menu navigation. Safe from any thread,
   // including the pad detours on game threads.
-  return g_menu_open_mirror.load(std::memory_order_acquire)
+  return __atomic_load_n(&g_menu_open_mirror, __ATOMIC_ACQUIRE)
              ? 1
              : 0;
 }
