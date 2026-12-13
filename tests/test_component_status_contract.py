@@ -66,6 +66,22 @@ class ComponentStatus(unittest.TestCase):
                       "cost_blocker=%s",
                       "may_present_generated=%d"]:
             self.assertIn(token, s)
+    def test_fg_evaluation_decoupled_from_bubble_and_export(self):
+        s = (ROOT/"platform/ps4/goldhen/plugin/main.c").read_text()
+        # FG opt-ins are read in the bubble-not-ready branch and
+        # an opted-in FG stage falls through instead of the old
+        # unconditional continue that made the arm unreachable.
+        not_ready = s[s.index("if (!ready) {"):]
+        not_ready = not_ready[:not_ready.index("Draw into the queued")]
+        self.assertIn("fg_substitute_read_opt_in()", not_ready)
+        self.assertIn("pne_fg_evaluation_allowed(", not_ready)
+        # The FG block is not gated on the export verdict; only
+        # boundary load + neural dispatch wait for it.
+        self.assertNotIn("if (atomic_load(&g_export_state) == 2) {\n   // Terminal", s)
+        self.assertIn("const int export_done =", s)
+        self.assertIn("if (export_done && boundary_state == 0)", s)
+        self.assertIn("fg_cost_calibration calibrated=%d", s)
+        self.assertIn("presented=0 may_present_generated=%d", s)
     def test_audit_doc_lists_components(self):
         d = (ROOT/"docs/NEXT_VERSION_AUDIT.md").read_text()
         for name in DOC_NAMES:

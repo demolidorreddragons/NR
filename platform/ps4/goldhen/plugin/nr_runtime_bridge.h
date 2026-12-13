@@ -595,6 +595,40 @@ typedef struct PneNrFgSynthesisResult {
 PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
     const PneNrFgSynthesisInput* input);
 
+// No-present synthesis-cost calibration (fg_synthesis_gate.h):
+// runs the real 500/500 block synthesis once over the supplied
+// pair into the owned surface and discards the content. It
+// never arms or presents anything and may_present_generated
+// is always 0; the only product is measured_us, the console
+// cost evidence the synthesis gate requires (which synthesis
+// itself could never produce while the gate blocked it for
+// being unmeasured). Caller enforces one shot per load and
+// overwrites the surface before any arm.
+typedef struct PneNrFgCalibrationInput {
+  const void* previous;
+  const void* current;
+  void* generated;  // owned surface; content discarded
+  uint32_t width;
+  uint32_t height;
+  uint32_t pitch;  // pixels, >= width
+  int substitute_opt_in;
+  int synthesis_opt_in;
+  int stage1_proven;  // executed raw-copy proof closed
+  int already_calibrated;
+  PneNrClockUsFn clock_us;  // required: no clock, no cost
+} PneNrFgCalibrationInput;
+typedef struct PneNrFgCalibrationResult {
+  int calibrated;             // synthesis ran and was timed
+  int may_present_generated;  // always 0
+  const char* blocker;        // "none" only when calibrated
+  uint32_t blocks_total;
+  uint32_t blocks_matched;
+  uint32_t blocks_fallback;
+  uint64_t measured_us;  // 0 unless calibrated
+} PneNrFgCalibrationResult;
+PneNrFgCalibrationResult pne_nr_runtime_fg_calibrate_cost(
+    const PneNrFgCalibrationInput* input);
+
 #ifdef __cplusplus
 }
 #endif

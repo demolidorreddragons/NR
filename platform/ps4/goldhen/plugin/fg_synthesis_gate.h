@@ -201,6 +201,56 @@ static inline const char* pne_fg_stage2_blocker(
   if (!synthesis_blocker) return "fg_synthesis_input_missing";
   return synthesis_blocker;
 }
+
+// FG evaluation independence (root cause, a600648 klog):
+// the substitute/own-flip arm, surface preparation, opt-in
+// reads and fg_stage log used to run only after the bubble
+// gate was ready AND the DLSZIKA export verification had
+// finished, so on a title whose bubble never proved
+// (scanout_timing_unproven) FG never evaluated at all --
+// opt-ins were not even read, no surface was prepared, and
+// may_present_generated=0 named no FG blocker. FG is an
+// independent plugin path: neither the bubble/overlay gate
+// nor the neural export verdict is an FG proof, and neither
+// may gate FG evaluation. The only entry condition is an FG
+// opt-in (substitute or own-flip); every presentation gate
+// downstream is unchanged.
+static inline int pne_fg_evaluation_allowed(
+    int substitute_opt_in, int own_flip_opt_in) {
+  return substitute_opt_in == 1 || own_flip_opt_in == 1;
+}
+
+// No-present cost calibration: the synthesis gate requires a
+// console-measured cost, but synthesis itself was the only
+// way to measure it and the gate blocked synthesis first --
+// a circular gate no device run could ever close. One
+// calibration run breaks it honestly: after the stage-1
+// raw-copy proof, behind both opt-ins, synthesis runs once
+// into the owned surface and the content is discarded (never
+// armed, never presented, may_present_generated stays 0);
+// only the measured time is kept. One shot per load.
+static inline const char* pne_fg_calibration_blocker(
+    int substitute_opt_in, int synthesis_opt_in,
+    int stage1_proven, int already_calibrated, uint32_t width,
+    uint32_t height, uint32_t pitch) {
+  if (!substitute_opt_in)
+    return "fg_substitute_opt_in_missing";
+  if (!synthesis_opt_in) return "fg_synthesis_opt_in_missing";
+  if (!stage1_proven) return "fg_stage2_waiting_stage1_proof";
+  if (already_calibrated) return "fg_cost_already_calibrated";
+  if (!width || !height || pitch < width)
+    return "fg_synthesis_geometry_invalid";
+  return "none";
+}
+// A calibration measured on raw tiled storage times block
+// matching over scrambled neighbours: real console evidence
+// for the log, but not a proven linear-synthesis cost, so it
+// must not feed the synthesis gate. Only a linear surface's
+// calibration is the same work the gate budgets.
+static inline uint64_t pne_fg_calibrated_cost_us(
+    uint64_t measured_us, int32_t tiling_mode) {
+  return tiling_mode == 1 ? measured_us : 0;
+}
 #ifdef __cplusplus
 }
 #endif
