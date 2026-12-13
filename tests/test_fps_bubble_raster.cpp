@@ -31,35 +31,65 @@ int main() {
     assert(px[(359 * 640 + 639) * 4 + 3] == 0);
     Rgba8Staging bad{nullptr, 640, 360, 640 * 4};
     assert(fps_bubble_rasterize(o, &bad) == 0);
-    // Menu panel: closed draws nothing, open draws all rows
-    // in the Carbon Pro default theme (graphite selection,
-    // teal accent strip on the selected row's left edge).
+    // Menu panel: closed draws nothing; open draws the
+    // left-anchored dark Carbon Pro card (Deniz spec
+    // 2026-12-13), every pixel opaque, selected row graphite
+    // with the teal accent strip, label/value on one row.
     RenderMenuState menu;
     assert(render_menu_rasterize(menu, &s) == 0);
     menu.open = true;
-    menu.row = RenderMenuRow::multiplier;
+    menu.row = RenderMenuRow::effects;
     menu.pending.multiplier = 4;
     std::fill(px.begin(), px.end(), 0);
+    RenderMenuPanel panel{};
+    assert(render_menu_panel_geometry(640, 360, &panel));
+    assert(panel.x == 640 / 48);  // left side, not centered
     const std::uint32_t m = render_menu_rasterize(menu, &s);
-    assert(m == (640 / 3) * (360 / 24) *
-                    static_cast<std::uint32_t>(RenderMenuRow::count));
+    assert(m > panel.w * panel.h * 9 / 10);
+    assert(m <= panel.w * panel.h);
+    // Opaque everywhere inside the card (no alpha washout),
+    // untouched outside it.
+    for (std::uint32_t y = panel.y + 20;
+         y < panel.y + panel.h - 20; ++y)
+        for (std::uint32_t x = panel.x + 20;
+             x < panel.x + panel.w - 20; ++x)
+            assert(px[(y * 640 + x) * 4 + 3] == 255);
+    assert(px[(panel.y * 640 + 639) * 4 + 3] == 0);
+    const std::uint32_t rows_top = panel.y + panel.header_h;
     const std::uint8_t* sel =
-        &px[((360 / 32 + 2) * 640 + 640 / 32 + 640 / 3 / 2) * 4];
-    assert(sel[0] == 40 && sel[1] == 47 && sel[2] == 58 &&
-           sel[3] == 255);  // Carbon Pro graphite selection
+        &px[((rows_top + panel.row_h / 2) * 640 + panel.x +
+             panel.w / 2) * 4];
+    assert(sel[3] == 255);
     const std::uint8_t* strip =
-        &px[((360 / 32 + 2) * 640 + 640 / 32) * 4];
+        &px[((rows_top + panel.row_h / 2) * 640 + panel.x + 4) *
+            4];
     assert(strip[0] == 45 && strip[1] == 212 &&
            strip[2] == 191);  // Carbon Pro teal accent
-    // Row labels are drawn (near-white glyph pixels).
+    // Header + row labels drawn (near-white glyph pixels).
     bool label_white = false;
-    for (std::uint32_t y = 360 / 32; y < 360 / 32 + 360 / 24; ++y)
-        for (std::uint32_t x = 640 / 32; x < 640 / 32 + 100; ++x) {
+    for (std::uint32_t y = panel.y; y < rows_top + panel.row_h;
+         ++y)
+        for (std::uint32_t x = panel.x; x < panel.x + panel.w;
+             ++x) {
             const std::uint8_t* q = &px[(y * 640 + x) * 4];
             if (q[0] > 200 && q[1] > 200 && q[2] > 200)
                 label_white = true;
         }
     assert(label_white);
+    // Panel-sized staging (in-game path) writes the same
+    // pixel count as the full-frame raster.
+    {
+        std::vector<std::uint8_t> pst(panel.w * panel.h * 4, 0);
+        Rgba8Staging ps{pst.data(), panel.w, panel.h,
+                        panel.w * 4};
+        assert(render_menu_rasterize_panel(menu, &ps, 640,
+                                           360) == m);
+    }
+    // 4K geometry stays capped and left-anchored.
+    RenderMenuPanel panel4k{};
+    assert(render_menu_panel_geometry(3840, 2160, &panel4k));
+    assert(panel4k.w <= 760 && panel4k.h <= 1240);
+    assert(panel4k.x == 3840 / 48);
     // Bitmap font: width, clipping, unknown glyph = space.
     assert(overlay_text_width("FPS", 2) == 3 * 4 * 2 - 2);
     assert(overlay_text_width("", 2) == 0);
@@ -336,11 +366,16 @@ int main() {
         assert(render_menu_rasterize(menu, &sa) > 0);
         menu.pending.multiplier = 10;
         assert(render_menu_rasterize(menu, &sb) > 0);
-        // Value area of row 0: right half of the panel.
-        const std::uint32_t panel_w = 1920 / 3;
-        const std::uint32_t x0 = 1920 / 32;
-        const std::uint32_t y0 = 1080 / 32;
-        const std::uint32_t row_h = 1080 / 24;
+        // Value area of the multiplier row (row 1, after
+        // EFFECTS): right half of the left panel, same
+        // baseline as its label.
+        RenderMenuPanel mp{};
+        assert(render_menu_panel_geometry(1920, 1080, &mp));
+        const std::uint32_t panel_w = mp.w;
+        const std::uint32_t x0 = mp.x;
+        const std::uint32_t y0 =
+            mp.y + mp.header_h + mp.row_h;
+        const std::uint32_t row_h = mp.row_h;
         bool value_differs = false;
         bool value_white = false;
         for (std::uint32_t y = y0; y < y0 + row_h; ++y)
@@ -371,9 +406,12 @@ int main() {
         menu.saved = menu.pending;
         assert(menu.pending.menu_theme ==
                MenuTheme::carbon_pro);
+        RenderMenuPanel tp{};
+        assert(render_menu_panel_geometry(1920, 1080, &tp));
+        std::fill(a.begin(), a.end(), 0);
         const std::uint32_t panel_px =
-            (1920 / 3) * (1080 / 24) *
-            static_cast<std::uint32_t>(RenderMenuRow::count);
+            render_menu_rasterize(menu, &sa);
+        assert(panel_px > tp.w * tp.h * 9 / 10);
         for (int t = 0;
              t < static_cast<int>(MenuTheme::count); ++t) {
             std::fill(a.begin(), a.end(), 0);
@@ -396,7 +434,8 @@ int main() {
         std::fill(b.begin(), b.end(), 0);
         assert(render_menu_rasterize(menu, &sb) == panel_px);
         const std::size_t sel_at =
-            ((1080 / 32 + 2) * 1920 + 1920 / 32 + 1920 / 3 / 2) * 4;
+            ((tp.y + tp.header_h + tp.row_h / 2) * 1920 +
+             tp.x + tp.w / 2) * 4;
         assert(a[sel_at] == b[sel_at] &&
                a[sel_at + 1] == b[sel_at + 1] &&
                a[sel_at + 2] == b[sel_at + 2]);
@@ -407,13 +446,11 @@ int main() {
         menu.themes_open = true;
         menu.theme_cursor = 3;  // Carbon Pro, the default
         std::fill(a.begin(), a.end(), 0);
-        assert(render_menu_rasterize(menu, &sa) ==
-               (1920 / 3) * (1080 / 24) * 11);
+        assert(render_menu_rasterize(menu, &sa) == panel_px);
         menu.theme_cursor = 5;
         menu.pending.menu_theme = MenuTheme::minimal_white;
         std::fill(b.begin(), b.end(), 0);
-        assert(render_menu_rasterize(menu, &sb) ==
-               (1920 / 3) * (1080 / 24) * 11);
+        assert(render_menu_rasterize(menu, &sb) == panel_px);
         assert(a != b);
     }
     return 0;

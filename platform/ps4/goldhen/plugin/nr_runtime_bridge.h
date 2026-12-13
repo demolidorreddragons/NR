@@ -336,6 +336,12 @@ enum PneNrMenuFlags {
 };
 int pne_nr_runtime_menu_open(uint64_t title_key);
 uint32_t pne_nr_runtime_menu_action(uint32_t action);
+int pne_nr_runtime_menu_is_open(void);
+// Serialize the config store (after a menu save) for the
+// device layer to persist to the menu app's config path.
+// Returns bytes written (0 = buffer too small/invalid).
+uint32_t pne_nr_runtime_serialize_config(char* out,
+                                         uint32_t capacity);
 // Rasterize menu (when open) or FPS bubble into RGBA8 staging.
 // Returns pixels written; blit into the title frame still
 // needs the qualified adapter (see blit plan below).
@@ -512,6 +518,7 @@ enum PneNrLayoutWinner {
 typedef struct PneNrOverlayDiag {
   uint32_t reason;
   int overlay_on;
+  int menu_open;
   uint64_t score_base;
   uint64_t score_neo;
   int layout_winner;  // PneNrLayoutWinner

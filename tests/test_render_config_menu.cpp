@@ -148,6 +148,18 @@ int main() {
     auto v = render_menu_update(&menu, &menu_store, RenderMenuAction::none);
     assert(v.open && v.plain_flip &&
            v.pending.multiplier == kUniversalDefaultMultiplier);
+    // Master effects switch is the first row, default ON.
+    assert(menu.row == RenderMenuRow::effects);
+    assert(v.pending.effects_enabled);
+    v = render_menu_update(&menu, &menu_store,
+                           RenderMenuAction::right);
+    assert(!v.pending.effects_enabled);
+    v = render_menu_update(&menu, &menu_store,
+                           RenderMenuAction::left);
+    assert(v.pending.effects_enabled);
+    render_menu_update(&menu, &menu_store,
+                       RenderMenuAction::down);
+    assert(menu.row == RenderMenuRow::multiplier);
     for (int i = 0; i < 12; ++i) {
         v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
     }
@@ -483,10 +495,26 @@ int main() {
                BubbleStyle::purple_pink);
         assert(fg_back.bubble_size_index == 9);
         assert(fg_back.menu_theme == MenuTheme::neon_jelly);
-        // Serialized form is V8 (theme is the 21st field,
-        // in Deniz's exact theme order).
+        // Serialized form is V9 (effects switch is the 22nd
+        // field, after the theme in Deniz's exact order).
         assert(std::string(fg_text).rfind(
-                   "PNE_RENDER_CONFIG_V8\n", 0) == 0);
+                   "PNE_RENDER_CONFIG_V9\n", 0) == 0);
+        // V8 (no effects field) loads with effects ON; V9
+        // persists OFF.
+        const char v8[] =
+            "PNE_RENDER_CONFIG_V8\n"
+            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4 3\n";
+        assert(render_config_store_deserialize(
+            &fg_loaded, v8, sizeof(v8) - 1));
+        assert(render_config_for_title(&fg_loaded, 42)
+                   .effects_enabled);
+        const char v9_off[] =
+            "PNE_RENDER_CONFIG_V9\n"
+            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4 3 0\n";
+        assert(render_config_store_deserialize(
+            &fg_loaded, v9_off, sizeof(v9_off) - 1));
+        assert(!render_config_for_title(&fg_loaded, 42)
+                    .effects_enabled);
         const char v3[] =
             "PNE_RENDER_CONFIG_V3\n"
             "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1\n";

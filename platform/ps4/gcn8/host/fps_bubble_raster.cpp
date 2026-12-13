@@ -480,8 +480,8 @@ MenuPalette menu_palette(MenuTheme theme) noexcept {
                     {253, 244, 255, 255}, {216, 180, 254, 255},
                     false};
         case MenuTheme::carbon_pro:  // default, carbon weave
-            return {{18, 20, 24, 255}, {28, 31, 38, 255},
-                    {40, 47, 58, 255}, {45, 212, 191, 255},
+            return {{13, 15, 19, 255}, {19, 22, 28, 255},
+                    {34, 42, 54, 255}, {45, 212, 191, 255},
                     {245, 247, 250, 255}, {148, 163, 184, 255},
                     true};
         case MenuTheme::aurora:  // northern-lights green
@@ -526,24 +526,178 @@ MenuTheme valid_theme(MenuTheme theme) noexcept {
                : MenuTheme::carbon_pro;
 }
 
-std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
-                                    Rgba8Staging* s) noexcept {
-    if (!menu.open || !s || !s->pixels || s->width == 0 ||
-        s->height == 0 || s->stride_bytes < s->width * 4)
-        return 0;
+
+// Menu panel geometry shared by the menu app (pane-sized
+// VideoOut buffer) and the in-game overlay (display buffer):
+// one centered card, capped so the in-game CPU blit into a
+// 3840x2160 tiled frame stays bounded. The old layout was a
+// width/3 panel with 23 full-height rows and a 3x5 font --
+// on device (2026-12-13 photo) it read as a stretched,
+// washed-out list with values floating away from labels.
+bool render_menu_panel_geometry(std::uint32_t width,
+                                std::uint32_t height,
+                                RenderMenuPanel* out) noexcept {
+    if (!out || width < 320 || height < 240) return false;
+    const std::uint32_t unit = height >= 1440 ? 2 : 1;
+    // Left-side panel (Deniz spec 2026-12-13): dark opaque
+    // card anchored to the left edge, game visible right.
+    std::uint32_t panel_w = width * 46 / 100;
+    if (panel_w > 760) panel_w = 760;
+    if (panel_w < 300) panel_w = 300;
+    std::uint32_t panel_h = height * 94 / 100;
+    if (panel_h > 1240) panel_h = 1240;
+    std::uint32_t header_h = 64 * unit;
+    if (header_h > height / 10) header_h = height / 10;
+    std::uint32_t footer_h = 40 * unit;
+    if (footer_h > height / 16) footer_h = height / 16;
     const std::uint32_t rows =
         static_cast<std::uint32_t>(RenderMenuRow::count);
-    const std::uint32_t panel_w = s->width / 3;
-    const std::uint32_t row_h = s->height / 24;
-    if (panel_w < 40 || row_h < 4 || row_h * rows > s->height) return 0;
-    const std::uint32_t x0 = s->width / 32;
-    // 23 rows at height/24: top margin height/32 keeps the
-    // panel inside the frame (height/16 overflowed).
-    const std::uint32_t y0 = s->height / 32;
-    if (x0 + panel_w > s->width || y0 + row_h * rows > s->height)
+    if (panel_h <= header_h + footer_h + rows * 10) return false;
+    out->x = width / 48;
+    out->y = (height - panel_h) / 2;
+    out->w = panel_w;
+    out->h = panel_h;
+    out->header_h = header_h;
+    out->footer_h = footer_h;
+    out->row_h = (panel_h - header_h - footer_h) / rows;
+    out->unit = unit;
+    return out->row_h >= 10;
+}
+
+namespace {
+// 11x14 bold bitmap font for menu text (glyphs rendered
+// from DejaVu Sans Bold; the 3x5 overlay font stays for the
+// bubble digits only). Bit 10 = leftmost pixel.
+struct MenuGlyph { char c; std::uint16_t rows[14]; };
+constexpr MenuGlyph kMenuFont[] = {
+    {'A', {0x0,0x78,0xf8,0xfc,0xfc,0x1dc,0x1ce,0x1ce,0x3fe,0x387,0x707,0x707,0x0,0x0}},
+    {'B', {0x0,0x3fc,0x39e,0x38e,0x38e,0x38e,0x3fc,0x38e,0x38e,0x38e,0x38e,0x3fc,0x0,0x0}},
+    {'C', {0x0,0x7e,0x1e2,0x3c0,0x380,0x380,0x380,0x380,0x380,0x3c0,0x1e2,0x7e,0x0,0x0}},
+    {'D', {0x0,0x3fc,0x38e,0x387,0x387,0x383,0x383,0x383,0x387,0x387,0x38e,0x3fc,0x0,0x0}},
+    {'E', {0x0,0x1fe,0x1c0,0x1c0,0x1c0,0x1c0,0x1fe,0x1c0,0x1c0,0x1c0,0x1c0,0x1fe,0x0,0x0}},
+    {'F', {0x0,0x1fe,0x1c0,0x1c0,0x1c0,0x1c0,0x1fe,0x1c0,0x1c0,0x1c0,0x1c0,0x1c0,0x0,0x0}},
+    {'G', {0x0,0x7f,0x1e3,0x3c0,0x380,0x380,0x38f,0x387,0x387,0x3c7,0x1e7,0x7f,0x0,0x0}},
+    {'H', {0x0,0x70e,0x70e,0x70e,0x70e,0x70e,0x7fe,0x70e,0x70e,0x70e,0x70e,0x70e,0x0,0x0}},
+    {'I', {0x0,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x0,0x0}},
+    {'J', {0x0,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70}},
+    {'K', {0x0,0x70e,0x71c,0x738,0x7f0,0x7e0,0x7e0,0x7f0,0x778,0x73c,0x71e,0x70f,0x0,0x0}},
+    {'L', {0x0,0x1c0,0x1c0,0x1c0,0x1c0,0x1c0,0x1c0,0x1c0,0x1c0,0x1c0,0x1c0,0x1fe,0x0,0x0}},
+    {'M', {0x0,0x707,0x78f,0x78f,0x7df,0x7df,0x6fb,0x6fb,0x673,0x673,0x603,0x603,0x0,0x0}},
+    {'N', {0x0,0x78e,0x78e,0x7ce,0x7ee,0x7ee,0x77e,0x73e,0x73e,0x71e,0x71e,0x70e,0x0,0x0}},
+    {'O', {0x0,0x1f8,0x38e,0x70e,0x707,0x707,0x707,0x707,0x707,0x70e,0x38e,0x1f8,0x0,0x0}},
+    {'P', {0x0,0x3fc,0x38e,0x38e,0x38e,0x38e,0x38e,0x3fc,0x380,0x380,0x380,0x380,0x0,0x0}},
+    {'Q', {0x0,0x1f8,0x38e,0x70e,0x707,0x707,0x707,0x707,0x707,0x70e,0x38e,0x1fc,0x1c,0xe}},
+    {'R', {0x0,0x3fc,0x39e,0x38e,0x38e,0x38e,0x39c,0x3f8,0x39c,0x38e,0x38f,0x387,0x0,0x0}},
+    {'S', {0x0,0xfc,0x18c,0x380,0x380,0x3f8,0x1fc,0xfe,0x1e,0xe,0x31c,0x3f8,0x0,0x0}},
+    {'T', {0x0,0x7fe,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x70,0x0,0x0}},
+    {'U', {0x0,0x387,0x387,0x387,0x387,0x387,0x387,0x387,0x387,0x387,0x1ce,0xfc,0x0,0x0}},
+    {'V', {0x0,0x707,0x787,0x387,0x38e,0x1ce,0x1ce,0x1dc,0xfc,0xfc,0xf8,0x78,0x0,0x0}},
+    {'W', {0x0,0x471,0x471,0x679,0x6f9,0x6db,0x6db,0x7cf,0x7cf,0x78f,0x38f,0x0,0x0,0x0}},
+    {'X', {0x0,0x387,0x3ce,0x1de,0xfc,0xf8,0x78,0xf8,0xfc,0x1de,0x38e,0x787,0x0,0x0}},
+    {'Y', {0x0,0x70f,0x38e,0x3de,0x1fc,0xf8,0xf8,0x70,0x70,0x70,0x70,0x70,0x0,0x0}},
+    {'Z', {0x0,0x3fe,0x1e,0x3e,0x3c,0x78,0xf8,0x1f0,0x1e0,0x3c0,0x3c0,0x3fe,0x0,0x0}},
+    {'0', {0x0,0x7c,0xce,0x1ce,0x1c7,0x1c7,0x1c7,0x1c7,0x1c7,0x1ce,0xce,0x7c,0x0,0x0}},
+    {'1', {0x0,0x78,0xb8,0x38,0x38,0x38,0x38,0x38,0x38,0x38,0x38,0xff,0x0,0x0}},
+    {'2', {0x0,0xf8,0x19e,0xe,0xe,0xe,0x1c,0x3c,0x78,0xf0,0x1e0,0x1fe,0x0,0x0}},
+    {'3', {0x0,0xfc,0x19e,0xe,0xe,0x1e,0x7c,0x1e,0xe,0xe,0x11e,0xfc,0x0,0x0}},
+    {'4', {0x0,0x1c,0x3c,0x7c,0xfc,0xdc,0x1dc,0x19c,0x1ff,0x1c,0x1c,0x1c,0x0,0x0}},
+    {'5', {0x0,0x1fe,0x1c0,0x1c0,0x1c0,0x1fc,0x18e,0xe,0xf,0xe,0x18e,0xfc,0x0,0x0}},
+    {'6', {0x0,0x7c,0xe2,0x1c0,0x1c0,0x1fc,0x1ee,0x1c7,0x1c7,0x1c7,0xee,0x7c,0x0,0x0}},
+    {'7', {0x0,0x1fe,0xe,0xe,0x1e,0x1c,0x3c,0x38,0x78,0x70,0x70,0xe0,0x0,0x0}},
+    {'8', {0x0,0xfc,0x1ce,0x1ce,0x1ce,0xce,0xfc,0x1ce,0x1c7,0x1c7,0x1ce,0xfc,0x0,0x0}},
+    {'9', {0x0,0x78,0x1cc,0x1ce,0x1ce,0x1cf,0x1cf,0xff,0xe,0xe,0x19c,0xf8,0x0,0x0}},
+    {' ', {0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0}},
+    {'-', {0x0,0x0,0x0,0x0,0x0,0x0,0x7c,0x7c,0x0,0x0,0x0,0x0,0x0,0x0}},
+    {'/', {0x0,0x8,0x18,0x18,0x18,0x30,0x30,0x30,0x60,0x60,0x60,0xc0,0xc0,0x0}},
+    {'.', {0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x70,0x70,0x70,0x0,0x0}},
+    {':', {0x0,0x0,0x0,0x0,0x30,0x30,0x30,0x0,0x0,0x30,0x30,0x30,0x0,0x0}},
+    {'%', {0x0,0x706,0x58c,0x198,0x598,0x5b0,0x727,0x6d,0xcc,0xcc,0x18d,0x307,0x0,0x0}},
+    {'+', {0x0,0x0,0x60,0x60,0x60,0x60,0x7fe,0x7fe,0x60,0x60,0x60,0x60,0x0,0x0}},
+    {'(', {0x0,0x38,0x70,0x70,0x60,0xe0,0xe0,0xe0,0xe0,0xe0,0x60,0x70,0x70,0x38}},
+    {')', {0x0,0xe0,0x60,0x70,0x70,0x30,0x38,0x38,0x38,0x30,0x70,0x70,0x60,0xe0}},
+    {'<', {0x0,0x0,0x0,0x6,0x1e,0xfc,0x3e0,0x780,0x3e0,0xfc,0x1e,0x6,0x0,0x0}},
+    {'>', {0x0,0x0,0x0,0x600,0x7c0,0x1f8,0x7e,0xe,0x3e,0x1f8,0x7c0,0x600,0x0,0x0}},
+};
+const std::uint16_t* menu_glyph_rows(char c) noexcept {
+    if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+    for (const MenuGlyph& g : kMenuFont)
+        if (g.c == c) return g.rows;
+    return kMenuFont[36].rows;  // space
+}
+std::uint32_t menu_text_width(const char* text,
+                              std::uint32_t scale) noexcept {
+    std::uint32_t n = 0;
+    while (text && text[n]) ++n;
+    return n ? n * 12 * scale - scale : 0;
+}
+void menu_text(Rgba8Staging* s, std::int32_t ox, std::int32_t oy,
+               std::uint32_t x, std::uint32_t y,
+               std::uint32_t scale, const char* text,
+               Rgba color) noexcept {
+    for (std::uint32_t i = 0; text && text[i]; ++i) {
+        const std::uint16_t* rows = menu_glyph_rows(text[i]);
+        const std::uint32_t gx = x + i * 12 * scale;
+        for (std::uint32_t row = 0; row < 14; ++row)
+            for (std::uint32_t col = 0; col < 11; ++col) {
+                if (!(rows[row] & (1u << (10 - col)))) continue;
+                for (std::uint32_t sy = 0; sy < scale; ++sy)
+                    for (std::uint32_t sx = 0; sx < scale; ++sx) {
+                        const std::int32_t px =
+                            ox + static_cast<std::int32_t>(
+                                     gx + col * scale + sx);
+                        const std::int32_t py =
+                            oy + static_cast<std::int32_t>(
+                                     y + row * scale + sy);
+                        if (px >= 0 && py >= 0 &&
+                            px < static_cast<std::int32_t>(s->width) &&
+                            py < static_cast<std::int32_t>(s->height))
+                            put(s, static_cast<std::uint32_t>(px),
+                                static_cast<std::uint32_t>(py),
+                                color.r, color.g, color.b);
+                    }
+            }
+    }
+}
+bool row_has_bar(RenderMenuRow row) noexcept {
+    switch (row) {
+        case RenderMenuRow::multiplier:
+        case RenderMenuRow::temporal_strength:
+        case RenderMenuRow::tile_budget:
+        case RenderMenuRow::sharpness:
+        case RenderMenuRow::veil_reduction:
+        case RenderMenuRow::vibrance:
+        case RenderMenuRow::clarity:
+        case RenderMenuRow::deep_blacks:
+        case RenderMenuRow::color_temperature:
+        case RenderMenuRow::bubble_size:
+            return true;
+        default:
+            return false;
+    }
+}
+}  // namespace
+
+namespace {
+std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
+                                       Rgba8Staging* s,
+                                       std::uint32_t frame_w,
+                                       std::uint32_t frame_h,
+                                       std::int32_t ox,
+                                       std::int32_t oy) noexcept {
+    RenderMenuPanel panel{};
+    if (!render_menu_panel_geometry(frame_w, frame_h, &panel))
         return 0;
+    auto put_at = [&](std::uint32_t x, std::uint32_t y, Rgba c) {
+        const std::int32_t px = ox + static_cast<std::int32_t>(x);
+        const std::int32_t py = oy + static_cast<std::int32_t>(y);
+        if (px >= 0 && py >= 0 &&
+            px < static_cast<std::int32_t>(s->width) &&
+            py < static_cast<std::int32_t>(s->height))
+            put(s, static_cast<std::uint32_t>(px),
+                static_cast<std::uint32_t>(py), c.r, c.g, c.b);
+    };
     static const char* const kLabels[] = {
-        "MULTIPLIER", "MODE", "FPS TARGET", "DYN RES",
+        "EFFECTS", "MULTIPLIER", "MODE", "FPS TARGET", "DYN RES",
         "TEMPORAL", "TILE BUDGET", "SHARPNESS", "VEIL",
         "VIBRANCE", "CLARITY", "DEEP BLACKS", "COLOR TEMP",
         "ENHANCE", "FPS COUNTER", "PREDICTION", "FRAME GEN",
@@ -554,145 +708,223 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
                       static_cast<std::size_t>(
                           RenderMenuRow::count),
                   "one label per menu row");
-    // Label left, value text right, percent bar as a thin
-    // strip along the row bottom. The value is the point:
-    // a bar alone cannot tell PERF from BALANCED, OFF from
-    // AUTO, or 30 from UNLOCKED. Font scale follows the row
-    // height (the old fixed scale 2 was 6x10 px glyphs on a
-    // 2160p panel), shrunk until the longest label and the
-    // longest value ("MINIMAL WHITE") both fit their areas.
-    const std::uint32_t label_w = panel_w * 52 / 100;
-    const std::uint32_t value_w = panel_w - label_w - 8;
-    std::uint32_t scale = row_h / 14;
-    if (scale < 1) scale = 1;
-    if (scale > 8) scale = 8;
-    while (scale > 1 &&
-           (overlay_text_width("BUBBLE STYLE", scale) > label_w ||
-            overlay_text_width("MINIMAL WHITE", scale) > value_w ||
-            5 * scale > row_h))
-        --scale;
-    const std::uint32_t bar_h = row_h >= 12 ? 3 : 1;
     const MenuTheme theme = valid_theme(menu.pending.menu_theme);
     const MenuPalette pal = menu_palette(theme);
-    const std::uint32_t weave_cell = row_h / 8 >= 2 ? row_h / 8 : 2;
-    const std::uint32_t accent_w = panel_w / 80 >= 2 ? panel_w / 80 : 2;
+    const std::uint32_t unit = panel.unit;
+    const std::uint32_t pad = 28 * unit;
+    const std::uint32_t radius = 18 * unit;
+    const std::uint32_t scale = panel.row_h >= 30 ? 2 : 1;
+    const std::uint32_t text_h = 14 * scale;
     auto panel_pixel = [&](std::uint32_t x, std::uint32_t y) {
-        if (pal.carbon_weave &&
-            ((x / weave_cell + y / weave_cell) % 2 == 0))
-            return pal.weave;
+        if (pal.carbon_weave) {
+            const std::uint32_t cell = 8 * unit;
+            if (((x / cell + y / cell) & 1u) == 0)
+                return pal.weave;
+        }
         return pal.panel;
     };
+    auto inside_panel = [&](std::uint32_t x, std::uint32_t y) {
+        const std::uint32_t lx = x - panel.x;
+        const std::uint32_t ly = y - panel.y;
+        const std::uint32_t cx = lx < radius ? radius - lx
+            : (lx >= panel.w - radius
+                   ? lx - (panel.w - radius - 1) : 0);
+        const std::uint32_t cy = ly < radius ? radius - ly
+            : (ly >= panel.h - radius
+                   ? ly - (panel.h - radius - 1) : 0);
+        return cx * cx + cy * cy <= radius * radius;
+    };
     std::uint32_t written = 0;
+    // Panel body (rounded card). Every written pixel is
+    // opaque (alpha 255): the in-game sorted-write blit
+    // rejects translucent pixels, and the app background is
+    // filled opaque separately.
+    for (std::uint32_t y = panel.y; y < panel.y + panel.h; ++y)
+        for (std::uint32_t x = panel.x; x < panel.x + panel.w;
+             ++x) {
+            if (!inside_panel(x, y)) continue;
+            Rgba px = panel_pixel(x, y);
+            const bool border =
+                x < panel.x + unit || y < panel.y + unit ||
+                x >= panel.x + panel.w - unit ||
+                y >= panel.y + panel.h - unit;
+            if (border) px = pal.accent;
+            put_at(x, y, px);
+            ++written;
+        }
+    // Header: title left, theme name right, accent rule.
+    {
+        const std::uint32_t ty =
+            panel.y + (panel.header_h - text_h) / 2;
+        menu_text(s, ox, oy, panel.x + pad, ty, scale,
+                  menu.themes_open ? "THEMES" : "DLSZIKA",
+                  pal.text);
+        char value[24];
+        if (render_menu_row_value_text(menu.pending,
+                                       RenderMenuRow::themes,
+                                       value, sizeof(value))) {
+            const std::uint32_t tw =
+                menu_text_width(value, scale);
+            if (tw + pad * 2 < panel.w)
+                menu_text(s, ox, oy, panel.x + panel.w - pad - tw, ty,
+                          scale, value, pal.accent);
+        }
+        for (std::uint32_t x = panel.x + pad;
+             x < panel.x + panel.w - pad; ++x)
+            for (std::uint32_t y = panel.y + panel.header_h -
+                                   2 * unit;
+                 y < panel.y + panel.header_h; ++y)
+                put_at(x, y, pal.accent);
+    }
+    // Footer: controls hint.
+    {
+        const char* hint =
+            "UP/DOWN MOVE  LEFT/RIGHT ADJUST  X SAVE  O BACK";
+        const std::uint32_t tw = menu_text_width(hint, 1);
+        const std::uint32_t ty = panel.y + panel.h -
+                                 panel.footer_h +
+                                 (panel.footer_h - 14) / 2;
+        if (tw + pad * 2 <= panel.w)
+            menu_text(s, ox, oy, panel.x + (panel.w - tw) / 2, ty, 1,
+                      hint, pal.muted);
+    }
+    const std::uint32_t rows_top = panel.y + panel.header_h;
     if (menu.themes_open) {
-        // Themes submenu: header + the 10 themes, each row
-        // previewing its own palette (swatch + accent), the
-        // cursor row in the previewed theme, "ACTIVE" on the
-        // saved theme. Panel frame uses the preview palette.
         const std::uint32_t theme_rows =
             static_cast<std::uint32_t>(MenuTheme::count);
-        const std::uint32_t total_rows = theme_rows + 1;
-        for (std::uint32_t r = 0; r < total_rows; ++r) {
-            const std::uint32_t row_y = y0 + r * row_h;
-            const bool header = r == 0;
-            const auto row_theme = static_cast<MenuTheme>(
-                header ? 0 : r - 1);
-            const MenuPalette row_pal =
-                header ? pal : menu_palette(row_theme);
-            const bool cursor =
-                !header && (r - 1) == menu.theme_cursor;
-            for (std::uint32_t y = row_y; y < row_y + row_h; ++y)
-                for (std::uint32_t x = x0; x < x0 + panel_w; ++x) {
-                    Rgba px = cursor ? pal.selected
-                                     : panel_pixel(x, y);
-                    if (x < x0 + accent_w)
-                        px = cursor ? pal.accent : row_pal.accent;
-                    // Swatch of this theme's selected color.
-                    if (!header && x >= x0 + label_w + 4 &&
-                        x < x0 + label_w + 4 + value_w / 3 &&
-                        y >= row_y + row_h / 4 &&
-                        y < row_y + row_h - row_h / 4)
-                        px = row_pal.selected;
-                    put(s, x, y, px.r, px.g, px.b);
-                    ++written;
-                }
-            if (5 * scale > row_h) continue;
-            const std::uint32_t text_y =
-                row_y + (row_h - 5 * scale) / 2;
-            if (header) {
-                overlay_text_rasterize(s, x0 + accent_w + 4,
-                                       text_y, scale, "THEMES",
-                                       pal.accent.r, pal.accent.g,
-                                       pal.accent.b);
-                continue;
-            }
+        const std::uint32_t row_h =
+            (panel.h - panel.header_h - panel.footer_h) /
+            theme_rows;
+        for (std::uint32_t r = 0; r < theme_rows; ++r) {
+            const auto row_theme = static_cast<MenuTheme>(r);
+            const MenuPalette row_pal = menu_palette(row_theme);
+            const bool cursor = r == menu.theme_cursor;
+            const std::uint32_t row_y = rows_top + r * row_h;
+            if (cursor)
+                for (std::uint32_t y = row_y; y < row_y + row_h;
+                     ++y)
+                    for (std::uint32_t x = panel.x + 2 * unit;
+                         x < panel.x + panel.w - 2 * unit; ++x) {
+                        if (!inside_panel(x, y)) continue;
+                        Rgba px = pal.selected;
+                        if (x < panel.x + 2 * unit + 6 * unit)
+                            px = pal.accent;
+                        put_at(x, y, px);
+                    }
+            // Theme swatch: its selected + accent colors.
+            const std::uint32_t sw = 44 * unit;
+            const std::uint32_t sw_x = panel.x + pad;
+            const std::uint32_t sw_y =
+                row_y + (row_h - 20 * unit) / 2;
+            for (std::uint32_t y = sw_y; y < sw_y + 20 * unit;
+                 ++y)
+                for (std::uint32_t x = sw_x; x < sw_x + sw; ++x)
+                    put_at(x, y, x < sw_x + sw / 2 ? row_pal.selected : row_pal.accent);
             TitleRenderConfig probe = menu.pending;
             probe.menu_theme = row_theme;
             char name[24];
+            const std::uint32_t ty =
+                row_y + (row_h - text_h) / 2;
             if (render_menu_row_value_text(
                     probe, RenderMenuRow::themes, name,
-                    sizeof(name)) &&
-                overlay_text_width(name, scale) <= label_w)
-                overlay_text_rasterize(
-                    s, x0 + accent_w + 4, text_y, scale, name,
-                    cursor ? pal.text.r : pal.muted.r,
-                    cursor ? pal.text.g : pal.muted.g,
-                    cursor ? pal.text.b : pal.muted.b);
+                    sizeof(name)))
+                menu_text(s, ox, oy, sw_x + sw + 16 * unit, ty, scale,
+                          name, cursor ? pal.text : pal.muted);
             if (row_theme == menu.saved.menu_theme) {
                 const std::uint32_t tw =
-                    overlay_text_width("ACTIVE", scale);
-                if (tw <= value_w)
-                    overlay_text_rasterize(
-                        s, x0 + panel_w - 4 - tw, text_y, scale,
-                        "ACTIVE", pal.accent.r, pal.accent.g,
-                        pal.accent.b);
+                    menu_text_width("ACTIVE", scale);
+                menu_text(s, ox, oy, panel.x + panel.w - pad - tw, ty,
+                          scale, "ACTIVE", pal.accent);
             }
         }
         return written;
     }
+    const std::uint32_t rows =
+        static_cast<std::uint32_t>(RenderMenuRow::count);
+    const std::uint32_t bar_x = panel.x + panel.w * 40 / 100;
+    const std::uint32_t bar_w = panel.w * 18 / 100;
     for (std::uint32_t r = 0; r < rows; ++r) {
         const bool selected =
             r == static_cast<std::uint32_t>(menu.row);
         const auto row = static_cast<RenderMenuRow>(r);
-        const std::uint32_t pct =
-            row_value_percent_clamped(menu.pending, row);
-        const std::uint32_t bar_w = value_w * pct / 100;
-        const std::uint32_t row_y = y0 + r * row_h;
-        for (std::uint32_t y = row_y; y < row_y + row_h; ++y)
-            for (std::uint32_t x = x0; x < x0 + panel_w; ++x) {
-                const bool in_bar =
-                    x >= x0 + label_w + 4 &&
-                    x < x0 + label_w + 4 + bar_w &&
-                    y >= row_y + row_h - bar_h - 1 &&
-                    y < row_y + row_h - 1;
-                Rgba px = selected ? pal.selected
-                                   : panel_pixel(x, y);
-                if (in_bar) px = pal.accent;
-                if (selected && x < x0 + accent_w) px = pal.accent;
-                put(s, x, y, px.r, px.g, px.b);
-                ++written;
-            }
-        if (5 * scale > row_h) continue;
-        const std::uint32_t text_y =
-            row_y + (row_h - 5 * scale) / 2;
-        if (overlay_text_width(kLabels[r], scale) <= label_w)
-            overlay_text_rasterize(
-                s, x0 + accent_w + 4, text_y, scale, kLabels[r],
-                selected ? pal.text.r : pal.muted.r,
-                selected ? pal.text.g : pal.muted.g,
-                selected ? pal.text.b : pal.muted.b);
+        const std::uint32_t row_y = rows_top + r * panel.row_h;
+        if (selected)
+            for (std::uint32_t y = row_y;
+                 y < row_y + panel.row_h; ++y)
+                for (std::uint32_t x = panel.x + 2 * unit;
+                     x < panel.x + panel.w - 2 * unit; ++x) {
+                    if (!inside_panel(x, y)) continue;
+                    Rgba px = pal.selected;
+                    if (x < panel.x + 2 * unit + 6 * unit)
+                        px = pal.accent;
+                    put_at(x, y, px);
+                }
+        // Label and value share one baseline (same text_y):
+        // the value can never drift a row away from its label.
+        const std::uint32_t ty =
+            row_y + (panel.row_h > text_h
+                         ? (panel.row_h - text_h) / 2
+                         : 0);
+        menu_text(s, ox, oy, panel.x + pad, ty, scale, kLabels[r],
+                  selected ? pal.text : pal.muted);
+        if (row_has_bar(row)) {
+            const std::uint32_t pct =
+                row_value_percent_clamped(menu.pending, row);
+            const std::uint32_t track_h = 6 * unit;
+            const std::uint32_t track_y =
+                row_y + (panel.row_h - track_h) / 2;
+            const std::uint32_t fill_w = bar_w * pct / 100;
+            for (std::uint32_t y = track_y;
+                 y < track_y + track_h; ++y)
+                for (std::uint32_t x = bar_x; x < bar_x + bar_w;
+                     ++x) {
+                    const Rgba px = x < bar_x + fill_w
+                                        ? pal.accent
+                                        : pal.selected;
+                    put_at(x, y, px);
+                }
+        }
         char value[24];
         if (render_menu_row_value_text(menu.pending, row, value,
                                        sizeof(value))) {
-            const std::uint32_t text_w =
-                overlay_text_width(value, scale);
-            if (text_w <= value_w)
-                overlay_text_rasterize(
-                    s, x0 + panel_w - 4 - text_w, text_y, scale,
-                    value, selected ? pal.accent.r : pal.text.r,
-                    selected ? pal.accent.g : pal.text.g,
-                    selected ? pal.accent.b : pal.text.b);
+            const std::uint32_t tw =
+                menu_text_width(value, scale);
+            if (tw + pad < panel.w)
+                menu_text(s, ox, oy, panel.x + panel.w - pad - tw, ty,
+                          scale, value,
+                          selected ? pal.accent : pal.text);
         }
     }
     return written;
+}
+}  // namespace
+
+std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
+                                    Rgba8Staging* s) noexcept {
+    if (!menu.open || !s || !s->pixels || s->width == 0 ||
+        s->height == 0 || s->stride_bytes < s->width * 4)
+        return 0;
+    return render_menu_rasterize_at(menu, s, s->width, s->height,
+                                    0, 0);
+}
+
+// Panel-sized staging variant for the in-game overlay: the
+// staging buffer is exactly the panel (geometry computed
+// from the display frame size), so the plugin never needs a
+// full-frame staging allocation to draw the menu.
+std::uint32_t render_menu_rasterize_panel(
+    const RenderMenuState& menu, Rgba8Staging* s,
+    std::uint32_t frame_w, std::uint32_t frame_h) noexcept {
+    if (!menu.open || !s || !s->pixels || s->width == 0 ||
+        s->height == 0 || s->stride_bytes < s->width * 4)
+        return 0;
+    RenderMenuPanel panel{};
+    if (!render_menu_panel_geometry(frame_w, frame_h, &panel) ||
+        s->width < panel.w || s->height < panel.h)
+        return 0;
+    return render_menu_rasterize_at(
+        menu, s, frame_w, frame_h,
+        -static_cast<std::int32_t>(panel.x),
+        -static_cast<std::int32_t>(panel.y));
 }
 }  // namespace pne::gcn8

@@ -537,7 +537,7 @@ static void log_component_status(const char* source) {
   "config=read_on_toggle_fnv1a64_reset_default_unproven "
   "toggle=up_cross flicker=no_load_toast_input_dormant "
   "own_flip=gated adaptive_sr=host_planning_only "
-  "installer=pkg020_appver0115_newer_unproven "
+  "installer=pkg021_appver0116_newer_unproven "
   "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off "
   "source=%s\n",
@@ -2086,10 +2086,11 @@ static void *flip_event_thread(void *arg) {
    bubble_drawn_logged_generation = disp.generation;
    bubble_drawn_since_log = 0;
    const PneNrOverlayDiag d = pne_nr_runtime_overlay_diag();
-   final_printf("bubble_drawn written=%u index=%d current=%d "
+   final_printf("%s written=%u index=%d current=%d "
     "pending=%d targets=%d gen=%llu "
     "diameter_px=%u frame_height_px=%u "
     "draw_delay_us=%u draw_us=%u/%u drawn=%llu\n",
+    d.menu_open ? "menu_drawn" : "bubble_drawn",
     written, drawn_index, st.currentBuffer,
     st.numFlipPending, target_count,
     (unsigned long long)disp.generation,
@@ -2849,6 +2850,44 @@ static void load_saved_config(void) {
    "bytes=%u fnv=%016llx\n", (unsigned)n,
    (unsigned long long)pne_config_fnv(text, n));
  }
+}
+
+
+// Persist a menu save made in game to the same config path
+// the menu app writes, tmp+rename with the previous file
+// kept as .pne-bak (same discipline as the app). Runs on
+// the input thread only, never in the flip hook.
+static void save_saved_config(void) {
+ static char text[8192];
+ uint32_t n = pne_nr_runtime_serialize_config(
+  text, (uint32_t)sizeof(text));
+ if (n == 0 || n >= sizeof(text)) {
+  final_printf("menu config save failed stage=serialize\n");
+  return;
+ }
+ const char *tmp_path =
+  "/data/GoldHEN/ps4_neural_engine_config.txt.tmp";
+ const char *bak_path =
+  "/data/GoldHEN/ps4_neural_engine_config.txt.pne-bak";
+ FILE *f = fopen(tmp_path, "wb");
+ int write_ok = f && fwrite(text, 1, n, f) == n;
+ int close_ok = f && fclose(f) == 0;
+ if (!write_ok || !close_ok) {
+  (void)remove(tmp_path);
+  final_printf("menu config save failed stage=tmp_write\n");
+  return;
+ }
+ (void)rename(PNE_CONFIG_PATH, bak_path);
+ if (rename(tmp_path, PNE_CONFIG_PATH) != 0) {
+  (void)rename(bak_path, PNE_CONFIG_PATH);
+  (void)remove(tmp_path);
+  final_printf("menu config save failed stage=rename\n");
+  return;
+ }
+ final_printf("menu config saved entries=%u bytes=%u "
+  "fnv=%016llx source=ingame\n",
+  pne_nr_runtime_config_entries(), (unsigned)n,
+  (unsigned long long)pne_config_fnv(text, n));
 }
 
 // GPU enhance dispatch readiness, logged after the probe:
@@ -3839,6 +3878,8 @@ static void *input_thread(void *arg) {
   (unsigned long long)(pne_now_us() - g_load_us));
  bool was_down = false, auth_was_down = false, upload_was_down = false, disconnect_was_down = false;
  bool nr_combo_was_down = false;
+ uint32_t menu_nav_prev = 0;
+ bool menu_nav_latched = true;
  bool pad_was_connected = false;
  int handle = 0;
  int pad_open_backoff_polls = 0;
@@ -3962,6 +4003,45 @@ static void *input_thread(void *arg) {
     }
    }
    nr_combo_was_down = nr_combo_down;
+   // In-game menu navigation (menu opens on the Up+X ON
+   // edge in the bridge). Edge-triggered D-pad/X/O at the
+   // 50 ms poll; latched until every nav button is released
+   // after opening so the Up+X combo itself cannot move or
+   // confirm. Buttons still reach the game (the plugin
+   // cannot consume pad input) -- documented, not hidden.
+   if (pne_nr_runtime_menu_is_open()) {
+    const uint32_t nav_mask = ORBIS_PAD_BUTTON_UP |
+     ORBIS_PAD_BUTTON_DOWN | ORBIS_PAD_BUTTON_LEFT |
+     ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_CROSS |
+     ORBIS_PAD_BUTTON_CIRCLE;
+    const uint32_t nav = data.buttons & nav_mask;
+    if (menu_nav_latched) {
+     if (nav == 0) menu_nav_latched = false;
+    } else {
+     const uint32_t pressed = nav & ~menu_nav_prev;
+     uint32_t action = 0;
+     if (pressed & ORBIS_PAD_BUTTON_UP) action = 1;
+     else if (pressed & ORBIS_PAD_BUTTON_DOWN) action = 2;
+     else if (pressed & ORBIS_PAD_BUTTON_LEFT) action = 3;
+     else if (pressed & ORBIS_PAD_BUTTON_RIGHT) action = 4;
+     else if (pressed & ORBIS_PAD_BUTTON_CROSS) action = 5;
+     else if (pressed & ORBIS_PAD_BUTTON_CIRCLE) action = 6;
+     if (action != 0 && !nr_combo_down) {
+      const uint32_t mflags =
+       pne_nr_runtime_menu_action(action);
+      final_printf("menu_action action=%u flags=%u\n",
+       (unsigned)action, (unsigned)mflags);
+      if (mflags & PNE_NR_MENU_FLAG_SAVED)
+       save_saved_config();
+      if (!(mflags & PNE_NR_MENU_FLAG_OPEN))
+       menu_nav_latched = true;
+     }
+    }
+    menu_nav_prev = nav;
+   } else {
+    menu_nav_prev = 0;
+    menu_nav_latched = true;
+   }
    const uint32_t quit = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 |
     ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_SQUARE;
    if ((data.buttons & quit) == quit) {

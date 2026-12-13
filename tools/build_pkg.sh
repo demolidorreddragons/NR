@@ -9,7 +9,7 @@ OUT="$ROOT/dist/pkg"
 TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
 PKGTOOL="${PKGTOOL_CORE:-$TOOLS/PkgTool.Core}"
 TITLE_ID="PNEU00001"
-APP_VERSION="${APP_VERSION:-01.15}"
+APP_VERSION="${APP_VERSION:-01.16}"
 if [[ ! "$APP_VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
   echo "APP_VERSION must use Sony XX.YY format (for example 01.01)." >&2
   exit 1
@@ -20,11 +20,11 @@ fi
 # docs/PKG_INSTALLER.md). A menu PKG must be strictly newer
 # than both, so a rebuilt PKG never reuses a claimed version.
 APP_VERSION_NUM=$((10#${APP_VERSION%.*} * 100 + 10#${APP_VERSION#*.}))
-if [[ "$APP_VERSION_NUM" -le 114 ]]; then
-  echo "APP_VERSION $APP_VERSION is not newer than PKG 019 01.14; refusing to build a downgrade/same-version full-base PKG." >&2
+if [[ "$APP_VERSION_NUM" -le 115 ]]; then
+  echo "APP_VERSION $APP_VERSION is not newer than PKG 020 01.15; refusing to build a downgrade/same-version full-base PKG." >&2
   exit 1
 fi
-echo "APP_VERSION: $APP_VERSION (PKG 019 claimed 01.14)"
+echo "APP_VERSION: $APP_VERSION (PKG 020 claimed 01.15)"
 CONTENT_ID="IV0000-PNEU00001_00-PS4NEURALENG0000"
 # Release number is embedded in the user-facing PKG filename and preserved by the PS4 bridge.
 # The bridge clears its persistent workspace before downloading this build's artifact.
@@ -33,8 +33,8 @@ if [[ ! "$PKG_NUMBER" =~ ^[0-9]{3,}$ ]]; then
   echo "PKG_BUILD_NUMBER must contain at least three digits." >&2
   exit 1
 fi
-# Single source for the user-facing identity: PKG 020 is
-# DLSZIKA experimental 0.20, file DLSZIKA-experimental-0.20.pkg.
+# Single source for the user-facing identity: PKG 021 is
+# DLSZIKA experimental 0.21, file DLSZIKA-experimental-0.21.pkg.
 # QA and staging derive the same name from PKG_BUILD_NUMBER.
 PKG_NUMBER_INT=$((10#$PKG_NUMBER))
 EXPERIMENTAL_VERSION="$(printf '%d.%02d' $((PKG_NUMBER_INT / 100)) $((PKG_NUMBER_INT % 100)))"
@@ -127,8 +127,8 @@ sfo FORMAT Utf8 4 obs
 sfo CONTENT_ID Utf8 48 "$CONTENT_ID"
 sfo DOWNLOAD_DATA_SIZE Integer 4 0
 sfo SYSTEM_VER Integer 4 1020
-# User-facing name derived above (PKG 020 -> 0.20);
-# APP_VER/VERSION above stay the internal 01.15.
+# User-facing name derived above (PKG 021 -> 0.21);
+# APP_VER/VERSION above stay the internal 01.16.
 sfo TITLE Utf8 128 "DLSZIKA experimental $EXPERIMENTAL_VERSION"
 sfo TITLE_ID Utf8 12 "$TITLE_ID"
 sfo VERSION Utf8 8 "$APP_VERSION"

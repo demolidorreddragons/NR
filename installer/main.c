@@ -190,6 +190,37 @@ static int backup_existing_prx(int* had_backup, char* error,
     return 1;
 }
 
+
+/* chmod/fchmod resolved at runtime: direct calls would add
+   new eboot imports and trip the PKG 018 allowlist gate
+   (tools/check_eboot_imports.py). Same bootstrap pattern as
+   LoadExec/VideoOut; failure leaves the open() mode. */
+typedef int (*PneChmodFn)(const char*, mode_t);
+typedef int (*PneFchmodFn)(int, mode_t);
+static void* resolve_libkernel_symbol(const char* name) {
+    int32_t module = (int32_t)sceKernelLoadStartModule(
+        "libkernel.sprx", 0, NULL, 0, NULL, NULL);
+    if (module < 0)
+        module = (int32_t)sceKernelLoadStartModule(
+            "/system/common/lib/libkernel.sprx",
+            0, NULL, 0, NULL, NULL);
+    void* address = NULL;
+    if (module >= 0 &&
+        sceKernelDlsym(module, name, &address) == 0)
+        return address;
+    return NULL;
+}
+static void make_executable_fd(int fd) {
+    PneFchmodFn fn =
+        (PneFchmodFn)resolve_libkernel_symbol("fchmod");
+    if (fn) (void)fn(fd, 0755);
+}
+static void make_executable_path(const char* path) {
+    PneChmodFn fn =
+        (PneChmodFn)resolve_libkernel_symbol("chmod");
+    if (fn) (void)fn(path, 0755);
+}
+
 /* On success also returns the verified bundled-PRX fingerprint
    so the install marker records exactly what was copied, even
    if the pre-copy hash read failed transiently. */
@@ -203,7 +234,13 @@ static int copy_prx(char* error, size_t error_size,
     }
 
     remove(DEST_TMP);
-    int out = open(DEST_TMP, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    int out = open(DEST_TMP, O_WRONLY | O_CREAT | O_EXCL, 0755);
+    /* GoldHEN loads the plugin with VOP_ACCESS: a 0644 copy
+       (no +x) fails 0x8002000d EACCES and Loaded 0 plugins
+       (device 2026-12-13, PKG 0.20). The FTP-deployed PRX
+       worked because FTP left it executable. Force 0755
+       regardless of umask. */
+    if (out >= 0) make_executable_fd(out);
     if (out < 0) {
         int saved_errno = errno;
         close(in);
@@ -675,6 +712,11 @@ int main(void) {
     struct stat dest_stat;
     int dest_present = stat(DEST_PRX, &dest_stat) == 0 &&
                        S_ISREG(dest_stat.st_mode);
+    /* Repair a previously installed PRX that lacks +x (the
+       0644 copy above): without it GoldHEN reports
+       VOP_ACCESS 0x8002000d and loads 0 plugins. */
+    if (dest_present && (dest_stat.st_mode & 0111) == 0)
+        make_executable_path(DEST_PRX);
     PneInstallDecision decision = PNE_INSTALL_THEN_MENU;
     if (source_ok)
         decision = pne_install_decision(

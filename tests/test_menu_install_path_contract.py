@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Menu install path qualification (host contract, no deploy).
 
-PKG 019 claimed APP_VER 01.14 (docs/PKG_INSTALLER.md): the built menu PKG must be strictly newer, the menu
+PKG 020 claimed APP_VER 01.15 (docs/PKG_INSTALLER.md): the built menu PKG must be strictly newer, the menu
 must log entered/config/save/exit, config save must keep a
 backup and roll back on verify failure, and the installer
 must record the menu exit code instead of hiding it behind OK.
@@ -11,10 +11,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 build = (ROOT/"tools/build_pkg.sh").read_text()
 m = re.search(r'APP_VERSION="\$\{APP_VERSION:-(\d+)\.(\d+)\}"', build)
 assert m, "APP_VERSION default not found"
-assert (int(m.group(1)), int(m.group(2))) > (1, 14), \
-    "menu PKG must be newer than PKG 019 01.14"
-assert "not newer than PKG 019 01.14" in build
-assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) > 19
+assert (int(m.group(1)), int(m.group(2))) > (1, 15), \
+    "menu PKG must be newer than PKG 020 01.15"
+assert "not newer than PKG 020 01.15" in build
+assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) > 20
 menu = (ROOT/"installer/menu_app.cpp").read_text()
 for token in ("ps4_neural_engine_menu.log", "menu entered",
               "menu config absent", "menu config %s entries=",
@@ -67,6 +67,16 @@ assert menu.index("vo.unregister_buffers(handle, 0);\n    (void)rt.delete_equeue
 for token in ("scePadClose", "sceKernelReleaseDirectMemory",
               "menu theme=%u"):
     assert token in menu, token
+
+# Plugin +x repair (0.20 VOP_ACCESS/Loaded 0): chmod/fchmod
+# must stay runtime-resolved, never direct eboot imports.
+for token in ('resolve_libkernel_symbol("fchmod")',
+              'resolve_libkernel_symbol("chmod")',
+              'make_executable_fd(out)',
+              'make_executable_path(DEST_PRX)'):
+    assert token in installer, token
+assert "(void)fchmod(" not in installer
+assert "(void)chmod(" not in installer
 print("menu install path contract PASS")
 
 # One shared FNV-1a fingerprint: installer marker, menu save

@@ -256,6 +256,24 @@ int main() {
         frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
         1920, 1080, 1920, 16667, 0, fake_now_fast);
   assert(authorized_written > 0);
+  // Up+X opened the in-game menu (Deniz spec 2026-12-13):
+  // the authorized draw above was the left panel, not the
+  // bubble. Closing it (back) returns to the bubble.
+  assert(pne_nr_runtime_menu_is_open() == 1);
+  assert(pne_nr_runtime_overlay_diag().menu_open == 1);
+  assert((pne_nr_runtime_menu_action(6) & 1u) == 0);
+  assert(pne_nr_runtime_menu_is_open() == 0);
+  {
+    char cfg[4096];
+    const std::uint32_t cfg_n =
+        pne_nr_runtime_serialize_config(cfg, sizeof(cfg));
+    assert(cfg_n > 0 && cfg_n <= sizeof(cfg));
+    assert(std::strncmp(cfg, "PNE_RENDER_CONFIG_V9\n",
+                        21) == 0);
+  }
+  assert(pne_nr_runtime_draw_bubble(
+             frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+             1920, 1080, 1920, 16667, 0, fake_now_fast) > 0);
   // Bubble geometry proof: the diag (and therefore the
   // bubble_drawn klog line) reports the diameter that
   // actually drew -- default size 72 permille, d=77 at
@@ -284,6 +302,9 @@ int main() {
   pne_nr_runtime_combo_sample(1, 1000000);
   pne_nr_runtime_combo_sample(0, 1200000);
   pne_nr_runtime_set_bubble_write_authorized(1);
+  // Close the menu Up+X opened: this section proves the
+  // bubble raster cache.
+  assert((pne_nr_runtime_menu_action(6) & 1u) == 0);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 20000,
       0, fake_now_fast) > 0);

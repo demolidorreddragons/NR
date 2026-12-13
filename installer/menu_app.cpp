@@ -374,8 +374,8 @@ int open_pad(const RuntimeFns& rt) {
 }  // namespace
 
 extern "C" int pne_menu_app_run(void) {
-    menu_log("menu entered DLSZIKA experimental 0.20 "
-             "(PKG 020, APP_VER 01.15)\n");
+    menu_log("menu entered DLSZIKA experimental 0.21 "
+             "(PKG 021, APP_VER 01.16)\n");
     RuntimeFns rt{};
     if (!resolve_runtime(&rt))
         return menu_exit(9, "runtime_resolve");
@@ -390,14 +390,39 @@ extern "C" int pne_menu_app_run(void) {
         vo.close(handle);
         return menu_exit(12, "videoout_resolution");
     }
+    // ResolutionStatus carries full (status.width/height,
+    // 3840x2160 on a Pro in supersampling/4K) and pane
+    // (paneWidth/paneHeight, the 1920x1080 surface a normal
+    // app registers). The old code registered a full-sized
+    // buffer: VideoOut then presented it anisotropically --
+    // device photo 2026-12-13 showed the panel stretched
+    // across ~87% of the screen instead of its designed
+    // third, glyphs wide, Carbon Pro washed out. Register
+    // the pane size; fall back to full only when the pane
+    // fields are absent/implausible.
+    const bool pane_ok =
+        status.paneWidth >= 640 && status.paneWidth <= 7680 &&
+        status.paneHeight >= 480 && status.paneHeight <= 4320;
+    const uint32_t width =
+        pane_ok ? status.paneWidth : status.width;
+    const uint32_t height =
+        pane_ok ? status.paneHeight : status.height;
     // Fail closed on an implausible resolution instead of
     // allocating/registering buffers for a guessed geometry.
-    const uint32_t width = status.width;
-    const uint32_t height = status.height;
     if (width < 640 || width > 7680 || height < 480 ||
         height > 4320) {
         vo.close(handle);
         return menu_exit(12, "videoout_resolution_bounds");
+    }
+    {
+        char line[128];
+        std::snprintf(line, sizeof(line),
+                      "menu video full=%ux%u pane=%ux%u "
+                      "buffer=%ux%u\n",
+                      status.width, status.height,
+                      status.paneWidth, status.paneHeight,
+                      width, height);
+        menu_log(line);
     }
     const std::size_t buffer_size =
         static_cast<std::size_t>(width) * height * 4;
@@ -534,7 +559,25 @@ extern "C" int pne_menu_app_run(void) {
         }
         const int index = static_cast<int>(frame % kBufferCount);
         auto* pixels = static_cast<uint8_t*>(addresses[index]);
-        std::memset(pixels, 0x10, buffer_size);
+        // Opaque background fill. The old memset(0x10) set
+        // alpha=16, so the shell/previous frame bled through
+        // and washed the Carbon Pro panel out on device.
+        // A8B8G8R8 packs R in the low byte: 0xFF0E0A08 is
+        // RGB(8,10,14) with alpha 255. Slight vertical
+        // gradient so the card sits on a backdrop, not a void.
+        {
+            auto* px32 = reinterpret_cast<uint32_t*>(pixels);
+            for (uint32_t y = 0; y < height; ++y) {
+                const uint32_t lift = y * 10 / height;
+                const uint32_t bg =
+                    0xff000000u | ((14 + lift) << 16) |
+                    ((10 + lift) << 8) | (8 + lift);
+                for (uint32_t x = 0; x < width; ++x)
+                    px32[static_cast<std::size_t>(y) * width +
+                         x] = bg;
+            }
+        }
+        (void)buffer_size;
         Rgba8Staging staging{pixels, width, height, width * 4};
         (void)render_menu_rasterize(menu, &staging);
         if (vo.submit_flip(handle, index,

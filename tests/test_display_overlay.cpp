@@ -242,7 +242,7 @@ int main() {
     static DisplayOverlayWrite writes[77 * 77];
     std::uint32_t count = 0;
     assert(display_overlay_build_sorted_writes(
-        s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
+        s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77, 17, 17,
         writes, 77 * 77, &count));
     assert(count > 4000 && count <= 77u * 77u);
     for (std::uint32_t i = 1; i < count; ++i)
@@ -272,12 +272,43 @@ int main() {
            0);
     opaque[(17 * 512 + 17) * 4 + 3] = 128;
     assert(!display_overlay_build_sorted_writes(
-        s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
+        s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77, 17, 17,
         writes, 77 * 77, &count));
     opaque[(17 * 512 + 17) * 4 + 3] = 255;
     assert(display_overlay_build_sorted_writes(
-        s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
+        s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77, 17, 17,
         writes, 77 * 77, &count));
+    // Sorted spans (in-game menu panel): same pixels as the
+    // sorted writes, byte-identical result, fewer entries,
+    // display origin honored (left panel / right bubble).
+    {
+      static DisplayOverlaySpan spans[77 * 77];
+      std::uint32_t span_count = 0, span_pixels = 0;
+      assert(display_overlay_build_sorted_spans(
+          s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
+          17, 17, spans, 77 * 77, &span_count, &span_pixels));
+      assert(span_pixels == count);
+      assert(span_count > 0 && span_count <= count);
+      for (std::uint32_t i = 1; i < span_count; ++i)
+        assert(spans[i].offset >=
+               spans[i - 1].offset + spans[i - 1].count * 4);
+      static std::uint8_t buf_spans[34 * 1024 * 1024];
+      std::memset(buf_spans, 0x5a, sizeof(buf_spans));
+      assert(display_overlay_draw_sorted_spans(
+                 s, buf_spans, sizeof(buf_spans), spans,
+                 span_count) == span_pixels);
+      assert(std::memcmp(buf_spans, buf_sorted,
+                         sizeof(buf_spans)) == 0);
+      // Partial alpha rejects, tiny capacity rejects.
+      opaque[(17 * 512 + 17) * 4 + 3] = 128;
+      assert(!display_overlay_build_sorted_spans(
+          s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
+          17, 17, spans, 77 * 77, &span_count, &span_pixels));
+      opaque[(17 * 512 + 17) * 4 + 3] = 255;
+      assert(!display_overlay_build_sorted_spans(
+          s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
+          17, 17, spans, 4, &span_count, &span_pixels));
+    }
     writes[count - 1].offset =
         (std::uint32_t)sizeof(buf_sorted);
     std::memset(buf_sorted, 0x5a, sizeof(buf_sorted));
