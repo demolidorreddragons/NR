@@ -126,3 +126,31 @@ claimed by those bytes: PKG 018 defaults to APP_VER/VERSION
   proof, no transfer without Deniz asking first. The plugin
   stays independent of the GoldHEN overlay option (which
   Deniz keeps unchecked); nothing here depends on it.
+
+
+## DLSZIKA experimental 0.18 (PKG 018) eboot import fix — host only
+
+The installed PKG 018 / APP_VER 01.13 crashed before main on
+the console (CE-34878-0; klog exception 0xa0020101
+PRX_NOT_RESOLVED_FUNCTION; PNEU00001; no [PNE] log line).
+Dumping the built `installer.elf` imports against a pre-menu
+eboot (the last shape that launched) showed exactly 14 new
+direct imports: `scePad*` x4, `sceUserService*` x2, libkernel
+direct-memory/equeue x6, and
+`sceKernelLoadStartModule`+`sceKernelDlsym`, plus DT_NEEDED
+`libScePad.so`/`libSceUserService.so`. Static `-lc++` added
+no new undefined symbols. The menu now resolves
+Pad/UserService/direct-memory/equeue at runtime through the
+two bootstrap calls (the existing VideoOut pattern), failing
+closed with `menu exit code=9 stage=runtime_resolve` in the
+menu log instead of crashing. `tools/build_pkg.sh` runs
+`tools/check_eboot_imports.py` on the linked eboot and fails
+the build on any direct import or DT_NEEDED module outside
+the allowlist (pre-menu set + the two bootstrap calls).
+
+User-facing name is now **DLSZIKA experimental 0.18**, tied
+to PKG 018; the internal APP_VER/VERSION stays 01.13. Not
+transferred or installed: console proof still requires
+Deniz's go-ahead, then a launch showing the menu log's
+`menu entered DLSZIKA experimental 0.18` line (or the
+stage=9 resolve failure) instead of CE-34878-0.
