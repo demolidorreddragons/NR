@@ -197,6 +197,8 @@ struct BridgeState {
   std::uint64_t diag_layout_scores = 0;
   std::uint32_t diag_draw_delay_last_us = 0;
   std::uint32_t diag_draw_delay_max_us = 0;
+  std::uint32_t diag_bubble_diameter_px = 0;
+  std::uint32_t diag_bubble_frame_height_px = 0;
   std::uint32_t diag_written_last = 0;
   std::uint64_t diag_attempts = 0;
   std::uint64_t diag_drawn_frames = 0;
@@ -721,6 +723,12 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
     g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
     return 0;
   }
+  // Record the validated geometry for the bubble_drawn
+  // proof line: diameter+height distinguish the readable
+  // default size from the illegible smallest size in klog
+  // alone, without trusting the build label.
+  g_state.diag_bubble_diameter_px = d;
+  g_state.diag_bubble_frame_height_px = height;
   static std::uint8_t staging_px[kBubbleStagingWidth *
                                  kBubbleStagingHeight * 4];
   const BubbleRasterKey rkey{fps_bubble_displayed_values(overlay),
@@ -1649,6 +1657,9 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.layout_scores = g_state.diag_layout_scores;
   out.draw_delay_last_us = g_state.diag_draw_delay_last_us;
   out.draw_delay_max_us = g_state.diag_draw_delay_max_us;
+  out.bubble_diameter_px = g_state.diag_bubble_diameter_px;
+  out.bubble_frame_height_px =
+      g_state.diag_bubble_frame_height_px;
   return out;
 }
 const char* pne_nr_runtime_build_id(void) {

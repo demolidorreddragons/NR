@@ -92,9 +92,45 @@ class ComponentStatus(unittest.TestCase):
         self.assertIn("pne_nr_runtime_fg_layout_probe(", s)
         self.assertIn("pne_fg_decision_blocker(", s)
         self.assertIn("decision=%s pair=%s", s)
+    def test_component_status_states_are_current_and_honest(self):
+        s = (ROOT/"platform/ps4/goldhen/plugin/main.c").read_text()
+        # Bubble: round was proven on device (77532b8) but
+        # small/illegible; the readable default size (PR
+        # #171) is NOT screen-proven yet. Neither the old
+        # blanket "unproven_screen" nor a readable claim.
+        self.assertIn("bubble=round_proven_77532b8_", s)
+        self.assertIn("readable_default_size_unproven_screen", s)
+        self.assertNotIn("simple_pending_buffer_", s)
+        # Shader: DCB-stream/CRC/PM4-compare hardening
+        # (#169/#172) is host proof; mismatches=0 and
+        # descriptor qualified still need the console.
+        self.assertIn("mismatches_qualified_unproven_device", s)
+        # FG: the named remaining blocker is pixels
+        # coherence, and no generated frame has presented.
+        self.assertIn("pixels_coherent0_", s)
+        self.assertIn("no_present_unproven", s)
+        # DLSZIKA dispatch stays off in the status line.
+        self.assertIn("dlszika=graph106_wiring_gated_dispatch_off", s)
+        # Menu/config remain unproven on console.
+        self.assertIn("menu=install_once_configure_only_menu_only_unproven", s)
+        self.assertIn("config=read_on_toggle_fnv1a64_reset_default_unproven", s)
     def test_audit_doc_lists_components(self):
         d = (ROOT/"docs/NEXT_VERSION_AUDIT.md").read_text()
         for name in DOC_NAMES:
             self.assertIn(name, d)
+        # Audit must not go stale again: no old base, no
+        # blanket bubble-unproven, and the transfer
+        # checklist names every remaining device proof.
+        self.assertNotIn("6ca9299", d)
+        self.assertNotIn("simple_pending_buffer_unproven_screen", d)
+        for token in ["diameter_px=155", "mismatches=0",
+                      "qualified=1", "dcb_valid=1",
+                      "pixels_coherent=0",
+                      "fg_synthesis_pixels_unproven",
+                      "may_present_generated",
+                      "verified=1", "dispatch",
+                      "fnv=", "menu only",
+                      "GoldHEN overlay"]:
+            self.assertIn(token, d)
 if __name__ == "__main__":
     unittest.main()

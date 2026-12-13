@@ -256,6 +256,15 @@ int main() {
         frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
         1920, 1080, 1920, 16667, 0, fake_now_fast);
   assert(authorized_written > 0);
+  // Bubble geometry proof: the diag (and therefore the
+  // bubble_drawn klog line) reports the diameter that
+  // actually drew -- default size 72 permille, d=77 at
+  // 1080p (d=155 at 2160p), never the illegible smallest
+  // size (36 permille) from build 77532b8.
+  assert(pne_nr_runtime_overlay_diag().bubble_diameter_px ==
+         77);
+  assert(pne_nr_runtime_overlay_diag()
+             .bubble_frame_height_px == 1080);
   // Deformed-bubble fix: the authorized draw uses the
   // precomputed-offset blit (no per-pixel offset math in
   // the flip thread), proven by the diag flag.

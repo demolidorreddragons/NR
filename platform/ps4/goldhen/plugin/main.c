@@ -521,13 +521,16 @@ static uint64_t pne_now_us(void) {
 // Honest states only; dlszika_export_verified is the live
 // staged-pair verdict, dispatch stays gated.
 static void log_component_status(const char* source) {
- final_printf("component_status bubble=simple_pending_buffer_"
-  "unproven_screen pixels=probe_proven_device "
-  "shader_gpu=selftest_gated_blockers_logged "
+ final_printf("component_status bubble=round_proven_77532b8_"
+  "small_readable_default_size_unproven_screen "
+  "pixels=probe_proven_device "
+  "shader_gpu=dcb_stream_crc_pm4_compare_gated_"
+  "mismatches_qualified_unproven_device "
   "dlszika=graph106_wiring_gated_dispatch_off "
   "dlszika_export_verified=%d dlszika_export_state=%d "
   "fg=stage1_substitute_submit_history_pair_stage2_"
-  "detile_layout_decision_cost_gated_no_present "
+  "detile_layout_decision_cost_pixels_coherent0_"
+  "no_present_unproven "
   "export=verify_thread_packed_and_dlszika "
   "menu=install_once_configure_only_menu_only_unproven "
   "config=read_on_toggle_fnv1a64_reset_default_unproven "
@@ -2042,10 +2045,12 @@ static void *flip_event_thread(void *arg) {
    const PneNrOverlayDiag d = pne_nr_runtime_overlay_diag();
    final_printf("bubble_drawn written=%u index=%d current=%d "
     "pending=%d targets=%d gen=%llu "
+    "diameter_px=%u frame_height_px=%u "
     "draw_delay_us=%u draw_us=%u/%u drawn=%llu\n",
     written, drawn_index, st.currentBuffer,
     st.numFlipPending, target_count,
     (unsigned long long)disp.generation,
+    d.bubble_diameter_px, d.bubble_frame_height_px,
     d.draw_delay_last_us, d.draw_last_us, d.draw_max_us,
     (unsigned long long)d.drawn_frames);
   }

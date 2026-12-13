@@ -531,6 +531,13 @@ typedef struct PneNrOverlayDiag {
   uint64_t layout_scores;  // layout-scoring runs (throttled while unlocked)
   uint32_t draw_delay_last_us;  // flip-event instant to draw start
   uint32_t draw_delay_max_us;
+  // Geometry of the last validated bubble draw, so the
+  // bubble_drawn klog line proves which diameter actually
+  // reached the screen (round-but-illegible at d=77/2160p
+  // on build 77532b8 vs the readable default d=155/2160p).
+  // 0 until a draw validates its geometry.
+  uint32_t bubble_diameter_px;
+  uint32_t bubble_frame_height_px;
 } PneNrOverlayDiag;
 PneNrOverlayDiag pne_nr_runtime_overlay_diag(void);
 
