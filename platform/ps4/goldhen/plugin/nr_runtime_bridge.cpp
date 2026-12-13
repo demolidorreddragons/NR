@@ -696,12 +696,16 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
   config.fps_counter = true;
   // Simple bubble on device (Deniz, 2026-12-12: the lens
   // bubble deformed in gameplay; "make it simple"): force
-  // the solid style at the smallest size regardless of the
-  // saved style/size, so the blit writes ~4x fewer pixels
-  // (d=77 vs 155 at 2160p) and finishes earlier in the
-  // scanout race. Toggle/gates are unchanged.
+  // the solid style regardless of the saved style. Size is
+  // the default index, not the smallest: at the smallest
+  // size the round bubble's numbers were illegible on
+  // device (2026-12-13, build 77532b8: d=77 at 2160p, font
+  // scale 3). The default diameter (d=155 at 2160p,
+  // ~18.6k px) is affordable now that the blit is sorted
+  // and lands in queued pending buffers, not the scanout
+  // buffer. Toggle/gates are unchanged.
   config.bubble_style = BubbleStyle::simple;
-  config.bubble_size_index = 0;
+  config.bubble_size_index = kBubbleSizeDefaultIndex;
   const FpsOverlay overlay =
       fps_counter_update(&g_state.fps, config, frame_time_us);
   // Bubble bounding box in staging/display pixels (same
@@ -725,8 +729,8 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
     // Clear only the bubble box, not the full staging width
     // down to margin+d: the raster writes nothing outside
     // the box and the blit reads nothing outside it, so the
-    // old 512-wide clear touched ~6x the pixels it needed
-    // to (512x94 vs 77x77 at 2160p simple) inside the
+    // old 512-wide clear touched ~3x the pixels it needed
+    // to (512x189 vs 155x155 at 2160p simple) inside the
     // scanout window.
     for (std::uint32_t row = 0; row < d; ++row)
       std::memset(staging_px +

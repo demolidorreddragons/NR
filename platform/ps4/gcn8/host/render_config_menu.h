@@ -91,9 +91,10 @@ enum class BubbleStyle : std::uint8_t {
     strong_frame = 9,
     // Simple solid badge (Deniz, 2026-12-12): opaque dark
     // circle, white rim/text, no lens/glass effect. The
-    // device draw path forces this style at the smallest
-    // size so the per-flip blit writes ~4x fewer pixels and
-    // stops tearing/deforming against scanout.
+    // device draw path forces this style at the default
+    // size (the smallest size's numbers were illegible on
+    // device); the sorted blit into queued pending buffers
+    // is what stops tearing/deforming against scanout.
     simple = 10,
     count = 11,
 };
