@@ -161,3 +161,27 @@ console run, fixed fail-closed with host tests:
   regs=7/0/0` -- that names the exact packet a future
   PM4 submit must reproduce, from the logged `disp=`
   dwords.
+
+## Deep audit 2026-12-13 (final-register DCB validation)
+
+The DCB stream validator checked PGM_LO in the Set
+segment only. A SET_SH_REG later in the DCB (Dispatch
+segment) overwriting PGM or USER_DATA_2..9 (descriptor
+table pointer / push constants) after our user-data
+packet would still have armed, and RSRC1/2 / NUM_THREAD
+final values were never compared with the staged stage
+registers at all. Predicated packets (low header byte
+nonzero) also tiled as valid although a predicated
+SET_SH_REG may not execute, and SET_SH_REG ranges could
+escape the compute SH window. The validator now tracks
+last-write values in DCB order across all segments and
+requires every register the dispatch depends on
+(NUM_THREAD_X/Y/Z, PGM_LO/HI, RSRC1/2, USER_DATA_2..9)
+to have been written and to hold its staged value
+(`gpu_enhance_dcb_register_missing` /
+`gpu_enhance_dcb_register_mismatch` /
+`gpu_enhance_dcb_pgm_mismatch`), refuses predicated
+packets and SH-window escapes as stream-invalid, and
+the caller passes the full stage registers instead of
+PGM_LO alone. No gate was relaxed; PM4 submit stays
+off and the device proof lines above are unchanged.

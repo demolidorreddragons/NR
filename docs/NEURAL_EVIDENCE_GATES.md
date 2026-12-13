@@ -664,11 +664,27 @@ front, host-proven, no device claim):
   budget, calibration block-match ratio at/above the x2/auto
   confidence floor (`pne_fg_decision_blocker`, logged as
   `decision=` in `fg_stage`).
-- **Still gated, honestly**: `pixels_coherent=0` in
-  `fg_stage` -- submitted-pair identity is proven, GPU
-  completion of the queued N-1 frame is not, so synthesis
-  blocks `fg_synthesis_pixels_unproven` until a coherent
-  queued-pair capture proof exists. CPU cost at 3840x2160
+- **Queued-pair coherence**: `pixels_coherent` is no longer
+  a hardcoded 0 (a dead gate no evidence could set). It is
+  proven per synthesis attempt by `fg_pair_coherence.h`:
+  submit-history pair identity, presented-pair pixels probe
+  coherent in the same generation, `numGpuFlipPending==0`
+  (GPU processed every submitted flip, so the pair's
+  rendering completed -- the same evidence the own-flip
+  submit instant requires), `numFlipPending>=2` (both pair
+  buffers still queued, neither presenting nor a render
+  target), three distinct surfaces, and five sampled tile
+  checksums per buffer readable before synthesis and
+  byte-identical after it (any change discards the content
+  unarmed as `fg_synthesis_pair_changed_during_synthesis`
+  without burning an attempt). `fg_stage` logs
+  `pixels_coherent= coherence= pending= gpu_pending=`; any
+  missing piece keeps `pixels_coherent=0` with the exact
+  `fg_pair_coherence_*` blocker and synthesis still blocks
+  `fg_synthesis_pixels_unproven`. This is host-proven logic
+  only: whether a title's queue ever shows pending>=2 with
+  gpu_pending=0 at the synthesis instant is a device fact
+  the next capture must show. CPU cost at 3840x2160
   (de-tile + synthesis + re-tile) is expected over the
   half-interval budget; calibration measures it on console
   instead of assuming either way.
@@ -696,7 +712,9 @@ hook passthrough, bounded arm-race re-arm vs identity latch,
 depth-scaled present timeout, real-flip retry, stage-2
 re-arm, proof/pacing/queue-order/timeouts, midpoint
 `pending==0` regression), `test_fg_submit_history` (pair
-identity, nonzero start, gap/failed/stale), `test_fg_pipeline`
+identity, nonzero start, gap/failed/stale),
+`test_fg_pair_coherence` (queued-pair proof, every named
+blocker, tile origins, checksum stability), `test_fg_pipeline`
 (temporal order, stale/gap/generation reset), substitute-mode,
 pacing-tolerance and nonzero-start cases in
 `test_frame_generator_presentation`, de-tile/re-tile roundtrip
