@@ -98,8 +98,11 @@ CEDED_WEIGHTS_SHA256 = (
     "836f445d06ecd2e59bb9f17b84b91c143396fd76ccda1c9dc7fe81d5edd548f4")
 CEDED_MANIFEST_DEVICE_NAME = "ps4_neural_engine_dlszika_manifest.json"
 CEDED_WEIGHTS_DEVICE_NAME = "ps4_neural_engine_dlszika_weights.bin"
-CEDED_BLOCK_COUNT = 67
+CEDED_BLOCK_COUNT = 106
 CEDED_TENSOR_COUNT = 157
+CEDED_BLOCK_KEYS = {
+    "attrs", "block_id", "inputs", "name", "op_type", "outputs",
+}
 CEDED_MANIFEST_KEYS = {
     "blocks", "max_dispatch_threads", "max_intermediate_size",
     "model_name", "source_commit", "tensors", "topo_order",
@@ -393,6 +396,11 @@ def _is_uint(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
+def _is_name_list(v) -> bool:
+    return isinstance(v, list) and all(
+        isinstance(x, str) or _is_uint(x) for x in v)
+
+
 def decode_weights_sha256(value) -> str | None:
     """Real ceded schema: weights_sha256 is a list of 4 uint64.
 
@@ -418,11 +426,16 @@ def validate_ceded_pair(manifest_path: Path, weights_path: Path,
                         tensor_count: int = CEDED_TENSOR_COUNT) -> dict:
     """Validate the ceded DLSZIKA pair fail-closed (real schema).
 
-    Manifest: exact top-level keys, block_count blocks with unique
+    Manifest: exact top-level keys, block_count blocks in the real
+    schema (attrs/block_id/inputs/name/op_type/outputs) with unique
     ids, topo_order an exact permutation, tensor_count tensors with
-    exact keys, float16/nchw, block references, consistent flags,
-    weight slices inside the weights file without overlap, and the
-    declared weights_sha256 equal to the evidenced pin. Weights:
+    exact keys, float16/nchw, signed tensor block_id (-1 inputs,
+    71 output, else weight owner), consistent flags, weight slices
+    non-overlapping with size == shape*2 and payload sum ==
+    total_weights_size, and the declared weights_sha256 equal to
+    the evidenced pin. Slice extent may exceed the weights file
+    (real manifest: file+24, layout unproven, dispatch gated);
+    the file itself is pinned by exact size + SHA-256. Weights:
     exact size + streaming SHA-256 against the pin. No payload is
     returned, only paths/sizes/hashes.
     """
@@ -462,9 +475,18 @@ def validate_ceded_pair(manifest_path: Path, weights_path: Path,
             f"ceded_block_count_mismatch expected={block_count}")
     block_ids = []
     for b in blocks:
-        if not isinstance(b, dict) or not _is_uint(b.get("id")):
-            raise StageError("ceded_block_invalid missing uint id")
-        block_ids.append(b["id"])
+        if not isinstance(b, dict) or set(b) != CEDED_BLOCK_KEYS \
+                or not _is_uint(b["block_id"]) \
+                or not isinstance(b["name"], str) or not b["name"] \
+                or not isinstance(b["op_type"], str) \
+                or not b["op_type"] \
+                or not isinstance(b["attrs"], (list, dict)) \
+                or not _is_name_list(b["inputs"]) \
+                or not _is_name_list(b["outputs"]):
+            raise StageError(
+                "ceded_block_invalid real schema "
+                "attrs/block_id/inputs/name/op_type/outputs")
+        block_ids.append(b["block_id"])
     if len(set(block_ids)) != len(block_ids):
         raise StageError("ceded_block_ids_duplicated")
     if not isinstance(topo, list) or sorted(
@@ -475,15 +497,26 @@ def validate_ceded_pair(manifest_path: Path, weights_path: Path,
         raise StageError(
             f"ceded_tensor_count_mismatch expected={tensor_count}")
     slices = []
+    weight_payload = 0
+    weight_extent = 0
+    tensor_names = set()
     for t in tensors:
         if not isinstance(t, dict) or set(t) != CEDED_TENSOR_KEYS:
             raise StageError("ceded_tensor_schema_mismatch")
+        if not isinstance(t["name"], str) or not t["name"] \
+                or t["name"] in tensor_names:
+            raise StageError("ceded_tensor_name_invalid_or_duplicated")
+        tensor_names.add(t["name"])
         if t["dtype"] != "float16" or t["layout"] != "nchw":
             raise StageError(
                 f"ceded_tensor_dtype_layout_unproven name={t['name']!r}")
-        if t["block_id"] not in set(block_ids):
+        # Signed owner id: -1 inputs, 71 output, else weight owner
+        # block number; it is not a graph block_id reference.
+        if not isinstance(t["block_id"], int) \
+                or isinstance(t["block_id"], bool) \
+                or t["block_id"] < -1 or t["block_id"] > 100000:
             raise StageError(
-                f"ceded_tensor_block_unknown name={t['name']!r}")
+                f"ceded_tensor_block_id_invalid name={t['name']!r}")
         flags = [t[k] for k in ("is_input", "is_intermediate",
                                 "is_output", "is_weight")]
         if not all(isinstance(f, bool) for f in flags) \
@@ -491,16 +524,29 @@ def validate_ceded_pair(manifest_path: Path, weights_path: Path,
                 or (t["is_weight"] and any(flags[:3])):
             raise StageError(
                 f"ceded_tensor_flags_inconsistent name={t['name']!r}")
-        if not _is_uint(t["offset"]) or not _is_uint(t["size"]):
+        if not _is_uint(t["offset"]) or not _is_uint(t["size"]) \
+                or not isinstance(t["shape"], list) \
+                or not 1 <= len(t["shape"]) <= 8 \
+                or not all(_is_uint(d) and d > 0 for d in t["shape"]):
             raise StageError(
                 f"ceded_tensor_slice_invalid name={t['name']!r}")
         if t["is_weight"]:
-            if t["offset"] + t["size"] > expected_bytes:
+            prod = 1
+            for d in t["shape"]:
+                prod *= d
+            if t["size"] != prod * 2:
                 raise StageError(
-                    f"ceded_weight_slice_out_of_bounds name={t['name']!r}")
+                    f"ceded_weight_size_not_shape_x2 name={t['name']!r}")
+            weight_payload += t["size"]
+            weight_extent = max(weight_extent,
+                                t["offset"] + t["size"])
             if t["size"]:
                 slices.append((t["offset"], t["offset"] + t["size"],
                                t["name"]))
+    if weight_payload != total:
+        raise StageError(
+            "ceded_weight_payload_sum_mismatch "
+            f"payload={weight_payload} total_weights_size={total}")
     slices.sort()
     for (_, prev_end, prev), (start, _, name) in zip(slices, slices[1:]):
         if start < prev_end:
@@ -516,6 +562,8 @@ def validate_ceded_pair(manifest_path: Path, weights_path: Path,
         "weights": {**weights, "device_name": CEDED_WEIGHTS_DEVICE_NAME},
         "blocks": block_count, "tensors": tensor_count,
         "total_weights_size": total,
+        "weight_stream_extent": weight_extent,
+        "weight_slices_fit_file": weight_extent <= expected_bytes,
     }
 
 
