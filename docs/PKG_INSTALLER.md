@@ -29,3 +29,36 @@ The packaged PRX hash 1e4531711a0768cfeb29f1d6f66b9541cf087b141eda7a05fed755d125
 RPI TCP 12800 refused the read-only probe. BGFT/AppInstUtil remains unqualified because pinned source headers disagree on 32-bit versus 64-bit size/progress fields. No remote GoldHEN restart API is qualified. The instruction above to restart GoldHEN or reboot is not a remote protocol or proof of automation; do not invent a command.
 
 Until a genuine associated patch with a higher APP_VER is built and independently validated, preserve the installed 01.10 app and do not install another full-base package.
+## Menu PKG qualification — 2026-12-12 (host only, not deployed)
+
+The menu app (`installer/menu_app.cpp`) ships inside the same
+installer eboot: launching the app installs/verifies the PRX,
+then opens only the configuration menu. Host qualification
+added on top of the identity correction above:
+
+- `tools/build_pkg.sh` now defaults to APP_VER/VERSION 01.11
+  and PKG number 016, and refuses to build APP_VERSION <= 01.10
+  (the audited installed app), so the menu PKG can never be a
+  downgrade or same-version full-base overwrite. CI
+  (`ps4-prx.yml`) hashes PRX/PKG into `SHA256SUMS.txt`; compare
+  the console readback hash against that file after install.
+- PRX install keeps the existing verified copy: byte-for-byte
+  read-back, FNV fingerprint, previous PRX kept as `.pne-bak`
+  and restored on installed-hash mismatch; result in
+  `/data/GoldHEN/ps4_neural_engine_install.log`, now including
+  the appended `menu exit code=` line.
+- Menu runs append to `/data/GoldHEN/ps4_neural_engine_menu.log`
+  (`menu entered`, `menu config absent/loaded/corrupt...`,
+  `menu config saved entries= bytes= fnv= backup=`,
+  `menu exit code=`). Config save is tmp+fsync+rename, keeps
+  the previous config as `ps4_neural_engine_config.txt.pne-bak`,
+  read-back-verifies the FNV fingerprint, and rolls back to
+  the backup on rename/verify failure.
+- The plugin proves the other half in klog on toggle ON:
+  `config loaded entries= bytes= path=` (or `config absent,
+  universal default` / `config corrupt...`).
+
+Still unproven: this PKG has not been installed on the console
+and the menu has no visual proof. Per Deniz (2026-12-12),
+nothing is deployed until every component is present and
+logging and he is notified; he tests after that.

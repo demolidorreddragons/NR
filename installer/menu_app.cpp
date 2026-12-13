@@ -45,6 +45,65 @@ constexpr const char* kConfigPath =
     "/data/GoldHEN/ps4_neural_engine_config.txt";
 constexpr const char* kConfigTmpPath =
     "/data/GoldHEN/ps4_neural_engine_config.txt.pne-tmp";
+constexpr const char* kConfigBakPath =
+    "/data/GoldHEN/ps4_neural_engine_config.txt.pne-bak";
+constexpr const char* kMenuLogPath =
+    "/data/GoldHEN/ps4_neural_engine_menu.log";
+
+// Persistent menu proof log (FTP-readable): entered/config/save/
+// exit lines, so an installed menu run is provable without a
+// screen photo. Append-only; a log failure never blocks menu.
+void menu_log(const char* line) {
+    const int fd = ::open(kMenuLogPath,
+                          O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    std::size_t offset = 0;
+    const std::size_t length = std::strlen(line);
+    while (offset < length) {
+        const ssize_t written =
+            ::write(fd, line + offset, length - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) break;
+        offset += static_cast<std::size_t>(written);
+    }
+    (void)::fsync(fd);
+    (void)::close(fd);
+}
+
+// FNV-1a 64 fingerprint (same as installer/main.c): detects a
+// torn config copy; not cryptographic.
+std::uint64_t fnv1a64(const char* data, std::size_t length) {
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (std::size_t i = 0; i < length; ++i) {
+        hash ^= static_cast<unsigned char>(data[i]);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+bool hash_file(const char* path, std::uint64_t* hash_out,
+               std::size_t* bytes_out) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    char buffer[4096];
+    std::uint64_t hash = 1469598103934665603ULL;
+    std::size_t total = 0;
+    for (;;) {
+        const std::size_t n = std::fread(buffer, 1, sizeof(buffer), f);
+        for (std::size_t i = 0; i < n; ++i) {
+            hash ^= static_cast<unsigned char>(buffer[i]);
+            hash *= 1099511628211ULL;
+        }
+        total += n;
+        if (n < sizeof(buffer)) break;
+    }
+    const bool ok = std::ferror(f) == 0;
+    std::fclose(f);
+    if (!ok) return false;
+    *hash_out = hash;
+    *bytes_out = total;
+    return true;
+}
 // ~30 s at the 60 Hz flip cadence with no connected pad: exit instead
 // of running forever on a screen nobody can dismiss.
 constexpr int kMaxFramesWithoutPad = 1800;
@@ -106,7 +165,10 @@ bool resolve_video_out(VideoOutFns* fns) {
 void load_store(RenderConfigStore* store) {
     *store = RenderConfigStore{};
     FILE* f = std::fopen(kConfigPath, "rb");
-    if (!f) return;
+    if (!f) {
+        menu_log("menu config absent, universal default\n");
+        return;
+    }
     char text[8192];
     std::size_t n = std::fread(text, 1, sizeof(text) - 1, f);
     // Oversize or unreadable config: keep defaults, never deserialize
@@ -115,10 +177,21 @@ void load_store(RenderConfigStore* store) {
         n == sizeof(text) - 1 && std::fgetc(f) != EOF;
     const bool read_error = std::ferror(f) != 0;
     std::fclose(f);
-    if (oversize || read_error) return;
+    if (oversize || read_error) {
+        menu_log("menu config oversize_or_read_error, defaults\n");
+        return;
+    }
     text[n] = 0;
     // Corrupt text clears to defaults inside deserialize.
-    (void)render_config_store_deserialize(store, text, n);
+    const bool ok = render_config_store_deserialize(store, text, n);
+    char line[160];
+    std::snprintf(line, sizeof(line),
+                  "menu config %s entries=%u bytes=%u fnv=%016llx\n",
+                  ok ? "loaded" : "corrupt_defaults",
+                  static_cast<unsigned>(store->count),
+                  static_cast<unsigned>(n),
+                  static_cast<unsigned long long>(fnv1a64(text, n)));
+    menu_log(line);
 }
 
 bool save_store(const RenderConfigStore& store) {
@@ -142,10 +215,45 @@ bool save_store(const RenderConfigStore& store) {
     }
     if (ok && ::fsync(fd) != 0) ok = false;
     if (::close(fd) != 0) ok = false;
-    if (!ok || std::rename(kConfigTmpPath, kConfigPath) != 0) {
+    if (!ok) {
         (void)std::remove(kConfigTmpPath);
+        menu_log("menu config save failed stage=tmp_write\n");
         return false;
     }
+    // Keep the previous config as .pne-bak before replacing it,
+    // so a bad save is recoverable by renaming the backup back.
+    std::uint64_t old_hash = 0;
+    std::size_t old_bytes = 0;
+    const bool had_config = hash_file(kConfigPath, &old_hash,
+                                      &old_bytes);
+    if (had_config) (void)std::rename(kConfigPath, kConfigBakPath);
+    if (std::rename(kConfigTmpPath, kConfigPath) != 0) {
+        if (had_config) (void)std::rename(kConfigBakPath, kConfigPath);
+        (void)std::remove(kConfigTmpPath);
+        menu_log("menu config save failed stage=rename_rolled_back\n");
+        return false;
+    }
+    // Read-back verify: installed bytes must hash to exactly
+    // what was serialized; otherwise roll back to the backup.
+    const std::uint64_t want = fnv1a64(text, length);
+    std::uint64_t got_hash = 0;
+    std::size_t got_bytes = 0;
+    if (!hash_file(kConfigPath, &got_hash, &got_bytes) ||
+        got_hash != want || got_bytes != length) {
+        (void)std::remove(kConfigPath);
+        if (had_config) (void)std::rename(kConfigBakPath, kConfigPath);
+        menu_log("menu config save failed stage=verify_rolled_back\n");
+        return false;
+    }
+    char line[192];
+    std::snprintf(line, sizeof(line),
+                  "menu config saved entries=%u bytes=%u "
+                  "fnv=%016llx backup=%d\n",
+                  static_cast<unsigned>(store.count),
+                  static_cast<unsigned>(length),
+                  static_cast<unsigned long long>(want),
+                  had_config ? 1 : 0);
+    menu_log(line);
     return true;
 }
 
@@ -161,8 +269,12 @@ int open_pad() {
 }  // namespace
 
 extern "C" int pne_menu_app_run(void) {
+    menu_log("menu entered\n");
     VideoOutFns vo{};
-    if (!resolve_video_out(&vo)) return 10;
+    if (!resolve_video_out(&vo)) {
+        menu_log("menu exit code=10 stage=videoout_resolve\n");
+        return 10;
+    }
 
     int32_t handle = vo.open(0, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
     if (handle < 0) return 11;
@@ -259,6 +371,7 @@ extern "C" int pne_menu_app_run(void) {
                 if (!verdict.open && persisted) running = false;
             }
         } else if (++frames_without_pad > kMaxFramesWithoutPad) {
+            menu_log("menu exit code=18 stage=no_pad_timeout\n");
             for (int i = 0; i < kBufferCount; ++i)
                 vo.unregister_buffers(handle, i);
             vo.close(handle);
@@ -280,5 +393,6 @@ extern "C" int pne_menu_app_run(void) {
     for (int i = 0; i < kBufferCount; ++i)
         vo.unregister_buffers(handle, i);
     vo.close(handle);
+    menu_log("menu exit code=0\n");
     return 0;
 }
