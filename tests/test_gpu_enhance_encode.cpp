@@ -154,6 +154,32 @@ int main() {
     assert(pne_gpu_enhance_arena_low_enough(kTableEndExact +
                                             4ull) == 0);
 
+    // Exact first-failure naming for klog, DCB order.
+    assert(std::strcmp(pne_gpu_enhance_encode_blocker(
+               0, 25u, 0, 12u, 1, 1), "none") == 0);
+    assert(std::strcmp(pne_gpu_enhance_encode_blocker(
+               -1, 0u, 0, 12u, 1, 1),
+               "gpu_enhance_encode_set_failed") == 0);
+    assert(std::strcmp(pne_gpu_enhance_encode_blocker(
+               0, 24u, 0, 12u, 1, 1),
+               "gpu_enhance_encode_set_extent_mismatch") == 0);
+    assert(std::strcmp(pne_gpu_enhance_encode_blocker(
+               0, 25u, -1, 0u, 1, 1),
+               "gpu_enhance_encode_dispatch_failed") == 0);
+    assert(std::strcmp(pne_gpu_enhance_encode_blocker(
+               0, 25u, 0, 9u, 1, 1),
+               "gpu_enhance_encode_dispatch_extent_mismatch") == 0);
+    assert(std::strcmp(pne_gpu_enhance_encode_blocker(
+               0, 25u, 0, 12u, 0, 1),
+               "gpu_enhance_encode_fence_build_failed") == 0);
+    assert(std::strcmp(pne_gpu_enhance_encode_blocker(
+               0, 25u, 0, 12u, 1, 0),
+               "gpu_enhance_encode_guard_overwritten") == 0);
+    // Blocker "none" is exactly the arm verdict.
+    assert((std::strcmp(pne_gpu_enhance_encode_blocker(
+                0, 25u, 0, 12u, 1, 1), "none") == 0) ==
+           (pne_gpu_enhance_encode_ok(0, 25u, 0, 12u, 1, 1) != 0));
+
     std::printf("gpu_enhance_encode ok\n");
     return 0;
 }
