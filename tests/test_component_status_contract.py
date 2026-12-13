@@ -60,6 +60,9 @@ class ComponentStatus(unittest.TestCase):
                       # PM4 candidate compared vs driver DCB on
                       # every arm, submit stays 0.
                       "pm4_direct_compare_log(dcb)",
+                      "dcb_valid=%d",
+                      "dcb_blocker=%s",
+                      "driver_extra=%u",
                       "submit=0 compare=%s",
                       # FG stage1/stage2/cost always logged.
                       "fg_stage stage1=%s stage2=%s",

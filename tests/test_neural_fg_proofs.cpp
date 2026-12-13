@@ -37,6 +37,13 @@ int main() {
   d.mismatches = 0; d.descriptor_table_addr = 0x100000000ull;
   assert(std::strcmp(pne_descriptor_proof_blocker(&d),
                      "descriptor_table_not_low") == 0);
+  // Table straddling 4 GiB is not low, even starting below.
+  d.descriptor_table_addr = 0xFFFFFFF8ull;
+  assert(!pne_descriptor_qualified(&d));
+  assert(std::strcmp(pne_descriptor_proof_blocker(&d),
+                     "descriptor_table_not_low") == 0);
+  d.descriptor_table_addr = 0xFFFFFFF0ull;
+  assert(pne_descriptor_qualified(&d));
 
   PneSemanticsProofInput s{0, 0, 0, 1, 1};
   assert(!pne_semantics_complete(&s));
