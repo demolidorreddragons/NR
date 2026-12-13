@@ -76,9 +76,18 @@ class ControlPlanePreflightContractTests(unittest.TestCase):
         self.assertIn("$script:MaxRequiredFtpSnapshotAttempts = 5", SCRIPT)
         self.assertIn("function Wait-FtpRetry", SCRIPT)
         self.assertIn("Start-Sleep -Seconds", SCRIPT)
-        self.assertIn('$files=@("/user/app/PNEU00001/app.pkg",', SCRIPT)
         self.assertIn('$sizeProbe="getsize_after_unavailable"', SCRIPT)
         self.assertIn("attempt_errors=@($attemptErrors)", SCRIPT)
+        # Inspection #273/#275: required GET must precede every LIST and
+        # optional snapshot, and must not open with a SIZE probe.
+        required_call = 'Save-RemoteFile "/user/app/PNEU00001/app.pkg" $script:MaxRequiredFtpSnapshotAttempts -GetFirst'
+        self.assertIn(required_call, SCRIPT)
+        self.assertLess(SCRIPT.index(required_call),
+                        SCRIPT.index("foreach($remotePath in $directories)"))
+        self.assertLess(SCRIPT.index(required_call), SCRIPT.index("$files=@("))
+        self.assertIn("[switch]$GetFirst", SCRIPT)
+        self.assertIn("attempt ${attempt} stage=${stage}:", SCRIPT)
+        self.assertEqual(SCRIPT.count('"/user/app/PNEU00001/app.pkg"'), 1)
         self.assertNotIn("PS4-Neural-Engine-015.pkg", SCRIPT.split("function Save-RemoteFile")[1].split("$files=@(")[0])
 
     def test_workflow_is_default_branch_workflow_run_on_existing_bridge(self):

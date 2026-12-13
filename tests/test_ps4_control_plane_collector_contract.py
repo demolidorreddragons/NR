@@ -129,13 +129,24 @@ assert "$script:MaxRequiredFtpSnapshotAttempts = 5" in script
 assert "function Wait-FtpRetry" in script and "Start-Sleep -Seconds" in script
 assert script.count("Wait-FtpRetry $attempt") >= 4
 assert "Wait-FtpRetry $listAttempt" in script
-assert '$files=@("/user/app/PNEU00001/app.pkg",' in script
-assert 'Save-RemoteFile $remotePath $script:MaxRequiredFtpSnapshotAttempts' in script
 assert '$sizeProbe="getsize_after_unavailable"' in script
 assert "attempt_errors=@($attemptErrors)" in script
 assert "attempts=$attempt" in script
+# Inspection #273/#275 stayed red after #178: the required GET was only
+# first among files -- nine retried LISTs still ran before it, and every
+# attempt still opened with a SIZE probe on the documented 550 class.
+# The required snapshot must now be the first FTP operation of the run,
+# GET-first with stability proven by post-download SIZE or double GET.
+required_call = 'Save-RemoteFile "/user/app/PNEU00001/app.pkg" $script:MaxRequiredFtpSnapshotAttempts -GetFirst'
+assert required_call in script
+assert script.index(required_call) < script.index("foreach($remotePath in $directories)")
+assert script.index(required_call) < script.index("$files=@(")
+assert "[switch]$GetFirst" in script
+assert '$sizeProbe=$(if($GetFirst){"get_first"}else{"getsize"})' in script
+assert "if(-not $GetFirst)" in script
+assert "attempt ${attempt} stage=${stage}:" in script
 # Still exactly one required path entry, never substituted.
-assert script.count('"/user/app/PNEU00001/app.pkg"') == 2  # allowlist + required-attempts selector
+assert script.count('"/user/app/PNEU00001/app.pkg"') == 1  # the required-first call only
 
 # RPI fingerprint remains GET-only; no BinLoader payload or mutating HTTP request.
 assert '$request.Method="GET"' in script
