@@ -866,4 +866,253 @@ std::string ceded_wiring_log_line(const CededWiring& wiring) {
       " weight_refs=" + std::to_string(wiring.weight_refs) +
       " dispatch=" + (wiring.dispatch_allowed ? "1" : "0");
 }
+
+namespace {
+// Formulas de tamanho do layout de referencia, decompostas nos
+// segmentos nomeados pelos proprios offsets das formulas em
+// packed_model_loader.cpp (ffn_skip/qkv/relative/scale/
+// projection/attention_skip/transition_scale). Coordenadas de
+// referencia (packed); o container cedido tem +40 B/registro de
+// posicao nao provada (ver ceded_neural.h).
+std::uint64_t align_up64(std::uint64_t v, std::uint64_t a) {
+  return (v + a - 1) / a * a;
+}
+std::uint64_t ffn_weights_end(std::uint64_t c) {
+  const bool expert = c >= 64;
+  const std::uint64_t count = expert ? c / 32 : 0;
+  const std::uint64_t expand = expert ? count * c * 128 : c * 128;
+  return expand + (expert ? count * 128 * 32 + count * 32 * c
+                          : 128 * c);
+}
+void add_seg(CededRecordLayout& l, const char* name,
+             std::uint64_t size) {
+  std::uint64_t off = 0;
+  if (!l.segments.empty())
+    off = l.segments.back().offset + l.segments.back().size;
+  if (size) l.segments.push_back({name, off, size});
+}
+// Segmentos comuns apos qkv: relative/scale/projection/skip.
+void add_attention_tail(CededRecordLayout& l, std::uint64_t c) {
+  const std::uint64_t heads = c / 32;
+  add_seg(l, "relative", heads * 8192);
+  add_seg(l, "attn_scale", align_up64(heads * 4, 16));
+  add_seg(l, "projection", c * c);
+  add_seg(l, "attention_skip", c * 2);
+}
+std::uint32_t fused_channels(std::int64_t owner) {
+  if (owner >= 1 && owner <= 4) return 32;
+  if (owner >= 5 && owner <= 8) return 64;
+  if (owner >= 9 && owner <= 14) return 128;
+  if (owner >= 15 && owner <= 22) return 256;
+  if (owner >= 48 && owner <= 55) return 256;
+  if (owner >= 56 && owner <= 61) return 128;
+  if (owner >= 62 && owner <= 65) return 64;
+  if (owner >= 66 && owner <= 69) return 32;
+  return 0;
+}
+bool parse_record_name(const std::string& name, std::int64_t* owner,
+                       std::int64_t* layer, std::string* param) {
+  // block<N>.layer<L>.<param>
+  if (name.rfind("block", 0) != 0) return false;
+  std::size_t i = 5;
+  auto num = [&](std::int64_t* v) {
+    if (i >= name.size() || name[i] < '0' || name[i] > '9')
+      return false;
+    std::int64_t x = 0;
+    while (i < name.size() && name[i] >= '0' && name[i] <= '9')
+      x = x * 10 + (name[i++] - '0');
+    *v = x;
+    return true;
+  };
+  if (!num(owner)) return false;
+  if (name.compare(i, 6, ".layer") != 0) return false;
+  i += 6;
+  if (!num(layer)) return false;
+  if (i >= name.size() || name[i] != '.') return false;
+  *param = name.substr(i + 1);
+  return !param->empty() &&
+         param->find('.') == std::string::npos;
+}
+}  // namespace
+
+bool ceded_record_layout(const std::string& tensor_name,
+                         CededRecordLayout* out) {
+  if (!out) return false;
+  std::uint64_t reference_size = 0;
+  bool found = false;
+  for (auto& kv : pne::gcn8::packed_reference_layout_sizes())
+    if (kv.first == tensor_name) {
+      reference_size = kv.second;
+      found = true;
+      break;
+    }
+  if (!found) return false;
+  CededRecordLayout l;
+  l.tensor_name = tensor_name;
+  l.reference_size = reference_size;
+  if (!parse_record_name(tensor_name, &l.owner, &l.layer, &l.param))
+    return false;
+  l.channels = fused_channels(l.owner);
+  l.transition = l.owner == 48 || l.owner == 56 || l.owner == 62 ||
+                 l.owner == 66;
+  l.downsample = l.owner == 4 || l.owner == 8 || l.owner == 14 ||
+                 l.owner == 22;
+  const std::uint64_t c = l.channels;
+  if (l.param == "blend_scale") {
+    add_seg(l, "blend_scale", reference_size);  // 2 B = 1 f16
+  } else if (l.transition && c) {
+    const std::uint64_t narrow = c == 32 ? 16 : 0;
+    add_seg(l, "ffn_weights", ffn_weights_end(c));
+    // 2c*c bytes: projecao 2c->c a 1 byte/elemento.
+    add_seg(l, "transition_projection", 2 * c * c);
+    add_seg(l, "pad", narrow);
+    add_seg(l, "ffn_skip", c * 2);
+    add_seg(l, "pad", narrow);
+    // c*2 bytes = c elementos f16: scale por canal, nao escalar.
+    add_seg(l, "transition_scale", c * 2);
+    add_seg(l, "qkv", 3 * c * c);
+    add_attention_tail(l, c);
+    add_seg(l, "tail_pad", 16);
+  } else if (c) {  // fused (encoder/decoder nao-transicao)
+    add_seg(l, "ffn_weights", ffn_weights_end(c));
+    add_seg(l, "pad", 16);
+    add_seg(l, "ffn_skip", c * 2);
+    add_seg(l, "pad", 16);
+    add_seg(l, "qkv", 3 * c * c);
+    add_attention_tail(l, c);
+    std::uint64_t used = 0;
+    for (auto& s : l.segments) used += s.size;
+    if (used > reference_size) return false;
+    // Cauda: 16 B de pad, ou projecao de downsample c->2c
+    // (2c*c bytes; no dono 4 soma tambem os 16 B, ordem entre
+    // projecao e pad nao provada, por isso um segmento so).
+    add_seg(l, l.downsample ? "downsample_tail" : "tail_pad",
+            reference_size - used);
+  } else if (l.owner >= 31 && l.owner <= 38) {  // ViT
+    if (l.layer == 3) {
+      add_seg(l, "unread_metadata", reference_size);  // 2 B
+    } else {
+      const std::uint64_t tail = l.layer == 0   ? 16
+                                 : l.layer == 2 ? 128
+                                                : 2048;
+      if (reference_size <= tail) return false;
+      add_seg(l, "matrix", reference_size - tail);
+      add_seg(l, "tail", tail);
+    }
+  } else if (l.owner == 39) {
+    add_seg(l, "matrix", 1024ull * 512);
+    add_seg(l, "tail", reference_size - 1024ull * 512);
+  } else {
+    // block0, split-512 (23-30/40-47), block70: sem decomposicao
+    // nomeada nas formulas; um segmento so, ordem interna aberta.
+    add_seg(l, "unsegmented_record", reference_size);
+  }
+  std::uint64_t total = 0;
+  for (auto& s : l.segments) total += s.size;
+  if (total != reference_size) return false;  // particao exata
+  *out = std::move(l);
+  return true;
+}
+const CededSegment* ceded_find_segment(const CededRecordLayout& layout,
+                                       const char* name) noexcept {
+  if (!name) return nullptr;
+  for (auto& s : layout.segments)
+    if (s.name == name) return &s;
+  return nullptr;
+}
+
+bool ceded_derive(const CededModel& model, CededDerivation* out) noexcept {
+  if (!out) return false;
+  CededDerivation d;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> slices;
+  for (auto& t : model.tensors) {
+    if (!t.is_weight) continue;
+    d.weight_tensors++;
+    slices.emplace_back(t.offset, t.offset + t.size);
+    CededRecordLayout l;
+    if (!ceded_record_layout(t.name, &l)) {
+      d.delta_other++;
+      continue;
+    }
+    d.reference_matched++;
+    if (t.block_id != l.owner) d.owner_mismatch++;
+    if (l.transition) d.transition_records++;
+    if (l.param == "blend_scale") d.blend_scale_records++;
+    if (t.size == l.reference_size) d.delta_zero++;
+    else if (t.size == l.reference_size + 40) d.delta_plus40++;
+    else d.delta_other++;
+  }
+  std::sort(slices.begin(), slices.end());
+  if (!slices.empty()) {
+    d.first_offset = slices.front().first;
+    d.slices_contiguous = true;
+    for (std::size_t i = 1; i < slices.size(); i++) {
+      if (slices[i].first > slices[i - 1].second) {
+        const std::uint64_t gap = slices[i].first - slices[i - 1].second;
+        d.slice_gaps++;
+        if (gap > d.max_gap) d.max_gap = gap;
+        d.slices_contiguous = false;
+      } else if (slices[i].first < slices[i - 1].second) {
+        d.slices_contiguous = false;  // overlap: loader ja recusa
+      }
+    }
+  }
+  std::set<std::string> tensor_names, block_names;
+  for (auto& t : model.tensors) tensor_names.insert(t.name);
+  for (auto& b : model.blocks) block_names.insert(b.name);
+  for (auto& b : model.blocks) {
+    auto check = [&](const std::string& ref) {
+      if (tensor_names.count(ref)) return;
+      if (block_names.count(ref)) d.block_refs_resolved++;
+      else d.unresolved_refs++;
+    };
+    for (auto& r : b.inputs) check(r);
+    for (auto& r : b.outputs) check(r);
+  }
+  using B = CededDerivedBlocker;
+  d.blockers = (std::uint32_t)B::segment_internal_order |
+               (std::uint32_t)B::activation_wiring |
+               (std::uint32_t)B::activation_function |
+               (std::uint32_t)B::pre_post_process |
+               (std::uint32_t)B::spatial_dims;
+  if (d.delta_plus40 || d.delta_other)
+    d.blockers |= (std::uint32_t)B::record_header_position;
+  d.dispatch_allowed = false;  // gate honesto: blockers abertos
+  *out = d;
+  return true;
+}
+std::string ceded_derivation_log_line(const CededDerivation& d) {
+  return "dlszika_derive weights=" + std::to_string(d.weight_tensors) +
+      " ref=" + std::to_string(d.reference_matched) +
+      " plus40=" + std::to_string(d.delta_plus40) +
+      " other=" + std::to_string(d.delta_other) +
+      " contiguous=" + (d.slices_contiguous ? "1" : "0") +
+      " block_refs=" + std::to_string(d.block_refs_resolved) +
+      " unresolved=" + std::to_string(d.unresolved_refs) +
+      " dispatch=" + (d.dispatch_allowed ? "1" : "0");
+}
+bool ceded_transition_reference_per_channel(
+    const std::uint16_t* in, const std::uint16_t* weight,
+    const std::uint16_t* skip, const std::uint16_t* scale_c,
+    std::uint32_t h, std::uint32_t w, std::uint32_t c,
+    std::uint8_t* out) noexcept {
+  if (!in || !weight || !skip || !scale_c || !out || !h || !w || !c)
+    return false;
+  for (std::uint32_t y = 0; y < 2 * h; y++)
+    for (std::uint32_t x = 0; x < 2 * w; x++)
+      for (std::uint32_t oc = 0; oc < c; oc++) {
+        const std::uint16_t* src =
+            in + ((size_t)(y / 2) * w + (x / 2)) * 2 * c;
+        float acc = 0;
+        for (std::uint32_t ic = 0; ic < 2 * c; ic++)
+          acc += f16_to_f32(src[ic]) *
+                 f16_to_f32(weight[(size_t)oc * 2 * c + ic]);
+        float gemm = f16_to_f32(f32_to_f16(acc));
+        float merged = f16_to_f32(f32_to_f16(
+            gemm + f16_to_f32(skip[((size_t)y * 2 * w + x) * c + oc]) *
+                       f16_to_f32(scale_c[oc])));
+        out[((size_t)y * 2 * w + x) * c + oc] = f32_to_e4m3(merged);
+      }
+  return true;
+}
 }  // namespace pne::gcn8::host
