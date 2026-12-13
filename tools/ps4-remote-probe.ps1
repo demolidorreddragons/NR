@@ -16,12 +16,12 @@ $creds = "anonymous:anonymous@example.com"
 
 function Invoke-FtpGet([string]$RemotePath,[string]$LocalPath) {
   $url = "ftp://$($env:PS4_IP):2121$RemotePath"
-  $out = & curl.exe --fail --silent --show-error --ftp-pasv --connect-timeout 10 --max-time 60 --user $creds --output $LocalPath $url 2>$null
+  $out = & curl.exe --fail --silent --ftp-pasv --connect-timeout 10 --max-time 60 --user $creds --output $LocalPath $url 2>$null
   return ($LASTEXITCODE -eq 0)
 }
 function Invoke-FtpList([string]$RemoteDir) {
   $url = "ftp://$($env:PS4_IP):2121$RemoteDir"
-  $out = & curl.exe --fail --silent --show-error --ftp-pasv --connect-timeout 10 --max-time 60 --user $creds $url 2>$null
+  $out = & curl.exe --fail --silent --ftp-pasv --connect-timeout 10 --max-time 60 --user $creds $url 2>$null
   if ($LASTEXITCODE -ne 0) { return $null }
   return @($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
 }
