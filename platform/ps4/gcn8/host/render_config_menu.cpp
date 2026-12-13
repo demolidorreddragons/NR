@@ -657,8 +657,19 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                 break;
             }
             if (state->row == RenderMenuRow::reset_default) {
-                state->pending =
-                    universal_default_render_config(state->title_key);
+                // Reset removes the saved entry (back to the
+                // universal default) instead of persisting an
+                // explicit copy of the default profile.
+                bool changed = false;
+                if (render_config_reset(store, state->title_key,
+                                        &changed)) {
+                    extra.saved = true;
+                    extra.flush_temporal_cache = changed;
+                    state->pending = universal_default_render_config(
+                        state->title_key);
+                    state->saved = state->pending;
+                }
+                break;
             }
             if (state->row == RenderMenuRow::image_enhance_preset) {
                 apply_image_enhance_preset(&state->pending);

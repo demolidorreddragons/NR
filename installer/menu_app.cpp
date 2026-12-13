@@ -36,6 +36,7 @@ extern "C" {
 #include "../platform/ps4/gcn8/host/fps_bubble_raster.h"
 #include "../platform/ps4/gcn8/host/render_config_menu.h"
 #include "menu_input.h"
+#include "fnv1a64.h"
 
 namespace {
 
@@ -81,15 +82,11 @@ int menu_exit(int code, const char* stage) {
     return code;
 }
 
-// FNV-1a 64 fingerprint (same as installer/main.c): detects a
-// torn config copy; not cryptographic.
+// FNV-1a 64 fingerprint (installer/fnv1a64.h, shared with
+// the installer marker and the plugin config proof): detects
+// a torn config copy; not cryptographic.
 std::uint64_t fnv1a64(const char* data, std::size_t length) {
-    std::uint64_t hash = 1469598103934665603ULL;
-    for (std::size_t i = 0; i < length; ++i) {
-        hash ^= static_cast<unsigned char>(data[i]);
-        hash *= 1099511628211ULL;
-    }
-    return hash;
+    return pne_fnv1a64(data, length);
 }
 
 bool hash_file(const char* path, std::uint64_t* hash_out,
@@ -97,14 +94,11 @@ bool hash_file(const char* path, std::uint64_t* hash_out,
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
     char buffer[4096];
-    std::uint64_t hash = 1469598103934665603ULL;
+    std::uint64_t hash = PNE_FNV1A64_OFFSET;
     std::size_t total = 0;
     for (;;) {
         const std::size_t n = std::fread(buffer, 1, sizeof(buffer), f);
-        for (std::size_t i = 0; i < n; ++i) {
-            hash ^= static_cast<unsigned char>(buffer[i]);
-            hash *= 1099511628211ULL;
-        }
+        hash = pne_fnv1a64_update(hash, buffer, n);
         total += n;
         if (n < sizeof(buffer)) break;
     }
@@ -233,13 +227,33 @@ bool save_store(const RenderConfigStore& store) {
     }
     // Keep the previous config as .pne-bak before replacing it,
     // so a bad save is recoverable by renaming the backup back.
+    // Absent and unreadable are different: an existing config
+    // we cannot read must not be overwritten without a backup,
+    // and a failed backup rename aborts the save with the
+    // previous config still in place (never roll back to a
+    // stale .pne-bak from an older save).
+    struct stat config_stat {};
+    const bool config_exists = ::stat(kConfigPath, &config_stat) == 0;
     std::uint64_t old_hash = 0;
     std::size_t old_bytes = 0;
-    const bool had_config = hash_file(kConfigPath, &old_hash,
-                                      &old_bytes);
-    if (had_config) (void)std::rename(kConfigPath, kConfigBakPath);
+    const bool had_config = config_exists &&
+        hash_file(kConfigPath, &old_hash, &old_bytes);
+    if (config_exists && !had_config) {
+        (void)std::remove(kConfigTmpPath);
+        menu_log("menu config save failed stage=existing_unreadable\n");
+        return false;
+    }
+    bool backed_up = false;
+    if (had_config) {
+        if (std::rename(kConfigPath, kConfigBakPath) != 0) {
+            (void)std::remove(kConfigTmpPath);
+            menu_log("menu config save failed stage=backup_rename\n");
+            return false;
+        }
+        backed_up = true;
+    }
     if (std::rename(kConfigTmpPath, kConfigPath) != 0) {
-        if (had_config) (void)std::rename(kConfigBakPath, kConfigPath);
+        if (backed_up) (void)std::rename(kConfigBakPath, kConfigPath);
         (void)std::remove(kConfigTmpPath);
         menu_log("menu config save failed stage=rename_rolled_back\n");
         return false;
@@ -252,7 +266,7 @@ bool save_store(const RenderConfigStore& store) {
     if (!hash_file(kConfigPath, &got_hash, &got_bytes) ||
         got_hash != want || got_bytes != length) {
         (void)std::remove(kConfigPath);
-        if (had_config) (void)std::rename(kConfigBakPath, kConfigPath);
+        if (backed_up) (void)std::rename(kConfigBakPath, kConfigPath);
         menu_log("menu config save failed stage=verify_rolled_back\n");
         return false;
     }
@@ -263,7 +277,7 @@ bool save_store(const RenderConfigStore& store) {
                   static_cast<unsigned>(store.count),
                   static_cast<unsigned>(length),
                   static_cast<unsigned long long>(want),
-                  had_config ? 1 : 0);
+                  backed_up ? 1 : 0);
     menu_log(line);
     return true;
 }
@@ -292,8 +306,15 @@ extern "C" int pne_menu_app_run(void) {
         vo.close(handle);
         return menu_exit(12, "videoout_resolution");
     }
-    const uint32_t width = status.width ? status.width : 1920;
-    const uint32_t height = status.height ? status.height : 1080;
+    // Fail closed on an implausible resolution instead of
+    // allocating/registering buffers for a guessed geometry.
+    const uint32_t width = status.width;
+    const uint32_t height = status.height;
+    if (width < 640 || width > 7680 || height < 480 ||
+        height > 4320) {
+        vo.close(handle);
+        return menu_exit(12, "videoout_resolution_bounds");
+    }
     const std::size_t buffer_size =
         static_cast<std::size_t>(width) * height * 4;
     const std::size_t stride =
@@ -331,6 +352,8 @@ extern "C" int pne_menu_app_run(void) {
     OrbisKernelEqueue queue = 0;
     if (sceKernelCreateEqueue(&queue, "pne menu flips") != 0 ||
         vo.add_flip_event(queue, handle, nullptr) != 0) {
+        if (queue) (void)sceKernelDeleteEqueue(queue);
+        vo.unregister_buffers(handle, 0);
         vo.close(handle);
         return menu_exit(16, "flip_event");
     }
@@ -346,9 +369,18 @@ extern "C" int pne_menu_app_run(void) {
     load_store(&store);
     RenderMenuState menu{};
     if (!render_menu_open(&menu, &store, kUniversalTitleKey)) {
+        (void)sceKernelDeleteEqueue(queue);
+        vo.unregister_buffers(handle, 0);
         vo.close(handle);
         return menu_exit(17, "menu_open");
     }
+    // Last store known to be on disk. A failed file save
+    // restores it (the model already mutated `store`) and
+    // blocks closing until a save actually lands, so the
+    // user can never leave believing an unsaved config
+    // persisted.
+    RenderConfigStore persisted_store = store;
+    bool unsaved = false;
 
     const PneMenuButtons buttons{ORBIS_PAD_BUTTON_UP,
                                  ORBIS_PAD_BUTTON_DOWN,
@@ -359,12 +391,21 @@ extern "C" int pne_menu_app_run(void) {
     PneMenuInput input{0};
     int64_t frame = 0;
     int frames_without_pad = 0;
+    int flip_failures = 0;
     bool running = true;
     while (running) {
         if (pad <= 0 && pad_ok) pad = open_pad();
         OrbisPadData data{};
-        const bool pad_connected = pad > 0 &&
-            scePadReadState(pad, &data) == 0 && data.connected;
+        const bool pad_read = pad > 0 &&
+            scePadReadState(pad, &data) == 0;
+        if (pad > 0 && !pad_read) {
+            // Stale handle (pad disconnected/re-paired): drop
+            // it so the next frame reopens instead of reading
+            // a dead handle until the no-pad timeout.
+            pad = 0;
+            input.previous = 0;
+        }
+        const bool pad_connected = pad_read && data.connected;
         if (pad_connected) {
             frames_without_pad = 0;
             PneMenuAction action = pne_menu_input_sample(
@@ -373,34 +414,64 @@ extern "C" int pne_menu_app_run(void) {
                 RenderMenuVerdict verdict = render_menu_update(
                     &menu, &store,
                     static_cast<RenderMenuAction>(action));
-                // A failed save keeps the menu open so the user can
-                // retry instead of believing the config persisted.
-                const bool persisted =
-                    !verdict.saved || save_store(store);
-                if (!verdict.open && persisted) running = false;
+                if (verdict.saved) {
+                    if (save_store(store)) {
+                        persisted_store = store;
+                        unsaved = false;
+                    } else {
+                        store = persisted_store;
+                        unsaved = true;
+                        menu_log("menu config unsaved; close blocked until a save lands\n");
+                    }
+                }
+                if (!verdict.open && !unsaved) {
+                    running = false;
+                } else if (!verdict.open && unsaved) {
+                    // Back/close after a failed save: reopen
+                    // instead of discarding into a false
+                    // "saved" state; confirm retries the save.
+                    menu.open = true;
+                }
             }
         } else if (++frames_without_pad > kMaxFramesWithoutPad) {
-            menu_exit(18, "no_pad_timeout");
-            for (int i = 0; i < kBufferCount; ++i)
-                vo.unregister_buffers(handle, i);
+            (void)sceKernelDeleteEqueue(queue);
+            vo.unregister_buffers(handle, 0);
             vo.close(handle);
-            return 18;
+            return menu_exit(18, "no_pad_timeout");
         }
         const int index = static_cast<int>(frame % kBufferCount);
         auto* pixels = static_cast<uint8_t*>(addresses[index]);
         std::memset(pixels, 0x10, buffer_size);
         Rgba8Staging staging{pixels, width, height, width * 4};
         (void)render_menu_rasterize(menu, &staging);
-        (void)vo.submit_flip(handle, index,
-                             ORBIS_VIDEO_OUT_FLIP_VSYNC, frame);
+        if (vo.submit_flip(handle, index,
+                           ORBIS_VIDEO_OUT_FLIP_VSYNC, frame) != 0) {
+            // A screen that never flips is indistinguishable
+            // from a hang; give up loudly after ~2 s of
+            // consecutive failures instead of looping forever.
+            if (++flip_failures > 120) {
+                (void)sceKernelDeleteEqueue(queue);
+                vo.unregister_buffers(handle, 0);
+                vo.close(handle);
+                return menu_exit(19, "submit_flip_failed");
+            }
+        } else {
+            flip_failures = 0;
+        }
         ++frame;
+        // Pace on the flip event (bounded 50 ms) instead of a
+        // fixed sleep: the next buffer is only redrawn after
+        // the display consumed the previous flip, so input
+        // latency and tearing do not depend on sleep drift.
         OrbisKernelEvent event{};
         int out = 0;
-        (void)sceKernelWaitEqueue(queue, &event, 1, &out, 0);
-        sceKernelUsleep(16000);
+        OrbisKernelUseconds timeout_us = 50000;
+        if (sceKernelWaitEqueue(queue, &event, 1, &out,
+                                &timeout_us) != 0 || out < 1)
+            sceKernelUsleep(1000);
     }
-    for (int i = 0; i < kBufferCount; ++i)
-        vo.unregister_buffers(handle, i);
+    (void)sceKernelDeleteEqueue(queue);
+    vo.unregister_buffers(handle, 0);
     vo.close(handle);
     return menu_exit(0, "closed");
 }

@@ -82,3 +82,47 @@ fingerprint the menu logged on save; absent/corrupt/oversize
 config resets to the universal default instead of keeping a
 stale earlier profile. Still unproven on console: no install,
 no visual menu proof, no transfer without Deniz asking first.
+
+## Menu/config deep fix PKG 018 — 2026-12-13 (host only, not deployed)
+
+PKG 017/APP_VER 01.12 was never installed, but its version is
+claimed by those bytes: PKG 018 defaults to APP_VER/VERSION
+01.13 and the build refuses APP_VERSION <= 01.12. Fixes over
+017, all host-tested, none proven on console yet:
+
+- One shared FNV-1a 64 fingerprint (`installer/fnv1a64.h`)
+  for the install marker, the menu config save log and the
+  plugin config read log, with the published offset basis
+  (the pre-018 truncated offset made every fingerprint
+  nonstandard). Old markers intentionally stop matching, so
+  the first 018 launch reinstalls once and rewrites the
+  marker; compare menu `fnv=` vs klog `config loaded fnv=`
+  to prove the plugin read the exact saved bytes.
+- `plugins.ini` is planned before the PRX copy
+  (`installer/plugins_ini.h`): an unreadable/oversize ini
+  fails with the installed PRX untouched instead of after a
+  downgrade copy. The plan guarantees the `[default]` PRX
+  entry AND `[settings] show_load_notification=true`
+  (without it GoldHEN shows no load notification), preserves
+  every other byte, handles duplicate sections/comments/
+  CRLF/long lines, keeps the previous ini as `.pne-bak`, and
+  read-back-verifies with rollback.
+- Marker + PRX present but ini incomplete now repairs the
+  ini only (`configure only` in the install log) instead of
+  recopying the bundled PRX over a possibly newer deployed
+  one. Installed-PRX presence is an existence check, so an
+  unreadable-but-present PRX is never treated as missing.
+  Marker write failure is surfaced (exit 5), not silent.
+- Menu: a failed config save restores the last persisted
+  store and blocks closing until a save lands; an existing
+  but unreadable config is never overwritten without a
+  backup, and a failed backup rename aborts the save. Reset
+  removes the saved entry instead of persisting a copy of
+  the universal default. The flip loop paces on the flip
+  event (bounded wait), a stale pad handle is reopened, an
+  implausible resolution fails closed, and repeated
+  submit-flip failures exit 19 instead of hanging.
+- Still unproven on console: no install, no visual menu
+  proof, no transfer without Deniz asking first. The plugin
+  stays independent of the GoldHEN overlay option (which
+  Deniz keeps unchecked); nothing here depends on it.

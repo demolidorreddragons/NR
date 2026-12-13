@@ -33,6 +33,7 @@
 #include "fg_substitute_flip.h"
 #include "fg_pipeline.h"
 #include "nr_runtime_bridge.h"
+#include "../../../../installer/fnv1a64.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
 
@@ -520,11 +521,11 @@ static void log_component_status(const char* source) {
   "fg=stage1_substitute_decoupled_stage2_synthesis_"
   "gated_cost_calibration_no_present "
   "export=verify_thread_packed_and_dlszika "
-  "menu=install_once_then_menu_only_unproven "
-  "config=read_on_toggle_fnv_reset_default_unproven "
+  "menu=install_once_configure_only_menu_only_unproven "
+  "config=read_on_toggle_fnv1a64_reset_default_unproven "
   "toggle=up_cross flicker=no_load_toast_input_dormant "
   "own_flip=gated adaptive_sr=host_planning_only "
-  "installer=pkg017_appver0112_newer_unproven "
+  "installer=pkg018_appver0113_newer_unproven "
   "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off "
   "source=%s\n",
@@ -2476,15 +2477,10 @@ static void ensure_flip_thread(void) {
 // keeps the universal default (fail-closed in the bridge).
 #define PNE_CONFIG_PATH "/data/GoldHEN/ps4_neural_engine_config.txt"
 // Same FNV-1a fingerprint the menu logs on save
-// (installer/menu_app.cpp), so klog can prove the plugin read
+// (installer/fnv1a64.h, shared), so klog can prove the plugin
 // exactly the bytes the menu wrote: compare fnv= values.
 static uint64_t pne_config_fnv(const char *data, size_t length) {
- uint64_t hash = 1469598103934665603ULL;
- for (size_t i = 0; i < length; ++i) {
-  hash ^= (unsigned char)data[i];
-  hash *= 1099511628211ULL;
- }
- return hash;
+ return pne_fnv1a64(data, length);
 }
 static void load_saved_config(void) {
  static char text[8192];

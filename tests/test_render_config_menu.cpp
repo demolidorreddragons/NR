@@ -286,6 +286,9 @@ int main() {
            BubbleStyle::deep_lens);
     assert(v.saved_config.bubble_size_index ==
            kBubbleSizeDefaultIndex);
+    // Reset removes the entry instead of persisting a copy of
+    // the universal default.
+    assert(menu_store.count == 0);
     render_menu_update(&menu, &menu_store, RenderMenuAction::back);
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
     assert(!v.open);  // closed menu is a no-op
