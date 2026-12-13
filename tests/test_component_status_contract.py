@@ -42,8 +42,12 @@ class ComponentStatus(unittest.TestCase):
                 self.assertIn("load failed", line)
     def test_config_proof_log(self):
         s = (ROOT/"platform/ps4/goldhen/plugin/main.c").read_text()
-        self.assertIn("config loaded entries=%u bytes=%u", s)
-        self.assertIn("config absent, universal default", s)
+        self.assertIn("config loaded entries=%u bytes=%u fnv=%016llx", s)
+        self.assertIn("config absent, universal default entries=0", s)
+        # Absent/corrupt resets to universal default; a stale
+        # earlier profile must not survive the config file.
+        self.assertIn("pne_nr_runtime_reset_config()", s)
+        self.assertNotIn("keeping current profile", s)
     def test_proof_paths_log_exact_blockers(self):
         s = (ROOT/"platform/ps4/goldhen/plugin/main.c").read_text()
         # Shader self-test: prepare/encode/descriptor blockers

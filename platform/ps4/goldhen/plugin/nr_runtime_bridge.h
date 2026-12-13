@@ -94,6 +94,10 @@ uint32_t pne_nr_runtime_multiplier(uint64_t title_key);
 // returns 0; a valid store replaces it and returns 1.
 int pne_nr_runtime_load_config_text(const char* text,
                                     uint32_t length);
+// Clear the saved store back to the universal default (the
+// device layer calls this when the config file is absent or
+// corrupt, so a stale earlier profile never survives it).
+void pne_nr_runtime_reset_config(void);
 uint32_t pne_nr_runtime_config_entries(void);
 int pne_nr_runtime_set_fps_counter(uint64_t title_key, int enabled);
 

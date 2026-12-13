@@ -70,6 +70,17 @@ void menu_log(const char* line) {
     (void)::close(fd);
 }
 
+// Every exit path logs its stage: codes 11-17 used to return
+// silently, so a failed menu run was indistinguishable from
+// one that never started in the proof log.
+int menu_exit(int code, const char* stage) {
+    char line[96];
+    std::snprintf(line, sizeof(line),
+                  "menu exit code=%d stage=%s\n", code, stage);
+    menu_log(line);
+    return code;
+}
+
 // FNV-1a 64 fingerprint (same as installer/main.c): detects a
 // torn config copy; not cryptographic.
 std::uint64_t fnv1a64(const char* data, std::size_t length) {
@@ -271,17 +282,15 @@ int open_pad() {
 extern "C" int pne_menu_app_run(void) {
     menu_log("menu entered\n");
     VideoOutFns vo{};
-    if (!resolve_video_out(&vo)) {
-        menu_log("menu exit code=10 stage=videoout_resolve\n");
-        return 10;
-    }
+    if (!resolve_video_out(&vo))
+        return menu_exit(10, "videoout_resolve");
 
     int32_t handle = vo.open(0, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
-    if (handle < 0) return 11;
+    if (handle < 0) return menu_exit(11, "videoout_open");
     OrbisVideoOutResolutionStatus status{};
     if (vo.get_resolution(handle, &status) != 0) {
         vo.close(handle);
-        return 12;
+        return menu_exit(12, "videoout_resolution");
     }
     const uint32_t width = status.width ? status.width : 1920;
     const uint32_t height = status.height ? status.height : 1080;
@@ -296,7 +305,7 @@ extern "C" int pne_menu_app_run(void) {
             stride * kBufferCount, 64 * 1024, 3 /* WC_GARLIC */,
             &direct) != 0) {
         vo.close(handle);
-        return 13;
+        return menu_exit(13, "direct_memory_alloc");
     }
     void* mapped = nullptr;
     const int protection = 0x01 | 0x02 | 0x10;  // CPU R/W + GPU R
@@ -304,7 +313,7 @@ extern "C" int pne_menu_app_run(void) {
                                  protection, 0, direct,
                                  64 * 1024) != 0) {
         vo.close(handle);
-        return 14;
+        return menu_exit(14, "direct_memory_map");
     }
     void* addresses[kBufferCount] = {
         mapped,
@@ -317,13 +326,13 @@ extern "C" int pne_menu_app_run(void) {
     if (vo.register_buffers(handle, 0, addresses, kBufferCount,
                             &attr) < 0) {
         vo.close(handle);
-        return 15;
+        return menu_exit(15, "register_buffers");
     }
     OrbisKernelEqueue queue = 0;
     if (sceKernelCreateEqueue(&queue, "pne menu flips") != 0 ||
         vo.add_flip_event(queue, handle, nullptr) != 0) {
         vo.close(handle);
-        return 16;
+        return menu_exit(16, "flip_event");
     }
     vo.set_flip_rate(handle, ORBIS_VIDEO_OUT_FLIP_60HZ);
 
@@ -338,7 +347,7 @@ extern "C" int pne_menu_app_run(void) {
     RenderMenuState menu{};
     if (!render_menu_open(&menu, &store, kUniversalTitleKey)) {
         vo.close(handle);
-        return 17;
+        return menu_exit(17, "menu_open");
     }
 
     const PneMenuButtons buttons{ORBIS_PAD_BUTTON_UP,
@@ -371,7 +380,7 @@ extern "C" int pne_menu_app_run(void) {
                 if (!verdict.open && persisted) running = false;
             }
         } else if (++frames_without_pad > kMaxFramesWithoutPad) {
-            menu_log("menu exit code=18 stage=no_pad_timeout\n");
+            menu_exit(18, "no_pad_timeout");
             for (int i = 0; i < kBufferCount; ++i)
                 vo.unregister_buffers(handle, i);
             vo.close(handle);
@@ -393,6 +402,5 @@ extern "C" int pne_menu_app_run(void) {
     for (int i = 0; i < kBufferCount; ++i)
         vo.unregister_buffers(handle, i);
     vo.close(handle);
-    menu_log("menu exit code=0\n");
-    return 0;
+    return menu_exit(0, "closed");
 }

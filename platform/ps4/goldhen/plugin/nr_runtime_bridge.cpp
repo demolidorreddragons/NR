@@ -879,6 +879,11 @@ int pne_nr_runtime_load_config_text(const char* text,
   return 1;
 }
 
+void pne_nr_runtime_reset_config(void) {
+  StateLock lock;
+  g_state.configs = RenderConfigStore{};
+}
+
 uint32_t pne_nr_runtime_config_entries(void) {
   StateLock lock;
   return static_cast<uint32_t>(g_state.configs.count);

@@ -62,3 +62,23 @@ Still unproven: this PKG has not been installed on the console
 and the menu has no visual proof. Per Deniz (2026-12-12),
 nothing is deployed until every component is present and
 logging and he is notified; he tests after that.
+
+## Menu-first PKG 017 — 2026-12-13 (host only, not deployed)
+
+PKG 016/APP_VER 01.11 was never installed, but its version is
+claimed by those bytes: PKG 017 defaults to APP_VER/VERSION
+01.12 and the build refuses APP_VERSION <= 01.11. The app is
+now menu-first: a successful install writes
+`/data/GoldHEN/ps4_neural_engine_pkg_installed.txt` (bundled
+PRX fingerprint); later launches with that marker, the PRX
+present and the loader registered open only the configuration
+menu and never overwrite the installed PRX (a newer
+FTP-deployed PRX survives a menu visit). A copy/registration
+failure still opens the menu and keeps the failure in the
+install log/exit code. Every menu exit logs
+`menu exit code=<n> stage=<stage>`. On toggle ON the plugin
+logs `config loaded entries= bytes= fnv=` with the same
+fingerprint the menu logged on save; absent/corrupt/oversize
+config resets to the universal default instead of keeping a
+stale earlier profile. Still unproven on console: no install,
+no visual menu proof, no transfer without Deniz asking first.

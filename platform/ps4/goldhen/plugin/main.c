@@ -520,10 +520,11 @@ static void log_component_status(const char* source) {
   "fg=stage1_raw_copy_proof_stage2_synthesis_gated_"
   "cost_unproven "
   "export=verify_thread_packed_and_dlszika "
-  "menu=separate_pkg_unproven config=read_on_toggle_unproven "
+  "menu=install_once_then_menu_only_unproven "
+  "config=read_on_toggle_fnv_reset_default_unproven "
   "toggle=up_cross flicker=no_load_toast_input_dormant "
   "own_flip=gated adaptive_sr=host_planning_only "
-  "installer=pkg_newer_than_installed_unproven "
+  "installer=pkg017_appver0112_newer_unproven "
   "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off "
   "source=%s\n",
@@ -2391,11 +2392,25 @@ static void ensure_flip_thread(void) {
 // writes and hand the text to the bridge. Absent/corrupt
 // keeps the universal default (fail-closed in the bridge).
 #define PNE_CONFIG_PATH "/data/GoldHEN/ps4_neural_engine_config.txt"
+// Same FNV-1a fingerprint the menu logs on save
+// (installer/menu_app.cpp), so klog can prove the plugin read
+// exactly the bytes the menu wrote: compare fnv= values.
+static uint64_t pne_config_fnv(const char *data, size_t length) {
+ uint64_t hash = 1469598103934665603ULL;
+ for (size_t i = 0; i < length; ++i) {
+  hash ^= (unsigned char)data[i];
+  hash *= 1099511628211ULL;
+ }
+ return hash;
+}
 static void load_saved_config(void) {
  static char text[8192];
  FILE *f = fopen(PNE_CONFIG_PATH, "rb");
  if (!f) {
-  final_printf("config absent, universal default\n");
+  // Absent means universal default, not whatever profile an
+  // earlier toggle loaded: reset before logging it.
+  pne_nr_runtime_reset_config();
+  final_printf("config absent, universal default entries=0\n");
   return;
  }
  size_t n = fread(text, 1, sizeof(text) - 1, f);
@@ -2408,17 +2423,24 @@ static void load_saved_config(void) {
  const bool read_error = ferror(f) != 0;
  fclose(f);
  if (oversize || read_error) {
-  final_printf("config %s, keeping current profile\n",
+  pne_nr_runtime_reset_config();
+  final_printf("config %s, universal default entries=0\n",
    oversize ? "oversize" : "read error");
   return;
  }
  text[n] = 0;
  if (pne_nr_runtime_load_config_text(text, (uint32_t)n))
-  final_printf("config loaded entries=%u bytes=%u path=%s\n",
+  final_printf("config loaded entries=%u bytes=%u fnv=%016llx "
+   "path=%s\n",
    pne_nr_runtime_config_entries(), (unsigned)n,
+   (unsigned long long)pne_config_fnv(text, n),
    PNE_CONFIG_PATH);
- else
-  final_printf("config corrupt, keeping current profile\n");
+ else {
+  pne_nr_runtime_reset_config();
+  final_printf("config corrupt, universal default entries=0 "
+   "bytes=%u fnv=%016llx\n", (unsigned)n,
+   (unsigned long long)pne_config_fnv(text, n));
+ }
 }
 
 // GPU enhance dispatch readiness, logged after the probe:
