@@ -58,7 +58,7 @@ class ControlPlanePreflightContractTests(unittest.TestCase):
         # /user/app/PNEU00001/app.pkg, used to leave the offline inspector
         # with no usable evidence for the required installed package.
         self.assertIn("MaxFtpSnapshotAttempts", SCRIPT)
-        self.assertIn("while($attempt -lt $script:MaxFtpSnapshotAttempts)", SCRIPT)
+        self.assertIn("while($attempt -lt $maxAttempts)", SCRIPT)
         self.assertIn('$sizeProbe="getsize_unavailable"', SCRIPT)
         self.assertIn('stability_proof="double_get_sha256_match"', SCRIPT)
         self.assertIn("$first.sha256 -eq $second.sha256", SCRIPT)
@@ -69,6 +69,16 @@ class ControlPlanePreflightContractTests(unittest.TestCase):
         # No substitution: fallback bytes still come only from the exact
         # remote path, never from a staged or app.json source PKG.
         self.assertIn('"/user/app/PNEU00001/app.pkg"', SCRIPT)
+        # Inspection #268: spaced retries, required snapshot first with
+        # more attempts, after-download SIZE refusal falls back to a
+        # second GET instead of discarding served bytes, and every
+        # attempt error is preserved for diagnosis.
+        self.assertIn("$script:MaxRequiredFtpSnapshotAttempts = 5", SCRIPT)
+        self.assertIn("function Wait-FtpRetry", SCRIPT)
+        self.assertIn("Start-Sleep -Seconds", SCRIPT)
+        self.assertIn('$files=@("/user/app/PNEU00001/app.pkg",', SCRIPT)
+        self.assertIn('$sizeProbe="getsize_after_unavailable"', SCRIPT)
+        self.assertIn("attempt_errors=@($attemptErrors)", SCRIPT)
         self.assertNotIn("PS4-Neural-Engine-015.pkg", SCRIPT.split("function Save-RemoteFile")[1].split("$files=@(")[0])
 
     def test_workflow_is_default_branch_workflow_run_on_existing_bridge(self):

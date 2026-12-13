@@ -78,7 +78,7 @@ assert "started_utc=$started" in script and "completed_utc=" in script
 # usable evidence. The collector must retry a bounded number of times and
 # must not let a failed size probe discard a downloadable file.
 assert "MaxFtpSnapshotAttempts" in script
-assert "while($attempt -lt $script:MaxFtpSnapshotAttempts)" in script
+assert "while($attempt -lt $maxAttempts)" in script
 assert "Save-BoundedDownload" in script
 assert '$sizeProbe="getsize_unavailable"' in script
 assert 'stability_proof="double_get_sha256_match"' in script
@@ -91,7 +91,7 @@ assert 'result="skipped_size_limit"' in script
 # ends the inspection with no usable evidence, the same failure
 # #139 class the retry loop was added for.
 assert script.count("size_or_mutability_mismatch") >= 2
-assert "if(-not $stable -and $attempt -lt $script:MaxFtpSnapshotAttempts)" in script
+assert "if(-not $stable -and $attempt -lt $maxAttempts)" in script
 # Reaudit: the normal path must stream through the capped
 # downloader. The previous uncapped CopyTo let a file growing
 # past the evidence cap mid-download bypass the cap entirely.
@@ -118,6 +118,24 @@ assert 'size_probe=$sizeProbe' in script
 # staged or app.json source PKG; its bytes still come from its own path.
 assert '"/user/app/PNEU00001/app.pkg"' in script
 assert "Save-RemoteFile" in script
+
+# Inspection #268: required app.pkg still not_collected/FTP550 after #139.
+# Immediate retries stayed inside the same GoldHEN FTP refusal window, the
+# required GET ran after dozens of optional connections, and a SIZE refused
+# after a successful GET discarded the downloaded bytes. Backoff, required
+# first with more attempts, after-download SIZE fallback to double-GET, and
+# per-attempt diagnostics; the inspector gate itself is unchanged.
+assert "$script:MaxRequiredFtpSnapshotAttempts = 5" in script
+assert "function Wait-FtpRetry" in script and "Start-Sleep -Seconds" in script
+assert script.count("Wait-FtpRetry $attempt") >= 4
+assert "Wait-FtpRetry $listAttempt" in script
+assert '$files=@("/user/app/PNEU00001/app.pkg",' in script
+assert 'Save-RemoteFile $remotePath $script:MaxRequiredFtpSnapshotAttempts' in script
+assert '$sizeProbe="getsize_after_unavailable"' in script
+assert "attempt_errors=@($attemptErrors)" in script
+assert "attempts=$attempt" in script
+# Still exactly one required path entry, never substituted.
+assert script.count('"/user/app/PNEU00001/app.pkg"') == 2  # allowlist + required-attempts selector
 
 # RPI fingerprint remains GET-only; no BinLoader payload or mutating HTTP request.
 assert '$request.Method="GET"' in script
