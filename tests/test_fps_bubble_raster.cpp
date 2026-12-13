@@ -158,11 +158,13 @@ int main() {
         assert(small.second < normal.second &&
                normal.second < large.second);
     }
-    // Simple style (Deniz, 2026-12-12): solid opaque badge
-    // at the smallest size. At 2160p height that is d=77
-    // (36 permille), ~4.6k pixels vs ~18.6k for the default
-    // lens diameter -- the per-flip blit the scanout race
-    // is run against. Every drawn pixel is fully opaque.
+    // Simple style (Deniz, 2026-12-12): solid opaque badge.
+    // The device forces it at the default size (2026-12-13:
+    // at the smallest size, d=77 at 2160p, the numbers were
+    // illegible on screen). Default is d=155 at 2160p
+    // (72 permille), ~18.6k pixels; every drawn pixel is
+    // fully opaque, and the FPS digits are legible-sized:
+    // font scale d/18 = 8, so glyphs are 24x40 px.
     {
         std::vector<std::uint8_t> big(3840 * 2160 * 4, 0);
         Rgba8Staging bs{big.data(), 3840, 2160, 3840 * 4};
@@ -172,17 +174,48 @@ int main() {
         so.temperature_display = true;
         so.temperature_known = false;  // draws "--"
         so.bubble_style = BubbleStyle::simple;
-        so.diameter_permille = bubble_diameter_permille(0);
+        so.diameter_permille =
+            bubble_diameter_permille(kBubbleSizeDefaultIndex);
         const std::uint32_t written =
             fps_bubble_rasterize(so, &bs);
-        assert(written > 1000 && written < 6000);
+        assert(written > 15000 && written < 22000);
         for (std::size_t i = 3; i < big.size(); i += 4)
             assert(big[i] == 0 || big[i] == 255);
         const std::uint32_t margin = 2160 * 16 / 1000;
-        const std::uint32_t d = 2160 * 36 / 1000;
+        const std::uint32_t d = 2160 * 72 / 1000;
         const std::uint8_t* c =
             &big[((margin + d / 2) * 3840 + margin + d / 2) * 4];
         assert(c[3] == 255);
+        // Legibility proof: bounding box of the white FPS
+        // digit pixels inside the rim (rim excluded by
+        // radius) must be at least 35 px tall and 50 px
+        // wide -- the old smallest-size render measured
+        // 15x21. The temperature "--" is light blue, so it
+        // does not pollute the white box.
+        const std::int64_t cx = margin + d / 2;
+        const std::int64_t cy = margin + d / 2;
+        const std::int64_t inner = d / 2 - 8;
+        std::uint32_t min_x = 3840, max_x = 0;
+        std::uint32_t min_y = 2160, max_y = 0;
+        for (std::uint32_t y = margin; y < margin + d; ++y)
+            for (std::uint32_t x = margin; x < margin + d;
+                 ++x) {
+                const std::uint8_t* q =
+                    &big[(y * 3840 + x) * 4];
+                if (q[0] != 255 || q[1] != 255 ||
+                    q[2] != 255)
+                    continue;
+                const std::int64_t dx = (std::int64_t)x - cx;
+                const std::int64_t dy = (std::int64_t)y - cy;
+                if (dx * dx + dy * dy > inner * inner)
+                    continue;
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        assert(max_y >= min_y && max_y - min_y + 1 >= 35);
+        assert(max_x >= min_x && max_x - min_x + 1 >= 50);
     }
     // Displayed-values key (raster-cache fix): overlays that
     // differ only in the tenths the raster never draws share

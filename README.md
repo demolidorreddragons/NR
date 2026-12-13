@@ -38,7 +38,7 @@ esperado de cada componente, está em
 
 | Componente | Estado | Falta |
 |---|---|---|
-| Bolinha simples | Código mergeado (PRs #138/#141), círculo sólido, ~4.513 px/flip | Prova visual redonda/não deformada na tela |
+| Bolinha simples | Círculo sólido redondo no aparelho; tamanho padrão (d=155 em 2160p, ~18,6 mil px/flip) e fonte maior, pois no tamanho mínimo os números eram ilegíveis | Prova visual de legibilidade na tela |
 | Pixels | ✅ Provados no console (`cur_ok=1 prev_ok=1`) | — |
 | Shader GPU | Corrigido no host (offset de user-data, encode verificado, PRs #133/#139) | Self-test no aparelho (`mismatches=0`) |
 | DLSZIKA | Loader do schema real, grafo 106 blocos, kernels CPU Conv/Attention/Linear/LayerNorm, reescrita Jaguar/GCN, entradas empacotadas, quantização com erro medido (PRs #144/#145/#150/#152/#153) | Wiring das ativações e dispatch ligado no PS4 |
