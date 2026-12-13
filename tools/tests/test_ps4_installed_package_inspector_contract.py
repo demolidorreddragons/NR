@@ -22,12 +22,38 @@ class InstalledPackageInspectorFailureReportTests(unittest.TestCase):
             "param_sfo_missing",
             "sfo_semantic_mismatch",
         ):
-            self.assertIn(f'Write-FailureReport "{reason}"', SCRIPT)
+            self.assertTrue(f'Write-FailureReport "{reason}"' in SCRIPT or f'Fail-Inspection "{reason}"' in SCRIPT, reason)
         self.assertIn('status="fail"', SCRIPT)
         self.assertIn("installed-package-inspection.json", SCRIPT)
         # Fail-closed: the required throws remain.
         self.assertIn("Required installed package evidence is unavailable", SCRIPT)
         self.assertIn("snapshot is not size-stable (collector_result=", SCRIPT)
+
+    def test_early_and_optional_failures_leave_report(self):
+        # Inspection #264 still failed without a usable verdict: early
+        # validation threw before the output dir existed, and optional
+        # targets/PRX/plugins.ini identity errors threw away the whole
+        # report. Reporter must be defined before validation, early
+        # failures must report, optional failures must be recorded.
+        self.assertLess(SCRIPT.index("function Write-FailureReport"),
+                        SCRIPT.index("EVIDENCE_DIR is missing"))
+        for reason in ("evidence_dir_missing", "pkgtool_missing",
+                       "evidence_manifest_missing", "evidence_schema_unexpected",
+                       "evidence_run_mismatch", "collector_commit_mismatch",
+                       "param_sfo_parser_failed"):
+            self.assertIn(f'Fail-Inspection "{reason}"', SCRIPT)
+        for status in ('status="evidence_file_missing"',
+                       'status="evidence_identity_mismatch"',
+                       'status="param_sfo_parser_failed"'):
+            self.assertIn(status, SCRIPT)
+        # No bare throw may remain outside Fail-Inspection and the
+        # required-target paths that already wrote the report.
+        for line in SCRIPT.splitlines():
+            if "throw " in line and "Write-FailureReport" not in line and not line.strip().startswith("#"):
+                self.assertTrue(
+                    "throw $detail" in line
+                    or "Required installed package evidence" in line,
+                    line)
 
 
 if __name__ == "__main__":

@@ -85,4 +85,9 @@ for path in (
 ):
     assert path in collector
 assert "preflight_run_id=$env:GITHUB_RUN_ID" in collector
+# Inspection #264: reporter before validation, optional failures recorded.
+assert script.index("function Write-FailureReport") < script.index("EVIDENCE_DIR is missing")
+for _reason in ("evidence_dir_missing","evidence_manifest_missing","param_sfo_parser_failed"):
+    assert f'Fail-Inspection "{_reason}"' in script
+assert 'status="evidence_identity_mismatch"' in script
 print("Installed/staged package offline inspection contract passed")
