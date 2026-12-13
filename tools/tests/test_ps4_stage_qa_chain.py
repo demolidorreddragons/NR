@@ -20,10 +20,25 @@ class QaStageRunIdentityTests(unittest.TestCase):
         self.assertIn("[int]$m.Groups[1].Value -gt 6", STAGE)
 
     def test_stage_only_runs_after_successful_qa_workflow(self):
-        self.assertIn('workflows: ["PS4 Base PKG 006 Independent QA"]', STAGE)
+        self.assertIn('workflows: ["PS4 Base PKG Independent QA"]', STAGE)
         self.assertIn("github.event.workflow_run.conclusion == 'success'", STAGE)
         self.assertNotIn("  push:", STAGE)
         self.assertNotIn("workflow_dispatch", STAGE)
+
+
+
+class QaCurrentPackageIdentityTests(unittest.TestCase):
+    def test_qa_derives_package_identity_from_exact_source(self):
+        self.assertIn("ref: ${{ github.event.workflow_run.head_sha }}", QA)
+        self.assertIn("NR-src/PKG_BUILD_NUMBER", QA)
+        self.assertIn("NR-src/tools/build_pkg.sh", QA)
+        self.assertIn("PS4-Neural-Engine-$pkgNumber.pkg", QA)
+        self.assertNotIn("PS4-Neural-Engine-006.pkg", QA)
+        self.assertNotIn("APP_VER = 01.02", QA)
+
+    def test_stage_skips_non_006_qa_without_transfer(self):
+        self.assertIn("STAGING_SKIPPED_QA_PACKAGE_NOT_006=$pkgNumber", STAGE)
+        self.assertEqual(STAGE.count("steps.source.outputs.stage_006 == 'true'"), 2)
 
 if __name__ == "__main__":
     unittest.main()

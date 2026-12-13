@@ -21,6 +21,29 @@ function Get-ListingEntry([string]$remotePath) {
   return $entries | Where-Object { $_.operation -eq "LIST" -and $_.path -eq $remotePath } | Select-Object -First 1
 }
 
+function Write-FailureReport([string]$reason, [string]$detail) {
+  # A required-evidence failure must leave a diagnostic artifact: the
+  # workflow uploads installed-package-inspection/* with if: always(),
+  # but a bare throw before any output file exists uploads nothing and
+  # the collector verdict is lost. Report first, then the caller throws;
+  # the gate stays fail-closed.
+  $failure = [ordered]@{
+    schema="nr.ps4.installed-package-inspection.v1"
+    status="fail"
+    reason=$reason
+    detail=$detail
+    inspected_utc=[DateTime]::UtcNow.ToString("o")
+    preflight_run_id=$control.preflight_run_id
+    collector_commit=$control.collector_commit
+    results=@($results)
+    hardware_validation="not_performed"
+  }
+  $json = $failure | ConvertTo-Json -Depth 10
+  [IO.File]::WriteAllText((Join-Path $output "installed-package-inspection.json"),$json,[Text.UTF8Encoding]::new($false))
+  if ($env:GITHUB_STEP_SUMMARY) { $json | Set-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 }
+  Write-Host $json
+}
+
 $targets = @(
   [pscustomobject]@{path="/user/app/PNEU00001/app.pkg";role="installed_app";required=$true},
   [pscustomobject]@{path="/user/app/PNEU00004/app.pkg";role="legacy_app";required=$false},
@@ -61,18 +84,19 @@ foreach ($target in $targets) {
       }
       $detail = "collector_result=$collectorResult; listed_in_app_directory=$listed"
       if ($collectorError) { $detail += "; collector_error=$collectorError" }
+      Write-FailureReport "required_evidence_unavailable" "$($target.path) ($detail)"
       throw "Required installed package evidence is unavailable: $($target.path) ($detail)"
     }
     continue
   }
   $pkg = Join-Path $env:EVIDENCE_DIR $entry.local_file
-  if (-not (Test-Path -LiteralPath $pkg -PathType Leaf)) { throw "Evidence file missing: $($entry.local_file)" }
+  if (-not (Test-Path -LiteralPath $pkg -PathType Leaf)) { if ($target.required) { Write-FailureReport "evidence_file_missing" "$($target.path) local_file=$($entry.local_file) collector_result=$($entry.result)" }; throw "Evidence file missing: $($entry.local_file)" }
   $size = (Get-Item -LiteralPath $pkg).Length
   $hash = (Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash.ToLowerInvariant()
-  if ($size -ne [int64]$entry.local_bytes -or $hash -ne [string]$entry.sha256) { throw "Local artifact identity differs from collector manifest: $($target.path)" }
+  if ($size -ne [int64]$entry.local_bytes -or $hash -ne [string]$entry.sha256) { if ($target.required) { Write-FailureReport "evidence_identity_mismatch" "$($target.path) collector_result=$($entry.result) local_bytes=$size manifest_bytes=$($entry.local_bytes)" }; throw "Local artifact identity differs from collector manifest: $($target.path)" }
   if ($entry.result -ne "ok") {
     $results.Add([pscustomobject]@{remote_path=$target.path;role=$target.role;status=$entry.result;bytes=$size;sha256=$hash;required=$target.required})
-    if ($target.required) { throw "Required installed app.pkg snapshot is not size-stable." }
+    if ($target.required) { Write-FailureReport "snapshot_not_size_stable" "$($target.path) collector_result=$($entry.result) bytes=$size"; throw "Required installed app.pkg snapshot is not size-stable (collector_result=$($entry.result) bytes=$size)." }
     continue
   }
 
@@ -82,7 +106,7 @@ foreach ($target in $targets) {
   $validation | Out-File -LiteralPath $validationPath -Encoding utf8
   if ($LASTEXITCODE -ne 0) {
     $results.Add([pscustomobject]@{remote_path=$target.path;role=$target.role;status="pkg_validation_failed";bytes=$size;sha256=$hash})
-    if ($target.required) { throw "Installed app.pkg failed independent PKG validation." }
+    if ($target.required) { Write-FailureReport "pkg_validation_failed" "$($target.path) bytes=$size sha256=$hash"; throw "Installed app.pkg failed independent PKG validation." }
     continue
   }
 
@@ -90,13 +114,13 @@ foreach ($target in $targets) {
   dotnet $env:PKGTOOL extract $pkg $extract --verbose 2>&1 | Out-File -LiteralPath (Join-Path $output ($stem + ".extract.txt")) -Encoding utf8
   if ($LASTEXITCODE -ne 0) {
     $results.Add([pscustomobject]@{remote_path=$target.path;role=$target.role;status="pkg_extract_failed";bytes=$size;sha256=$hash})
-    if ($target.required) { throw "Installed app.pkg extraction failed." }
+    if ($target.required) { Write-FailureReport "pkg_extract_failed" "$($target.path) bytes=$size sha256=$hash"; throw "Installed app.pkg extraction failed." }
     continue
   }
   $sfo = Get-ChildItem -LiteralPath $extract -Recurse -File -Filter "param.sfo" | Select-Object -First 1
   if (-not $sfo) {
     $results.Add([pscustomobject]@{remote_path=$target.path;role=$target.role;status="param_sfo_missing";bytes=$size;sha256=$hash})
-    if ($target.required) { throw "Installed app.pkg has no embedded PARAM.SFO." }
+    if ($target.required) { Write-FailureReport "param_sfo_missing" "$($target.path) bytes=$size sha256=$hash"; throw "Installed app.pkg has no embedded PARAM.SFO." }
     continue
   }
   $sfoText = (dotnet $env:PKGTOOL sfo read $sfo.FullName 2>&1) -join [Environment]::NewLine
@@ -125,7 +149,7 @@ foreach ($target in $targets) {
     bytes=$size;sha256=$hash;category=$category;title_id=$titleId;app_ver=$appVer;version=$version
     content_id=$contentId;storage_type=$storageType;packaged_prx_sha256=$prxHash
   })
-  if ($target.required -and -not $semantic) { throw "Installed app.pkg PARAM.SFO semantic fields do not match the NR base application contract." }
+  if ($target.required -and -not $semantic) { Write-FailureReport "sfo_semantic_mismatch" "$($target.path) category=$category title_id=$titleId app_ver=$appVer version=$version storage_type=$storageType"; throw "Installed app.pkg PARAM.SFO semantic fields do not match the NR base application contract." }
 }
 
 $installed = $results | Where-Object { $_.role -eq "installed_app" } | Select-Object -First 1

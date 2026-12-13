@@ -2,7 +2,7 @@ name: Stage independently QA-approved full installer 006
 
 on:
   workflow_run:
-    workflows: ["PS4 Base PKG 006 Independent QA"]
+    workflows: ["PS4 Base PKG Independent QA"]
     types: [completed]
     branches: [main]
 
@@ -19,7 +19,7 @@ jobs:
       - name: Download independent QA evidence
         uses: actions/download-artifact@v4
         with:
-          name: PS4-Neural-Engine-006-independent-QA
+          name: PS4-Base-PKG-independent-QA
           path: approved
           repository: demolidorreddragons/NR
           run-id: ${{ github.event.workflow_run.id }}
@@ -37,8 +37,17 @@ jobs:
           if (-not $buildRunId) { throw "QA report is not bound to a triggering build run." }
           "build_run_id=$buildRunId" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "QA_SOURCE_BUILD_RUN_ID=$buildRunId"
+          $pkgNumber = [regex]::Match($reportText, "(?m)^PKG_NUMBER=(\d{3})\r?$").Groups[1].Value
+          if (-not $pkgNumber) { throw "QA report has no valid PKG_NUMBER." }
+          if ($pkgNumber -ne "006") {
+            Write-Host "STAGING_SKIPPED_QA_PACKAGE_NOT_006=$pkgNumber"
+            "stage_006=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "stage_006=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
 
       - name: Download exact PKG 006 build artifact
+        if: steps.source.outputs.stage_006 == 'true'
         uses: actions/download-artifact@v4
         with:
           name: ps4-neural-engine-build
@@ -48,6 +57,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Verify QA and stage exact package with FTP readback
+        if: steps.source.outputs.stage_006 == 'true'
         shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
         env:
           PS4_IP: ${{ vars.PS4_IP }}
