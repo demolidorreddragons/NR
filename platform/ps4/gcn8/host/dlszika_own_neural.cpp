@@ -70,6 +70,7 @@ std::uint64_t dlszika_own_weights_fnv1a64() noexcept {
 void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
                             std::int32_t b, std::int32_t mx,
                             std::uint32_t multiplier,
+                            std::uint32_t vibrance,
                             std::int32_t* out_r,
                             std::int32_t* out_g,
                             std::int32_t* out_b) noexcept {
@@ -91,13 +92,17 @@ void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
       leaky_relu_permille(2 * (r - b))};
   std::int32_t neural[3];
   const std::int32_t base[3] = {r, g, b};
+  const std::int32_t avg = (r + g + b) / 3;
+  std::int32_t vib = static_cast<std::int32_t>(vibrance);
+  if (hi - lo > mx / 2) vib /= 2;
   for (int c = 0; c < 3; ++c) {
     std::int32_t residual_permille = 0;
     for (std::uint32_t i = 0; i < kDlszikaOwnHidden; ++i)
       residual_permille +=
           kWeights[c * kDlszikaOwnHidden + i] * h[i];
     neural[c] = clamp_chan(
-        base[c] + ((residual_permille * mx) >> 20),
+        base[c] + ((residual_permille * mx) >> 20) +
+            ((base[c] - avg) * vib >> 8),
         mx);
   }
   const std::uint32_t m =
@@ -128,7 +133,7 @@ std::uint32_t dlszika_own_neural_packed_pixel(
     return packed;
   }
   std::int32_t nr = r, ng = g, nb = b;
-  dlszika_own_neural_rgb(r, g, b, mx, multiplier, &nr, &ng,
+  dlszika_own_neural_rgb(r, g, b, mx, multiplier, 0, &nr, &ng,
                          &nb);
   if (mx == 1023)
     return alpha | (static_cast<std::uint32_t>(nr) << 20) |

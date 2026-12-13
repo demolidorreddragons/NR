@@ -113,27 +113,17 @@ void main() {
         lo = min(lo, v);
     }
 
-    // Vibrance (vibrance_variant + vibrance_excess + apply_vibrance,
-    // /1000 reference form). Applied unconditionally: vibrance == 0
-    // gives gain 1000 and avg + (c - avg) * 1000 / 1000 == c exactly,
-    // matching the CPU skip.
-    int r = int((packed >> (2u * step)) & uint(mx));
-    int g = int((packed >> step) & uint(mx));
-    int b = int(packed & uint(mx));
-    int excess = 6 * int(push.vibrance);
-    if (hi - lo > mx / 2) excess /= 2;
-    int gain = 1000 + excess;
+    // Vibrance folded into MLP residual (mirrors CPU).
+    int br = int((packed >> (2u * step)) & uint(mx));
+    int bg = int((packed >> step) & uint(mx));
+    int bb = int(packed & uint(mx));
     int avg = sum / 3;
-
-    int br = clamp(avg + (r - avg) * gain / 1000, 0, mx);
-    int bg = clamp(avg + (g - avg) * gain / 1000, 0, mx);
-    int bb = clamp(avg + (b - avg) * gain / 1000, 0, mx);
+    int vib = int(push.vibrance);
+    if (hi - lo > mx / 2) vib /= 2;
     // DLSZIKA own residual MLP: 3 -> 4 integer leaky-ReLU -> 3.
     // Fixed weights mirror dlszika_own_neural.cpp exactly.
     int luma = (212 * br + 715 * bg + 72 * bb) >> (ten ? 10 : 8);
-    int hi2 = max(br, max(bg, bb));
-    int lo2 = min(br, min(bg, bb));
-    int sat = hi2 - lo2;
+    int sat = hi - lo;
     int h0 = leaky_relu_permille(2 * luma - 1000);
     int h1 = leaky_relu_permille(1000 - 2 * luma);
     int h2 = leaky_relu_permille(2 * sat - 500);
@@ -141,9 +131,9 @@ void main() {
     int rr = (72*h0 - 40*h1 + 40*h2 + 88*h3);
     int rg = (64*h0 - 36*h1 + 32*h2);
     int rb = (56*h0 - 32*h1 + 32*h2 - 88*h3);
-    int nr = clamp(br + (rr * mx) >> 20, 0, mx);
-    int ng = clamp(bg + (rg * mx) >> 20, 0, mx);
-    int nb = clamp(bb + (rb * mx) >> 20, 0, mx);
+    int nr = clamp(br + ((rr * mx) >> 20) + ((br - avg) * vib >> 8), 0, mx);
+    int ng = clamp(bg + ((rg * mx) >> 20) + ((bg - avg) * vib >> 8), 0, mx);
+    int nb = clamp(bb + ((rb * mx) >> 20) + ((bb - avg) * vib >> 8), 0, mx);
     // Relevance: 1x = 1:1 vs base, 2x doubles, 10x = 10:1.
     nr = clamp((br + mult * nr) / (1 + mult), 0, mx);
     ng = clamp((bg + mult * ng) / (1 + mult), 0, mx);

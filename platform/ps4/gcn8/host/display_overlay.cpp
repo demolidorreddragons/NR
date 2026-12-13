@@ -109,39 +109,9 @@ std::int32_t enhance_channel(std::int32_t v, int channel,
     c -= c * (mx - c) / mx * p.deep_blacks / 200;
   return clamp_chan(c, mx);
 }
-// Vibrance damping variant: bit0 already saturated.
-int vibrance_variant(std::int32_t r, std::int32_t g,
-                     std::int32_t b, std::int32_t mx) {
-  const std::int32_t hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
-  const std::int32_t lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
-  int variant = 0;
-  if (hi - lo > mx / 2) variant |= 1;
-  return variant;
-}
-// Saturation excess (permille over 1000) for a variant.
-std::int32_t vibrance_excess(std::uint8_t vibrance, int variant) {
-  std::int32_t excess = 6 * vibrance;
-  if (variant & 1) excess /= 2;
-  return excess;
-}
 struct Rgb {
   std::int32_t r, g, b;
 };
-// Apply vibrance gain around the channel average. The packed
-// reference divides by 1000; the timed hot loop uses the
-// equivalent x1024 fixed-point gain with a shift. Both gains
-// derive from vibrance_excess above; only the fixed-point
-// representation differs.
-Rgb apply_vibrance(Rgb in, std::int32_t mx, std::int32_t gain,
-                   bool fixed_point_1024) {
-  const std::int32_t avg = (in.r + in.g + in.b) / 3;
-  auto scale = [&](std::int32_t c) {
-    const std::int32_t delta = (c - avg) * gain;
-    return clamp_chan(
-        avg + (fixed_point_1024 ? delta >> 10 : delta / 1000), mx);
-  };
-  return Rgb{scale(in.r), scale(in.g), scale(in.b)};
-}
 }  // namespace
 bool display_surface_qualified(const DisplaySurface& s) noexcept {
   if (s.pixel_format != kFmtA2R10G10B10 &&
@@ -307,15 +277,9 @@ std::uint32_t display_enhance_packed_pixel(
     return packed;
   Rgb rgb{enhance_channel(r, 0, mx, p), enhance_channel(g, 1, mx, p),
           enhance_channel(b, 2, mx, p)};
-  if (p.vibrance) {
-    const std::int32_t gain =
-        1000 + vibrance_excess(p.vibrance,
-                               vibrance_variant(rgb.r, rgb.g, rgb.b, mx));
-    rgb = apply_vibrance(rgb, mx, gain, /*fixed_point_1024=*/false);
-  }
   std::int32_t nr = rgb.r, ng = rgb.g, nb = rgb.b;
   dlszika_own_neural_rgb(rgb.r, rgb.g, rgb.b, mx,
-                         p.multiplier, &nr, &ng, &nb);
+                         p.multiplier, p.vibrance, &nr, &ng, &nb);
   return pack_channels(format, alpha, nr, ng, nb);
 }
 std::uint64_t display_surface_bytes(const DisplaySurface& s) noexcept {
@@ -357,12 +321,12 @@ std::uint32_t display_enhance_buffer_timed(
   std::uint64_t count = total - start_pixel;
   if (count > max_pixels) count = max_pixels;
   // Per-channel LUTs built from the single-source curve
-  // (enhance_channel); only vibrance runs per pixel.
+  // (enhance_channel); the own MLP runs per pixel.
   // Sequential raw scan, no volatile: same CPU buffer the
   // overlay already writes.
   const bool ten_bit = s.pixel_format == kFmtA2R10G10B10;
   const std::int32_t mx = ten_bit ? 1023 : 255;
-  // LUT/gains cached across flips (params are stable in a
+  // LUT cached across flips (params are stable in a
   // session): rebuilding 3x1024 enhance_channel entries with
   // divisions every flip burned part of the measured cap
   // before any pixel was processed. Single hook thread;
@@ -372,7 +336,6 @@ std::uint32_t display_enhance_buffer_timed(
     bool ten_bit = false;
     bool valid = false;
     std::uint16_t lut[3][1024];
-    std::int32_t gains[4];
   };
   static EnhanceLutCache cache;
   const bool same_params =
@@ -388,20 +351,13 @@ std::uint32_t display_enhance_buffer_timed(
       for (std::int32_t v = 0; v <= mx; ++v)
         cache.lut[ch][v] =
             static_cast<std::uint16_t>(enhance_channel(v, ch, mx, p));
-    // Vibrance x1024 fixed-point gains per damping variant,
-    // derived from the same vibrance_excess as the reference.
-    for (int variant = 0; variant < 4; ++variant)
-      cache.gains[variant] =
-          1024 + vibrance_excess(p.vibrance, variant) * 1024 / 1000;
     cache.params = p;
     cache.ten_bit = ten_bit;
     cache.valid = true;
   }
   const auto& lut = cache.lut;
-  const std::int32_t* gains = cache.gains;
   std::uint32_t* px =
       reinterpret_cast<std::uint32_t*>(buffer) + start_pixel;
-  const std::int32_t vib = 6 * p.vibrance;
   std::uint64_t done = 0;
   for (std::uint64_t i = 0; i < count; ++i) {
     // Hard cap: clock checked every kEnhanceClockCheckPx
@@ -422,13 +378,9 @@ std::uint32_t display_enhance_buffer_timed(
       rgb = Rgb{lut[0][(v >> 16) & 0xff], lut[1][(v >> 8) & 0xff],
                 lut[2][v & 0xff]};
     }
-    if (vib)
-      rgb = apply_vibrance(
-          rgb, mx, gains[vibrance_variant(rgb.r, rgb.g, rgb.b, mx)],
-          /*fixed_point_1024=*/true);
     std::int32_t nr = rgb.r, ng = rgb.g, nb = rgb.b;
     dlszika_own_neural_rgb(rgb.r, rgb.g, rgb.b, mx,
-                           p.multiplier, &nr, &ng, &nb);
+                           p.multiplier, p.vibrance, &nr, &ng, &nb);
     px[i] = pack_channels(s.pixel_format, alpha, nr, ng, nb);
     done = i + 1;
   }

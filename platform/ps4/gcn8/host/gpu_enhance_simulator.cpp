@@ -141,25 +141,15 @@ std::uint32_t simulate_enhance_pixel(
         lo = lo < v ? lo : v;
     }
 
-    // Vibrance (.comp: /1000 reference form).
-    const std::int32_t r = static_cast<std::int32_t>(
-        (packed >> (2u * step)) & static_cast<std::uint32_t>(mx));
-    const std::int32_t g = static_cast<std::int32_t>(
-        (packed >> step) & static_cast<std::uint32_t>(mx));
-    const std::int32_t b = static_cast<std::int32_t>(
-        packed & static_cast<std::uint32_t>(mx));
-    std::int32_t excess =
-        6 * static_cast<std::int32_t>(params.vibrance);
-    if (hi - lo > mx / 2) excess /= 2;
-    const std::int32_t gain = 1000 + excess;
+    // Vibrance is folded into the MLP residual (.comp mirror).
     const std::int32_t avg = sum / 3;
-
+    std::int32_t vib = static_cast<std::int32_t>(params.vibrance);
+    if (hi - lo > mx / 2) vib /= 2;
     std::int32_t base[3];
     for (std::uint32_t i = 0; i < 3; ++i) {
         const std::uint32_t sh = (2u - i) * step;
-        std::int32_t v = static_cast<std::int32_t>(
+        base[i] = static_cast<std::int32_t>(
             (packed >> sh) & static_cast<std::uint32_t>(mx));
-        base[i] = clamp_chan(avg + (v - avg) * gain / 1000, mx);
     }
     // DLSZIKA own residual MLP transliteration (.comp):
     // 3 -> 4 integer leaky-ReLU -> 3, relevance blend vs base.
@@ -192,7 +182,9 @@ std::uint32_t simulate_enhance_pixel(
         for (std::uint32_t j = 0; j < 4; ++j)
             residual += w[i * 4 + j] * h[j];
         const std::int32_t neural = clamp_chan(
-            base[i] + ((residual * mx) >> 20), mx);
+            base[i] + ((residual * mx) >> 20) +
+                ((base[i] - avg) * vib >> 8),
+            mx);
         const std::int32_t v = clamp_chan(
             (base[i] + m * neural) / (1 + m), mx);
         out_px |= static_cast<std::uint32_t>(v)

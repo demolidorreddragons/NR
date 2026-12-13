@@ -37,6 +37,7 @@ std::uint64_t dlszika_own_weights_fnv1a64() noexcept;
 void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
                             std::int32_t b, std::int32_t mx,
                             std::uint32_t multiplier,
+                            std::uint32_t vibrance,
                             std::int32_t* out_r,
                             std::int32_t* out_g,
                             std::int32_t* out_b) noexcept;
