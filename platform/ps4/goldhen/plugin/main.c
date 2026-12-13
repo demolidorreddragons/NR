@@ -517,8 +517,8 @@ static void log_component_status(const char* source) {
   "shader_gpu=selftest_gated_blockers_logged "
   "dlszika=graph106_wiring_gated_dispatch_off "
   "dlszika_export_verified=%d dlszika_export_state=%d "
-  "fg=stage1_raw_copy_proof_stage2_synthesis_gated_"
-  "cost_unproven "
+  "fg=stage1_substitute_decoupled_stage2_synthesis_"
+  "gated_cost_calibration_no_present "
   "export=verify_thread_packed_and_dlszika "
   "menu=install_once_then_menu_only_unproven "
   "config=read_on_toggle_fnv_reset_default_unproven "
@@ -1424,6 +1424,8 @@ static void *flip_event_thread(void *arg) {
  uint64_t fg_stage_logged_generation = 0;
  const char *last_fg_stage_blocker = NULL;
  int fg_synthesis_attempted = 0;
+ int fg_cost_calibrated = 0;
+ uint64_t fg_measured_cost_us = 0;
  pthread_mutex_lock(&g_fg_substitute_lock);
  pne_fg_substitute_init(&g_fg_substitute);
  pthread_mutex_unlock(&g_fg_substitute_lock);
@@ -1858,7 +1860,24 @@ static void *flip_event_thread(void *arg) {
    // flip_result here is the GetFlipStatus result.
    log_overlay_diag(st_result, 1, 1, (uint32_t)st.currentBuffer,
     disp.start, disp.num);
-   continue;
+   // FG is independent of the bubble gate (fg_synthesis_gate.h
+   // pne_fg_evaluation_allowed): a title whose bubble never
+   // proves must still evaluate an opted-in FG stage, or the
+   // arm/surface/opt-in reads below are unreachable and
+   // may_present_generated=0 names no FG blocker (a600648).
+   // Opt-ins are read here (once per load) so the decision
+   // does not depend on the bubble ever becoming ready; with
+   // no FG opt-in this is the exact previous continue, and
+   // with one the bubble draw below is skipped (ready==0).
+   if (own_flip_opt_in < 0)
+    own_flip_opt_in = own_flip_read_opt_in();
+   if (fg_synthesis_opt_in < 0)
+    fg_synthesis_opt_in = fg_synthesis_read_opt_in();
+   if (fg_substitute_opt_in < 0)
+    fg_substitute_opt_in = fg_substitute_read_opt_in();
+   if (!pne_fg_evaluation_allowed(fg_substitute_opt_in,
+        own_flip_opt_in))
+    continue;
   }
   // Draw into the queued buffers behind scanout, never
   // into currentBuffer: scanout passes the bubble's top
@@ -1871,9 +1890,11 @@ static void *flip_event_thread(void *arg) {
   // displayed. pending==0 -> no target, skip the draw
   // rather than race scanout.
   int32_t target_rel[8];
-  const int32_t target_count = pne_bubble_pending_targets(
-   disp.start, disp.num, st.currentBuffer,
-   st.numFlipPending, target_rel, 8);
+  const int32_t target_count = ready
+   ? pne_bubble_pending_targets(
+      disp.start, disp.num, st.currentBuffer,
+      st.numFlipPending, target_rel, 8)
+   : 0;
   uint32_t written = 0;
   int32_t drawn_index = -1;
   for (int32_t t = 0; t < target_count; ++t) {
@@ -1891,7 +1912,7 @@ static void *flip_event_thread(void *arg) {
     drawn_index = disp.start + target_rel[t];
    }
   }
-  if (!gate_ready_logged) {
+  if (ready && !gate_ready_logged) {
    gate_ready_logged = 1;
    final_printf("bubble_gate ready scanout=%u gen=%llu\n",
     scanout.consecutive,
@@ -1918,8 +1939,9 @@ static void *flip_event_thread(void *arg) {
   }
   // Throttled diag after the draw, so it reports this
   // flip's reason/written/draw_us (see !ready branch).
-  log_overlay_diag(st_result, 1, 1, (uint32_t)st.currentBuffer,
-   disp.start, disp.num);
+  if (ready)
+   log_overlay_diag(st_result, 1, 1, (uint32_t)st.currentBuffer,
+    disp.start, disp.num);
   if (!pixels_probe_ran)
    run_pixels_probe(&pixels_probe,
     &pixels_probe_logged_generation,
@@ -1941,12 +1963,14 @@ static void *flip_event_thread(void *arg) {
   // instead of being stuck behind the first evaluation.
   // Semantics/own-flip proofs carry no evidence yet and
   // report their named sub-blockers; nothing is relaxed.
-  if (atomic_load(&g_export_state) == 2) {
-   // Terminal verdict re-log lives above, before the gate
-   // check: it must fire even when the gate never becomes
-   // ready. This block is only the dispatch/own-flip
-   // authorization, re-evaluated every flip event once
-   // export verification finished.
+  {
+   // FG/own-flip evaluation is NOT gated on the DLSZIKA
+   // export verdict: export verification is a neural proof,
+   // not an FG proof, and gating FG on it made the stage-1
+   // arm unreachable until an unrelated 147 MB hash finished
+   // (and forever if it failed). Only the boundary-vector
+   // load and neural dispatch below wait for export_state==2.
+   const int export_done = atomic_load(&g_export_state) == 2;
    static PneNeuralFgDispatchState dispatch_state = {0, 0, 0};
    static const char* last_blocker = NULL;
    static const char* last_plan_blocker = NULL;
@@ -1956,7 +1980,7 @@ static void *flip_event_thread(void *arg) {
     gate.layout_qualified, gate.scanout_proven,
     gate.gpu_fence_proven, pixels_ok_cached,
     atomic_load(&g_export_verified)};
-   if (boundary_state == 0) {
+   if (export_done && boundary_state == 0) {
     boundary_state = 1;
     static uint8_t boundary_buf[PNE_BOUNDARY_VECTORS_MAX_BYTES];
     FILE *bf = fopen(PNE_BOUNDARY_VECTORS_PATH, "rb");
@@ -2084,9 +2108,51 @@ static void *flip_event_thread(void *arg) {
         prev_present_us + plan.interval_us;
     int content_synthesized = 0;
     uint64_t synthesized_at_us = 0;
+    int fg_calibration_ran = 0;
+    // One-shot no-present cost calibration (fg_synthesis_gate.h):
+    // breaks the circular cost gate -- synthesis was blocked
+    // for an unmeasured console cost that only synthesis could
+    // measure. Runs the real 500/500 block synthesis into the
+    // owned surface, discards the content (a blocked stage-2
+    // arm can never present it: synthesis opt-in + prior proof
+    // + non-synthesized content blocks in arm_decide), keeps
+    // only measured_us. Never armed, may_present_generated=0.
     if (fg_synthesis_opt_in == 1 && prior_proven &&
-        !fg_synthesis_attempted && plan.interval_us &&
-        next_submit >= 3 && disp.num >= 2) {
+        !fg_cost_calibrated && disp.num >= 2) {
+     fg_cost_calibrated = 1;
+     fg_calibration_ran = 1;
+     const int32_t cal_curr_rel = (rel + 1) % disp.num;
+     const PneNrFgCalibrationInput cal_in = {
+      disp.buffers[rel], disp.buffers[cal_curr_rel],
+      own_surface.address, disp.attr.width, disp.attr.height,
+      disp.attr.pitchInPixel, fg_substitute_opt_in,
+      fg_synthesis_opt_in, prior_proven, 0, pne_now_us};
+     const PneNrFgCalibrationResult cal =
+         pne_nr_runtime_fg_calibrate_cost(&cal_in);
+     if (cal.calibrated)
+      fg_measured_cost_us = cal.measured_us;
+     last_fg_stage_blocker = NULL;  // re-log fg_stage w/ cost
+     final_printf("fg_cost_calibration calibrated=%d "
+      "blocker=%s measured_us=%llu budget_us=%llu "
+      "cost_blocker=%s blocks=%u/%u/%u tiling=%d "
+      "presented=0 may_present_generated=%d gen=%llu\n",
+      cal.calibrated, cal.blocker,
+      (unsigned long long)cal.measured_us,
+      (unsigned long long)(plan.interval_us / 2),
+      pne_fg_synthesis_cost_blocker(cal.measured_us,
+       plan.interval_us),
+      cal.blocks_total, cal.blocks_matched,
+      cal.blocks_fallback, disp.attr.tilingMode,
+      cal.may_present_generated,
+      (unsigned long long)disp.generation);
+    }
+    // Synthesis attempt starts next flip: calibration just
+    // consumed this interval, and running synthesis now would
+    // miss its own submit_by deadline for that reason alone.
+    if (fg_synthesis_opt_in == 1 && prior_proven &&
+        !fg_calibration_ran && !fg_synthesis_attempted &&
+        plan.interval_us && next_submit >= 3 &&
+        disp.num >= 2) {
      fg_synthesis_attempted = 1;
      const int32_t curr_rel = (rel + 1) % disp.num;
      PneFgPipeline pipeline;
@@ -2111,8 +2177,18 @@ static void *flip_event_thread(void *arg) {
       prev_present_us + 2 * plan.interval_us +
           plan.interval_us / 2,
       pne_now_us(), curr_present_us, plan.interval_us,
-      cadence.intervals, plan.jitter_us, 0,
-      fg_synthesis_opt_in, 1, 0, 0, 0, 0, 0,
+      cadence.intervals, plan.jitter_us,
+      pne_fg_calibrated_cost_us(fg_measured_cost_us,
+       disp.attr.tilingMode),
+      fg_synthesis_opt_in, 1,
+      // pixels_coherent stays 0: the pair's queued N-1 frame
+      // has no coherent-capture proof (the pixels probe only
+      // proves presented pairs). identity is real evidence
+      // already held here (flip identity + scanout streak,
+      // same generation); layout (base/Neo) and the FG
+      // decision stay 0 until their own proofs exist.
+      0,
+      gate.identity_proven && gate.scanout_proven, 0, 0, 0,
       0, prior_proven, prior_proven,
       1, fg_substitute_opt_in, prior_proven, prior_proven,
       prior_real_index, pne_now_us};
@@ -2272,10 +2348,13 @@ static void *flip_event_thread(void *arg) {
     } else {
     fg_stage_logged_generation = disp.generation;
     last_fg_stage_blocker = stage2_blocker;
-    // Console-measured synthesis cost: none exists yet, so
-    // 0 crosses honestly and the cost gate names it. Host
-    // numbers (1080p in budget, 4K over) are never fed in.
-    const uint64_t fg_cost_us = 0;
+    // Console-measured synthesis cost from the one-shot
+    // no-present calibration below (0 until it runs). Host
+    // numbers (1080p in budget, 4K over) are never fed in;
+    // a tiled-storage calibration is logged here as measured
+    // but does not feed the synthesis gate (see
+    // pne_fg_calibrated_cost_us).
+    const uint64_t fg_cost_us = fg_measured_cost_us;
     final_printf("fg_stage stage1=%s stage2=%s "
      "substitute_opt_in=%d synthesis_opt_in=%d "
      "cost_us=%llu cost_blocker=%s interval_us=%llu "
@@ -2325,6 +2404,9 @@ static void *flip_event_thread(void *arg) {
     own_flip_exec.state == PNE_OWN_FLIP_IDLE
      ? pne_own_flip_proof_blocker(&fproof)
      : pne_own_flip_exec_blocker(&own_flip_exec);
+   // Neural dispatch alone still waits for the export
+   // verdict; FG above already ran without it.
+   if (export_done) {
    const uint64_t now = pne_now_us();
    const PneNeuralFgDispatchInput din = {
     nfg, pne_semantics_complete(&sproof),
@@ -2353,6 +2435,7 @@ static void *flip_event_thread(void *arg) {
      (unsigned long long)plan.interval_us,
      (unsigned long long)plan.jitter_us,
      pending_evidence.min_pending, own_flip_opt_in);
+   }
    }
   }
   // Bubble draw lives above, right after the gate-ready

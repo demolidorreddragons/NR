@@ -1720,4 +1720,70 @@ PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
       : frame_gen_executor_result_string(outcome.result);
   return out;
 }
+PneNrFgCalibrationResult pne_nr_runtime_fg_calibrate_cost(
+    const PneNrFgCalibrationInput* input) {
+  PneNrFgCalibrationResult out{};
+  out.blocker = "fg_synthesis_input_missing";
+  if (!input) return out;
+  const char* gate = pne_fg_calibration_blocker(
+      input->substitute_opt_in, input->synthesis_opt_in,
+      input->stage1_proven, input->already_calibrated,
+      input->width, input->height, input->pitch);
+  if (gate[0] != 'n' || gate[1] != 'o' || gate[2] != 'n' ||
+      gate[3] != 'e') {
+    out.blocker = gate;
+    return out;
+  }
+  if (!input->previous || !input->current ||
+      input->previous == input->current || !input->generated ||
+      input->generated == input->previous ||
+      input->generated == input->current) {
+    out.blocker = "fg_synthesis_previous_frame_missing";
+    return out;
+  }
+  if (!input->clock_us) {
+    out.blocker = "fg_synthesis_cost_unproven";
+    return out;
+  }
+  // The exact synthesis the gate budgets: block matching,
+  // 500/500 weights, zero predictor (the bridge synthesis
+  // path's own configuration). Content is discarded by the
+  // caller; nothing here authorizes presenting it.
+  A2R10BlockStats stats{};
+  A2R10BlockSynthesisRequest request{};
+  request.previous = {
+      static_cast<const std::uint32_t*>(input->previous),
+      input->width, input->height, input->pitch};
+  request.current = {
+      static_cast<const std::uint32_t*>(input->current),
+      input->width, input->height, input->pitch};
+  request.output = {
+      static_cast<std::uint32_t*>(input->generated),
+      input->width, input->height, input->pitch};
+  request.previous_weight_permille = 500;
+  request.current_weight_permille = 500;
+  request.stats = &stats;
+  const std::uint64_t begin_us = input->clock_us();
+  A2R10Result result;
+  {
+    StateLock lock;
+    result = a2r10_synthesize_blocks(request);
+  }
+  const std::uint64_t end_us = input->clock_us();
+  if (result != A2R10Result::ok || !begin_us ||
+      end_us <= begin_us) {
+    out.blocker = result != A2R10Result::ok
+                      ? a2r10_result_string(result)
+                      : "fg_synthesis_cost_unproven";
+    return out;
+  }
+  out.calibrated = 1;
+  out.may_present_generated = 0;
+  out.blocker = "none";
+  out.blocks_total = stats.blocks_total;
+  out.blocks_matched = stats.blocks_matched;
+  out.blocks_fallback = stats.blocks_fallback;
+  out.measured_us = end_us - begin_us;
+  return out;
+}
 }  // extern "C"

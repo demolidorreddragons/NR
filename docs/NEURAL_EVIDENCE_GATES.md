@@ -600,6 +600,52 @@ Exactly what must be proven on device, in order:
    including cadence/queue behavior of the title under the
    constant half-interval delay, before any default-on claim.
 
+Root cause fixed after the a600648 klog (queue never zero,
+`may_present_generated=0`, opt-ins off): FG evaluation was
+unreachable on that title, not merely gated. The substitute
+arm, surface preparation, FG opt-in reads and `fg_stage` log
+ran only after the bubble gate was ready and the DLSZIKA
+export verification had finished, so with the bubble
+unproven (`scanout_timing_unproven`) FG never evaluated and
+named no blocker. FG now evaluates behind its own opt-ins
+independent of the bubble/overlay gate and the neural export
+verdict (`pne_fg_evaluation_allowed`); only the boundary
+load and neural dispatch still wait for export. The bubble
+draw itself is unchanged and still requires its gate.
+
+The console-cost gate was also circular: synthesis required a
+console-measured cost that only synthesis could measure. After
+the stage-1 proof, behind both opt-ins, one no-present
+calibration now runs the real 500/500 block synthesis into the
+owned surface, discards the content (`presented=0`,
+`may_present_generated=0`, never armed) and logs
+`fg_cost_calibration ... measured_us=... budget_us=...
+cost_blocker=...`. A tiled-storage calibration is log evidence
+only and does not feed the gate; only a linear surface's
+calibration does. Stage 2 on the tiled device surface still
+blocks by name (`fg_synthesis_tiled_surface_unproven`, then
+coherent queued-pair capture, layout and FG decision), and
+CPU cost at 3840x2160 is expected over the half-interval
+budget -- calibration measures it on console instead of
+assuming either way.
+
+Exact device run for stage 1 (no deploy is part of this
+front; Deniz approves transfer first): create
+`/data/GoldHEN/ps4_neural_engine_fg_substitute.txt` containing
+exactly `fg_substitute_flip_opt_in=1` (for stage 2 also
+`/data/GoldHEN/ps4_neural_engine_fg_synthesis.txt` containing
+exactly `fg_synthesis_opt_in=1`), toggle Up+Cross in a
+>=25 ms-interval title, and capture klog for
+`fg_substitute_opt_in=1`, `fg_pending_phase
+verdict=fg_pending_never_zero_queue_blocks_midpoint`,
+`own_flip_surface prepared ... blocker=none`,
+`fg_substitute armed ... content=raw_copy_proof
+may_present_generated=0`, `fg_substitute_submit
+generated_result=0 real_result=0`,
+`fg_substitute_observe ... blocker=none` (DONE), then
+`fg_cost_calibration ... presented=0` and `fg_stage
+stage1=proven_raw_copy_only stage2=<exact blocker>`.
+
 Host tests: `test_fg_substitute_flip` (opt-in parsing, every
 arm blocker including phase/depth/vsync/sequence/freshness,
 hook passthrough+latch, real-flip retry, stage-2 re-arm,

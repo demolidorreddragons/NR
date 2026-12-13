@@ -794,6 +794,56 @@ int main() {
                        "fg_synthesis_tiled_surface_unproven") == 0);
     assert(std::strcmp(pne_fg_stage2_blocker(1, 1, 1, "none"),
                        "none") == 0);
+    // FG evaluation independence: bubble/export state is not
+    // an input; only an FG opt-in opens evaluation.
+    assert(pne_fg_evaluation_allowed(1, 0) == 1);
+    assert(pne_fg_evaluation_allowed(0, 1) == 1);
+    assert(pne_fg_evaluation_allowed(0, 0) == 0);
+    // No-present cost calibration breaks the circular cost
+    // gate: blocked by name without opt-ins/stage-1/one-shot,
+    // runs the real synthesis and times it when allowed, and
+    // never authorizes presenting the discarded content.
+    {
+      PneNrFgCalibrationInput cal{};
+      cal.previous = prev.data();
+      cal.current = curr.data();
+      cal.generated = gen.data();
+      cal.width = kW; cal.height = kH; cal.pitch = kW;
+      cal.substitute_opt_in = 1;
+      cal.synthesis_opt_in = 1;
+      cal.stage1_proven = 1;
+      cal.clock_us = fake_now_step;
+      auto bad = cal; bad.stage1_proven = 0;
+      auto r = pne_nr_runtime_fg_calibrate_cost(&bad);
+      assert(!r.calibrated && !r.may_present_generated);
+      assert(std::strcmp(r.blocker,
+                         "fg_stage2_waiting_stage1_proof") == 0);
+      bad = cal; bad.synthesis_opt_in = 0;
+      r = pne_nr_runtime_fg_calibrate_cost(&bad);
+      assert(std::strcmp(r.blocker,
+                         "fg_synthesis_opt_in_missing") == 0);
+      bad = cal; bad.already_calibrated = 1;
+      r = pne_nr_runtime_fg_calibrate_cost(&bad);
+      assert(std::strcmp(r.blocker,
+                         "fg_cost_already_calibrated") == 0);
+      bad = cal; bad.clock_us = nullptr;
+      r = pne_nr_runtime_fg_calibrate_cost(&bad);
+      assert(!r.calibrated && r.measured_us == 0);
+      assert(std::strcmp(r.blocker,
+                         "fg_synthesis_cost_unproven") == 0);
+      gen.assign(kW * kH, 0xdeadbeefu);
+      cal.generated = gen.data();
+      r = pne_nr_runtime_fg_calibrate_cost(&cal);
+      assert(r.calibrated && !r.may_present_generated);
+      assert(std::strcmp(r.blocker, "none") == 0);
+      assert(r.measured_us == 7);  // fake step clock
+      assert(r.blocks_total == 32);
+      assert(((gen[0] >> 20) & 1023u) == 512u);  // 500/500
+      // Tiled-storage calibration is log evidence only; only
+      // a linear calibration feeds the synthesis gate.
+      assert(pne_fg_calibrated_cost_us(1234, 1) == 1234);
+      assert(pne_fg_calibrated_cost_us(1234, 0) == 0);
+    }
     { auto bad = in; bad.identity_proven = 0;
       expect_blocked(bad, "fg_synthesis_identity_unproven"); }
     { auto bad = in; bad.pixels_coherent = 0;
