@@ -201,6 +201,10 @@ struct TitleRenderConfig {
     // title key) keeps the chosen theme across launches and
     // the in-game menu follows the title's saved theme.
     MenuTheme menu_theme = MenuTheme::carbon_pro;
+    // Master effects switch (Deniz spec 2026-12-13): OFF
+    // disables every effect pass (enhance/neural/FG) while
+    // the menu and FPS bubble keep working.
+    bool effects_enabled = true;
 };
 
 // Universal default profile for any game (Deniz: rendering
@@ -257,6 +261,7 @@ bool render_config_store_deserialize(RenderConfigStore* store,
 // --- Menu model (abstract navigation/selection only) ---
 
 enum class RenderMenuRow : std::uint8_t {
+    effects,
     multiplier,
     mode,
     fps_target,

@@ -558,6 +558,13 @@ void run_enhance_pass(const DisplaySurface& surf,
   }
   TitleRenderConfig config =
       render_config_for_title(&g_state.configs, kUniversalTitleKey);
+  if (!config.effects_enabled) {
+    // Master effects switch OFF (menu EFFECTS row): no
+    // effect pass runs; menu/bubble are unaffected.
+    g_state.enhance_last_pixels = 0;
+    g_state.enhance_last_us = 0;
+    return;
+  }
   if (!config.veil_reduction && !config.vibrance &&
       !config.clarity && !config.deep_blacks &&
       !config.color_temperature)
@@ -680,6 +687,116 @@ bool g_bubble_raster_valid = false;
 std::uint32_t g_bubble_expected_written = 0;
 std::uint64_t g_bubble_raster_generation = 0;
 
+
+// In-game customization menu (Deniz, 2026-12-13: the menu
+// must also appear in game on Up+X). Same left-side card as
+// the menu app, rasterized into panel-sized staging and
+// blitted through cached sorted spans (run-length form of
+// the bubble's sorted writes) into the pending display
+// buffers -- never the scanout buffer, same target rule as
+// the bubble. Raster+span build runs only when the shown
+// menu state changes; per flip is the span store stream.
+constexpr std::uint32_t kMenuPanelMaxW = 960;
+constexpr std::uint32_t kMenuPanelMaxH = 1240;
+constexpr std::uint32_t kMenuSpanCapacity = 262144;
+struct MenuBlitCache {
+  bool valid = false;
+  DisplaySurface surf{};
+  DisplayGpuMode gpu = DisplayGpuMode::neo;
+  std::uint64_t state_key = 0;
+  std::uint32_t span_count = 0;
+  std::uint32_t pixel_count = 0;
+  DisplayOverlaySpan spans[kMenuSpanCapacity]{};
+};
+MenuBlitCache g_menu_blit_cache;  // flip thread, under StateLock
+std::uint64_t menu_state_key() noexcept {
+  // FNV-1a over everything the raster shows: cursor row,
+  // themes submenu state, and every row's value text (which
+  // covers pending config + theme). Equal key = identical
+  // raster, so the span cache is exact.
+  std::uint64_t h = 14695981039346656037ull;
+  auto mix = [&h](std::uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ull;
+  };
+  mix(static_cast<std::uint8_t>(g_state.menu.row));
+  mix(g_state.menu.themes_open ? 1 : 0);
+  mix(g_state.menu.theme_cursor);
+  mix(static_cast<std::uint8_t>(g_state.menu.saved.menu_theme));
+  for (std::uint32_t r = 0;
+       r < static_cast<std::uint32_t>(RenderMenuRow::count);
+       ++r) {
+    char value[24];
+    if (render_menu_row_value_text(
+            g_state.menu.pending,
+            static_cast<RenderMenuRow>(r), value,
+            sizeof(value)))
+      for (std::uint32_t i = 0; value[i]; ++i)
+        mix(static_cast<std::uint8_t>(value[i]));
+    mix(0xff);
+  }
+  return h;
+}
+std::uint32_t draw_menu_staging(const DisplaySurface& surf,
+                                DisplayGpuMode gpu,
+                                std::uint8_t* buffer,
+                                std::uint64_t buffer_bytes) {
+  RenderMenuPanel panel{};
+  if (!render_menu_panel_geometry(surf.width, surf.height,
+                                  &panel) ||
+      panel.w > kMenuPanelMaxW || panel.h > kMenuPanelMaxH) {
+    g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
+    return 0;
+  }
+  g_state.diag_bubble_diameter_px = 0;
+  g_state.diag_bubble_frame_height_px = surf.height;
+  const std::uint64_t key = menu_state_key();
+  MenuBlitCache& cache = g_menu_blit_cache;
+  if (!cache.valid || !same_surface(cache.surf, surf) ||
+      cache.gpu != gpu || cache.state_key != key) {
+    static std::uint8_t staging_px[kMenuPanelMaxW *
+                                   kMenuPanelMaxH * 4];
+    std::memset(staging_px, 0,
+                static_cast<std::size_t>(panel.w) * panel.h * 4);
+    Rgba8Staging staging{staging_px, panel.w, panel.h,
+                         panel.w * 4};
+    ++g_state.diag_raster_runs;
+    const std::uint32_t written = render_menu_rasterize_panel(
+        g_state.menu, &staging, surf.width, surf.height);
+    cache.valid = false;
+    cache.span_count = 0;
+    cache.pixel_count = 0;
+    if (!written ||
+        !display_overlay_build_sorted_spans(
+            surf, gpu, staging, 0, 0, panel.w, panel.h,
+            panel.x, panel.y, cache.spans, kMenuSpanCapacity,
+            &cache.span_count, &cache.pixel_count) ||
+        cache.pixel_count != written) {
+      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
+      return 0;
+    }
+    cache.surf = surf;
+    cache.gpu = gpu;
+    cache.state_key = key;
+    cache.valid = true;
+  }
+  const std::uint32_t written =
+      display_overlay_draw_sorted_spans(
+          surf, buffer, buffer_bytes, cache.spans,
+          cache.span_count);
+  g_state.diag_blit_cached = 1;
+  g_state.diag_written_last = written;
+  if (!written || written != cache.pixel_count) {
+    g_state.diag_reason = written
+        ? PNE_NR_REASON_DRAW_PARTIAL
+        : PNE_NR_REASON_DRAW_WROTE_NOTHING;
+    return 0;
+  }
+  g_state.diag_reason = PNE_NR_REASON_DRAWN;
+  ++g_state.diag_drawn_frames;
+  return written;
+}
+
 // Rasterize the bubble into staging and composite it into
 // the displayed buffer. Only the bubble's bounding rows are
 // cleared/scanned: the old full staging clear + draw scan
@@ -693,6 +810,8 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
                                   std::uint64_t buffer_bytes,
                                   std::uint32_t height,
                                   std::uint32_t frame_time_us) {
+  if (g_state.menu.open)
+    return draw_menu_staging(surf, gpu, buffer, buffer_bytes);
   TitleRenderConfig config =
       render_config_for_title(&g_state.configs, kUniversalTitleKey);
   config.fps_counter = true;
@@ -766,16 +885,22 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
   }
   Rgba8Staging staging{staging_px, kBubbleStagingWidth, height,
                        kBubbleStagingWidth * 4};
+  // Bubble lives in the top-right corner (Deniz spec
+  // 2026-12-13); staging keeps it at (margin,margin) and
+  // the sorted writes carry the display origin.
+  const std::uint32_t bubble_display_x =
+      surf.width > margin + d ? surf.width - margin - d : 0;
   BubbleBlitCache& cache = g_bubble_blit_cache;
   if (!cache.valid || !same_surface(cache.surf, surf) ||
-      cache.gpu != gpu || cache.x0 != margin || cache.y0 != margin ||
+      cache.gpu != gpu || cache.x0 != bubble_display_x ||
+      cache.y0 != margin ||
       cache.side != d ||
       cache.raster_generation != g_bubble_raster_generation) {
     cache.valid = false;
     cache.count = 0;
     if (!display_overlay_build_sorted_writes(
             surf, gpu, staging, margin, margin, d, d,
-            cache.writes, kBubbleBlitMaxSide * kBubbleBlitMaxSide,
+            bubble_display_x, margin, cache.writes, kBubbleBlitMaxSide * kBubbleBlitMaxSide,
             &cache.count) ||
         cache.count != g_bubble_expected_written) {
       g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
@@ -783,7 +908,7 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
     }
     cache.surf = surf;
     cache.gpu = gpu;
-    cache.x0 = margin;
+    cache.x0 = bubble_display_x;
     cache.y0 = margin;
     cache.side = d;
     cache.raster_generation = g_bubble_raster_generation;
@@ -835,6 +960,9 @@ void pne_nr_runtime_reset(void) {
   // the validity fields is exact: rebuild is key-driven
   // and overwrites count/writes before any use.
   g_bubble_blit_cache.valid = false;
+  g_menu_blit_cache.valid = false;
+  g_menu_blit_cache.span_count = 0;
+  g_menu_blit_cache.pixel_count = 0;
   g_bubble_blit_cache.count = 0;
   g_bubble_blit_cache.raster_generation = 0;
   g_bubble_blit_cache.side = 0;
@@ -850,6 +978,8 @@ void pne_nr_runtime_force_off(void) {
   (void)neural_toggle_force_off(&g_state.toggle);
   g_state.toggle.combo_down = false;
   g_state.overlay_on = false;
+  g_state.menu.open = false;
+  g_state.menu.themes_open = false;
   g_state.bubble_write_authorized = false;
   g_state.diag_reason = PNE_NR_REASON_OVERLAY_OFF;
 }
@@ -919,7 +1049,17 @@ uint32_t pne_nr_runtime_combo_sample(int combo_held,
     // once. Overlay intent is not gate-blocked (bubble works
     // observe-only); neural is derived below.
     g_state.overlay_on = !g_state.overlay_on;
-    if (g_state.overlay_on) begin_overlay_session();
+    if (g_state.overlay_on) {
+      begin_overlay_session();
+      // Up+X in game opens the customization menu (Deniz,
+      // 2026-12-13); closing it (O / CLOSE row) returns to
+      // the bubble, Up+X again turns the overlay off.
+      (void)render_menu_open(&g_state.menu, &g_state.configs,
+                             kUniversalTitleKey);
+    } else {
+      g_state.menu.open = false;
+      g_state.menu.themes_open = false;
+    }
   }
   sync_neural_to_intent();
   const bool intent_changed = g_state.overlay_on != was_intent;
@@ -1441,6 +1581,17 @@ uint32_t pne_nr_runtime_menu_action(uint32_t action) {
          flag_if(v.plain_flip, PNE_NR_MENU_FLAG_PLAIN_FLIP);
 }
 
+int pne_nr_runtime_menu_is_open(void) {
+  StateLock lock(true);
+  return lock.locked && g_state.menu.open ? 1 : 0;
+}
+uint32_t pne_nr_runtime_serialize_config(char* out,
+                                         uint32_t capacity) {
+  if (!out || capacity == 0) return 0;
+  StateLock lock;
+  return static_cast<uint32_t>(render_config_store_serialize(
+      &g_state.configs, out, capacity));
+}
 uint32_t pne_nr_runtime_rasterize_overlay(uint64_t title_key,
                                           uint32_t frame_time_us,
                                           uint8_t* pixels,
@@ -1637,6 +1788,7 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   PneNrOverlayDiag out{};
   out.reason = g_state.diag_reason;
   out.overlay_on = g_state.overlay_on ? 1 : 0;
+  out.menu_open = g_state.menu.open ? 1 : 0;
   out.score_base = g_state.diag_score_base;
   out.score_neo = g_state.diag_score_neo;
   out.layout_winner = g_state.layout_winner;

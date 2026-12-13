@@ -27,12 +27,13 @@ constexpr std::int32_t kTenthsPerDegree = 10;
 constexpr std::uint32_t kFrameTime30FpsUs = 33333;
 constexpr std::uint32_t kFrameTime60FpsUs = 16667;
 
-// Serialized store: V8 has 21 fields per entry (menu theme
+// Serialized store: V9 has 22 fields (effects switch last);
+// V8 has 21 fields per entry (menu theme
 // last, in Deniz's exact theme order); V7 also has 21 but
 // its theme values used the old order, so they migrate to
 // the nearest V8 theme on load. Older versions have fewer
 // fields, theme defaulting to Carbon Pro.
-constexpr int kMaxSerializedFields = 21;
+constexpr int kMaxSerializedFields = 22;
 constexpr std::size_t kSerializedEntryScratchBytes = 128;
 constexpr std::uint64_t kSerializedBoolMax = 1;
 
@@ -81,7 +82,8 @@ bool configs_equal(const TitleRenderConfig& a,
            a.temperature_alert_c == b.temperature_alert_c &&
            a.bubble_style == b.bubble_style &&
            a.bubble_size_index == b.bubble_size_index &&
-           a.menu_theme == b.menu_theme;
+           a.menu_theme == b.menu_theme &&
+           a.effects_enabled == b.effects_enabled;
 }
 
 // Plain fail-closed profile for unknown/corrupt config:
@@ -110,6 +112,7 @@ RenderMenuVerdict verdict_for(const RenderMenuState& state) noexcept {
 }
 
 constexpr char kHeaderV8[] = "PNE_RENDER_CONFIG_V8\n";
+constexpr char kHeaderV9[] = "PNE_RENDER_CONFIG_V9\n";
 constexpr char kHeaderV7[] = "PNE_RENDER_CONFIG_V7\n";
 constexpr char kHeaderV6[] = "PNE_RENDER_CONFIG_V6\n";
 constexpr char kHeaderV5[] = "PNE_RENDER_CONFIG_V5\n";
@@ -153,6 +156,7 @@ bool consume_header(const char*& p, std::size_t length,
 
 int serialized_field_count(int version) noexcept {
     switch (version) {
+        case 9: return 22;
         case 8:
         case 7: return 21;
         case 6: return 20;
@@ -373,9 +377,9 @@ std::size_t render_config_store_serialize(
     std::size_t capacity) noexcept {
     if (out != nullptr && capacity > 0) out[0] = '\0';
     if (!store_sane(store)) return 0;
-    char scratch[sizeof(kHeaderV8) +
+    char scratch[sizeof(kHeaderV9) +
                  kMaxTitleRenderConfigs * kSerializedEntryScratchBytes];
-    int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV8);
+    int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV9);
     if (n < 0) return 0;
     std::size_t used = static_cast<std::size_t>(n);
     for (std::size_t i = 0; i < store->count; ++i) {
@@ -383,7 +387,7 @@ std::size_t render_config_store_serialize(
         if (!title_render_config_valid(e)) return 0;
         n = std::snprintf(
             scratch + used, sizeof(scratch) - used,
-            "%llu %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+            "%llu %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
             static_cast<unsigned long long>(e.title_key),
             static_cast<unsigned>(e.multiplier),
             static_cast<unsigned>(e.mode),
@@ -404,7 +408,8 @@ std::size_t render_config_store_serialize(
             static_cast<unsigned>(e.temperature_alert_c),
             static_cast<unsigned>(e.bubble_style),
             static_cast<unsigned>(e.bubble_size_index),
-            static_cast<unsigned>(e.menu_theme));
+            static_cast<unsigned>(e.menu_theme),
+            e.effects_enabled ? 1u : 0u);
         if (n < 0 || static_cast<std::size_t>(n) >= sizeof(scratch) - used) {
             return 0;
         }
@@ -425,7 +430,9 @@ bool render_config_store_deserialize(RenderConfigStore* store,
     const char* p = text;
     const char* end = text + length;
     int version = 1;
-    if (consume_header(p, length, kHeaderV8)) {
+    if (consume_header(p, length, kHeaderV9)) {
+        version = 9;
+    } else if (consume_header(p, length, kHeaderV8)) {
         version = 8;
     } else if (consume_header(p, length, kHeaderV7)) {
         version = 7;
@@ -489,7 +496,9 @@ bool render_config_store_deserialize(RenderConfigStore* store,
                          fields[19] >= kBubbleSizeCount) ||
                         (version >= 7 &&
                          fields[20] >= static_cast<std::uint64_t>(
-                             MenuTheme::count))))))) {
+                             MenuTheme::count)) ||
+                        (version >= 9 &&
+                         fields[21] > kSerializedBoolMax)))))) {
                     return false;
                 }
                 config.veil_reduction = static_cast<std::uint8_t>(fields[8]);
@@ -524,6 +533,9 @@ bool render_config_store_deserialize(RenderConfigStore* store,
                     config.menu_theme =
                         migrate_v7_theme(fields[20]);
                 }
+                if (version >= 9)
+                    config.effects_enabled = fields[21] != 0;
+                // Before V9 effects default ON (universal).
                 // Older versions: absent fields take the
                 // universal default already in `config`
                 // (deep lens before V5, default size
@@ -557,6 +569,9 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
     };
     auto on_off = [&](bool value) { text = value ? "ON" : "OFF"; };
     switch (row) {
+        case RenderMenuRow::effects:
+            on_off(config.effects_enabled);
+            break;
         case RenderMenuRow::multiplier:
             std::snprintf(scratch, sizeof(scratch), "%uX",
                           static_cast<unsigned>(config.multiplier));
@@ -711,7 +726,7 @@ bool render_menu_open(RenderMenuState* state,
     if (!store_sane(store) || title_key == 0) return false;
     state->open = true;
     state->title_key = title_key;
-    state->row = RenderMenuRow::multiplier;
+    state->row = RenderMenuRow::effects;
     state->pending = render_config_for_title(store, title_key);
     state->saved = state->pending;
     state->themes_open = false;
@@ -878,6 +893,10 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                     break;
                 case RenderMenuRow::image_enhance_preset:
                     break;  // confirm applies the preset
+                case RenderMenuRow::effects:
+                    pending.effects_enabled =
+                        !pending.effects_enabled;
+                    break;
                 case RenderMenuRow::fps_counter:
                     pending.fps_counter = !pending.fps_counter;
                     break;

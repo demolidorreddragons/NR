@@ -208,3 +208,48 @@ config store (format V8; V1-V6 configs open in Carbon Pro
 and V7 theme values migrate to the nearest theme) and the
 menu log records `menu theme=<n>` on entry (3 = Carbon
 Pro). See docs/RENDER_CONFIG_MENU.md.
+
+## Menu render + plugin load fix — 2026-12-13 (host only)
+
+Device evidence (0.20): menu photo stretched full-screen,
+washed checker background, misaligned values; in game
+`ps4_neural_engine.prx VOP_ACCESS 0x8002000d`, Loaded 0
+plugins, so Up+X/bubble/effects did nothing. Causes and
+fixes, host-tested only, not transferred:
+
+- Plugin PRX was copied `0644` (no +x); GoldHEN module load
+  fails `VOP_ACCESS` EACCES. Installer now copies `0755`
+  (`fchmod`, umask-proof) and repairs an already-installed
+  PRX lacking +x on app open.
+- Menu app registered the VideoOut full size instead of
+  `paneWidth/paneHeight`, so the shell stretched the pane
+  anisotropically; background alpha was 16, washing the
+  panel. App now uses the pane size (logged
+  `menu video full= pane= buffer=`) and an opaque backdrop.
+- Menu is now the left-side dark opaque Carbon Pro card
+  (header, EFFECTS master switch first row, label/value on
+  one baseline, bars only on numeric rows, footer), bold
+  bitmap font; config V9 persists `effects_enabled`
+  (V8 loads ON). Effects OFF gates the enhance pass;
+  menu/bubble keep working.
+- Up+X in game opens the menu (bridge), D-pad/X/O navigate
+  edge-triggered with post-combo latch, X saves through
+  tmp+rename+readback FNV (`menu config saved ... 
+  source=ingame`), O/CLOSE returns to the bubble, which
+  now draws top-right. Panel blits through cached sorted
+  spans into pending buffers only (`menu_drawn` log);
+  buttons still reach the game (pad cannot be consumed).
+
+## DLSZIKA experimental 0.21 (PKG 021) — host only
+
+PKG 020 / APP_VER 01.15 is claimed by its bytes, so the
+display/plugin fixes ship as a fresh bump: PKG 021 defaults
+to APP_VER/VERSION 01.16, user-facing **DLSZIKA experimental
+0.21**, and the build refuses APP_VERSION <= 01.15. The
+package file is exactly `DLSZIKA-experimental-0.21.pkg`,
+derived from PKG_BUILD_NUMBER; QA/staging derive the same
+name. Not transferred or installed; proof expected only
+after owner authorization: `Loaded 1 plug-in`, Up+X opens
+the left dark opaque menu, bubble top-right, app menu not
+stretched, Exit without CE-34878-0, and log
+`menu entered DLSZIKA experimental 0.21 (PKG 021, APP_VER 01.16)`.

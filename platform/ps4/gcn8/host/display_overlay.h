@@ -185,6 +185,7 @@ bool display_overlay_build_sorted_writes(
     const DisplaySurface& s, DisplayGpuMode gpu,
     const Rgba8Staging& staging, std::uint32_t x0,
     std::uint32_t y0, std::uint32_t w, std::uint32_t h,
+    std::uint32_t display_x0, std::uint32_t display_y0,
     DisplayOverlayWrite* out_writes, std::uint32_t capacity,
     std::uint32_t* out_count) noexcept;
 // Execute prebuilt sorted writes. Every offset is range-
@@ -195,5 +196,29 @@ std::uint32_t display_overlay_draw_sorted_writes(
     const DisplaySurface& s, std::uint8_t* buffer,
     std::uint64_t buffer_bytes,
     const DisplayOverlayWrite* writes,
+    std::uint32_t count) noexcept;
+// Run-length form of the sorted writes for large opaque
+// panels (in-game menu): contiguous same-color display
+// offsets merge into one span, so the cache is spans, not
+// one entry per pixel. Same fail-closed rules: transparent
+// skipped, partial alpha rejects, offsets strictly
+// ascending and non-overlapping after the build.
+struct DisplayOverlaySpan {
+  std::uint32_t offset = 0;
+  std::uint32_t count = 0;  // pixels
+  std::uint32_t packed = 0;
+};
+bool display_overlay_build_sorted_spans(
+    const DisplaySurface& s, DisplayGpuMode gpu,
+    const Rgba8Staging& staging, std::uint32_t x0,
+    std::uint32_t y0, std::uint32_t w, std::uint32_t h,
+    std::uint32_t display_x0, std::uint32_t display_y0,
+    DisplayOverlaySpan* out_spans, std::uint32_t capacity,
+    std::uint32_t* out_count,
+    std::uint32_t* out_pixels) noexcept;
+std::uint32_t display_overlay_draw_sorted_spans(
+    const DisplaySurface& s, std::uint8_t* buffer,
+    std::uint64_t buffer_bytes,
+    const DisplayOverlaySpan* spans,
     std::uint32_t count) noexcept;
 }  // namespace pne::gcn8

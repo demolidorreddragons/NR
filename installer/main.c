@@ -203,7 +203,13 @@ static int copy_prx(char* error, size_t error_size,
     }
 
     remove(DEST_TMP);
-    int out = open(DEST_TMP, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    int out = open(DEST_TMP, O_WRONLY | O_CREAT | O_EXCL, 0755);
+    /* GoldHEN loads the plugin with VOP_ACCESS: a 0644 copy
+       (no +x) fails 0x8002000d EACCES and Loaded 0 plugins
+       (device 2026-12-13, PKG 0.20). The FTP-deployed PRX
+       worked because FTP left it executable. Force 0755
+       regardless of umask. */
+    if (out >= 0) (void)fchmod(out, 0755);
     if (out < 0) {
         int saved_errno = errno;
         close(in);
@@ -675,6 +681,11 @@ int main(void) {
     struct stat dest_stat;
     int dest_present = stat(DEST_PRX, &dest_stat) == 0 &&
                        S_ISREG(dest_stat.st_mode);
+    /* Repair a previously installed PRX that lacks +x (the
+       0644 copy above): without it GoldHEN reports
+       VOP_ACCESS 0x8002000d and loads 0 plugins. */
+    if (dest_present && (dest_stat.st_mode & 0111) == 0)
+        (void)chmod(DEST_PRX, 0755);
     PneInstallDecision decision = PNE_INSTALL_THEN_MENU;
     if (source_ok)
         decision = pne_install_decision(

@@ -554,12 +554,13 @@ bool display_overlay_build_sorted_writes(
     const DisplaySurface& s, DisplayGpuMode gpu,
     const Rgba8Staging& staging, std::uint32_t x0,
     std::uint32_t y0, std::uint32_t w, std::uint32_t h,
+    std::uint32_t display_x0, std::uint32_t display_y0,
     DisplayOverlayWrite* out_writes, std::uint32_t capacity,
     std::uint32_t* out_count) noexcept {
   if (out_count) *out_count = 0;
   if (!staging.pixels || !out_writes || !out_count || w == 0 ||
       h == 0 || !display_surface_qualified(s) ||
-      x0 + w > s.width || y0 + h > s.height ||
+      display_x0 + w > s.width || display_y0 + h > s.height ||
       x0 + w > staging.width || y0 + h > staging.height)
     return false;
   std::uint32_t count = 0;
@@ -570,7 +571,8 @@ bool display_overlay_build_sorted_writes(
           staging.pixels + y * staging.stride_bytes + x * 4;
       if (p[3] == 0) continue;
       if (p[3] != 255 || count >= capacity) return false;
-      const std::uint64_t off = display_pixel_offset(s, gpu, x, y);
+      const std::uint64_t off = display_pixel_offset(
+          s, gpu, display_x0 + col, display_y0 + row);
       if (off == kInvalidOffset || off > 0xffffffffull)
         return false;
       const std::uint32_t rgba = p[0] | p[1] << 8 | p[2] << 16 |
@@ -646,6 +648,155 @@ std::uint32_t display_overlay_draw_sorted_writes(
   for (std::uint32_t i = 0; i < count; ++i)
     base[writes[i].offset / kBytesPerPixel] = writes[i].packed;
   return count;
+}
+
+
+bool display_overlay_build_sorted_spans(
+    const DisplaySurface& s, DisplayGpuMode gpu,
+    const Rgba8Staging& staging, std::uint32_t x0,
+    std::uint32_t y0, std::uint32_t w, std::uint32_t h,
+    std::uint32_t display_x0, std::uint32_t display_y0,
+    DisplayOverlaySpan* out_spans, std::uint32_t capacity,
+    std::uint32_t* out_count,
+    std::uint32_t* out_pixels) noexcept {
+  if (out_count) *out_count = 0;
+  if (out_pixels) *out_pixels = 0;
+  if (!staging.pixels || !out_spans || !out_count ||
+      !out_pixels || w == 0 || h == 0 ||
+      !display_surface_qualified(s) ||
+      display_x0 + w > s.width || display_y0 + h > s.height ||
+      x0 + w > staging.width || y0 + h > staging.height)
+    return false;
+  std::uint32_t count = 0;
+  std::uint32_t pixels = 0;
+  // Emit runs in staging order first (a run extends only
+  // while the display offset stays contiguous and the packed
+  // color is unchanged), then sort by offset and merge.
+  for (std::uint32_t row = 0; row < h; ++row) {
+    bool open = false;
+    for (std::uint32_t col = 0; col < w; ++col) {
+      const std::uint32_t x = x0 + col, y = y0 + row;
+      const std::uint8_t* px =
+          staging.pixels + y * staging.stride_bytes + x * 4;
+      if (px[3] == 0) { open = false; continue; }
+      if (px[3] != 255) return false;
+      const std::uint64_t off = display_pixel_offset(
+          s, gpu, display_x0 + col, display_y0 + row);
+      if (off == kInvalidOffset || off > 0xffffffffull)
+        return false;
+      const std::uint32_t rgba = px[0] | px[1] << 8 |
+                                 px[2] << 16 | 255u << 24;
+      const std::uint32_t packed =
+          display_pack_pixel(s.pixel_format, rgba);
+      if (!packed) return false;
+      ++pixels;
+      if (open && count > 0) {
+        DisplayOverlaySpan& last = out_spans[count - 1];
+        if (last.packed == packed &&
+            static_cast<std::uint64_t>(last.offset) +
+                    static_cast<std::uint64_t>(last.count) *
+                        kBytesPerPixel ==
+                off) {
+          ++last.count;
+          continue;
+        }
+      }
+      if (count >= capacity) return false;
+      out_spans[count++] = DisplayOverlaySpan{
+          static_cast<std::uint32_t>(off), 1, packed};
+      open = true;
+    }
+  }
+  if (count == 0) return false;
+  // Heap sort by offset (allocation-free, as above).
+  for (std::uint32_t start = count / 2; start > 0; --start) {
+    std::uint32_t root = start - 1;
+    for (;;) {
+      std::uint32_t child = root * 2 + 1;
+      if (child >= count) break;
+      if (child + 1 < count &&
+          out_spans[child].offset < out_spans[child + 1].offset)
+        ++child;
+      if (!(out_spans[root].offset < out_spans[child].offset))
+        break;
+      const DisplayOverlaySpan tmp = out_spans[root];
+      out_spans[root] = out_spans[child];
+      out_spans[child] = tmp;
+      root = child;
+    }
+  }
+  for (std::uint32_t end = count; end > 1; --end) {
+    const DisplayOverlaySpan tmp = out_spans[0];
+    out_spans[0] = out_spans[end - 1];
+    out_spans[end - 1] = tmp;
+    std::uint32_t root = 0;
+    const std::uint32_t heap = end - 1;
+    for (;;) {
+      std::uint32_t child = root * 2 + 1;
+      if (child >= heap) break;
+      if (child + 1 < heap &&
+          out_spans[child].offset < out_spans[child + 1].offset)
+        ++child;
+      if (!(out_spans[root].offset < out_spans[child].offset))
+        break;
+      const DisplayOverlaySpan swap = out_spans[root];
+      out_spans[root] = out_spans[child];
+      out_spans[child] = swap;
+      root = child;
+    }
+  }
+  // Merge adjacent same-color spans; reject overlap.
+  std::uint32_t merged = 0;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    if (merged > 0) {
+      DisplayOverlaySpan& last = out_spans[merged - 1];
+      const std::uint64_t last_end =
+          static_cast<std::uint64_t>(last.offset) +
+          static_cast<std::uint64_t>(last.count) *
+              kBytesPerPixel;
+      if (out_spans[i].offset < last_end) return false;
+      if (out_spans[i].offset == last_end &&
+          out_spans[i].packed == last.packed) {
+        last.count += out_spans[i].count;
+        continue;
+      }
+    }
+    out_spans[merged++] = out_spans[i];
+  }
+  *out_count = merged;
+  *out_pixels = pixels;
+  return true;
+}
+std::uint32_t display_overlay_draw_sorted_spans(
+    const DisplaySurface& s, std::uint8_t* buffer,
+    std::uint64_t buffer_bytes,
+    const DisplayOverlaySpan* spans,
+    std::uint32_t count) noexcept {
+  if (!buffer || !spans || count == 0 ||
+      !display_surface_qualified(s))
+    return 0;
+  std::uint64_t prev_end = 0;
+  std::uint32_t pixels = 0;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    if (spans[i].count == 0) return 0;
+    const std::uint64_t end =
+        static_cast<std::uint64_t>(spans[i].offset) +
+        static_cast<std::uint64_t>(spans[i].count) *
+            kBytesPerPixel;
+    if (end > buffer_bytes) return 0;
+    if (i && spans[i].offset < prev_end) return 0;
+    prev_end = end;
+    pixels += spans[i].count;
+  }
+  volatile std::uint32_t* base =
+      reinterpret_cast<volatile std::uint32_t*>(buffer);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    volatile std::uint32_t* dst =
+        base + spans[i].offset / kBytesPerPixel;
+    for (std::uint32_t k = 0; k < spans[i].count; ++k)
+      dst[k] = spans[i].packed;
+  }
+  return pixels;
 }
 
 namespace {

@@ -61,9 +61,11 @@ BubbleDisplayedValues fps_bubble_displayed_values(
     const FpsOverlay& overlay) noexcept;
 
 // Menu panel rasterizer: same staging buffer as the bubble.
-// Draws one labelled row per RenderMenuRow (bitmap-font label
-// + pending-value bar 0..100), selected row highlighted.
-// Closed menu or invalid buffer draws nothing (returns 0).
+// Centered card (header, one labelled row per RenderMenuRow
+// with label/value on one baseline, bar only on numeric
+// rows, footer controls hint), selected row highlighted.
+// Every written pixel is opaque. Closed menu or invalid
+// buffer draws nothing (returns 0); returns panel pixels.
 
 // 3x5 bitmap font (A-Z, 0-9, space, - / . : % + x), drawn
 // into RGBA8 staging with clipping; lowercase folds to upper,
@@ -80,5 +82,24 @@ std::uint32_t overlay_text_rasterize(Rgba8Staging* staging,
                                      std::uint8_t b) noexcept;
 std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
                                     Rgba8Staging* staging) noexcept;
+
+// Centered menu card geometry for a staging/frame size,
+// shared by the menu app and the in-game overlay blit so
+// both draw the identical panel. Left-anchored, capped (760x1240) so the
+// in-game CPU blit into a 3840x2160 frame stays bounded.
+struct RenderMenuPanel {
+    std::uint32_t x = 0, y = 0, w = 0, h = 0;
+    std::uint32_t header_h = 0, footer_h = 0, row_h = 0;
+    std::uint32_t unit = 1;
+};
+bool render_menu_panel_geometry(std::uint32_t width,
+                                std::uint32_t height,
+                                RenderMenuPanel* out) noexcept;
+// Panel-sized staging variant (in-game overlay): staging is
+// exactly panel.w x panel.h for the given frame size.
+std::uint32_t render_menu_rasterize_panel(
+    const RenderMenuState& menu, Rgba8Staging* staging,
+    std::uint32_t frame_width,
+    std::uint32_t frame_height) noexcept;
 
 }  // namespace pne::gcn8
