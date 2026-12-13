@@ -173,7 +173,7 @@ int main() {
 
   // --- Full-size streaming: synthetic file of exactly the
   // audited stage size, verified with the same driver the
-  // device thread uses (64 KiB chunks, 1 MiB yield cadence).
+  // device thread uses (64 KiB chunks, 256 KiB yield cadence).
   // The file is generated in chunks and streamed back in
   // chunks; it is never held in RAM. No real weights are
   // involved: the bytes are a deterministic pattern and the
@@ -218,8 +218,8 @@ int main() {
     CHECK(r.verified);
     CHECK(!r.read_error && !r.overlong);
     CHECK(r.fed == kSyntheticStageBytes);
-    // One yield per full MiB fed: 147683778 / 1048576 = 140.
-    CHECK(g_yield_calls == 140);
+    // One yield per 256 KiB fed: 147683778 / 262144 = 563.
+    CHECK(g_yield_calls == 563);
     // Peak RSS must stay far below the 147 MB stage: the
     // stream holds one 64 KiB chunk, never the whole file.
     const long peak = peak_rss_kib();
@@ -237,7 +237,7 @@ int main() {
                              abort_yield, nullptr, &r);
     CHECK(fclose(f) == 0);
     CHECK(!r.verified);
-    CHECK(r.fed == 1024u * 1024u);
+    CHECK(r.fed == 256u * 1024u);
     CHECK(!r.read_error && !r.overlong);
   }
   // Wrong digest on a full-size stream fails closed.

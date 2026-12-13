@@ -277,7 +277,7 @@ static inline const char* pne_export_reason_name(int reason) {
 // PNE_EXPORT_VERIFY_CHUNK_BYTES pieces and feeds the verifier.
 // Peak RAM is one chunk plus the verifier state, independent
 // of stage size -- the 147,683,778-byte stage is never held
-// in memory. yield_fn (may be NULL) runs after each 1 MiB fed;
+// in memory. yield_fn (may be NULL) runs after each 256 KiB fed;
 // returning 0 aborts the stream early (device unload path).
 // verified is 1 only on clean EOF with exact size + digest
 // match; overlong input, a read error, a short read that is
@@ -314,7 +314,7 @@ static inline void pne_export_verify_stream(
       }
       out->fed = v->fed;
       since_yield += (uint64_t)got;
-      if (yield_fn && since_yield >= 1024u * 1024u) {
+      if (yield_fn && since_yield >= 256u * 1024u) {
         since_yield = 0;
         if (!yield_fn(yield_arg)) return;
       }

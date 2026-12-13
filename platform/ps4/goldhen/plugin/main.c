@@ -1106,9 +1106,15 @@ static void own_flip_attempt_submit(
 // registration, the pixels probe and the bubble gate. The
 // flip thread re-logs the stored verdict on first sight
 // (export_verify status ...) because a load-time line
-// predates every klog capture. Yielding 1 ms per MiB keeps
-// the hash off the game's threads; unload aborts at the next
-// yield. Peak RAM is one 64 KiB chunk plus verifier state --
+// predates every klog capture. Device 2026-12-12: hashing
+// the staged 147 MB DLSZIKA weights at load froze the title
+// before its menu (packed stage was absent, so earlier
+// builds verified instantly). The thread therefore stays
+// dormant until display registration + 10 s settle (45 s
+// fallback) and yields 5 ms per 256 KiB, keeping disk/CPU
+// contention off the title's loading path; unload aborts
+// at the next slice/yield. Peak RAM is one 64 KiB chunk
+// plus verifier state --
 // the 147,683,778-byte stage is never loaded into RAM.
 // Absent / short / overlong / wrong-hash / read-error all
 // leave g_export_verified at 0; nothing is fabricated or
@@ -1116,7 +1122,7 @@ static void own_flip_attempt_submit(
 static int pne_export_verify_yield(void* arg) {
  (void)arg;
  if (!atomic_load(&g_running)) return 0;
- sceKernelUsleep(1000);
+ sceKernelUsleep(5000);
  return 1;
 }
 
@@ -1157,6 +1163,32 @@ static int verify_pinned_file(const char* path,
 
 static void* export_verify_thread(void* arg) {
  (void)arg;
+ // Dormant until the title is past entry loading (see
+ // above): registration + 10 s, else 45 s fallback. No
+ // file IO or hashing before that point.
+ {
+  const char* reason = "fallback_45s";
+  for (int slices = 0; slices < 180 &&
+       atomic_load(&g_running); ++slices) {
+   PneDispSnapshot disp;
+   (void)disp_snapshot(&disp);
+   if (disp.num > 0) { reason = "registration"; break; }
+   sceKernelUsleep(250000);
+  }
+  if (reason[0] == 'r')
+   for (int i = 0; i < 40 && atomic_load(&g_running); ++i)
+    sceKernelUsleep(250000);
+  if (!atomic_load(&g_running)) {
+   atomic_store(&g_export_reason, PNE_EXPORT_REASON_ABORTED);
+   atomic_store(&g_export_state, 2);
+   atomic_store(&g_dlszika_reason, PNE_EXPORT_REASON_ABORTED);
+   atomic_store(&g_dlszika_state, 2);
+   return NULL;
+  }
+  final_printf("export_verify wake reason=%s "
+   "load_offset_us=%llu\n", reason,
+   (unsigned long long)(pne_now_us() - g_load_us));
+ }
  static uint8_t export_chunk[PNE_EXPORT_VERIFY_CHUNK_BYTES];
  uint64_t fed = 0;
  int reason = PNE_EXPORT_REASON_NONE;
