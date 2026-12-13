@@ -253,9 +253,11 @@ int main() {
         assert(m == 42u);
         assert(pne_gpu_enhance_encode_pad_nop(dcb + 35u, 7u, 9u));
         for (uint32_t i = 0; i < 6u; ++i) dcb[44u + i] = fence[i];
+        const uint32_t stage[7] = {0x2000000u, 0u, 0x1234u,
+                                   0x5678u, 8u, 8u, 1u};
         auto verdict = [&]() {
             return pne_gpu_enhance_dcb_validate(
-                dcb, ud, fence, 8u, 8u, 0x2000000u);
+                dcb, ud, fence, 8u, 8u, stage);
         };
         PneGpuEnhanceDcbVerdict v = verdict();
         assert(v.valid && std::strcmp(v.blocker, "none") == 0);
@@ -319,13 +321,59 @@ int main() {
         v = verdict();
         assert(!v.valid && std::strcmp(
             v.blocker, "gpu_enhance_dcb_fence_mismatch") == 0);
+        // Predicated Set packet: writes may not execute, so
+        // they prove nothing even with exact extents.
+        restore(); dcb[0] |= 1u;
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker, "gpu_enhance_dcb_set_stream_invalid") == 0);
+        // RSRC / NUM_THREAD final values wrong: PGM_LO alone
+        // was checked before, so these armed.
+        restore(); dcb[13] ^= 1u;  // RSRC1
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker,
+            "gpu_enhance_dcb_register_mismatch") == 0);
+        restore(); dcb[2] = 16u;  // NUM_THREAD_X
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker,
+            "gpu_enhance_dcb_register_mismatch") == 0);
+        restore(); dcb[8] = 1u;  // PGM_HI nonzero
+        assert(!verdict().valid);
+        // Dispatch segment overwriting USER_DATA_2 (table
+        // pointer) after our packet: flush slot becomes a
+        // SET_SH_REG, dispatch shrinks to fit the segment.
+        restore();
+        dcb[35] = pkt3(0x76u, 2u); dcb[36] = 0x242u;
+        dcb[37] = 0xDEADu;
+        dcb[38] = pkt3(0x15u, 3u);
+        dcb[39] = 8u; dcb[40] = 8u; dcb[41] = 1u;
+        v = verdict();
+        assert(!v.valid);
+        // A SET_SH_REG in the dispatch segment cannot fit
+        // beside a complete dispatch in the 7-dword extent
+        // (3 + 5 > 7), so tiling/groups already refuse it;
+        // final-register equality is the second line if the
+        // driver footprint ever changes.
+        restore();
+        dcb[35] = pkt3(0x76u, 2u); dcb[36] = 0x20cu;
+        dcb[37] = pkt3(0x15u, 4u);
+        dcb[38] = 8u; dcb[39] = 8u; dcb[40] = 1u; dcb[41] = 2u;
+        assert(!verdict().valid);
+        // SET_SH_REG range escaping the compute SH window.
+        restore(); dcb[1] = 0x27fu;
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker, "gpu_enhance_dcb_set_stream_invalid") == 0);
+        restore();
         // Null / zero inputs fail closed.
         v = pne_gpu_enhance_dcb_validate(nullptr, ud, fence, 8u,
-                                         8u, 0x2000000u);
+                                         8u, stage);
         assert(!v.valid);
         restore();
         v = pne_gpu_enhance_dcb_validate(dcb, ud, fence, 0u, 8u,
-                                         0x2000000u);
+                                         stage);
         assert(!v.valid);
     }
 

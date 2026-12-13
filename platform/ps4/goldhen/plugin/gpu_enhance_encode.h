@@ -227,8 +227,19 @@ static inline int pne_gpu_enhance_arena_low_enough(
 // - User-data [25,35) and fence [44,50) are byte-identical
 //   to what the caller built (they are ours, not driver's).
 // - Exactly one DISPATCH_DIRECT, groups == the self-test
-//   grid; a SET_SH_REG covers COMPUTE_PGM_LO (offset 0x20c)
-//   with the stage register value, last write wins.
+//   grid; the last write to every register the dispatch
+//   depends on (NUM_THREAD_X/Y/Z, PGM_LO/HI, RSRC1/2 and
+//   USER_DATA_2..9, in DCB order across all segments)
+//   equals the staged value, and each was written at
+//   least once. Checking PGM_LO in the Set segment alone
+//   let a SET_SH_REG in the Dispatch segment overwrite
+//   PGM or the user-data table/push constants after our
+//   packet and still arm; final-register equality closes
+//   that. Predicated packets (low header byte nonzero)
+//   are malformed here: a predicated SET_SH_REG may not
+//   execute, so its writes prove nothing. SET_SH_REG
+//   ranges must stay inside the compute SH window
+//   (offset 0x200..0x27f, as pm4_direct.h validates).
 // Unknown driver opcodes inside the Set/Dispatch segments
 // are tolerated here (the driver may emit e.g. an
 // EVENT_WRITE flush before dispatch; pm4_direct compare
@@ -243,13 +254,76 @@ typedef struct PneGpuEnhanceDcbVerdict {
   const char* blocker;
 } PneGpuEnhanceDcbVerdict;
 
+// Register offsets (SH window, (reg - 0xB000) >> 2; map
+// anchored in pm4_direct.h) whose final values the
+// dispatch depends on, with the staged value each must
+// hold: NUM_THREAD_X/Y/Z, PGM_LO/HI, RSRC1/2 from the
+// stage registers, USER_DATA_2..9 from our user-data
+// packet values.
+#define PNE_GPU_ENHANCE_REG_NUM_THREAD_X 0x207u
+#define PNE_GPU_ENHANCE_REG_PGM_LO 0x20cu
+#define PNE_GPU_ENHANCE_REG_RSRC1 0x212u
+#define PNE_GPU_ENHANCE_REG_USER_DATA_2 0x242u
+#define PNE_GPU_ENHANCE_TRACKED_REGS 15u
+
+typedef struct PneGpuEnhanceRegTrack {
+  uint32_t offset[PNE_GPU_ENHANCE_TRACKED_REGS];
+  uint32_t expected[PNE_GPU_ENHANCE_TRACKED_REGS];
+  uint32_t value[PNE_GPU_ENHANCE_TRACKED_REGS];
+  int seen[PNE_GPU_ENHANCE_TRACKED_REGS];
+} PneGpuEnhanceRegTrack;
+
+static inline void pne_gpu_enhance_reg_track_init(
+    PneGpuEnhanceRegTrack* t, const uint32_t stage[7],
+    const uint32_t user_data[PNE_GPU_ENHANCE_USER_DATA_DWORDS]) {
+  const uint32_t offsets[PNE_GPU_ENHANCE_TRACKED_REGS] = {
+      PNE_GPU_ENHANCE_REG_NUM_THREAD_X,
+      PNE_GPU_ENHANCE_REG_NUM_THREAD_X + 1u,
+      PNE_GPU_ENHANCE_REG_NUM_THREAD_X + 2u,
+      PNE_GPU_ENHANCE_REG_PGM_LO,
+      PNE_GPU_ENHANCE_REG_PGM_LO + 1u,
+      PNE_GPU_ENHANCE_REG_RSRC1,
+      PNE_GPU_ENHANCE_REG_RSRC1 + 1u,
+      PNE_GPU_ENHANCE_REG_USER_DATA_2,
+      PNE_GPU_ENHANCE_REG_USER_DATA_2 + 1u,
+      PNE_GPU_ENHANCE_REG_USER_DATA_2 + 2u,
+      PNE_GPU_ENHANCE_REG_USER_DATA_2 + 3u,
+      PNE_GPU_ENHANCE_REG_USER_DATA_2 + 4u,
+      PNE_GPU_ENHANCE_REG_USER_DATA_2 + 5u,
+      PNE_GPU_ENHANCE_REG_USER_DATA_2 + 6u,
+      PNE_GPU_ENHANCE_REG_USER_DATA_2 + 7u};
+  const uint32_t expected[PNE_GPU_ENHANCE_TRACKED_REGS] = {
+      stage[4], stage[5], stage[6], stage[0], stage[1],
+      stage[2], stage[3],
+      user_data[2], user_data[3], user_data[4], user_data[5],
+      user_data[6], user_data[7], user_data[8], user_data[9]};
+  for (uint32_t i = 0; i < PNE_GPU_ENHANCE_TRACKED_REGS; ++i) {
+    t->offset[i] = offsets[i];
+    t->expected[i] = expected[i];
+    t->value[i] = 0;
+    t->seen[i] = 0;
+  }
+}
+
+static inline void pne_gpu_enhance_reg_track_write(
+    PneGpuEnhanceRegTrack* t, uint32_t base,
+    const uint32_t* values, uint32_t count) {
+  for (uint32_t i = 0; i < PNE_GPU_ENHANCE_TRACKED_REGS; ++i) {
+    if (t->offset[i] >= base &&
+        t->offset[i] - base < count) {
+      t->seen[i] = 1;
+      t->value[i] = values[t->offset[i] - base];
+    }
+  }
+}
+
 // Tile [begin,end) as PM4 packets; count packets, find the
-// dispatch packet index (or -1) and the last PGM_LO value
-// written. Returns 0 on malformed tiling.
+// dispatch packet index (or -1) and track SET_SH_REG
+// last writes. Returns 0 on malformed tiling.
 static inline int pne_gpu_enhance_dcb_tile(
     const uint32_t* dcb, uint32_t begin, uint32_t end,
     uint32_t* packets, int32_t* dispatch_at,
-    int* pgm_seen, uint32_t* pgm_value) {
+    PneGpuEnhanceRegTrack* track) {
   uint32_t i = begin;
   while (i < end) {
     const uint32_t h = dcb[i];
@@ -258,7 +332,9 @@ static inline int pne_gpu_enhance_dcb_tile(
       ++i;
       continue;
     }
-    if ((h & 0xc0000000u) != (3u << 30) || (h & 0xfeu) != 0u)
+    // Predicate/low header byte must be zero: a predicated
+    // packet may not execute, so it proves no write.
+    if ((h & 0xc0000000u) != (3u << 30) || (h & 0xffu) != 0u)
       return 0;
     const uint32_t total = ((h >> 16) & 0x3fffu) + 2u;
     if (total < 2u || i + total > end) return 0;
@@ -266,16 +342,16 @@ static inline int pne_gpu_enhance_dcb_tile(
     if (opcode == PNE_GPU_ENHANCE_OP_DISPATCH_DIRECT) {
       if (*dispatch_at >= 0) return 0;  // exactly one
       *dispatch_at = (int32_t)i;
-    } else if (opcode == PNE_GPU_ENHANCE_OP_SET_SH_REG &&
-               total >= 3u) {
+    } else if (opcode == PNE_GPU_ENHANCE_OP_SET_SH_REG) {
+      if (total < 3u) return 0;
       const uint32_t base = dcb[i + 1];
       const uint32_t values = total - 2u;
-      if (PNE_GPU_ENHANCE_PGM_LO_OFFSET >= base &&
-          PNE_GPU_ENHANCE_PGM_LO_OFFSET - base < values) {
-        *pgm_seen = 1;
-        *pgm_value =
-            dcb[i + 2u + (PNE_GPU_ENHANCE_PGM_LO_OFFSET - base)];
-      }
+      // Compute SH window only (pm4_direct.h): a range
+      // escaping it writes registers this proof never
+      // staged, or wraps past the window end.
+      if (base < 0x200u || values > 0x280u - base) return 0;
+      pne_gpu_enhance_reg_track_write(track, base, dcb + i + 2u,
+                                      values);
     }
     ++*packets;
     i += total;
@@ -288,29 +364,27 @@ pne_gpu_enhance_dcb_validate(
     const uint32_t* dcb,
     const uint32_t user_data[PNE_GPU_ENHANCE_USER_DATA_DWORDS],
     const uint32_t fence[PNE_GPU_ENHANCE_FENCE_DWORDS],
-    uint32_t groups_x, uint32_t groups_y, uint32_t pgm_lo) {
+    uint32_t groups_x, uint32_t groups_y,
+    const uint32_t stage_registers[7]) {
   PneGpuEnhanceDcbVerdict v;
   v.valid = 0;
   v.packets = 0;
   v.blocker = "gpu_enhance_dcb_input_missing";
   if (!dcb || !user_data || !fence || !groups_x || !groups_y ||
-      !pgm_lo)
+      !stage_registers || !stage_registers[0])
     return v;
+  PneGpuEnhanceRegTrack track;
+  pne_gpu_enhance_reg_track_init(&track, stage_registers,
+                                 user_data);
   int32_t dispatch_at = -1;
-  int pgm_seen = 0;
-  uint32_t pgm_value = 0;
   if (!pne_gpu_enhance_dcb_tile(
           dcb, 0, PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS, &v.packets,
-          &dispatch_at, &pgm_seen, &pgm_value)) {
+          &dispatch_at, &track)) {
     v.blocker = "gpu_enhance_dcb_set_stream_invalid";
     return v;
   }
   if (dispatch_at >= 0) {
     v.blocker = "gpu_enhance_dcb_dispatch_in_set_segment";
-    return v;
-  }
-  if (!pgm_seen || pgm_value != pgm_lo) {
-    v.blocker = "gpu_enhance_dcb_pgm_mismatch";
     return v;
   }
   // NOP pads exact: header + zero body, both reserved tails.
@@ -334,12 +408,18 @@ pne_gpu_enhance_dcb_validate(
       v.blocker = "gpu_enhance_dcb_user_data_mismatch";
       return v;
     }
+  // Our user-data packet executes between the segments:
+  // its writes are the tracked state the Dispatch segment
+  // must not overwrite.
+  pne_gpu_enhance_reg_track_write(
+      &track, PNE_GPU_ENHANCE_REG_USER_DATA_2, user_data + 2,
+      PNE_GPU_ENHANCE_USER_DATA_DWORDS - 2u);
   ++v.packets;  // user-data packet
   if (!pne_gpu_enhance_dcb_tile(
           dcb, PNE_GPU_ENHANCE_DISPATCH_OFFSET,
           PNE_GPU_ENHANCE_DISPATCH_OFFSET +
               PNE_GPU_ENHANCE_DISPATCH_WRITTEN_DWORDS,
-          &v.packets, &dispatch_at, &pgm_seen, &pgm_value)) {
+          &v.packets, &dispatch_at, &track)) {
     v.blocker = "gpu_enhance_dcb_dispatch_stream_invalid";
     return v;
   }
@@ -353,6 +433,22 @@ pne_gpu_enhance_dcb_validate(
     if (total < 5u || dcb[d + 1] != groups_x ||
         dcb[d + 2] != groups_y || dcb[d + 3] != 1u) {
       v.blocker = "gpu_enhance_dcb_dispatch_groups_mismatch";
+      return v;
+    }
+  }
+  // Final register state, last write wins across the whole
+  // DCB: every register the dispatch depends on was
+  // written and holds its staged value.
+  for (uint32_t i = 0; i < PNE_GPU_ENHANCE_TRACKED_REGS; ++i) {
+    if (!track.seen[i]) {
+      v.blocker = "gpu_enhance_dcb_register_missing";
+      return v;
+    }
+    if (track.value[i] != track.expected[i]) {
+      v.blocker =
+          track.offset[i] == PNE_GPU_ENHANCE_REG_PGM_LO
+              ? "gpu_enhance_dcb_pgm_mismatch"
+              : "gpu_enhance_dcb_register_mismatch";
       return v;
     }
   }
