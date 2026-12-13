@@ -2259,8 +2259,9 @@ static void load_saved_config(void) {
  }
  text[n] = 0;
  if (pne_nr_runtime_load_config_text(text, (uint32_t)n))
-  final_printf("config loaded entries=%u\n",
-   pne_nr_runtime_config_entries());
+  final_printf("config loaded entries=%u bytes=%u path=%s\n",
+   pne_nr_runtime_config_entries(), (unsigned)n,
+   PNE_CONFIG_PATH);
  else
   final_printf("config corrupt, keeping current profile\n");
 }
@@ -3357,15 +3358,24 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // device proofs exist (content today is at most the
  // raw-copy proof frame, never a generated frame); menu is
  // a separate package.
- final_printf("component_status bubble=simple_code "
-  "pixels=probe "
-  "shader_gpu=selftest_gated_blockers_logged "
+ final_printf("component_status bubble=simple_code_unproven_screen "
+  "pixels=probe_proven_device shader_gpu=selftest_gated_blockers_logged "
   "dlszika=graph106_plan_gated_dispatch_off "
   "fg=stage1_raw_copy_proof_stage2_synthesis_gated_"
   "cost_unproven "
-  "export=verify_thread menu=separate_pkg_unproven "
-  "flicker=no_load_toast deploy=head_pinned "
+  "export=verify_thread_staging_fixed_unproven_console "
+  "menu=separate_pkg_unproven config=read_on_toggle_unproven "
+  "toggle=up_cross flicker=no_load_toast_input_dormant "
+  "own_flip=gated adaptive_sr=host_planning_only "
+  "installer=pkg_newer_than_installed_unproven "
+  "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off\n");
+ // Flicker guard proof line: load does no visual work. Any
+ // future load-time toast/hook/thread must update this line
+ // and the contract test, or the klog claim becomes false.
+ final_printf("flicker_guard load_toast=0 "
+  "hooks=registration_only input=dormant_until_registration "
+  "flip_thread=deferred config_io=deferred\n");
  // No visual loading notification: device 2026-12-09 the
  // screen flickered 10-15 s at plugin loading during the
  // HDR10 transition, with no hooks/display writes at load.
