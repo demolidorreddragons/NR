@@ -74,8 +74,12 @@ assert '[pscustomobject]@{path="/user/app/PNEU00001/app.pkg";role="installed_app
 # with the bare file name. A substring match also reports "true" for
 # app.pkg.bak (or any name merely containing app.pkg), hiding that
 # the required file is actually absent on the console.
-assert r"$_ -match '\sapp\.pkg\s*$'" in script
+assert r"$_ -match '(^|[\s/])app\.pkg\s*$'" in script
 assert '$listingText -match "app\\.pkg"' not in script
+# listed=false must be auditable from the detail alone: listing verdict
+# and entry names ride along, gate unchanged.
+assert "app_listing_result=$listingResult" in script
+assert "app_listing_entries=$listingEntries" in script
 
 # The preflight collector provides the exact package and PRX files used by the offline inspector.
 for path in (
