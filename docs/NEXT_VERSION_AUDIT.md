@@ -6,11 +6,20 @@ every component is present in the transferred version and
 every component logs in the test. The plugin is independent
 of the GoldHEN overlay option (unchecked in Deniz's
 settings); no proof below may rely on that overlay.
-Base audited here: main `6bb8e39` (PR #179), including
+Base audited here: main `8fe2090` (PR #181), including
 bubble readable size (#171), shader DCB/CRC/PM4 compare
 (#169/#172), FG presentation deep (#170/#174), menu/config
-fingerprint (#173), QA/installed inspection (#175/#176) and
-DLSZIKA evidence derivation (#177).
+fingerprint (#173), QA/installed inspection (#175/#176),
+DLSZIKA evidence derivation (#177) and the DLSZIKA exact
+profile gate / honest wiring log / readable menu values
+(#181). Deep host audit 2026-12-13: full suite 63/63 plus
+16 Python contract tests green; the same suite under
+ASan/UBSan found one real defect — the DLSZIKA attention
+reference test fixture was undersized for `[seq][c]=[2][2]`
+(q/out had 2 floats, not 4), an out-of-bounds read/write
+that plain host-green could not see. Fixed with both output
+rows checked; dispatch remains gated and no device claim
+changes.
 `component_status` is logged at plugin load, on every toggle
 change and throttled from the flip thread after the draw
 (`source=load|toggle|flip`), with `flicker_guard` after the

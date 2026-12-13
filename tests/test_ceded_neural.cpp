@@ -229,11 +229,14 @@ int main() {
     float q[2] = {1, 0}, kk[2] = {1, 0}, vv[2] = {5, 7};
     CHECK(ceded_attention_reference(q, kk, vv, 1, 2, 0.5f, att));
     CHECK(!ceded_attention_reference(q, kk, vv, 1, 2, NAN, att));
-    {  // scale is applied: seq=2, scale 0 -> uniform average
-      float q2[2] = {10, 0}, k2[4] = {1, 0, 0, 1},
-            v2[4] = {2, 4, 6, 8}, o2[2] = {};
+    {  // scale is applied: seq=2, scale 0 -> uniform average.
+      // q/k/v/out are all [seq][c] = [2][2]: q and out need
+      // 4 floats each (the old 2-float fixtures read/wrote out
+      // of bounds; ASan stack-buffer-overflow).
+      float q2[4] = {10, 0, 10, 0}, k2[4] = {1, 0, 0, 1},
+            v2[4] = {2, 4, 6, 8}, o2[4] = {};
       CHECK(ceded_attention_reference(q2, k2, v2, 2, 2, 0.0f, o2));
-      CHECK(o2[0] == 4 && o2[1] == 6);
+      CHECK(o2[0] == 4 && o2[1] == 6 && o2[2] == 4 && o2[3] == 6);
     }
     CHECK(att[0] == 5 && att[1] == 7);
     float cin[4] = {1, 2, 3, 4}, cw[1] = {1}, cout[4] = {};
