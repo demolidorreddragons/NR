@@ -51,5 +51,25 @@ int main() {
   in = {0, 0, 0, 0, 0};
   assert(std::strcmp(pne_bubble_gate_blocker(&in),
                      "registration_missing") == 0);
+  // Pending-buffer draw targets: queued buffers behind
+  // scanout in display order, never current, bounded by
+  // num_pending; pending==0 / bad input -> no target.
+  {
+    int32_t out[8];
+    assert(pne_bubble_pending_targets(0, 3, 2, 2, out, 8) == 2);
+    assert(out[0] == 0 && out[1] == 1);
+    assert(pne_bubble_pending_targets(0, 3, 0, 3, out, 8) == 2);
+    assert(out[0] == 1 && out[1] == 2);
+    assert(pne_bubble_pending_targets(0, 3, 1, 1, out, 8) == 1);
+    assert(out[0] == 2);
+    assert(pne_bubble_pending_targets(0, 3, 1, 0, out, 8) == 0);
+    assert(pne_bubble_pending_targets(0, 3, 3, 2, out, 8) == 0);
+    assert(pne_bubble_pending_targets(0, 1, 0, 1, out, 8) == 0);
+    assert(pne_bubble_pending_targets(5, 3, 6, 2, out, 8) == 2);
+    assert(out[0] == 2 && out[1] == 0);
+    assert(pne_bubble_pending_targets(0, 3, 0, 2, out, 1) == 1);
+    assert(pne_bubble_pending_targets(0, 3, 0, -1, out, 8) == 0);
+    assert(pne_bubble_pending_targets(0, 3, 0, 2, nullptr, 8) == 0);
+  }
   return 0;
 }

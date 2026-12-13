@@ -13,7 +13,7 @@ the right column is what still needs the console.
 
 | Component | State in code (honest) | Expected log | Missing before transfer |
 |---|---|---|---|
-| Bubble | simple bubble, sorted opaque-write blit (row-major took 197644 us/device, deformed) | `component_status bubble=simple_sorted_blit_unproven_screen`, `bubble_gate ready`, `bubble_drawn ... draw_delay_us= draw_us=`, `overlay_diag` | screen proof: round, not deformed, FPS+temperature, `draw_us` < 1000 |
+| Bubble | simple bubble, sorted opaque-write blit into queued pending buffers (drawing currentBuffer tore against scanout: draw_us=85 yet deformed on a600648) | `component_status bubble=simple_pending_buffer_unproven_screen`, `bubble_gate ready`, `bubble_drawn ... draw_delay_us= draw_us=`, `overlay_diag` | screen proof: round, not deformed, FPS+temperature, `draw_us` < 1000 |
 | Pixels | probe proven on device (`cur_ok=1 prev_ok=1`) | `pixels_probe cur_ok=1 prev_ok=1` | nothing (re-log in the transfer test) |
 | GPU shader | yes, PR #133/#139 + exact-blocker path | `gpu_enhance_selftest ... blocker=`, `gpu_hook_submit arm_failed ... blocker=`, `gpu_enhance_set_encode_probe`, `gpu_enhance_encode_probe`, `gpu_enhance_selftest ... mismatches=0`, `descriptor_proof qualified=1 blocker=none` | device self-test mismatches=0 / descriptor qualified |
 | DLSZIKA | graph106 wiring proven on host, dispatch gated off; staged pair verified in plugin | `dlszika=graph106_wiring_gated_dispatch_off`, `dlszika_export done verified=1 blocks=106`, `dlszika_export status`, `neural_fg_gate` | graph op/order proof, dispatch; staged-pair `verified=1` on console |

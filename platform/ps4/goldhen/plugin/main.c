@@ -512,7 +512,7 @@ static uint64_t pne_now_us(void) {
 // Honest states only; dlszika_export_verified is the live
 // staged-pair verdict, dispatch stays gated.
 static void log_component_status(const char* source) {
- final_printf("component_status bubble=simple_sorted_blit_"
+ final_printf("component_status bubble=simple_pending_buffer_"
   "unproven_screen pixels=probe_proven_device "
   "shader_gpu=selftest_gated_blockers_logged "
   "dlszika=graph106_wiring_gated_dispatch_off "
@@ -1859,14 +1859,37 @@ static void *flip_event_thread(void *arg) {
     disp.start, disp.num);
    continue;
   }
-  const uint32_t written = pne_nr_runtime_draw_bubble(
-   disp.buffers[rel],
-   (uint64_t)disp.attr.pitchInPixel *
-       (disp.attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
-   disp.attr.pixelFormat, disp.attr.tilingMode,
-   disp.attr.width, disp.attr.height,
-   disp.attr.pitchInPixel,
-   rec.frame_us, event_us, pne_now_us);
+  // Draw into the queued buffers behind scanout, never
+  // into currentBuffer: scanout passes the bubble's top
+  // rows ~0.1-0.7 ms after the flip event at 2160p60, so
+  // drawing the displayed buffer tears the circle no
+  // matter how fast the blit is (device a600648:
+  // draw_delay_us=77 draw_us=85, bubble still deformed).
+  // Every queued buffer is redrawn each event; the last
+  // write lands a full interval before that buffer is
+  // displayed. pending==0 -> no target, skip the draw
+  // rather than race scanout.
+  int32_t target_rel[8];
+  const int32_t target_count = pne_bubble_pending_targets(
+   disp.start, disp.num, st.currentBuffer,
+   st.numFlipPending, target_rel, 8);
+  uint32_t written = 0;
+  int32_t drawn_index = -1;
+  for (int32_t t = 0; t < target_count; ++t) {
+   if (!disp.buffers[target_rel[t]]) continue;
+   const uint32_t w = pne_nr_runtime_draw_bubble(
+    disp.buffers[target_rel[t]],
+    (uint64_t)disp.attr.pitchInPixel *
+        (disp.attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
+    disp.attr.pixelFormat, disp.attr.tilingMode,
+    disp.attr.width, disp.attr.height,
+    disp.attr.pitchInPixel,
+    rec.frame_us, event_us, pne_now_us);
+   if (w > 0) {
+    written = w;
+    drawn_index = disp.start + target_rel[t];
+   }
+  }
   if (!gate_ready_logged) {
    gate_ready_logged = 1;
    final_printf("bubble_gate ready scanout=%u gen=%llu\n",
@@ -1883,9 +1906,11 @@ static void *flip_event_thread(void *arg) {
    bubble_drawn_logged_generation = disp.generation;
    bubble_drawn_since_log = 0;
    const PneNrOverlayDiag d = pne_nr_runtime_overlay_diag();
-   final_printf("bubble_drawn written=%u index=%d gen=%llu "
+   final_printf("bubble_drawn written=%u index=%d current=%d "
+    "pending=%d targets=%d gen=%llu "
     "draw_delay_us=%u draw_us=%u/%u drawn=%llu\n",
-    written, st.currentBuffer,
+    written, drawn_index, st.currentBuffer,
+    st.numFlipPending, target_count,
     (unsigned long long)disp.generation,
     d.draw_delay_last_us, d.draw_last_us, d.draw_max_us,
     (unsigned long long)d.drawn_frames);
