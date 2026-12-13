@@ -352,8 +352,9 @@ static void pad_suppress_apply(OrbisPadData *data, int32_t count) {
 }
 int32_t scePadRead_hook(int32_t handle, OrbisPadData *data,
  int32_t count) {
- const int32_t result = HOOK_CONTINUE(scePadRead, handle,
-  data, count);
+ const int32_t result = HOOK_CONTINUE(scePadRead,
+  int32_t(*)(int32_t, OrbisPadData *, int32_t),
+  handle, data, count);
  if (result > 0)
   pad_suppress_apply(data, result < count ? result : count);
  return result;
@@ -361,7 +362,7 @@ int32_t scePadRead_hook(int32_t handle, OrbisPadData *data,
 int32_t scePadReadState_hook(int32_t handle,
  OrbisPadData *data) {
  const int32_t result = HOOK_CONTINUE(scePadReadState,
-  handle, data);
+  int32_t(*)(int32_t, OrbisPadData *), handle, data);
  if (result == 0) pad_suppress_apply(data, 1);
  return result;
 }
