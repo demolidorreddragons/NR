@@ -9,15 +9,26 @@ int main() {
   DisplaySurface s{(std::int32_t)0x88000000u, 0, 3840, 2160, 3840};
   assert(display_surface_qualified(s));
   // Offsets verified against OpenGNM sceGpaComputeSurfaceCoord
-  // (DISPLAY_2D_THIN, 32bpp, 3840x2160) for base and Neo.
+  // (DISPLAY_2D_THIN, 32bpp, 3840x2160) for base; Neo at
+  // 3840 wide additionally carries the console-proven x
+  // permutations (micro-tile order 0,2,3,1 and 32px block
+  // pair swap in row bands 1/2 mod 4), so its expected
+  // values are the OpenGNM offset of the permuted x.
   struct P { std::uint32_t x, y; std::uint64_t base, neo; };
-  const P pts[] = {{0,0,0,0},{8,0,256,512},{16,0,768,256},
-    {128,0,36864,69632},{0,8,16640,33024},{0,64,989184,13312},
-    {100,100,983200,4256},{3839,2159,33395708,33407740}};
+  const P pts[] = {{0,0,0,0},{8,0,256,256},{16,0,768,768},
+    {128,0,36864,69632},{0,8,16640,33024},{0,64,989184,12288},
+    {100,100,983200,4256},{3839,2159,33395708,33407996}};
   for (const P& p : pts) {
     assert(display_pixel_offset(s, DisplayGpuMode::base, p.x, p.y) == p.base);
     assert(display_pixel_offset(s, DisplayGpuMode::neo, p.x, p.y) == p.neo);
   }
+  // The Neo x permutations are 3840-wide only: a 1920-wide
+  // Neo surface keeps the plain OpenGNM offsets.
+  DisplaySurface hd = s; hd.width = 1920; hd.height = 1080;
+  hd.pitch = 1920;
+  assert(display_pixel_offset(hd, DisplayGpuMode::neo, 8, 0) == 512);
+  assert(display_pixel_offset(hd, DisplayGpuMode::neo, 40, 40) ==
+         44800);
   // Pack A2R10G10B10 / A8R8G8B8 (overlay plugin formulas).
   assert(display_pack_pixel(s.pixel_format, 0xff0000ffu) ==
          (3u << 30 | 1023u << 20));

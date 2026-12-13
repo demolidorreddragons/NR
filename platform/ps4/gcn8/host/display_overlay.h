@@ -11,10 +11,13 @@ namespace pne::gcn8 {
 // base vs Neo layout; tilingMode 1 is linear. Device evidence
 // 2026-12-08: 3 buffers 3840x2160 pitch 3840 tiling=0
 // fmt=0x88000000. Fail-closed: any other format/tiling/geometry
+// fail-closed: any other format/tiling/geometry
 // draws nothing. Offset math below is the 32bpp
 // DISPLAY_2D_THIN specialization of OpenGNM gpuaddr
 // (surface.c macro-tiled + display micro-tile), verified
-// against sceGpaComputeSurfaceCoord host-side.
+// against sceGpaComputeSurfaceCoord host-side, plus the
+// console-proven Neo 3840-wide x permutations the plain
+// address library misses (see display_pixel_offset).
 enum class DisplayGpuMode : std::uint8_t { base, neo };
 struct DisplaySurface {
   std::int32_t pixel_format = 0, tiling_mode = 0;

@@ -178,6 +178,27 @@ std::uint64_t display_pixel_offset(const DisplaySurface& s,
   if (s.tiling_mode == 1)
     return (static_cast<std::uint64_t>(y) * s.pitch + x) *
            kBytesPerPixel;
+  // PS4 Pro 3840-wide DISPLAY_2D_THIN in Neo mode does not
+  // follow the plain address-library layout: a raw display
+  // dump solved on console (reference GoldHEN overlay,
+  // 2026-10-27) shows two x permutations on top of it --
+  // the 8x8 micro-tiles of each group of four tile columns
+  // are ordered 0,2,3,1, and in 32-pixel row bands 1 and 2
+  // (mod 4) the 32-pixel blocks swap in pairs. Without them
+  // every 8x8 block of the bubble lands in the wrong column
+  // group and the circle shows scrambled ("toda deformada",
+  // device 2026-12-12/13: 3840x2160 tiling=0, Neo layout
+  // locked, draw_delay ~77us, draw ~90us -- fast, yet
+  // deformed). 1080p Neo is not assumed: there the plain
+  // layout is only a detection candidate in the reference,
+  // so the permutation applies to 3840-wide surfaces only.
+  if (gpu == DisplayGpuMode::neo && s.width == 3840) {
+    const std::uint32_t band = (y >> 5) & 3u;
+    if (band == 1 || band == 2) x ^= 32u;
+    static constexpr std::uint32_t kTileOrder[4] = {0, 2, 3, 1};
+    const std::uint32_t tile = x >> 3;
+    x = (((tile & ~3u) + kTileOrder[tile & 3u]) << 3) | (x & 7u);
+  }
   // DISPLAY_2D_THIN, 32bpp. Base: 8 pipes, 16 banks, bank
   // height 1, macro aspect 2. Neo: 16 pipes, 8 banks, bank
   // height 2, macro aspect 1. (OpenGNM sceGpaGetTileInfo.)
