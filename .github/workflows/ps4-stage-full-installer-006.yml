@@ -1,7 +1,8 @@
 name: Stage independently QA-approved full installer 006
 
 # Generalized 2026-12-13: stages the current numbered full-base PKG
-# (PKG_BUILD_NUMBER at the build revision, e.g. 018) into /data/pkg/
+# (PKG_BUILD_NUMBER at the build revision, e.g. 020 ->
+# DLSZIKA-experimental-0.20.pkg) into /data/pkg/
 # for manual installation by the owner. It never installs anything and
 # never moves or deletes other packages. The legacy 006-only gate skipped
 # every current release (STAGING_SKIPPED_QA_PACKAGE_NOT_006).
@@ -68,7 +69,9 @@ jobs:
           if (-not $env:PS4_IP) { throw "PS4_IP is missing." }
           $pkgNumber = $env:PKG_NUMBER
           if ($pkgNumber -notmatch '^\d{3}$') { throw "Invalid PKG_NUMBER: $pkgNumber" }
-          $pkg = Join-Path $env:GITHUB_WORKSPACE "build-artifact/pkg/PS4-Neural-Engine-$pkgNumber.pkg"
+          $expVersion = "{0}.{1:00}" -f [math]::Floor([int]$pkgNumber / 100), ([int]$pkgNumber % 100)
+          $pkgFileName = "DLSZIKA-experimental-$expVersion.pkg"
+          $pkg = Join-Path $env:GITHUB_WORKSPACE "build-artifact/pkg/$pkgFileName"
           $report = Join-Path $env:GITHUB_WORKSPACE "approved/qa-report.txt"
           $sfoReport = Join-Path $env:GITHUB_WORKSPACE "approved/param-sfo.txt"
           if (-not (Test-Path -LiteralPath $pkg)) { throw "PKG $pkgNumber build artifact missing." }
@@ -76,7 +79,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $sfoReport)) { throw "Independent SFO report missing." }
 
           $reportText = Get-Content -LiteralPath $report -Raw
-          foreach ($required in @("PKG_NUMBER=$pkgNumber","PKG_KIND=FULL_BASE_APPLICATION_NOT_PATCH","QA_STATUS=PASS_PC_ONLY_NOT_HARDWARE_TESTED")) {
+          foreach ($required in @("PKG_NUMBER=$pkgNumber","PKG_FILE=$pkgFileName","PKG_KIND=FULL_BASE_APPLICATION_NOT_PATCH","QA_STATUS=PASS_PC_ONLY_NOT_HARDWARE_TESTED")) {
             if ($reportText -notmatch [regex]::Escape($required)) { throw "QA report missing: $required" }
           }
           $appVersion = [regex]::Match($reportText, "APP_VER=([0-9]+\.[0-9]+)").Groups[1].Value
@@ -94,7 +97,7 @@ jobs:
           if ($actual -ne $expected) { throw "Build PKG differs from QA-approved hash." }
           if ($expectedBytes -gt 0 -and $size -ne $expectedBytes) { throw "Build PKG size differs from QA report." }
 
-          $name = "PS4-Neural-Engine-$pkgNumber-$($actual.Substring(0,12)).pkg"
+          $name = $pkgFileName
           $creds = "anonymous:anonymous@example.com"
           $root = "/data/pkg/"
           $target = "ftp://$($env:PS4_IP):2121$root$name"
