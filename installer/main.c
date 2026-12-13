@@ -477,10 +477,36 @@ int main(void) {
     }
 
     write_status("OK: PRX copied, byte/hash-verified and previous PRX kept as .pne-bak; plugins.ini was updated without replacing existing entries. Restart GoldHEN or reboot to load.");
-    /* App opens on the configuration menu only. */
-    if (pne_menu_app_run() != 0) {
-        notify("PNE instalado. Menu indisponivel; reinicie o GoldHEN/PS4.");
-        sceKernelUsleep(3000000);
+    /* App opens on the configuration menu only. The menu exit
+       code is appended to the install log (menu detail lines go
+       to ps4_neural_engine_menu.log) so a menu failure is never
+       hidden behind the OK line above. */
+    {
+        int menu_code = pne_menu_app_run();
+        char menu_line[128];
+        snprintf(menu_line, sizeof(menu_line),
+                 "menu exit code=%d (detail: "
+                 "/data/GoldHEN/ps4_neural_engine_menu.log)",
+                 menu_code);
+        int fd = open(STATUS, O_WRONLY | O_APPEND);
+        if (fd >= 0) {
+            size_t length = strlen(menu_line);
+            size_t offset = 0;
+            while (offset < length) {
+                ssize_t written = write(fd, menu_line + offset,
+                                        length - offset);
+                if (written < 0 && errno == EINTR) continue;
+                if (written <= 0) break;
+                offset += (size_t)written;
+            }
+            if (offset == length) (void)write(fd, "\n", 1);
+            fsync(fd);
+            close(fd);
+        }
+        if (menu_code != 0) {
+            notify("PNE instalado. Menu indisponivel; reinicie o GoldHEN/PS4.");
+            sceKernelUsleep(3000000);
+        }
     }
     return 0;
 }
