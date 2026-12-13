@@ -32,6 +32,13 @@ assert flip.index("log_overlay_diag(st_result", draw) > draw
 assert "bubble_drawn_logged_generation" in flip
 assert "bubble_drawn_since_log" in flip
 assert "draw_delay_us=%u draw_us=%u/%u" in flip
+# bubble_drawn proves the readable size reached the screen:
+# diameter+frame height in the line, sourced from the
+# bridge diag geometry, not recomputed in main.c.
+assert "diameter_px=%u frame_height_px=%u" in flip
+assert "d.bubble_diameter_px" in flip
+assert "diag_bubble_diameter_px = d;" in bridge
+assert "out.bubble_diameter_px" in bridge
 assert flip.count("bubble_drawn_logged_generation = 0;") >= 3
 assert "bubble_drawn_logged = 1" not in src
 
