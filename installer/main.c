@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <orbis/libkernel.h>
+#include "install_decision.h"
 
 /* Retry interrupted reads without advancing only one side of a byte comparison. */
 static ssize_t read_retry(int fd, void* buffer, size_t capacity) {
@@ -43,6 +44,10 @@ static ssize_t read_block(int fd, void* buffer, size_t capacity) {
 #define CONFIG "/data/GoldHEN/plugins.ini"
 #define CONFIG_TMP CONFIG ".pne-tmp"
 #define STATUS "/data/GoldHEN/ps4_neural_engine_install.log"
+/* Proof this exact bundled PRX was installed+registered:
+   later launches open the menu only (install_decision.h). */
+#define MARKER "/data/GoldHEN/ps4_neural_engine_pkg_installed.txt"
+#define MARKER_TMP MARKER ".pne-tmp"
 #define MAX_CONFIG 65536
 
 static void notify(const char* message) {
@@ -335,6 +340,69 @@ static void trim_line(char* line) {
     if (p != line) memmove(line, p, strlen(p) + 1);
 }
 
+/* Read-only: is DEST_PRX already registered under [default]? */
+static int loader_registered(void) {
+    char input[MAX_CONFIG];
+    FILE* in = fopen(CONFIG, "rb");
+    if (!in) return 0;
+    size_t length = fread(input, 1, sizeof(input)-1, in);
+    int bad = ferror(in) || !feof(in);
+    fclose(in);
+    if (bad) return 0;
+    input[length] = 0;
+    int in_default = 0, found = 0;
+    size_t pos = 0;
+    while (pos < length) {
+        size_t start = pos;
+        while (pos < length && input[pos] != '\n') pos++;
+        if (pos < length) pos++;
+        char line[512];
+        size_t line_len = pos - start;
+        size_t copy_len = line_len < sizeof(line)-1 ? line_len : sizeof(line)-1;
+        memcpy(line, input + start, copy_len);
+        line[copy_len] = 0;
+        trim_line(line);
+        if (line[0] == '[') in_default = strcmp(line, "[default]") == 0;
+        if (in_default && strcmp(line, DEST_PRX) == 0) found = 1;
+    }
+    return found;
+}
+
+/* Marker holds "<fnv-hex> <bytes>" of the bundled PRX that was
+   installed; it matches only that exact PRX, so a newer PKG
+   reinstalls while a newer FTP-deployed PRX is preserved. */
+static int marker_matches(unsigned long long hash, long long bytes) {
+    FILE* in = fopen(MARKER, "rb");
+    if (!in) return 0;
+    char text[64];
+    size_t n = fread(text, 1, sizeof(text)-1, in);
+    fclose(in);
+    text[n] = 0;
+    char want[64];
+    snprintf(want, sizeof(want), "%016llx %lld\n", hash, bytes);
+    return strcmp(text, want) == 0;
+}
+
+static void write_marker(unsigned long long hash, long long bytes) {
+    char text[64];
+    int n = snprintf(text, sizeof(text), "%016llx %lld\n", hash, bytes);
+    if (n <= 0) return;
+    remove(MARKER_TMP);
+    int fd = open(MARKER_TMP, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return;
+    size_t offset = 0;
+    int ok = 1;
+    while (offset < (size_t)n) {
+        ssize_t written = write(fd, text + offset, (size_t)n - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) { ok = 0; break; }
+        offset += (size_t)written;
+    }
+    if (ok && fsync(fd) != 0) ok = 0;
+    if (close(fd) != 0) ok = 0;
+    if (!ok || rename(MARKER_TMP, MARKER) != 0) remove(MARKER_TMP);
+}
+
 static int configure_loader(char* error, size_t error_size) {
     char input[MAX_CONFIG];
     char output[MAX_CONFIG + 256];
@@ -446,6 +514,33 @@ static int configure_loader(char* error, size_t error_size) {
 /* Config menu screen (installer/menu_app.cpp). */
 extern int pne_menu_app_run(void);
 
+/* Append the menu exit code to the install log so a menu
+   failure is never hidden behind the install line above it. */
+static int run_menu(void) {
+    int menu_code = pne_menu_app_run();
+    char menu_line[128];
+    snprintf(menu_line, sizeof(menu_line),
+             "menu exit code=%d (detail: "
+             "/data/GoldHEN/ps4_neural_engine_menu.log)",
+             menu_code);
+    int fd = open(STATUS, O_WRONLY | O_APPEND);
+    if (fd >= 0) {
+        size_t length = strlen(menu_line);
+        size_t offset = 0;
+        while (offset < length) {
+            ssize_t written = write(fd, menu_line + offset,
+                                    length - offset);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) break;
+            offset += (size_t)written;
+        }
+        if (offset == length) (void)write(fd, "\n", 1);
+        fsync(fd);
+        close(fd);
+    }
+    return menu_code;
+}
+
 int main(void) {
     char error[256];
     if (mkdir("/data/GoldHEN", 0755) != 0 && errno != EEXIST) {
@@ -463,50 +558,46 @@ int main(void) {
         return 1;
     }
 
-    if (!copy_prx(error, sizeof(error))) {
-        write_status(error);
-        notify("PNE: falha ao copiar PRX. O log agora informa a etapa e errno.");
-        sceKernelUsleep(3000000);
-        return 2;
-    }
-    if (!configure_loader(error, sizeof(error))) {
-        write_status(error);
-        notify("PNE: PRX copiado, mas plugins.ini nao foi atualizado. Veja install.log.");
-        sceKernelUsleep(3000000);
-        return 3;
+    /* Menu first: after this PKG installed once, opening the
+       app is only the configuration menu -- it must not copy
+       the bundled PRX over a newer deployed one, nor block the
+       menu on an install step. */
+    unsigned long long source_hash = 0, dest_hash = 0;
+    long long source_bytes = 0, dest_bytes = 0;
+    int source_ok = hash_file(SOURCE_PRX, &source_hash, &source_bytes) &&
+                    source_bytes > 0;
+    int dest_present = hash_file(DEST_PRX, &dest_hash, &dest_bytes) &&
+                       dest_bytes > 0;
+    if (source_ok &&
+        pne_install_decision(marker_matches(source_hash, source_bytes),
+                             dest_present, loader_registered()) ==
+            PNE_MENU_ONLY_ALREADY_INSTALLED) {
+        write_status("OK: menu only; this PKG PRX was already installed "
+                     "and registered, installed PRX left untouched.");
+        return run_menu() == 0 ? 0 : 4;
     }
 
-    write_status("OK: PRX copied, byte/hash-verified and previous PRX kept as .pne-bak; plugins.ini was updated without replacing existing entries. Restart GoldHEN or reboot to load.");
-    /* App opens on the configuration menu only. The menu exit
-       code is appended to the install log (menu detail lines go
-       to ps4_neural_engine_menu.log) so a menu failure is never
-       hidden behind the OK line above. */
-    {
-        int menu_code = pne_menu_app_run();
-        char menu_line[128];
-        snprintf(menu_line, sizeof(menu_line),
-                 "menu exit code=%d (detail: "
-                 "/data/GoldHEN/ps4_neural_engine_menu.log)",
-                 menu_code);
-        int fd = open(STATUS, O_WRONLY | O_APPEND);
-        if (fd >= 0) {
-            size_t length = strlen(menu_line);
-            size_t offset = 0;
-            while (offset < length) {
-                ssize_t written = write(fd, menu_line + offset,
-                                        length - offset);
-                if (written < 0 && errno == EINTR) continue;
-                if (written <= 0) break;
-                offset += (size_t)written;
-            }
-            if (offset == length) (void)write(fd, "\n", 1);
-            fsync(fd);
-            close(fd);
-        }
-        if (menu_code != 0) {
-            notify("PNE instalado. Menu indisponivel; reinicie o GoldHEN/PS4.");
-            sceKernelUsleep(3000000);
-        }
+    int install_code = 0;
+    if (!copy_prx(error, sizeof(error))) {
+        write_status(error);
+        notify("PNE: falha ao copiar PRX; menu aberto mesmo assim. Veja install.log.");
+        install_code = 2;
+    } else if (!configure_loader(error, sizeof(error))) {
+        write_status(error);
+        notify("PNE: PRX copiado, plugins.ini nao atualizado; menu aberto. Veja install.log.");
+        install_code = 3;
+    } else {
+        if (source_ok) write_marker(source_hash, source_bytes);
+        write_status("OK: PRX copied, byte/hash-verified and previous PRX kept as .pne-bak; plugins.ini was updated without replacing existing entries. Restart GoldHEN or reboot to load.");
     }
-    return 0;
+    /* The config menu is independent of the install outcome:
+       it opens even when the copy/registration failed, and the
+       install failure stays in the log + exit code. */
+    int menu_code = run_menu();
+    if (menu_code != 0 && install_code == 0) {
+        notify("PNE instalado. Menu indisponivel; reinicie o GoldHEN/PS4.");
+        sceKernelUsleep(3000000);
+        return 4;
+    }
+    return install_code;
 }

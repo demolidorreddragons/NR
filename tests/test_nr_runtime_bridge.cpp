@@ -556,6 +556,11 @@ int main() {
       sizeof(corrupt) - 1) == 0);
   assert(pne_nr_runtime_multiplier(1) == 7);
   assert(pne_nr_runtime_load_config_text(nullptr, 0) == 0);
+  // Absent/corrupt file resets to the universal default (4x),
+  // never the stale saved 7x.
+  pne_nr_runtime_reset_config();
+  assert(pne_nr_runtime_config_entries() == 0);
+  assert(pne_nr_runtime_multiplier(1) == 4);
 
   // GPU enhance plan: probe proven above and the image_enhance
   // .sb is embedded, so SHADER_ABSENT clears; descriptor + hook
