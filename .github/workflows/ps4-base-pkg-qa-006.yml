@@ -1,4 +1,4 @@
-name: PS4 Base PKG 006 Independent QA
+name: PS4 Base PKG Independent QA
 on:
   workflow_run:
     workflows: ["PS4 PRX and PKG build"]
@@ -29,6 +29,12 @@ jobs:
           path: build-artifact
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
+      - name: Checkout exact build source revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          path: NR-src
+          persist-credentials: false
       - name: Build independent inspector
         shell: pwsh
         run: |
@@ -45,12 +51,18 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $tool = (Get-Content "$env:RUNNER_TEMP\pkg006-tool.txt" | Select-Object -First 1).Substring(5)
-          $pkg = Join-Path $env:GITHUB_WORKSPACE "build-artifact/pkg/PS4-Neural-Engine-006.pkg"
-          if (-not (Test-Path $pkg)) { throw "Numbered PKG 006 missing." }
+          $pkgNumber = (Get-Content -LiteralPath "NR-src/PKG_BUILD_NUMBER" -Raw).Trim()
+          if ($pkgNumber -notmatch '^\d{3}$') { throw "Invalid PKG_BUILD_NUMBER: $pkgNumber" }
+          $buildScript = Get-Content -LiteralPath "NR-src/tools/build_pkg.sh" -Raw
+          $appVersionMatch = [regex]::Match($buildScript, 'APP_VERSION="\$\{APP_VERSION:-([0-9]+\.[0-9]+)\}"')
+          if (-not $appVersionMatch.Success) { throw "APP_VERSION default not found in NR-src/tools/build_pkg.sh" }
+          $appVersion = $appVersionMatch.Groups[1].Value
+          $pkg = Join-Path $env:GITHUB_WORKSPACE "build-artifact/pkg/PS4-Neural-Engine-$pkgNumber.pkg"
+          if (-not (Test-Path $pkg)) { throw "Numbered PKG $pkgNumber missing." }
           New-Item -ItemType Directory -Force -Path qa-output | Out-Null
           $size = (Get-Item $pkg).Length
           $hash = (Get-FileHash -Algorithm SHA256 $pkg).Hash.ToLowerInvariant()
-          "PKG_NUMBER=006" | Out-File qa-output/qa-report.txt
+          "PKG_NUMBER=$pkgNumber" | Out-File qa-output/qa-report.txt
           "BUILD_RUN_ID=$env:BUILD_RUN_ID" | Out-File qa-output/qa-report.txt -Append
           "PKG_KIND=FULL_BASE_APPLICATION_NOT_PATCH" | Out-File qa-output/qa-report.txt -Append
           "PKG_BYTES=$size" | Out-File qa-output/qa-report.txt -Append
@@ -65,7 +77,7 @@ jobs:
           $sfoText = (dotnet "$tool" sfo read "$($sfo.FullName)" 2>&1) -join [Environment]::NewLine
           $sfoText | Out-File qa-output/param-sfo.txt
           if ($LASTEXITCODE -ne 0) { throw "Embedded SFO read failed." }
-          foreach ($required in @("CATEGORY = gde","APP_VER = 01.02","VERSION = 01.02","TITLE_ID = PNEU00001","CONTENT_ID = IV0000-PNEU00001_00-PS4NEURALENG0000","st_type=digital50")) {
+          foreach ($required in @("CATEGORY = gde","APP_VER = $appVersion","VERSION = $appVersion","TITLE_ID = PNEU00001","CONTENT_ID = IV0000-PNEU00001_00-PS4NEURALENG0000","st_type=digital50")) {
             if ($sfoText -notmatch [regex]::Escape($required)) { throw "Embedded SFO missing expected field: $required" }
           }
           $eboot = Get-ChildItem $out -Recurse -File | Where-Object { $_.Name -eq "eboot.bin" } | Select-Object -First 1
@@ -74,14 +86,14 @@ jobs:
           if (-not $prx -or $prx.Length -le 0) { throw "Packaged Neural Engine PRX missing." }
           "EBOOT_BYTES=$($eboot.Length)" | Out-File qa-output/qa-report.txt -Append
           "PRX_BYTES=$($prx.Length)" | Out-File qa-output/qa-report.txt -Append
-          "CATEGORY=gde; APP_VER=01.02; VERSION=01.02; STORAGE=digital50" | Out-File qa-output/qa-report.txt -Append
+          "CATEGORY=gde; APP_VER=$appVersion; VERSION=$appVersion; STORAGE=digital50" | Out-File qa-output/qa-report.txt -Append
           "QA_STATUS=PASS_PC_ONLY_NOT_HARDWARE_TESTED" | Out-File qa-output/qa-report.txt -Append
           Get-Content qa-output/qa-report.txt | Out-File $env:GITHUB_STEP_SUMMARY -Append
       - name: Upload independent QA evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PS4-Neural-Engine-006-independent-QA
+          name: PS4-Base-PKG-independent-QA
           path: qa-output/*
           if-no-files-found: warn
           retention-days: 30
