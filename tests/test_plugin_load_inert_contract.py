@@ -53,5 +53,10 @@ assert "scePthreadJoin(g_input_thread" in unload
 bridge_cpp = (root / "nr_runtime_bridge.cpp").read_text()
 assert "= BubbleBlitCache{}" not in bridge_cpp
 assert "plugin_load done" in load
+# Freeze 0035cc2: 147 MB DLSZIKA hash at load competed with
+# title entry loading. Export thread must wake deferred.
+assert "export_verify wake reason=" in src
+assert "fallback_45s" in src
+assert "sceKernelUsleep(5000)" in src
 assert "plugin_load step=runtime_reset_done" in load
 print("plugin load registration contract PASS")
