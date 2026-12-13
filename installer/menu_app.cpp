@@ -374,8 +374,8 @@ int open_pad(const RuntimeFns& rt) {
 }  // namespace
 
 extern "C" int pne_menu_app_run(void) {
-    menu_log("menu entered DLSZIKA experimental 0.19 "
-             "(PKG 019, APP_VER 01.14)\n");
+    menu_log("menu entered DLSZIKA experimental 0.20 "
+             "(PKG 020, APP_VER 01.15)\n");
     RuntimeFns rt{};
     if (!resolve_runtime(&rt))
         return menu_exit(9, "runtime_resolve");

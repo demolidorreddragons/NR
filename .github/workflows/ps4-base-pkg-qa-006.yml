@@ -57,12 +57,15 @@ jobs:
           $appVersionMatch = [regex]::Match($buildScript, 'APP_VERSION="\$\{APP_VERSION:-([0-9]+\.[0-9]+)\}"')
           if (-not $appVersionMatch.Success) { throw "APP_VERSION default not found in NR-src/tools/build_pkg.sh" }
           $appVersion = $appVersionMatch.Groups[1].Value
-          $pkg = Join-Path $env:GITHUB_WORKSPACE "build-artifact/pkg/PS4-Neural-Engine-$pkgNumber.pkg"
-          if (-not (Test-Path $pkg)) { throw "Numbered PKG $pkgNumber missing." }
+          $expVersion = "{0}.{1:00}" -f [math]::Floor([int]$pkgNumber / 100), ([int]$pkgNumber % 100)
+          $pkgFileName = "DLSZIKA-experimental-$expVersion.pkg"
+          $pkg = Join-Path $env:GITHUB_WORKSPACE "build-artifact/pkg/$pkgFileName"
+          if (-not (Test-Path $pkg)) { throw "Numbered PKG $pkgNumber ($pkgFileName) missing." }
           New-Item -ItemType Directory -Force -Path qa-output | Out-Null
           $size = (Get-Item $pkg).Length
           $hash = (Get-FileHash -Algorithm SHA256 $pkg).Hash.ToLowerInvariant()
           "PKG_NUMBER=$pkgNumber" | Out-File qa-output/qa-report.txt
+          "PKG_FILE=$pkgFileName" | Out-File qa-output/qa-report.txt -Append
           "BUILD_RUN_ID=$env:BUILD_RUN_ID" | Out-File qa-output/qa-report.txt -Append
           "PKG_KIND=FULL_BASE_APPLICATION_NOT_PATCH" | Out-File qa-output/qa-report.txt -Append
           "PKG_BYTES=$size" | Out-File qa-output/qa-report.txt -Append
