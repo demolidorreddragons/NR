@@ -1,4 +1,5 @@
 #include "ceded_neural.h"
+#include "packed_model_loader.h"
 
 #include <cassert>
 #include <chrono>
@@ -263,6 +264,154 @@ int main() {
           "weight_refs=1 dispatch=0");
     wm.blocks[1].op = "Bogus";
     CHECK(!ceded_wiring_plan(wm, &wiring));  // unknown op fails
+  }
+  {  // Record-layout derivation: exact partition of all 153
+     // reference records into named segments (reference coords).
+    const auto sizes = pne::gcn8::packed_reference_layout_sizes();
+    CHECK(sizes.size() == 153);
+    std::uint64_t packed_total = 0;
+    int transitions = 0;
+    for (auto& kv : sizes) {
+      packed_total += kv.second;
+      CededRecordLayout l;
+      CHECK(ceded_record_layout(kv.first, &l));
+      CHECK(l.reference_size == kv.second);
+      std::uint64_t at = 0;
+      for (auto& s : l.segments) {
+        CHECK(s.offset == at && s.size > 0);
+        at += s.size;
+      }
+      CHECK(at == kv.second);  // contiguous, exact, no overlap
+      if (l.transition) transitions++;
+      if (l.channels) {  // size factorization, 1 B/matrix element
+        const std::uint64_t c = l.channels;
+        const auto* qkv = ceded_find_segment(l, "qkv");
+        CHECK(qkv && qkv->size == 3 * c * c);       // c x 3c
+        const auto* proj = ceded_find_segment(l, "projection");
+        CHECK(proj && proj->size == c * c);         // c x c
+        const auto* fskip = ceded_find_segment(l, "ffn_skip");
+        CHECK(fskip && fskip->size == c * 2);       // c f16
+      }
+    }
+    CHECK(transitions == 4);
+    // Evidenced-total identities (pinned constants, arithmetic).
+    CHECK(packed_total == 147683778ull);
+    CHECK(147689898ull - packed_total == 153ull * 40ull);
+    CHECK(kCededWeightsBytes - 147689898ull == 5512ull);
+    // Transition records: projection + per-channel scale located.
+    for (auto [owner, c] : {std::pair{48, 256}, {56, 128},
+                            {62, 64}, {66, 32}}) {
+      CededRecordLayout l;
+      CHECK(ceded_record_layout(
+          "block" + std::to_string(owner) + ".layer0.layer", &l));
+      CHECK(l.transition && l.channels == (std::uint32_t)c);
+      const auto* tp = ceded_find_segment(l, "transition_projection");
+      const auto* ts = ceded_find_segment(l, "transition_scale");
+      CHECK(tp && tp->size == 2ull * c * c);  // 2c->c, 1 B/elem
+      CHECK(ts && ts->size == 2ull * c);      // c f16 scales
+      CHECK(ts->offset > tp->offset + tp->size);
+    }
+    CededRecordLayout l48;
+    CHECK(ceded_record_layout("block48.layer0.layer", &l48));
+    CHECK(ceded_find_segment(l48, "transition_projection")->offset ==
+          360448ull);
+    CHECK(ceded_find_segment(l48, "transition_scale")->offset ==
+          492032ull);
+    // Downsample tails and blend_scale (post-process scalar).
+    CededRecordLayout l4, lblend;
+    CHECK(ceded_record_layout("block4.layer0.layer", &l4));
+    CHECK(l4.downsample &&
+          ceded_find_segment(l4, "downsample_tail")->size ==
+              2ull * 32 * 32 + 16);
+    CHECK(ceded_record_layout("block70.layer0.blend_scale", &lblend));
+    CHECK(lblend.reference_size == 2 && lblend.segments.size() == 1);
+    CededRecordLayout bogus;
+    CHECK(!ceded_record_layout("block99.layer0.layer", &bogus));
+    CHECK(!ceded_record_layout("input_color", &bogus));
+  }
+  {  // Derivation over a synthetic model shaped like the evidence:
+     // every record reference+40, contiguous slices from 5536
+     // (extent = 5536 + total), output fed by block name block70.
+    CededModel dm;
+    std::uint64_t off = 5536;
+    for (auto& kv : pne::gcn8::packed_reference_layout_sizes()) {
+      CededRecordLayout l;
+      CHECK(ceded_record_layout(kv.first, &l));
+      CededTensor t;
+      t.name = kv.first;
+      t.block_id = l.owner;
+      t.dtype = "float16";
+      t.layout = "nchw";
+      t.shape = {(kv.second + 40) / 2};
+      t.offset = off;
+      t.size = kv.second + 40;
+      t.is_weight = true;
+      off += t.size;
+      dm.tensors.push_back(t);
+    }
+    CHECK(off == 5536ull + 147689898ull);  // = evidenced extent
+    dm.blocks = {
+        {0, "input_block", "Input", 0, {}, {"input_color"}, {}},
+        {104, "block70", "Conv", 0, {}, {}, {}},
+        {105, "output_block", "Output", 0, {"block70"},
+         {"output_color"}, {}}};
+    dm.tensors.push_back({"input_color", -1, "float16", "nchw",
+                          {1, 3, 1080, 1920}, 0, 0, true, false,
+                          false, false});
+    dm.tensors.push_back({"output_color", 71, "float16", "nchw",
+                          {1, 3, 2160, 3840}, 0, 0, false, false,
+                          true, false});
+    CededDerivation d;
+    CHECK(ceded_derive(dm, &d));
+    CHECK(d.weight_tensors == 153 && d.reference_matched == 153);
+    CHECK(d.delta_plus40 == 153 && d.delta_zero == 0 &&
+          d.delta_other == 0 && d.owner_mismatch == 0);
+    CHECK(d.transition_records == 4 && d.blend_scale_records == 1);
+    CHECK(d.first_offset == 5536 && d.slices_contiguous &&
+          d.slice_gaps == 0);
+    CHECK(d.block_refs_resolved == 1 && d.unresolved_refs == 0);
+    CHECK(!d.dispatch_allowed && d.blockers != 0);
+    CHECK(d.blockers &
+          (std::uint32_t)CededDerivedBlocker::record_header_position);
+    CHECK(ceded_derivation_log_line(d) ==
+          "dlszika_derive weights=153 ref=153 plus40=153 other=0 "
+          "contiguous=1 block_refs=1 unresolved=0 dispatch=0");
+    // A gap / wrong delta / owner mismatch is reported, not hidden.
+    dm.tensors[10].offset += 8;
+    dm.tensors[1].size += 2;
+    dm.tensors[2].block_id = 99;
+    CHECK(ceded_derive(dm, &d));
+    CHECK(!d.slices_contiguous && d.slice_gaps >= 1);
+    CHECK(d.delta_other == 1 && d.owner_mismatch == 1);
+    CHECK(!ceded_derive(dm, nullptr));
+  }
+  {  // Per-channel transition scale: equivalence with scalar form
+     // when all scales equal; distinct scales act per channel.
+    std::uint16_t in2[4] = {f32_to_f16(1), f32_to_f16(2),
+                            f32_to_f16(3), f32_to_f16(4)};
+    std::uint16_t w2[8] = {f32_to_f16(1), 0, 0, 0,
+                           0, f32_to_f16(1), 0, 0};
+    std::uint16_t sk2[8];
+    for (auto& v : sk2) v = f32_to_f16(2);
+    std::uint16_t sc_same[2] = {f32_to_f16(0.5f), f32_to_f16(0.5f)};
+    std::uint8_t o_scalar[8] = {}, o_pc[8] = {};
+    CHECK(ceded_transition_reference(in2, w2, sk2, f32_to_f16(0.5f),
+                                     1, 1, 2, o_scalar));
+    CHECK(ceded_transition_reference_per_channel(in2, w2, sk2,
+                                                 sc_same, 1, 1, 2,
+                                                 o_pc));
+    for (int i = 0; i < 8; i++) CHECK(o_scalar[i] == o_pc[i]);
+    // gemm = [1,2]; skip 2 * scale [0.5, 1.5] = [1,3] -> [2,5]
+    std::uint16_t sc_diff[2] = {f32_to_f16(0.5f), f32_to_f16(1.5f)};
+    CHECK(ceded_transition_reference_per_channel(in2, w2, sk2,
+                                                 sc_diff, 1, 1, 2,
+                                                 o_pc));
+    for (int i = 0; i < 4; i++) {
+      CHECK(e4m3_to_f32(o_pc[i * 2]) == 2.0f);
+      CHECK(e4m3_to_f32(o_pc[i * 2 + 1]) == 5.0f);
+    }
+    CHECK(!ceded_transition_reference_per_channel(
+        in2, w2, sk2, nullptr, 1, 1, 2, o_pc));
   }
   printf("ceded_neural: %d checks PASSED transition48_cpu_us=%lld "
          "macs=%llu\n",
