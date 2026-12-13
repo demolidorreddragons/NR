@@ -107,6 +107,11 @@ struct FrameGenDisplayIdentityEvidence {
     bool layout_proven = false;
     DisplayGpuMode layout = DisplayGpuMode::base;
     std::uint64_t registration_generation = 0;
+    // Absolute VideoOut indices: the game range is
+    // [registered_start_index, +registered_buffer_count).
+    // Assuming start 0 misjudged every title registering at a
+    // nonzero start (capture/display/generated all absolute).
+    std::int32_t registered_start_index = 0;
     std::uint32_t registered_buffer_count = 0;
     std::int32_t display_buffer_index = -1;
     DisplaySurface surface{};

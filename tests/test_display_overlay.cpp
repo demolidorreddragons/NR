@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <chrono>
 #include <cstring>
+#include <vector>
 #include "display_overlay.h"
 using namespace pne::gcn8;
 int main() {
@@ -320,6 +321,36 @@ int main() {
     assert(alpha_at(cx, miny) != 0 && alpha_at(cx, maxy) != 0 &&
            alpha_at(minx, cy) != 0 && alpha_at(maxx, cy) != 0);
     assert(alpha_at(cx, cy) != 0);
+  }
+  // De-tile/re-tile roundtrip (FG synthesis seam): logical
+  // pattern -> tiled storage -> logical is exact for both
+  // layouts; short buffers fail closed writing nothing.
+  {
+    for (auto gpu : {DisplayGpuMode::base, DisplayGpuMode::neo}) {
+      const DisplaySurface s{
+          static_cast<std::int32_t>(0x88000000u), 0, 256, 128,
+          256};
+      std::vector<std::uint32_t> logical(256 * 128);
+      for (std::uint32_t i = 0; i < logical.size(); ++i)
+        logical[i] = 0xc0000000u | (i & 0x3fffffffu);
+      std::vector<std::uint8_t> raw(display_surface_bytes(s),
+                                    0xee);
+      assert(display_retile_frame(s, gpu, logical.data(),
+                                  logical.size() * 4u,
+                                  raw.data(), raw.size()));
+      std::vector<std::uint32_t> back(logical.size(), 0);
+      assert(display_detile_frame(s, gpu, raw.data(),
+                                  raw.size(), back.data(),
+                                  back.size() * 4u));
+      assert(back == logical);
+      std::vector<std::uint32_t> untouched(logical.size(),
+                                           0xdeadbeefu);
+      assert(!display_detile_frame(s, gpu, raw.data(),
+                                   raw.size() - 4,
+                                   untouched.data(),
+                                   untouched.size() * 4u));
+      assert(untouched[0] == 0xdeadbeefu);
+    }
   }
   std::printf("display_overlay ok neo=%llu base=%llu\n",
               (unsigned long long)neo, (unsigned long long)base);

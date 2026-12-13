@@ -765,6 +765,7 @@ int main() {
     { auto bad = in; bad.opt_in = 0;
       expect_blocked(bad, "fg_synthesis_opt_in_missing"); }
     { auto bad = in; bad.tiling_mode = 0;  // device surface
+      bad.layout_proven = 0;
       expect_blocked(bad,
                      "fg_synthesis_tiled_surface_unproven"); }
     { auto bad = in; bad.synthesis_cost_us = 0;
@@ -808,6 +809,8 @@ int main() {
       cal.previous = prev.data();
       cal.current = curr.data();
       cal.generated = gen.data();
+      cal.pixel_format = (std::int32_t)0x88000000u;
+      cal.tiling_mode = 1;
       cal.width = kW; cal.height = kH; cal.pitch = kW;
       cal.substitute_opt_in = 1;
       cal.synthesis_opt_in = 1;
@@ -839,10 +842,44 @@ int main() {
       assert(r.measured_us == 7);  // fake step clock
       assert(r.blocks_total == 32);
       assert(((gen[0] >> 20) & 1023u) == 512u);  // 500/500
-      // Tiled-storage calibration is log evidence only; only
-      // a linear calibration feeds the synthesis gate.
-      assert(pne_fg_calibrated_cost_us(1234, 1) == 1234);
-      assert(pne_fg_calibrated_cost_us(1234, 0) == 0);
+      // Calibration feeds the gate only for the exact path
+      // timed: linear, or tiled de-tile through proven layout.
+      assert(pne_fg_calibrated_cost_us(1234, 1, 0) == 1234);
+      assert(pne_fg_calibrated_cost_us(1234, 0, 0) == 0);
+      assert(pne_fg_calibrated_cost_us(1234, 0, 1) == 1234);
+      // Opt-in re-read: due while off after 1s, latched on.
+      assert(pne_fg_opt_in_reread_due(0, 0, 5) == 1);
+      assert(pne_fg_opt_in_reread_due(0, 100, 200) == 0);
+      assert(pne_fg_opt_in_reread_due(
+                 0, 100, 100 + PNE_FG_OPT_IN_REREAD_US) == 1);
+      assert(pne_fg_opt_in_reread_due(
+                 1, 100, 100 + 10 * PNE_FG_OPT_IN_REREAD_US) == 0);
+      // Decision evidence: menu mode + opt-ins + cadence +
+      // cost + calibration match ratio, each named.
+      {
+        PneFgDecisionInput d{};
+        d.config_mode = 2;
+        d.substitute_opt_in = 1;
+        d.synthesis_opt_in = 1;
+        d.cadence_intervals = 40;
+        d.cadence_jitter_us = 100;
+        d.interval_us = 33332;
+        d.synthesis_cost_us = 1000;
+        d.calibration_blocks_total = 100;
+        d.calibration_blocks_matched = 80;
+        assert(pne_fg_decision_authorized(&d) == 1);
+        auto bad_d = d; bad_d.config_mode = 0;
+        assert(std::strcmp(pne_fg_decision_blocker(&bad_d),
+                           "fg_decision_mode_off") == 0);
+        bad_d = d; bad_d.calibration_blocks_matched = 70;
+        assert(std::strcmp(pne_fg_decision_blocker(&bad_d),
+                           "fg_decision_motion_unproven") == 0);
+        bad_d.config_mode = 1;  // x2 floor is lower
+        assert(pne_fg_decision_authorized(&bad_d) == 1);
+        bad_d = d; bad_d.synthesis_cost_us = 20000;
+        assert(std::strcmp(pne_fg_decision_blocker(&bad_d),
+                           "fg_synthesis_cost_over_budget") == 0);
+      }
     }
     { auto bad = in; bad.identity_proven = 0;
       expect_blocked(bad, "fg_synthesis_identity_unproven"); }
@@ -919,6 +956,119 @@ int main() {
       expect_blocked(sub, "fallback_replay");
       pne_nr_runtime_reset();
     }
+  }
+
+  // Tiled synthesis through de-tile/re-tile with proven
+  // layout + nonzero game start (absolute indices): the
+  // device shape (tiling=0) synthesizes in logical space and
+  // the generated surface holds the re-tiled 500/500 blend.
+  {
+    pne_nr_runtime_reset();
+    // Menu FG mode defaults to automatic in universal profile.
+    assert(pne_nr_runtime_fg_config_mode() == 2);
+    constexpr std::uint32_t kW = 128, kH = 128;
+    const pne::gcn8::DisplaySurface surf{(std::int32_t)0x88000000u, 0,
+                              kW, kH, kW};
+    const std::uint64_t raw_bytes = pne::gcn8::display_surface_bytes(surf);
+    std::vector<std::uint32_t> logical_prev(kW * kH, 0u);
+    std::vector<std::uint32_t> logical_curr(
+        kW * kH, 3u << 30 | 1023u << 20 | 1023u << 10 | 1023u);
+    std::vector<std::uint8_t> raw_prev(raw_bytes, 0);
+    std::vector<std::uint8_t> raw_curr(raw_bytes, 0);
+    std::vector<std::uint8_t> raw_gen(raw_bytes, 0xee);
+    assert(pne::gcn8::display_retile_frame(
+        surf, pne::gcn8::DisplayGpuMode::neo, logical_prev.data(),
+        kW * kH * 4u, raw_prev.data(), raw_bytes));
+    assert(pne::gcn8::display_retile_frame(
+        surf, pne::gcn8::DisplayGpuMode::neo, logical_curr.data(),
+        kW * kH * 4u, raw_curr.data(), raw_bytes));
+    // Layout evidence: linear proven, tiled unproven until
+    // the winner locks for this exact surface.
+    assert(pne_nr_runtime_fg_layout_evidence(
+               (std::int32_t)0x88000000u, 1, kW, kH, kW)
+               .proven == 1);
+    assert(pne_nr_runtime_fg_layout_evidence(
+               (std::int32_t)0x88000000u, 0, kW, kH, kW)
+               .proven == 0);
+    // Probe without identity proof reads nothing.
+    assert(pne_nr_runtime_fg_layout_probe(
+               raw_curr.data(), raw_bytes,
+               (std::int32_t)0x88000000u, 0, kW, kH, kW, 0)
+               .proven == 0);
+    PneNrFgSynthesisInput in{};
+    in.previous = raw_prev.data();
+    in.current = raw_curr.data();
+    in.generated = raw_gen.data();
+    in.pixel_format = (std::int32_t)0x88000000u;
+    in.tiling_mode = 0;
+    in.width = kW; in.height = kH; in.pitch = kW;
+    in.previous_index = 3;
+    in.current_index = 4;
+    in.generated_index = 6;
+    in.game_start = 3;
+    in.registered_count = 3;
+    in.generation = 9;
+    in.previous_sequence = 51;
+    in.current_sequence = 52;
+    in.previous_present_us = 2000000;
+    in.generated_present_us = 2000000 + 66664;
+    in.current_present_us = in.generated_present_us + 16666;
+    in.now_us = 2001000;
+    in.submit_by_us = 2000000 + 33332;
+    in.interval_us = 33332;
+    in.cadence_intervals = 40;
+    in.cadence_jitter_us = 100;
+    in.synthesis_cost_us = 1000;
+    in.opt_in = 1;
+    in.generated_owned = 1;
+    in.pixels_coherent = 1;
+    in.identity_proven = 1;
+    in.layout_proven = 1;
+    in.layout_neo = 1;
+    in.decision_authorized = 1;
+    in.pacing_proven = 1;
+    in.fallback_proven = 1;
+    in.mode_substitute = 1;
+    in.substitute_opt_in = 1;
+    in.substitute_executed_proven = 1;
+    in.substitute_real_flip_after_proven = 1;
+    in.substituted_real_index = 4;
+    in.clock_us = fake_now_fast;
+    const auto r = pne_nr_runtime_fg_synthesize(&in);
+    assert(r.synthesized && r.may_present_generated);
+    assert(std::strcmp(r.blocker, "none") == 0);
+    std::vector<std::uint32_t> logical_gen(kW * kH, 0);
+    assert(pne::gcn8::display_detile_frame(
+        surf, pne::gcn8::DisplayGpuMode::neo, raw_gen.data(), raw_bytes,
+        logical_gen.data(), kW * kH * 4u));
+    assert(((logical_gen[0] >> 20) & 1023u) == 512u);
+    assert(((logical_gen[kW * kH - 1] >> 20) & 1023u) == 512u);
+    // Tiled calibration times de-tile+synthesis+re-tile and
+    // never authorizes presenting the discarded content.
+    PneNrFgCalibrationInput cal{};
+    cal.previous = raw_prev.data();
+    cal.current = raw_curr.data();
+    cal.generated = raw_gen.data();
+    cal.pixel_format = (std::int32_t)0x88000000u;
+    cal.tiling_mode = 0;
+    cal.layout_proven = 1;
+    cal.layout_neo = 1;
+    cal.width = kW; cal.height = kH; cal.pitch = kW;
+    cal.substitute_opt_in = 1;
+    cal.synthesis_opt_in = 1;
+    cal.stage1_proven = 1;
+    cal.clock_us = fake_now_step;
+    const auto cr = pne_nr_runtime_fg_calibrate_cost(&cal);
+    assert(cr.calibrated && !cr.may_present_generated);
+    assert(cr.measured_us == 7);
+    auto bad_cal = cal;
+    bad_cal.layout_proven = 0;
+    const auto br = pne_nr_runtime_fg_calibrate_cost(&bad_cal);
+    assert(!br.calibrated);
+    assert(std::strcmp(
+               br.blocker,
+               "fg_synthesis_tiled_surface_unproven") == 0);
+    pne_nr_runtime_reset();
   }
 
   std::printf("nr_runtime_bridge ok\n");

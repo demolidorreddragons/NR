@@ -32,6 +32,7 @@
 #include "fg_synthesis_gate.h"
 #include "fg_substitute_flip.h"
 #include "fg_pipeline.h"
+#include "fg_submit_history.h"
 #include "nr_runtime_bridge.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -178,6 +179,13 @@ static atomic_bool g_fg_substitute_active =
 // not, so an arm can name the exact submit N it substitutes
 // gen(N-2,N-1) into. One atomic increment per submit.
 static atomic_ullong g_fg_submit_sequence = ATOMIC_VAR_INIT(0);
+// Submitted-frame index history (fg_submit_history.h): the FG
+// pair is the last two submitted real frames, recorded in the
+// hook after each game submit. Ring arithmetic on
+// currentBuffer mislabelled the pair by the queue depth.
+static PneFgSubmitHistory g_fg_submit_history;
+static pthread_mutex_t g_fg_history_lock =
+    PTHREAD_MUTEX_INITIALIZER;
 // Own generated-surface registration (own_flip_exec.h):
 // calling the resolved RegisterBuffers address re-enters our
 // detour, so the hook recognizes the one in-flight own
@@ -517,8 +525,8 @@ static void log_component_status(const char* source) {
   "shader_gpu=selftest_gated_blockers_logged "
   "dlszika=graph106_wiring_gated_dispatch_off "
   "dlszika_export_verified=%d dlszika_export_state=%d "
-  "fg=stage1_substitute_decoupled_stage2_synthesis_"
-  "gated_cost_calibration_no_present "
+  "fg=stage1_substitute_submit_history_pair_stage2_"
+  "detile_layout_decision_cost_gated_no_present "
   "export=verify_thread_packed_and_dlszika "
   "menu=install_once_then_menu_only_unproven "
   "config=read_on_toggle_fnv_reset_default_unproven "
@@ -759,14 +767,17 @@ static void record_flip_for_overlay(int32_t flip_result,
 
 // Own-flip opt-in: exact-token file, absent by default.
 // Created explicitly for a test (deploy/Deniz); the plugin
-// only reads it, once per load, on the flip thread.
+// re-reads it while off (fg_refresh_opt_ins), flip thread.
 #define PNE_OWN_FLIP_OPT_IN_PATH \
  "/data/GoldHEN/ps4_neural_engine_own_flip.txt"
 static int own_flip_read_opt_in(void) {
+ static int last_logged = -1;
  char text[64];
  FILE *f = fopen(PNE_OWN_FLIP_OPT_IN_PATH, "rb");
  if (!f) {
-  final_printf("own_flip_opt_in=0 source=absent\n");
+  if (last_logged != 0)
+   final_printf("own_flip_opt_in=0 source=absent\n");
+  last_logged = 0;
   return 0;
  }
  size_t n = fread(text, 1, sizeof(text), f);
@@ -775,8 +786,10 @@ static int own_flip_read_opt_in(void) {
  fclose(f);
  const int opt_in = !oversize && !read_error &&
      pne_own_flip_opt_in_parse(text, (uint32_t)n);
- final_printf("own_flip_opt_in=%d source=file bytes=%u\n",
-  opt_in, (unsigned)n);
+ if (last_logged != opt_in)
+  final_printf("own_flip_opt_in=%d source=file bytes=%u\n",
+   opt_in, (unsigned)n);
+ last_logged = opt_in;
  return opt_in;
 }
 
@@ -788,10 +801,13 @@ static int own_flip_read_opt_in(void) {
 #define PNE_FG_SYNTHESIS_OPT_IN_PATH \
  "/data/GoldHEN/ps4_neural_engine_fg_synthesis.txt"
 static int fg_synthesis_read_opt_in(void) {
+ static int last_logged = -1;
  char text[64];
  FILE *f = fopen(PNE_FG_SYNTHESIS_OPT_IN_PATH, "rb");
  if (!f) {
-  final_printf("fg_synthesis_opt_in=0 source=absent\n");
+  if (last_logged != 0)
+   final_printf("fg_synthesis_opt_in=0 source=absent\n");
+  last_logged = 0;
   return 0;
  }
  size_t n = fread(text, 1, sizeof(text), f);
@@ -800,8 +816,10 @@ static int fg_synthesis_read_opt_in(void) {
  fclose(f);
  const int opt_in = !oversize && !read_error &&
      pne_fg_synthesis_opt_in_parse(text, (uint32_t)n);
- final_printf("fg_synthesis_opt_in=%d source=file bytes=%u\n",
-  opt_in, (unsigned)n);
+ if (last_logged != opt_in)
+  final_printf("fg_synthesis_opt_in=%d source=file bytes=%u\n",
+   opt_in, (unsigned)n);
+ last_logged = opt_in;
  return opt_in;
 }
 
@@ -814,10 +832,13 @@ static int fg_synthesis_read_opt_in(void) {
 #define PNE_FG_SUBSTITUTE_OPT_IN_PATH \
  "/data/GoldHEN/ps4_neural_engine_fg_substitute.txt"
 static int fg_substitute_read_opt_in(void) {
+ static int last_logged = -1;
  char text[64];
  FILE *f = fopen(PNE_FG_SUBSTITUTE_OPT_IN_PATH, "rb");
  if (!f) {
-  final_printf("fg_substitute_opt_in=0 source=absent\n");
+  if (last_logged != 0)
+   final_printf("fg_substitute_opt_in=0 source=absent\n");
+  last_logged = 0;
   return 0;
  }
  size_t n = fread(text, 1, sizeof(text), f);
@@ -826,11 +847,42 @@ static int fg_substitute_read_opt_in(void) {
  fclose(f);
  const int opt_in = !oversize && !read_error &&
      pne_fg_substitute_opt_in_parse(text, (uint32_t)n);
- final_printf("fg_substitute_opt_in=%d source=file bytes=%u\n",
-  opt_in, (unsigned)n);
+ if (last_logged != opt_in)
+  final_printf("fg_substitute_opt_in=%d source=file bytes=%u\n",
+   opt_in, (unsigned)n);
+ last_logged = opt_in;
  return opt_in;
 }
 
+// Re-read opt-ins while off (fg_synthesis_gate.h
+// pne_fg_opt_in_reread_due): files created after plugin load
+// take effect within a second instead of never. Once on, an
+// opt-in latches for the load.
+typedef struct PneFgOptIns {
+ int own_flip;
+ int synthesis;
+ int substitute;
+ uint64_t own_flip_read_us;
+ uint64_t synthesis_read_us;
+ uint64_t substitute_read_us;
+} PneFgOptIns;
+static void fg_refresh_opt_ins(PneFgOptIns *o, uint64_t now_us) {
+ if (pne_fg_opt_in_reread_due(o->own_flip,
+      o->own_flip_read_us, now_us)) {
+  o->own_flip = own_flip_read_opt_in();
+  o->own_flip_read_us = now_us;
+ }
+ if (pne_fg_opt_in_reread_due(o->synthesis,
+      o->synthesis_read_us, now_us)) {
+  o->synthesis = fg_synthesis_read_opt_in();
+  o->synthesis_read_us = now_us;
+ }
+ if (pne_fg_opt_in_reread_due(o->substitute,
+      o->substitute_read_us, now_us)) {
+  o->substitute = fg_substitute_read_opt_in();
+  o->substitute_read_us = now_us;
+ }
+}
 // Hook side, begin: 1 = substitute this flip (pass
 // *effective_index to the game submit, then finish() queues
 // the real index behind it). 0 = passthrough, game flip
@@ -838,10 +890,12 @@ static int fg_substitute_read_opt_in(void) {
 // submits race; a decide mismatch latches and passes through.
 static int fg_substitute_begin(uint32_t handle,
  uint32_t display_index, uint32_t flip_mode,
- uint32_t *effective_index, int32_t *real_index) {
+ uint32_t *effective_index, int32_t *real_index,
+ uint64_t *sequence_out) {
  const uint64_t submit_sequence =
      atomic_fetch_add_explicit(&g_fg_submit_sequence, 1,
       memory_order_relaxed) + 1;
+ if (sequence_out) *sequence_out = submit_sequence;
  if (!atomic_load_explicit(&g_fg_substitute_armed,
       memory_order_relaxed))
   return 0;
@@ -914,6 +968,26 @@ static int32_t fg_substitute_finish(uint32_t handle,
  return generated_result;
 }
 
+// Record a real submitted frame into the FG pair history.
+// Called post-submit from both hook paths; a substituted
+// flip records the real index once its flip is queued behind
+// the generated one (flip_result is finish()'s verdict).
+static void fg_submit_history_record(int32_t flip_result,
+ uint32_t handle, uint32_t display_index, uint32_t flip_mode,
+ uint64_t sequence) {
+ PneDispSnapshot disp;
+ const uint64_t generation =
+     disp_snapshot(&disp) &&
+             (int32_t)handle == disp.handle
+         ? disp.generation
+         : 0;
+ pthread_mutex_lock(&g_fg_history_lock);
+ pne_fg_submit_history_add(&g_fg_submit_history, flip_result,
+  sequence, generation, (int32_t)handle,
+  (int32_t)display_index,
+  flip_mode == ORBIS_VIDEO_OUT_FLIP_VSYNC, pne_now_us());
+ pthread_mutex_unlock(&g_fg_history_lock);
+}
 typedef struct PneOwnFlipSurface {
  int prepared;
  int32_t index;
@@ -1034,7 +1108,8 @@ static void own_flip_attempt_submit(
   disp->attr.pixelFormat, disp->attr.tilingMode,
   disp->attr.width, disp->attr.height, disp->attr.pitchInPixel,
   prev_rel >= 0 ? disp->start + prev_rel : -1,
-  current, surface->index, (uint32_t)disp->num,
+  current, surface->index, disp->start,
+  (uint32_t)disp->num,
   disp->generation, 0, 0,
   previous_present_us,
   previous_present_us + plan->interval_us / 2,
@@ -1416,16 +1491,24 @@ static void *flip_event_thread(void *arg) {
  PneOwnFlipSurface own_surface = {0, -1, NULL, 0, 0, 0, -1, 0};
  uint64_t pending_logged_generation = 0;
  int32_t pending_logged_min = -2;
- int own_flip_opt_in = -1;
- int fg_synthesis_opt_in = -1;
- int fg_substitute_opt_in = -1;
+ PneFgOptIns fg_opt_ins = {0, 0, 0, 0, 0, 0};
+ int own_flip_opt_in = 0;
+ int fg_synthesis_opt_in = 0;
+ int fg_substitute_opt_in = 0;
  const char *last_fg_substitute_blocker = NULL;
  const char *last_fg_synthesis_blocker = NULL;
  uint64_t fg_stage_logged_generation = 0;
  const char *last_fg_stage_blocker = NULL;
- int fg_synthesis_attempted = 0;
+ int fg_synthesis_attempts = 0;
+ int fg_calibration_attempts = 0;
  int fg_cost_calibrated = 0;
  uint64_t fg_measured_cost_us = 0;
+ uint32_t fg_calibration_blocks_total = 0;
+ uint32_t fg_calibration_blocks_matched = 0;
+ int fg_layout_proven = 0;
+ int fg_layout_neo = 0;
+ const char *fg_decision_blocker = "fg_decision_mode_off";
+ const char *fg_pair_blocker = "fg_submit_history_missing";
  pthread_mutex_lock(&g_fg_substitute_lock);
  pne_fg_substitute_init(&g_fg_substitute);
  pthread_mutex_unlock(&g_fg_substitute_lock);
@@ -1865,19 +1948,47 @@ static void *flip_event_thread(void *arg) {
    // proves must still evaluate an opted-in FG stage, or the
    // arm/surface/opt-in reads below are unreachable and
    // may_present_generated=0 names no FG blocker (a600648).
-   // Opt-ins are read here (once per load) so the decision
+   // Opt-ins are refreshed here so the decision
    // does not depend on the bubble ever becoming ready; with
    // no FG opt-in this is the exact previous continue, and
    // with one the bubble draw below is skipped (ready==0).
-   if (own_flip_opt_in < 0)
-    own_flip_opt_in = own_flip_read_opt_in();
-   if (fg_synthesis_opt_in < 0)
-    fg_synthesis_opt_in = fg_synthesis_read_opt_in();
-   if (fg_substitute_opt_in < 0)
-    fg_substitute_opt_in = fg_substitute_read_opt_in();
+   fg_refresh_opt_ins(&fg_opt_ins, pne_now_us());
+   own_flip_opt_in = fg_opt_ins.own_flip;
+   fg_synthesis_opt_in = fg_opt_ins.synthesis;
+   fg_substitute_opt_in = fg_opt_ins.substitute;
    if (!pne_fg_evaluation_allowed(fg_substitute_opt_in,
-        own_flip_opt_in))
+        own_flip_opt_in)) {
+    // Name the FG blocker even with no opt-in: a capture
+    // with may_present_generated=0 and no fg_stage line
+    // cannot distinguish opt-ins off from FG broken.
+    if (fg_stage_logged_generation != disp.generation ||
+        !last_fg_stage_blocker ||
+        strcmp(last_fg_stage_blocker,
+               "fg_substitute_opt_in_missing")) {
+     fg_stage_logged_generation = disp.generation;
+     last_fg_stage_blocker = "fg_substitute_opt_in_missing";
+     const uint64_t interval =
+         pne_flip_cadence_avg_us(&cadence);
+     final_printf("fg_stage stage1=unproven "
+      "stage2=fg_substitute_opt_in_missing "
+      "substitute_opt_in=%d synthesis_opt_in=%d "
+      "cost_us=%llu cost_blocker=%s interval_us=%llu "
+      "budget_us=%llu pixels=%ux%u tiling=%d layout=%d "
+      "decision=%s pair=%s pixels_coherent=0 "
+      "may_present_generated=0 gen=%llu\n",
+      fg_substitute_opt_in, fg_synthesis_opt_in,
+      (unsigned long long)fg_measured_cost_us,
+      pne_fg_synthesis_cost_blocker(fg_measured_cost_us,
+       interval),
+      (unsigned long long)interval,
+      (unsigned long long)(interval / 2),
+      disp.attr.width, disp.attr.height,
+      disp.attr.tilingMode, fg_layout_proven,
+      fg_decision_blocker, fg_pair_blocker,
+      (unsigned long long)disp.generation);
+    }
     continue;
+   }
   }
   // Draw into the queued buffers behind scanout, never
   // into currentBuffer: scanout passes the bubble's top
@@ -2015,18 +2126,16 @@ static void *flip_event_thread(void *arg) {
    const PneSemanticsProofInput sproof =
     pne_boundary_vectors_proof(&boundary,
     atomic_load(&g_export_verified));
-   // Own-flip wiring: opt-in read once per load (absent by
+   // Own-flip wiring: opt-ins refreshed while off (absent by
    // default), surface prepared only when the planner already
    // reports generated_surface_missing (symbol resolved,
    // stable cadence, pending==0) plus opt-in, and exactly one
    // submission attempt when exec_decide closes. No flip is
    // ever submitted blind; any doubt keeps the plain flip.
-   if (own_flip_opt_in < 0)
-    own_flip_opt_in = own_flip_read_opt_in();
-   if (fg_synthesis_opt_in < 0)
-    fg_synthesis_opt_in = fg_synthesis_read_opt_in();
-   if (fg_substitute_opt_in < 0)
-    fg_substitute_opt_in = fg_substitute_read_opt_in();
+   fg_refresh_opt_ins(&fg_opt_ins, pne_now_us());
+   own_flip_opt_in = fg_opt_ins.own_flip;
+   fg_synthesis_opt_in = fg_opt_ins.synthesis;
+   fg_substitute_opt_in = fg_opt_ins.substitute;
    if (own_surface.prepared &&
        own_surface.generation != disp.generation &&
        own_flip_exec.state == PNE_OWN_FLIP_IDLE) {
@@ -2093,49 +2202,91 @@ static void *flip_event_thread(void *arg) {
        own_flip_exec.state == PNE_OWN_FLIP_IDLE) {
     pthread_mutex_lock(&g_fg_substitute_lock);
     const int prior_proven =
-        g_fg_substitute.state == PNE_FG_SUB_DONE &&
-        !g_fg_substitute.content_synthesized &&
-        g_fg_substitute.generation == disp.generation &&
-        pne_fg_substitute_proven(&g_fg_substitute);
+        ((g_fg_substitute.state == PNE_FG_SUB_DONE &&
+          !g_fg_substitute.content_synthesized &&
+          pne_fg_substitute_proven(&g_fg_substitute)) ||
+         (g_fg_substitute.state == PNE_FG_SUB_IDLE &&
+          g_fg_substitute.prior_substitute_proven)) &&
+        g_fg_substitute.generation == disp.generation;
     const int32_t prior_real_index =
         prior_proven ? g_fg_substitute.real_index : -1;
     pthread_mutex_unlock(&g_fg_substitute_lock);
+    // Pair identity from submitted frames (fg_submit_history.h),
+    // never currentBuffer/rel+1 ring arithmetic: with pending
+    // depth the presented buffer is that many submits old.
+    PneFgSubmitPair pair;
+    pthread_mutex_lock(&g_fg_history_lock);
+    const PneFgSubmitHistory history = g_fg_submit_history;
+    pthread_mutex_unlock(&g_fg_history_lock);
+    fg_pair_blocker = pne_fg_submit_history_pair(
+        &history, disp.generation, registered_handle,
+        disp.start, disp.num, plan.interval_us, pne_now_us(),
+        &pair);
+    const int pair_ok = !strcmp(fg_pair_blocker, "none");
     const uint64_t next_submit =
-        atomic_load_explicit(&g_fg_submit_sequence,
-         memory_order_relaxed) + 1;
-    const uint64_t prev_present_us = cadence.last_event_us;
+        pair_ok ? pair.submit_sequence : 0;
+    const uint64_t prev_present_us =
+        pair_ok ? pair.previous.submit_us : 0;
     const uint64_t curr_present_us =
-        prev_present_us + plan.interval_us;
+        pair_ok ? pair.current.submit_us : 0;
+    const int32_t prev_rel =
+        pair_ok ? pair.previous.index - disp.start : -1;
+    const int32_t curr_rel =
+        pair_ok ? pair.current.index - disp.start : -1;
+    // Layout evidence without the bubble gate: score the
+    // displayed buffer behind identity+scanout proof until
+    // the base/Neo winner locks for this exact surface.
+    {
+     const PneNrFgLayoutEvidence layout =
+         pne_nr_runtime_fg_layout_probe(
+          disp.buffers[rel],
+          (uint64_t)disp.attr.pitchInPixel *
+              (disp.attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
+          disp.attr.pixelFormat, disp.attr.tilingMode,
+          disp.attr.width, disp.attr.height,
+          disp.attr.pitchInPixel,
+          gate.identity_proven && gate.scanout_proven);
+     fg_layout_proven = layout.proven;
+     fg_layout_neo = layout.layout_neo;
+    }
     int content_synthesized = 0;
     uint64_t synthesized_at_us = 0;
     int fg_calibration_ran = 0;
-    // One-shot no-present cost calibration (fg_synthesis_gate.h):
-    // breaks the circular cost gate -- synthesis was blocked
-    // for an unmeasured console cost that only synthesis could
-    // measure. Runs the real 500/500 block synthesis into the
-    // owned surface, discards the content (a blocked stage-2
-    // arm can never present it: synthesis opt-in + prior proof
-    // + non-synthesized content blocks in arm_decide), keeps
-    // only measured_us. Never armed, may_present_generated=0.
-    if (fg_synthesis_opt_in == 1 && prior_proven &&
-        !fg_cost_calibrated && disp.num >= 2) {
-     fg_cost_calibrated = 1;
+    // No-present cost calibration (fg_synthesis_gate.h):
+    // breaks the circular cost gate. Times the exact work
+    // synthesis budgets (de-tile + 500/500 block synthesis +
+    // re-tile on tiled storage) over the submitted pair,
+    // discards the content, keeps measured_us and the
+    // block-match ratio as decision evidence. A blocked
+    // calibration (layout not locked yet, scratch, clock)
+    // retries bounded times instead of burning the stage;
+    // a measured cost, even over budget, is terminal.
+    if (fg_synthesis_opt_in == 1 && prior_proven && pair_ok &&
+        !fg_cost_calibrated &&
+        fg_calibration_attempts < 8 && disp.num >= 2) {
+     ++fg_calibration_attempts;
      fg_calibration_ran = 1;
-     const int32_t cal_curr_rel = (rel + 1) % disp.num;
      const PneNrFgCalibrationInput cal_in = {
-      disp.buffers[rel], disp.buffers[cal_curr_rel],
-      own_surface.address, disp.attr.width, disp.attr.height,
+      disp.buffers[prev_rel], disp.buffers[curr_rel],
+      own_surface.address, disp.attr.pixelFormat,
+      disp.attr.tilingMode, fg_layout_proven, fg_layout_neo,
+      disp.attr.width, disp.attr.height,
       disp.attr.pitchInPixel, fg_substitute_opt_in,
       fg_synthesis_opt_in, prior_proven, 0, pne_now_us};
      const PneNrFgCalibrationResult cal =
          pne_nr_runtime_fg_calibrate_cost(&cal_in);
-     if (cal.calibrated)
+     if (cal.calibrated) {
+      fg_cost_calibrated = 1;
       fg_measured_cost_us = cal.measured_us;
+      fg_calibration_blocks_total = cal.blocks_total;
+      fg_calibration_blocks_matched = cal.blocks_matched;
+     }
      last_fg_stage_blocker = NULL;  // re-log fg_stage w/ cost
      final_printf("fg_cost_calibration calibrated=%d "
       "blocker=%s measured_us=%llu budget_us=%llu "
-      "cost_blocker=%s blocks=%u/%u/%u tiling=%d "
-      "presented=0 may_present_generated=%d gen=%llu\n",
+      "cost_blocker=%s blocks=%u/%u/%u tiling=%d layout=%d "
+      "pair=%llu/%llu presented=0 "
+      "may_present_generated=%d gen=%llu\n",
       cal.calibrated, cal.blocker,
       (unsigned long long)cal.measured_us,
       (unsigned long long)(plan.interval_us / 2),
@@ -2143,74 +2294,108 @@ static void *flip_event_thread(void *arg) {
        plan.interval_us),
       cal.blocks_total, cal.blocks_matched,
       cal.blocks_fallback, disp.attr.tilingMode,
+      fg_layout_proven,
+      (unsigned long long)pair.previous.sequence,
+      (unsigned long long)pair.current.sequence,
       cal.may_present_generated,
       (unsigned long long)disp.generation);
     }
-    // Synthesis attempt starts next flip: calibration just
-    // consumed this interval, and running synthesis now would
-    // miss its own submit_by deadline for that reason alone.
-    if (fg_synthesis_opt_in == 1 && prior_proven &&
-        !fg_calibration_ran && !fg_synthesis_attempted &&
-        plan.interval_us && next_submit >= 3 &&
-        disp.num >= 2) {
-     fg_synthesis_attempted = 1;
-     const int32_t curr_rel = (rel + 1) % disp.num;
+    // Decision evidence from held facts only (menu mode,
+    // opt-ins, cadence, calibrated cost, calibration match
+    // ratio); named in fg_stage whether it authorizes or not.
+    {
+     const PneFgDecisionInput decision_in = {
+      pne_nr_runtime_fg_config_mode(), fg_substitute_opt_in,
+      fg_synthesis_opt_in, cadence.intervals, plan.jitter_us,
+      plan.interval_us,
+      pne_fg_calibrated_cost_us(fg_measured_cost_us,
+       disp.attr.tilingMode, fg_layout_proven),
+      fg_calibration_blocks_total,
+      fg_calibration_blocks_matched};
+     fg_decision_blocker =
+         pne_fg_decision_blocker(&decision_in);
+    }
+    const int decision_authorized =
+        !strcmp(fg_decision_blocker, "none");
+    // Synthesis starts next flip after calibration (it just
+    // consumed this interval). A gate-blocked attempt retries
+    // on a later pair instead of burning stage 2 for the
+    // load; attempts that actually synthesize are bounded.
+    if (fg_synthesis_opt_in == 1 && prior_proven && pair_ok &&
+        !fg_calibration_ran && fg_synthesis_attempts < 30 &&
+        plan.interval_us && disp.num >= 2) {
      PneFgPipeline pipeline;
      pne_fg_pipeline_init(&pipeline);
      pne_fg_pipeline_on_present(&pipeline, disp.generation,
-      next_submit - 2, st.currentBuffer, prev_present_us);
-     // Current pair frame N-1 is queued; its timestamp is
-     // the scheduled present. Coherent capture of its pixels
-     // is a gate proof below, currently 0 on device.
+      pair.previous.sequence, pair.previous.index,
+      prev_present_us);
      pne_fg_pipeline_on_present(&pipeline, disp.generation,
-      next_submit - 1, disp.start + curr_rel, curr_present_us);
+      pair.current.sequence, pair.current.index,
+      curr_present_us);
      const PneNrFgSynthesisInput fg_in = {
-      disp.buffers[rel], disp.buffers[curr_rel],
+      disp.buffers[prev_rel], disp.buffers[curr_rel],
       own_surface.address,
       disp.attr.pixelFormat, disp.attr.tilingMode,
       disp.attr.width, disp.attr.height, disp.attr.pitchInPixel,
-      st.currentBuffer, disp.start + curr_rel,
-      own_surface.index, (uint32_t)disp.num,
-      disp.generation, next_submit - 2, next_submit - 1,
+      pair.previous.index, pair.current.index,
+      own_surface.index, disp.start, (uint32_t)disp.num,
+      disp.generation, pair.previous.sequence,
+      pair.current.sequence,
       prev_present_us,
       prev_present_us + 2 * plan.interval_us,
       prev_present_us + 2 * plan.interval_us +
           plan.interval_us / 2,
-      pne_now_us(), curr_present_us, plan.interval_us,
+      pne_now_us(),
+      // Arm deadline: the expected submit N instant. Past it
+      // the gate names deadline_missed and a later pair
+      // retries; content is never armed stale.
+      curr_present_us + plan.interval_us,
+      plan.interval_us,
       cadence.intervals, plan.jitter_us,
       pne_fg_calibrated_cost_us(fg_measured_cost_us,
-       disp.attr.tilingMode),
+       disp.attr.tilingMode, fg_layout_proven),
       fg_synthesis_opt_in, 1,
-      // pixels_coherent stays 0: the pair's queued N-1 frame
-      // has no coherent-capture proof (the pixels probe only
-      // proves presented pairs). identity is real evidence
-      // already held here (flip identity + scanout streak,
-      // same generation); layout (base/Neo) and the FG
-      // decision stay 0 until their own proofs exist.
+      // pixels_coherent stays 0: submitted pair identity is
+      // proven above, but GPU completion of the queued N-1
+      // frame has no coherent-capture proof yet (the pixels
+      // probe proves presented pairs only). Identity and
+      // layout are real evidence held here; the decision is
+      // the evidence verdict computed above.
       0,
-      gate.identity_proven && gate.scanout_proven, 0, 0, 0,
+      gate.identity_proven && gate.scanout_proven,
+      fg_layout_proven, fg_layout_neo, decision_authorized,
       0, prior_proven, prior_proven,
       1, fg_substitute_opt_in, prior_proven, prior_proven,
       prior_real_index, pne_now_us};
      const PneNrFgSynthesisResult fg =
          pne_nr_runtime_fg_synthesize(&fg_in);
+     if (fg.synthesized ||
+         !strncmp(fg.blocker, "fallback_", 9))
+      ++fg_synthesis_attempts;
+     if (!last_fg_synthesis_blocker ||
+         strcmp(last_fg_synthesis_blocker, fg.blocker) ||
+         fg.synthesized) {
+      final_printf("fg_synthesis_substitute blocker=%s "
+       "synthesized=%d may_present_generated=%d "
+       "blocks=%u/%u/%u measured_us=%llu pair=%llu/%llu "
+       "indices=%d/%d submit=%llu layout=%d decision=%s "
+       "gen=%llu\n",
+       fg.blocker, fg.synthesized, fg.may_present_generated,
+       fg.blocks_total, fg.blocks_matched, fg.blocks_fallback,
+       (unsigned long long)fg.measured_synthesis_us,
+       (unsigned long long)pair.previous.sequence,
+       (unsigned long long)pair.current.sequence,
+       pair.previous.index, pair.current.index,
+       (unsigned long long)next_submit, fg_layout_proven,
+       fg_decision_blocker,
+       (unsigned long long)disp.generation);
+     }
      last_fg_synthesis_blocker = fg.blocker;
-     final_printf("fg_synthesis_substitute blocker=%s "
-      "synthesized=%d may_present_generated=%d "
-      "blocks=%u/%u/%u measured_us=%llu pair=%llu/%llu "
-      "submit=%llu gen=%llu\n",
-      fg.blocker, fg.synthesized, fg.may_present_generated,
-      fg.blocks_total, fg.blocks_matched, fg.blocks_fallback,
-      (unsigned long long)fg.measured_synthesis_us,
-      (unsigned long long)(next_submit - 2),
-      (unsigned long long)(next_submit - 1),
-      (unsigned long long)next_submit,
-      (unsigned long long)disp.generation);
      if (fg.synthesized && fg.may_present_generated) {
       synthesized_at_us = pne_now_us();
       const char *pipe_blocker =
           pne_fg_pipeline_mark_synthesized(&pipeline,
-           next_submit - 2, next_submit - 1,
+           pair.previous.sequence, pair.current.sequence,
            synthesized_at_us);
       if (!strcmp(pipe_blocker, "none"))
        pipe_blocker = pne_fg_pipeline_decide_submit(
@@ -2250,9 +2435,9 @@ static void *flip_event_thread(void *arg) {
          fg_phase.generation == disp.generation,
      pending_evidence.max_pending, st.numFlipPending,
      0, prior_proven,
-     next_submit >= 3 ? next_submit - 2 : 0,
-     next_submit >= 3 ? next_submit - 1 : 0,
-     next_submit >= 3 ? next_submit : 0,
+     pair_ok ? pair.previous.sequence : 0,
+     pair_ok ? pair.current.sequence : 0,
+     pair_ok ? pair.submit_sequence : 0,
      prev_present_us, curr_present_us, synthesized_at_us};
     pthread_mutex_lock(&g_fg_substitute_lock);
     const char *arm_blocker =
@@ -2269,14 +2454,24 @@ static void *flip_event_thread(void *arg) {
           pne_now_us() - copy_begin;
       arm_in.measured_copy_us = own_surface.measured_copy_us;
       // The raw proof frame labels the slot it will take;
-      // refresh the pair identity if submits advanced.
-      const uint64_t next2 =
-          atomic_load_explicit(&g_fg_submit_sequence,
-           memory_order_relaxed) + 1;
-      if (next2 >= 3) {
-       arm_in.previous_sequence = next2 - 2;
-       arm_in.current_sequence = next2 - 1;
-       arm_in.submit_sequence = next2;
+      // refresh the pair identity from submit history if
+      // submits advanced during the copy. No history, no arm:
+      // the decide below re-judges the refreshed identity.
+      {
+       PneFgSubmitPair pair2;
+       pthread_mutex_lock(&g_fg_history_lock);
+       const PneFgSubmitHistory history2 = g_fg_submit_history;
+       pthread_mutex_unlock(&g_fg_history_lock);
+       if (!strcmp(pne_fg_submit_history_pair(
+            &history2, disp.generation, registered_handle,
+            disp.start, disp.num, plan.interval_us,
+            pne_now_us(), &pair2), "none")) {
+        arm_in.previous_sequence = pair2.previous.sequence;
+        arm_in.current_sequence = pair2.current.sequence;
+        arm_in.submit_sequence = pair2.submit_sequence;
+        arm_in.previous_present_us = pair2.previous.submit_us;
+        arm_in.current_present_us = pair2.current.submit_us;
+       }
       }
      }
      arm_in.now_us = pne_now_us();
@@ -2317,8 +2512,9 @@ static void *flip_event_thread(void *arg) {
         arm_blocker != last_fg_substitute_blocker) {
      last_fg_substitute_blocker = arm_blocker;
      final_printf("fg_substitute arm blocker=%s "
-      "phase=%s min_pending=%d max_pending=%d samples=%u "
-      "gen=%llu\n", arm_blocker, phase_verdict,
+      "phase=%s pair=%s min_pending=%d max_pending=%d "
+      "samples=%u gen=%llu\n", arm_blocker, phase_verdict,
+      fg_pair_blocker,
       pending_evidence.min_pending,
       pending_evidence.max_pending, pending_evidence.samples,
       (unsigned long long)disp.generation);
@@ -2327,21 +2523,41 @@ static void *flip_event_thread(void *arg) {
    if (fg_synthesis_opt_in >= 0 && fg_substitute_opt_in >= 0) {
     pthread_mutex_lock(&g_fg_substitute_lock);
     const int stage1_proven =
-        g_fg_substitute.state == PNE_FG_SUB_DONE &&
-        !g_fg_substitute.content_synthesized &&
-        g_fg_substitute.generation == disp.generation &&
-        pne_fg_substitute_proven(&g_fg_substitute);
+        ((g_fg_substitute.state == PNE_FG_SUB_DONE &&
+          !g_fg_substitute.content_synthesized &&
+          pne_fg_substitute_proven(&g_fg_substitute)) ||
+         (g_fg_substitute.state == PNE_FG_SUB_IDLE &&
+          g_fg_substitute.prior_substitute_proven)) &&
+        g_fg_substitute.generation == disp.generation;
     const int stage2_done =
         g_fg_substitute.state == PNE_FG_SUB_DONE &&
         g_fg_substitute.content_synthesized &&
         pne_fg_substitute_proven(&g_fg_substitute);
     pthread_mutex_unlock(&g_fg_substitute_lock);
+    // First missing proof in order when synthesis has not
+    // run yet: pair identity, layout, cost, decision, then
+    // the synthesis gate's own verdict (pixels coherence is
+    // named there as fg_synthesis_pixels_unproven).
+    const char *effective_synthesis_blocker =
+        last_fg_synthesis_blocker;
+    if (!effective_synthesis_blocker && stage1_proven) {
+     if (strcmp(fg_pair_blocker, "none"))
+      effective_synthesis_blocker = fg_pair_blocker;
+     else if (disp.attr.tilingMode == 0 && !fg_layout_proven)
+      effective_synthesis_blocker =
+          "fg_synthesis_tiled_surface_unproven";
+     else if (!fg_measured_cost_us)
+      effective_synthesis_blocker =
+          "fg_synthesis_cost_unproven";
+     else if (strcmp(fg_decision_blocker, "none"))
+      effective_synthesis_blocker = fg_decision_blocker;
+    }
     const char *stage2_blocker = stage2_done
         ? "proven"
         : pne_fg_stage2_blocker(stage1_proven,
            fg_substitute_opt_in == 1,
            fg_synthesis_opt_in == 1,
-           last_fg_synthesis_blocker);
+           effective_synthesis_blocker);
     if (fg_stage_logged_generation == disp.generation &&
         stage2_blocker == last_fg_stage_blocker) {
      // Same generation, same verdict: already logged.
@@ -2358,7 +2574,8 @@ static void *flip_event_thread(void *arg) {
     final_printf("fg_stage stage1=%s stage2=%s "
      "substitute_opt_in=%d synthesis_opt_in=%d "
      "cost_us=%llu cost_blocker=%s interval_us=%llu "
-     "budget_us=%llu pixels=%ux%u tiling=%d "
+     "budget_us=%llu pixels=%ux%u tiling=%d layout=%d "
+     "decision=%s pair=%s pixels_coherent=0 "
      "may_present_generated=%d gen=%llu\n",
      (stage1_proven || stage2_done)
                    ? "proven_raw_copy_only"
@@ -2371,7 +2588,9 @@ static void *flip_event_thread(void *arg) {
      (unsigned long long)plan.interval_us,
      (unsigned long long)(plan.interval_us / 2),
      disp.attr.width, disp.attr.height,
-     disp.attr.tilingMode, stage2_done ? 1 : 0,
+     disp.attr.tilingMode, fg_layout_proven,
+     fg_decision_blocker, fg_pair_blocker,
+     stage2_done ? 1 : 0,
      (unsigned long long)disp.generation);
     }
    }
@@ -3260,15 +3479,18 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
   // this stays the exact passthrough below.
   uint32_t effective_index = displayBufferIndex;
   int32_t substitute_real = -1;
+  uint64_t submit_sequence = 0;
   const int substituting = fg_substitute_begin(videoOutHandle,
    displayBufferIndex, flipMode, &effective_index,
-   &substitute_real);
+   &substitute_real, &submit_sequence);
   int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
    int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
    count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,effective_index,flipMode,flipArg);
   if (substituting)
    flip_result = fg_substitute_finish(videoOutHandle,
     substitute_real, flip_result);
+  fg_submit_history_record(flip_result, videoOutHandle,
+   displayBufferIndex, flipMode, submit_sequence);
   // Hook-context GPU self-test submit: post-flip only,
   // single-flight, pre-staged DCB (gpu_hook_submit.h).
   gpu_hook_submit_after_flip(flip_result);
@@ -3309,15 +3531,18 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
   flipArg);
  uint32_t effective_index = displayBufferIndex;
  int32_t substitute_real = -1;
+ uint64_t submit_sequence = 0;
  const int substituting = fg_substitute_begin(videoOutHandle,
   displayBufferIndex, flipMode, &effective_index,
-  &substitute_real);
+  &substitute_real, &submit_sequence);
  int32_t flip_result = HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
   int32_t(*)(uint32_t,void**,uint32_t*,void**,uint32_t*,uint32_t,uint32_t,uint32_t,int64_t),
   count,dcbGpuAddrs,dcbSizesInBytes,ccbGpuAddrs,ccbSizesInBytes,videoOutHandle,effective_index,flipMode,flipArg);
  if (substituting)
   flip_result = fg_substitute_finish(videoOutHandle,
    substitute_real, flip_result);
+ fg_submit_history_record(flip_result, videoOutHandle,
+  displayBufferIndex, flipMode, submit_sequence);
  gpu_hook_submit_after_flip(flip_result);
  record_flip_for_overlay(flip_result, videoOutHandle,
   displayBufferIndex, flipMode, flipArg);

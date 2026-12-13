@@ -73,7 +73,8 @@ class ComponentStatus(unittest.TestCase):
         # unconditional continue that made the arm unreachable.
         not_ready = s[s.index("if (!ready) {"):]
         not_ready = not_ready[:not_ready.index("Draw into the queued")]
-        self.assertIn("fg_substitute_read_opt_in()", not_ready)
+        self.assertIn("fg_refresh_opt_ins(", not_ready)
+        self.assertIn("fg_stage stage1=unproven", not_ready)
         self.assertIn("pne_fg_evaluation_allowed(", not_ready)
         # The FG block is not gated on the export verdict; only
         # boundary load + neural dispatch wait for it.
@@ -81,7 +82,13 @@ class ComponentStatus(unittest.TestCase):
         self.assertIn("const int export_done =", s)
         self.assertIn("if (export_done && boundary_state == 0)", s)
         self.assertIn("fg_cost_calibration calibrated=%d", s)
-        self.assertIn("presented=0 may_present_generated=%d", s)
+        self.assertIn("presented=0", s)
+        # Pair identity from submit history, layout/decision
+        # evidence named in fg_stage.
+        self.assertIn("pne_fg_submit_history_pair(", s)
+        self.assertIn("pne_nr_runtime_fg_layout_probe(", s)
+        self.assertIn("pne_fg_decision_blocker(", s)
+        self.assertIn("decision=%s pair=%s", s)
     def test_audit_doc_lists_components(self):
         d = (ROOT/"docs/NEXT_VERSION_AUDIT.md").read_text()
         for name in DOC_NAMES:

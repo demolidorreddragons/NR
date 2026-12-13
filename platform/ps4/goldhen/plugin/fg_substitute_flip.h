@@ -90,6 +90,16 @@ extern "C" {
 #define PNE_FG_SUBSTITUTE_MIN_PENDING_SAMPLES 30u
 #define PNE_FG_SUBSTITUTE_ARM_EXPIRY_INTERVALS 2ull
 #define PNE_FG_SUBSTITUTE_PRESENT_TIMEOUT_INTERVALS 4ull
+// Bounded arm retries: an arm published from the flip thread
+// can miss its exact submit N when the submit phase races the
+// present phase (the hook then passes the game flip through
+// untouched -- safe, nothing was substituted). Latching on
+// that race burned the one-shot proof for a scheduling
+// artifact, so a missed/expired arm returns to IDLE for a
+// bounded number of re-arms per stage; every other mismatch
+// (handle/index/mode) still latches. Exhausting retries
+// latches with the miss blocker.
+#define PNE_FG_SUBSTITUTE_MAX_ARM_MISSES 8u
 
 // Exact token only, optional single trailing newline.
 static inline int pne_fg_substitute_opt_in_parse(
@@ -137,6 +147,12 @@ typedef struct PneFgSubstituteExec {
   // is retained across the synthesized re-arm (stage 2).
   int prior_substitute_proven;
   uint32_t attempts;
+  uint32_t arm_misses;  // bounded re-arms after submit races
+  // Present timeout scaled by queue depth at arm time: the
+  // generated flip queues behind pending_now game flips, so a
+  // fixed 4-interval timeout latched deep queues before the
+  // generated present could physically arrive.
+  uint64_t present_timeout_us;
   uint32_t real_retry_count;
   int generated_present_seen;  // during REAL_RETRY
   // Content pair identity (fg_pipeline.h): gen(prev,current)
@@ -220,6 +236,9 @@ static inline const char* pne_fg_substitute_arm_decide(
       in->content_synthesized;
   if (x->state != PNE_FG_SUB_IDLE && !stage2_rearm)
     return "fg_substitute_already_attempted";
+  // Synthesized content on IDLE is only the bounded re-arm
+  // after a submit race consumed the DONE proof state; it
+  // still requires the prior proof claim, judged below.
   if (!in->opt_in) return "fg_substitute_opt_in_missing";
   if (!in->submit_flip_resolved)
     return "fg_substitute_symbol_unresolved";
@@ -296,8 +315,9 @@ static inline const char* pne_fg_substitute_arm_decide(
   if (in->content_synthesized) {
     // Stage 2 only after the stage-1 proof, same generation.
     if (!in->prior_substitute_proven ||
-        (x->state == PNE_FG_SUB_DONE &&
-         x->generation != in->generation))
+        ((x->state == PNE_FG_SUB_DONE ||
+          x->prior_substitute_proven) &&
+         x->generation && x->generation != in->generation))
       return "fg_substitute_prior_proof_unproven";
     if (!in->synthesized_at_us ||
         in->synthesized_at_us < in->previous_present_us ||
@@ -338,9 +358,26 @@ static inline const char* pne_fg_substitute_arm(
   const int prior_proven =
       x->state == PNE_FG_SUB_DONE && !x->content_synthesized;
   const uint32_t attempts = x->attempts;
+  const uint32_t arm_misses =
+      x->state == PNE_FG_SUB_DONE ? 0 : x->arm_misses;
   pne_fg_substitute_init(x);
   x->prior_substitute_proven = prior_proven;
   x->attempts = attempts + 1;
+  x->arm_misses = arm_misses;
+  // Generated presents after the queued game flips plus its
+  // own slot, each half an interval apart on the vsync grid,
+  // with two intervals of slack; never below the old floor.
+  {
+    const uint64_t depth =
+        in->pending_now > 0 ? (uint64_t)in->pending_now : 1;
+    const uint64_t scaled =
+        (depth + 2) * (in->interval_us / 2) +
+        2 * in->interval_us;
+    const uint64_t floor =
+        PNE_FG_SUBSTITUTE_PRESENT_TIMEOUT_INTERVALS *
+        in->interval_us;
+    x->present_timeout_us = scaled > floor ? scaled : floor;
+  }
   x->state = PNE_FG_SUB_ARMED;
   x->generation = in->generation;
   x->handle = in->handle;
@@ -395,6 +432,32 @@ static inline const char* pne_fg_substitute_hook_decide(
     // is stale for this slot, never substitute it anyway.
     blocker = "fg_substitute_submit_sequence_mismatch";
   if (blocker) {
+    // Submit-phase race only: the armed submit already passed
+    // (or the arm expired before it) and the game flip goes
+    // through untouched. Re-arm bounded times instead of
+    // burning the stage proof; identity mismatches latch.
+    const int race =
+        !strcmp(blocker, "fg_substitute_arm_expired") ||
+        !strcmp(blocker,
+                "fg_substitute_submit_sequence_mismatch");
+    if (race && x->arm_misses < PNE_FG_SUBSTITUTE_MAX_ARM_MISSES) {
+      const int prior = x->prior_substitute_proven;
+      const int synthesized = x->content_synthesized;
+      const uint32_t attempts = x->attempts;
+      const uint32_t misses = x->arm_misses + 1;
+      const uint64_t generation = x->generation;
+      pne_fg_substitute_init(x);
+      // Stage-2 re-arm needs the DONE raw proof retained:
+      // restore it as prior proof on an IDLE exec; arm_decide
+      // accepts synthesized content on IDLE only with
+      // prior_substitute_proven set (checked there).
+      x->prior_substitute_proven = prior || synthesized;
+      x->attempts = attempts;
+      x->arm_misses = misses;
+      x->generation = generation;
+      x->latch_blocker = blocker;
+      return blocker;
+    }
     pne_fg_substitute_latch(x, blocker);
     return blocker;
   }
@@ -506,8 +569,10 @@ static inline int pne_fg_substitute_observe(
     }
     if (x->interval_us && event_us > x->submit_us &&
         event_us - x->submit_us >
-            PNE_FG_SUBSTITUTE_PRESENT_TIMEOUT_INTERVALS *
-                x->interval_us) {
+            (x->present_timeout_us
+                 ? x->present_timeout_us
+                 : PNE_FG_SUBSTITUTE_PRESENT_TIMEOUT_INTERVALS *
+                       x->interval_us)) {
       pne_fg_substitute_latch(x, "fg_substitute_present_timeout");
       return 1;
     }

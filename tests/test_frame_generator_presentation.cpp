@@ -244,6 +244,39 @@ int main() {
         assert(!v6.may_present_generated && v6.fallback_plain_flip);
     }
 
+    // Nonzero registration start: absolute indices judged
+    // against [start, start+count), not 0..count-1. Same
+    // complete evidence shifted by +3 still authorizes in
+    // substitute mode; an index below start blocks.
+    {
+        auto in = complete_input();
+        in.mode = FrameGenPresentationMode::substitute_next_flip;
+        in.substitute.opt_in = true;
+        in.substitute.executed_proven = true;
+        in.substitute.pacing_proven = true;
+        in.substitute.real_flip_after_proven = true;
+        in.substitute.proof_generation = 7;
+        in.identity.registered_start_index = 3;
+        in.identity.display_buffer_index = 4;
+        in.capture.previous.buffer_index = 3;
+        in.capture.current.buffer_index = 4;
+        in.generated_surface.buffer_index = 6;
+        in.substitute.substituted_real_index = 4;
+        in.own_flip.previous_present_us = 1000000;
+        in.own_flip.generated_present_us = 1066664;
+        in.own_flip.current_present_us = 1083330;
+        in.fallback.fallback_decision_by_us = 1066664;
+        const auto v = frame_generator_presentation_evaluate(in);
+        assert(v.may_present_generated && v.blockers == 0);
+        in.capture.previous.buffer_index = 2;  // below start
+        const auto bad =
+            frame_generator_presentation_evaluate(in);
+        assert(!bad.may_present_generated);
+        assert(bad.blockers &
+               bit(FrameGenPresentationBlocker::
+                       coherent_two_frame_capture_missing));
+    }
+
     // Each named blocker, isolated from complete evidence.
     {
         auto in = complete_input();
