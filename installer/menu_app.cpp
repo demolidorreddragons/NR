@@ -8,10 +8,18 @@
 //   sceKernelDlsym because the pinned OpenOrbis libSceVideoOut
 //   stub does not export sceVideoOutRegisterBuffers (proven by
 //   the plugin link failure; same pattern as plugin main.c).
-// - Pad/UserService: same calls/constants as the GoldHEN
-//   plugin input thread (scePadInit/Open/GetHandle/ReadState,
-//   ORBIS_PAD_BUTTON_* from orbis/Pad.h), linked -lScePad
-//   -lSceUserService like the PRX.
+// - Pad/UserService/direct-memory/equeue: same calls and
+//   constants as the GoldHEN plugin input thread, but NOT
+//   direct eboot imports. PKG 018 crashed before main with
+//   CE-34878-0 / klog 0xa0020101 PRX_NOT_RESOLVED_FUNCTION
+//   and no [PNE] log: its eboot added exactly 14 direct
+//   imports over the launching pre-menu eboot (Pad x4,
+//   UserService x2, libkernel direct-memory/equeue x6,
+//   LoadStartModule+Dlsym). All but the two bootstrap calls
+//   (the VideoOut pattern above, also used by the OpenOrbis
+//   using_library/piglet samples) are now resolved at
+//   runtime; tools/check_eboot_imports.py gates the build
+//   so no new direct import can re-enter unnoticed.
 // - Menu model + raster: pne::gcn8 render_config_menu /
 //   fps_bubble_raster into the linear RGBA8 VideoOut buffer
 //   (A8B8G8R8 byte order matches the staging layout).
@@ -167,6 +175,67 @@ bool resolve_video_out(VideoOutFns* fns) {
                    &fns->submit_flip);
 }
 
+struct RuntimeFns {
+    // libkernel direct memory + equeue
+    std::size_t (*get_direct_memory_size)();
+    int32_t (*allocate_direct_memory)(off_t, off_t, std::size_t,
+                                      std::size_t, int32_t, off_t*);
+    int32_t (*map_direct_memory)(void**, std::size_t, int32_t,
+                                 int32_t, off_t, std::size_t);
+    int32_t (*create_equeue)(OrbisKernelEqueue*, const char*);
+    int32_t (*delete_equeue)(OrbisKernelEqueue);
+    int32_t (*wait_equeue)(OrbisKernelEqueue, OrbisKernelEvent*,
+                           int32_t, int32_t*, OrbisKernelUseconds*);
+    // libSceUserService
+    int32_t (*user_service_initialize)(void*);
+    int32_t (*user_service_get_initial_user)(int32_t*);
+    // libScePad
+    int32_t (*pad_init)();
+    int32_t (*pad_open)(int32_t, int32_t, int32_t, void*);
+    int32_t (*pad_get_handle)(int32_t, uint32_t, uint32_t);
+    int32_t (*pad_read_state)(int32_t, OrbisPadData*);
+};
+
+int32_t load_module(const char* name) {
+    int32_t module = static_cast<int32_t>(sceKernelLoadStartModule(
+        name, 0, nullptr, 0, nullptr, nullptr));
+    if (module >= 0) return module;
+    char path[96];
+    std::snprintf(path, sizeof(path), "/system/common/lib/%s", name);
+    return static_cast<int32_t>(sceKernelLoadStartModule(
+        path, 0, nullptr, 0, nullptr, nullptr));
+}
+
+// Fail-closed: every pointer must resolve before the menu
+// touches VideoOut, so a missing module/symbol is a logged
+// menu exit, never an unresolved-function crash.
+bool resolve_runtime(RuntimeFns* fns) {
+    const int32_t kernel = load_module("libkernel.sprx");
+    const int32_t user = load_module("libSceUserService.sprx");
+    const int32_t pad = load_module("libScePad.sprx");
+    if (kernel < 0 || user < 0 || pad < 0) return false;
+    return resolve(kernel, "sceKernelGetDirectMemorySize",
+                   &fns->get_direct_memory_size) &&
+           resolve(kernel, "sceKernelAllocateDirectMemory",
+                   &fns->allocate_direct_memory) &&
+           resolve(kernel, "sceKernelMapDirectMemory",
+                   &fns->map_direct_memory) &&
+           resolve(kernel, "sceKernelCreateEqueue",
+                   &fns->create_equeue) &&
+           resolve(kernel, "sceKernelDeleteEqueue",
+                   &fns->delete_equeue) &&
+           resolve(kernel, "sceKernelWaitEqueue",
+                   &fns->wait_equeue) &&
+           resolve(user, "sceUserServiceInitialize",
+                   &fns->user_service_initialize) &&
+           resolve(user, "sceUserServiceGetInitialUser",
+                   &fns->user_service_get_initial_user) &&
+           resolve(pad, "scePadInit", &fns->pad_init) &&
+           resolve(pad, "scePadOpen", &fns->pad_open) &&
+           resolve(pad, "scePadGetHandle", &fns->pad_get_handle) &&
+           resolve(pad, "scePadReadState", &fns->pad_read_state);
+}
+
 void load_store(RenderConfigStore* store) {
     *store = RenderConfigStore{};
     FILE* f = std::fopen(kConfigPath, "rb");
@@ -282,19 +351,23 @@ bool save_store(const RenderConfigStore& store) {
     return true;
 }
 
-int open_pad() {
+int open_pad(const RuntimeFns& rt) {
     int32_t user = 0;
-    if (sceUserServiceGetInitialUser(&user) < 0) return 0;
-    int h = scePadOpen(user, 0, 0, 0);
+    if (rt.user_service_get_initial_user(&user) < 0) return 0;
+    int h = rt.pad_open(user, 0, 0, nullptr);
     if (h == ORBIS_PAD_ERROR_ALREADY_OPENED)
-        h = scePadGetHandle(user, 0, 0);
+        h = rt.pad_get_handle(user, 0, 0);
     return h > 0 ? h : 0;
 }
 
 }  // namespace
 
 extern "C" int pne_menu_app_run(void) {
-    menu_log("menu entered\n");
+    menu_log("menu entered DLSZIKA experimental 0.18 "
+             "(PKG 018, APP_VER 01.13)\n");
+    RuntimeFns rt{};
+    if (!resolve_runtime(&rt))
+        return menu_exit(9, "runtime_resolve");
     VideoOutFns vo{};
     if (!resolve_video_out(&vo))
         return menu_exit(10, "videoout_resolve");
@@ -321,8 +394,8 @@ extern "C" int pne_menu_app_run(void) {
         (buffer_size + 0xffffu) & ~std::size_t(0xffffu);
 
     off_t direct = -1;
-    if (sceKernelAllocateDirectMemory(
-            0, static_cast<off_t>(sceKernelGetDirectMemorySize()),
+    if (rt.allocate_direct_memory(
+            0, static_cast<off_t>(rt.get_direct_memory_size()),
             stride * kBufferCount, 64 * 1024, 3 /* WC_GARLIC */,
             &direct) != 0) {
         vo.close(handle);
@@ -330,7 +403,7 @@ extern "C" int pne_menu_app_run(void) {
     }
     void* mapped = nullptr;
     const int protection = 0x01 | 0x02 | 0x10;  // CPU R/W + GPU R
-    if (sceKernelMapDirectMemory(&mapped, stride * kBufferCount,
+    if (rt.map_direct_memory(&mapped, stride * kBufferCount,
                                  protection, 0, direct,
                                  64 * 1024) != 0) {
         vo.close(handle);
@@ -350,9 +423,9 @@ extern "C" int pne_menu_app_run(void) {
         return menu_exit(15, "register_buffers");
     }
     OrbisKernelEqueue queue = 0;
-    if (sceKernelCreateEqueue(&queue, "pne menu flips") != 0 ||
+    if (rt.create_equeue(&queue, "pne menu flips") != 0 ||
         vo.add_flip_event(queue, handle, nullptr) != 0) {
-        if (queue) (void)sceKernelDeleteEqueue(queue);
+        if (queue) (void)rt.delete_equeue(queue);
         vo.unregister_buffers(handle, 0);
         vo.close(handle);
         return menu_exit(16, "flip_event");
@@ -361,15 +434,15 @@ extern "C" int pne_menu_app_run(void) {
 
     OrbisUserServiceInitializeParams params{};
     params.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
-    (void)sceUserServiceInitialize(&params);
-    const bool pad_ok = scePadInit() >= 0;
-    int pad = pad_ok ? open_pad() : 0;
+    (void)rt.user_service_initialize(&params);
+    const bool pad_ok = rt.pad_init() >= 0;
+    int pad = pad_ok ? open_pad(rt) : 0;
 
     RenderConfigStore store;
     load_store(&store);
     RenderMenuState menu{};
     if (!render_menu_open(&menu, &store, kUniversalTitleKey)) {
-        (void)sceKernelDeleteEqueue(queue);
+        (void)rt.delete_equeue(queue);
         vo.unregister_buffers(handle, 0);
         vo.close(handle);
         return menu_exit(17, "menu_open");
@@ -394,10 +467,10 @@ extern "C" int pne_menu_app_run(void) {
     int flip_failures = 0;
     bool running = true;
     while (running) {
-        if (pad <= 0 && pad_ok) pad = open_pad();
+        if (pad <= 0 && pad_ok) pad = open_pad(rt);
         OrbisPadData data{};
         const bool pad_read = pad > 0 &&
-            scePadReadState(pad, &data) == 0;
+            rt.pad_read_state(pad, &data) == 0;
         if (pad > 0 && !pad_read) {
             // Stale handle (pad disconnected/re-paired): drop
             // it so the next frame reopens instead of reading
@@ -434,7 +507,7 @@ extern "C" int pne_menu_app_run(void) {
                 }
             }
         } else if (++frames_without_pad > kMaxFramesWithoutPad) {
-            (void)sceKernelDeleteEqueue(queue);
+            (void)rt.delete_equeue(queue);
             vo.unregister_buffers(handle, 0);
             vo.close(handle);
             return menu_exit(18, "no_pad_timeout");
@@ -450,7 +523,7 @@ extern "C" int pne_menu_app_run(void) {
             // from a hang; give up loudly after ~2 s of
             // consecutive failures instead of looping forever.
             if (++flip_failures > 120) {
-                (void)sceKernelDeleteEqueue(queue);
+                (void)rt.delete_equeue(queue);
                 vo.unregister_buffers(handle, 0);
                 vo.close(handle);
                 return menu_exit(19, "submit_flip_failed");
@@ -466,11 +539,11 @@ extern "C" int pne_menu_app_run(void) {
         OrbisKernelEvent event{};
         int out = 0;
         OrbisKernelUseconds timeout_us = 50000;
-        if (sceKernelWaitEqueue(queue, &event, 1, &out,
+        if (rt.wait_equeue(queue, &event, 1, &out,
                                 &timeout_us) != 0 || out < 1)
             sceKernelUsleep(1000);
     }
-    (void)sceKernelDeleteEqueue(queue);
+    (void)rt.delete_equeue(queue);
     vo.unregister_buffers(handle, 0);
     vo.close(handle);
     return menu_exit(0, "closed");
