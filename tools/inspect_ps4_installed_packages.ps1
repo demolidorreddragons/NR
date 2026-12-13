@@ -76,19 +76,27 @@ foreach ($target in $targets) {
       # "absent on the console" is distinguishable from "GET failed". The
       # gate still fails closed; only the message gains evidence.
       $listed = "unknown"
+      $listingResult = "no_entry"
+      $listingEntries = ""
       $appListing = Get-ListingEntry "/user/app/PNEU00001/"
+      if ($appListing) { $listingResult = [string]$appListing.result }
       if ($appListing -and $appListing.local_file) {
         $listingPath = Join-Path $env:EVIDENCE_DIR $appListing.local_file
         if (Test-Path -LiteralPath $listingPath -PathType Leaf) {
           # Anchor to a LIST line ending with the bare file name: a
           # substring match would also report "true" for app.pkg.bak
           # or any other name merely containing app.pkg, hiding that
-          # the required file is actually absent on the console.
-          $listingLines = Get-Content -LiteralPath $listingPath
-          $listed = if ($listingLines | Where-Object { $_ -match '\sapp\.pkg\s*$' }) { "true" } else { "false" }
+          # the required file is actually absent on the console. A
+          # path-qualified or bare-name line still counts as listed.
+          $listingLines = @(Get-Content -LiteralPath $listingPath | Where-Object { $_ -match '\S' })
+          $listed = if ($listingLines | Where-Object { $_ -match '(^|[\s/])app\.pkg\s*$' }) { "true" } else { "false" }
+          # Entry names only, so listed=false is auditable from the
+          # failure detail alone without opening the raw listing.
+          $listingEntries = (@($listingLines | ForEach-Object { ($_ -split '\s+')[-1] }) -join ",")
         }
       }
-      $detail = "collector_result=$collectorResult; listed_in_app_directory=$listed"
+      $detail = "collector_result=$collectorResult; listed_in_app_directory=$listed; app_listing_result=$listingResult"
+      if ($listingEntries) { $detail += "; app_listing_entries=$listingEntries" }
       if ($entry -and $entry.attempts) { $detail += "; collector_attempts=$($entry.attempts)" }
       if ($entry -and $entry.attempt_errors) { $detail += "; collector_attempt_errors=$($entry.attempt_errors -join ' | ')" }
       if ($collectorError) { $detail += "; collector_error=$collectorError" }
