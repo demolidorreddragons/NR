@@ -128,6 +128,40 @@ static inline const char* pne_bubble_gate_blocker(
   return "ready";
 }
 
+// Draw targets: the buffers already submitted and queued
+// behind the one on scanout, in display order. Drawing
+// into currentBuffer races scanout itself: the bubble sits
+// in the top rows, which scanout passes ~0.1-0.7 ms after
+// the flip event at 2160p60, so even an 85 us blit that
+// starts 77 us after the event lands partly behind the
+// scanout beam and the circle tears/deforms on screen
+// (device a600648: draw_us=85, bubble still deformed).
+// Queued buffers are not scanned out yet and the title
+// cannot render into them again until they have been
+// displayed, so writing the bubble there -- repeated every
+// flip event, last write a full interval before display,
+// after that frame's GPU work -- removes the race instead
+// of racing it faster. num_pending bounds the queued set:
+// buffers beyond it may still be rendering and are never
+// touched; pending==0 yields no target (skip, never fall
+// back to the scanout buffer). Returns target count;
+// out_rel receives indices relative to start.
+static inline int32_t pne_bubble_pending_targets(
+    int32_t start, int32_t buffer_num, int32_t current_buffer,
+    int32_t num_pending, int32_t* out_rel, int32_t out_cap) {
+  if (!out_rel || out_cap < 1 || start < 0 || buffer_num < 2 ||
+      current_buffer < start ||
+      current_buffer >= start + buffer_num || num_pending < 0)
+    return 0;
+  int32_t count = num_pending;
+  if (count > buffer_num - 1) count = buffer_num - 1;
+  if (count > out_cap) count = out_cap;
+  const int32_t rel = current_buffer - start;
+  for (int32_t i = 0; i < count; ++i)
+    out_rel[i] = (rel + 1 + i) % buffer_num;
+  return count;
+}
+
 static inline int pne_bubble_gate_ready(
     const PneBubbleGateInput* in) {
   return in && in->registration_stored && in->identity_proven &&
