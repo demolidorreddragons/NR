@@ -227,7 +227,16 @@ typedef struct PnePm4Compare {
   uint32_t driver_packets;
   uint32_t candidate_packets;
   uint32_t driver_unknown_opcodes;
-  uint32_t regs_matched;     // candidate SH values driver agrees
+  // Driver packets the candidate does not reproduce at all
+  // (e.g. an EVENT_WRITE flush before dispatch): agreement
+  // on the compared packets is then not equivalence.
+  uint32_t driver_extra_packets;
+  // Candidate SH values the DRIVER agrees with. User-data
+  // registers are excluded: that packet is copied verbatim
+  // into both DCBs by us, so counting it would inflate
+  // driver agreement by 8 with zero driver evidence;
+  // user_data_exact below reports it separately.
+  uint32_t regs_matched;
   uint32_t regs_mismatched;  // present in driver, different
   uint32_t regs_missing;     // no driver SET_SH_REG covers it
   int user_data_exact;       // USER_DATA packet regs all matched
@@ -250,27 +259,31 @@ static inline uint32_t pne_pm4_packet_total(const uint32_t* pkt,
 }
 
 // Driver value for one SH register offset, scanning every
-// driver SET_SH_REG packet (any split). 1 when covered.
+// driver SET_SH_REG packet (any split). Last write wins,
+// as on the GPU: an early stale write the driver later
+// overwrites must not count as agreement (or disagreement).
+// 1 when covered.
 static inline int pne_pm4_driver_reg_value(
     const uint32_t* driver, uint32_t driver_dwords,
     uint32_t offset, uint32_t* value) {
   uint32_t i = 0;
+  int covered = 0;
   while (i < driver_dwords) {
     const uint32_t total =
         pne_pm4_packet_total(driver + i, driver_dwords - i);
-    if (!total) return 0;
+    if (!total) return 0;  // malformed: no trustworthy value
     if (((driver[i] >> 8) & 0xffu) == PNE_PM4_OP_SET_SH_REG &&
         total >= 3u) {
       const uint32_t base = driver[i + 1];
       const uint32_t values = total - 2u;
       if (offset >= base && offset - base < values) {
         *value = driver[i + 2u + (offset - base)];
-        return 1;
+        covered = 1;
       }
     }
     i += total;
   }
-  return 0;
+  return covered;
 }
 
 static inline void pne_pm4_compare_driver(
@@ -306,12 +319,15 @@ static inline void pne_pm4_compare_driver(
       drv_dispatch = i + 1u;  // stored +1: 0 means absent
     else if (opcode == PNE_PM4_OP_EVENT_WRITE_EOP && !drv_fence)
       drv_fence = i + 1u;
+    else if (opcode == PNE_PM4_OP_EVENT_WRITE)
+      ++out->driver_extra_packets;
     else if (opcode != PNE_PM4_OP_SET_SH_REG &&
              opcode != PNE_PM4_OP_NOP &&
              opcode != PNE_PM4_OP_DISPATCH_DIRECT &&
-             opcode != PNE_PM4_OP_EVENT_WRITE &&
-             opcode != PNE_PM4_OP_EVENT_WRITE_EOP)
+             opcode != PNE_PM4_OP_EVENT_WRITE_EOP) {
       ++out->driver_unknown_opcodes;
+      ++out->driver_extra_packets;
+    }
     i += total;
   }
   // Candidate walk: register-level compare + tail packets.
@@ -330,16 +346,16 @@ static inline void pne_pm4_compare_driver(
         const int covered = pne_pm4_driver_reg_value(
             driver, driver_dwords, base + v, &drv_value);
         if (!covered) {
-          ++out->regs_missing;
+          if (!is_user_data) ++out->regs_missing;
           if (is_user_data) user_data_ok = 0;
           if (out->first_mismatch_index < 0)
             out->first_mismatch_index = (int32_t)(i + 2u + v);
         } else if (drv_value != candidate[i + 2u + v]) {
-          ++out->regs_mismatched;
+          if (!is_user_data) ++out->regs_mismatched;
           if (is_user_data) user_data_ok = 0;
           if (out->first_mismatch_index < 0)
             out->first_mismatch_index = (int32_t)(i + 2u + v);
-        } else {
+        } else if (!is_user_data) {
           ++out->regs_matched;
         }
       }
@@ -382,14 +398,26 @@ static inline void pne_pm4_compare_driver(
     out->blocker = "pm4_compare_regs_mismatch";
   else if (out->regs_missing)
     out->blocker = "pm4_compare_regs_missing";
+  else if (!out->user_data_exact)
+    out->blocker = "pm4_compare_user_data_mismatch";
   else if (!out->dispatch_groups_match)
     out->blocker = "pm4_compare_dispatch_groups_mismatch";
+  else if (out->dispatch_initiator_match != 1)
+    // Unknown (-1: driver packet too short to carry an
+    // initiator) blocks equivalence exactly like a mismatch:
+    // compare=none must mean every compared field agreed.
+    out->blocker = "pm4_compare_dispatch_initiator_mismatch";
   else if (!drv_fence || !out->fence_exact)
     out->blocker = "pm4_compare_fence_mismatch";
   else if (out->driver_unknown_opcodes)
-    // Extra driver work the candidate does not reproduce:
-    // agreement on the compared packets is not equivalence.
     out->blocker = "pm4_compare_driver_unknown_opcode";
+  else if (out->driver_extra_packets)
+    // Extra driver work the candidate does not reproduce
+    // (e.g. the EVENT_WRITE flush in the dispatch slot):
+    // agreement on the compared packets is not equivalence,
+    // and a future PM4 submit must reproduce that packet
+    // first -- named here so one console run decides it.
+    out->blocker = "pm4_compare_driver_extra_packet";
   else
     out->blocker = "none";
 }

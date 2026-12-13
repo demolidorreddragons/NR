@@ -213,6 +213,169 @@ static inline int pne_gpu_enhance_arena_low_enough(
              0x100000000ull;
 }
 
+// DCB packet-stream validation, the second half of the arm
+// verdict. Extents alone prove the driver wrote *something*
+// of the right length; they do not prove it wrote PM4. A
+// zeroed/garbage packet of extent 15/7 (the 2026-12-12
+// disp=zero failure shape, had the return codes been 0)
+// would have armed and submitted garbage to the GPU. Before
+// arming, the whole 50-dword DCB must tile exactly as PM4:
+// - Set segment [0,15) and Dispatch segment [35,42) tile
+//   packet-by-packet (type-3, or single type-2 fillers),
+//   no packet crossing its segment, predicate bit only.
+// - Reserved tails are exactly the NOP pads written above.
+// - User-data [25,35) and fence [44,50) are byte-identical
+//   to what the caller built (they are ours, not driver's).
+// - Exactly one DISPATCH_DIRECT, groups == the self-test
+//   grid; a SET_SH_REG covers COMPUTE_PGM_LO (offset 0x20c)
+//   with the stage register value, last write wins.
+// Unknown driver opcodes inside the Set/Dispatch segments
+// are tolerated here (the driver may emit e.g. an
+// EVENT_WRITE flush before dispatch; pm4_direct compare
+// names them) -- malformed tiling is not.
+#define PNE_GPU_ENHANCE_OP_DISPATCH_DIRECT 0x15u
+#define PNE_GPU_ENHANCE_OP_SET_SH_REG 0x76u
+#define PNE_GPU_ENHANCE_PGM_LO_OFFSET 0x20cu
+
+typedef struct PneGpuEnhanceDcbVerdict {
+  int valid;
+  uint32_t packets;
+  const char* blocker;
+} PneGpuEnhanceDcbVerdict;
+
+// Tile [begin,end) as PM4 packets; count packets, find the
+// dispatch packet index (or -1) and the last PGM_LO value
+// written. Returns 0 on malformed tiling.
+static inline int pne_gpu_enhance_dcb_tile(
+    const uint32_t* dcb, uint32_t begin, uint32_t end,
+    uint32_t* packets, int32_t* dispatch_at,
+    int* pgm_seen, uint32_t* pgm_value) {
+  uint32_t i = begin;
+  while (i < end) {
+    const uint32_t h = dcb[i];
+    if (h == 0x80000000u) {  // PM4 type-2 filler
+      ++*packets;
+      ++i;
+      continue;
+    }
+    if ((h & 0xc0000000u) != (3u << 30) || (h & 0xfeu) != 0u)
+      return 0;
+    const uint32_t total = ((h >> 16) & 0x3fffu) + 2u;
+    if (total < 2u || i + total > end) return 0;
+    const uint32_t opcode = (h >> 8) & 0xffu;
+    if (opcode == PNE_GPU_ENHANCE_OP_DISPATCH_DIRECT) {
+      if (*dispatch_at >= 0) return 0;  // exactly one
+      *dispatch_at = (int32_t)i;
+    } else if (opcode == PNE_GPU_ENHANCE_OP_SET_SH_REG &&
+               total >= 3u) {
+      const uint32_t base = dcb[i + 1];
+      const uint32_t values = total - 2u;
+      if (PNE_GPU_ENHANCE_PGM_LO_OFFSET >= base &&
+          PNE_GPU_ENHANCE_PGM_LO_OFFSET - base < values) {
+        *pgm_seen = 1;
+        *pgm_value =
+            dcb[i + 2u + (PNE_GPU_ENHANCE_PGM_LO_OFFSET - base)];
+      }
+    }
+    ++*packets;
+    i += total;
+  }
+  return i == end;
+}
+
+static inline PneGpuEnhanceDcbVerdict
+pne_gpu_enhance_dcb_validate(
+    const uint32_t* dcb,
+    const uint32_t user_data[PNE_GPU_ENHANCE_USER_DATA_DWORDS],
+    const uint32_t fence[PNE_GPU_ENHANCE_FENCE_DWORDS],
+    uint32_t groups_x, uint32_t groups_y, uint32_t pgm_lo) {
+  PneGpuEnhanceDcbVerdict v;
+  v.valid = 0;
+  v.packets = 0;
+  v.blocker = "gpu_enhance_dcb_input_missing";
+  if (!dcb || !user_data || !fence || !groups_x || !groups_y ||
+      !pgm_lo)
+    return v;
+  int32_t dispatch_at = -1;
+  int pgm_seen = 0;
+  uint32_t pgm_value = 0;
+  if (!pne_gpu_enhance_dcb_tile(
+          dcb, 0, PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS, &v.packets,
+          &dispatch_at, &pgm_seen, &pgm_value)) {
+    v.blocker = "gpu_enhance_dcb_set_stream_invalid";
+    return v;
+  }
+  if (dispatch_at >= 0) {
+    v.blocker = "gpu_enhance_dcb_dispatch_in_set_segment";
+    return v;
+  }
+  if (!pgm_seen || pgm_value != pgm_lo) {
+    v.blocker = "gpu_enhance_dcb_pgm_mismatch";
+    return v;
+  }
+  // NOP pads exact: header + zero body, both reserved tails.
+  const uint32_t set_pad = PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS;
+  const uint32_t set_tail = PNE_GPU_ENHANCE_SET_RESERVED_DWORDS -
+                            PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS;
+  if (dcb[set_pad] != ((3u << 30) | ((set_tail - 2u) << 16) |
+                       (PNE_GPU_ENHANCE_PM4_NOP_OPCODE << 8))) {
+    v.blocker = "gpu_enhance_dcb_pad_invalid";
+    return v;
+  }
+  for (uint32_t i = set_pad + 1u;
+       i < PNE_GPU_ENHANCE_SET_RESERVED_DWORDS; ++i)
+    if (dcb[i] != 0u) {
+      v.blocker = "gpu_enhance_dcb_pad_invalid";
+      return v;
+    }
+  for (uint32_t i = 0; i < PNE_GPU_ENHANCE_USER_DATA_DWORDS; ++i)
+    if (dcb[PNE_GPU_ENHANCE_SET_RESERVED_DWORDS + i] !=
+        user_data[i]) {
+      v.blocker = "gpu_enhance_dcb_user_data_mismatch";
+      return v;
+    }
+  ++v.packets;  // user-data packet
+  if (!pne_gpu_enhance_dcb_tile(
+          dcb, PNE_GPU_ENHANCE_DISPATCH_OFFSET,
+          PNE_GPU_ENHANCE_DISPATCH_OFFSET +
+              PNE_GPU_ENHANCE_DISPATCH_WRITTEN_DWORDS,
+          &v.packets, &dispatch_at, &pgm_seen, &pgm_value)) {
+    v.blocker = "gpu_enhance_dcb_dispatch_stream_invalid";
+    return v;
+  }
+  if (dispatch_at < 0) {
+    v.blocker = "gpu_enhance_dcb_dispatch_missing";
+    return v;
+  }
+  {
+    const uint32_t d = (uint32_t)dispatch_at;
+    const uint32_t total = ((dcb[d] >> 16) & 0x3fffu) + 2u;
+    if (total < 5u || dcb[d + 1] != groups_x ||
+        dcb[d + 2] != groups_y || dcb[d + 3] != 1u) {
+      v.blocker = "gpu_enhance_dcb_dispatch_groups_mismatch";
+      return v;
+    }
+  }
+  const uint32_t disp_pad = PNE_GPU_ENHANCE_DISPATCH_OFFSET +
+                            PNE_GPU_ENHANCE_DISPATCH_WRITTEN_DWORDS;
+  if (dcb[disp_pad] !=
+          ((3u << 30) | (PNE_GPU_ENHANCE_PM4_NOP_OPCODE << 8)) ||
+      dcb[disp_pad + 1u] != 0u) {
+    v.blocker = "gpu_enhance_dcb_pad_invalid";
+    return v;
+  }
+  v.packets += 2u;  // both NOP pads
+  for (uint32_t i = 0; i < PNE_GPU_ENHANCE_FENCE_DWORDS; ++i)
+    if (dcb[PNE_GPU_ENHANCE_FENCE_OFFSET + i] != fence[i]) {
+      v.blocker = "gpu_enhance_dcb_fence_mismatch";
+      return v;
+    }
+  ++v.packets;  // fence packet
+  v.valid = 1;
+  v.blocker = "none";
+  return v;
+}
+
 #ifdef __cplusplus
 }
 #endif

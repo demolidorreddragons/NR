@@ -35,7 +35,7 @@ static inline int pne_descriptor_qualified(
   return in && in->submit_result == 0 && in->done_result == 0 &&
          in->fence_label_seen && in->pixels_checked == 4096u &&
          in->mismatches == 0 && in->descriptor_table_addr != 0 &&
-         in->descriptor_table_addr < 0x100000000ull;
+         in->descriptor_table_addr + 16u <= 0x100000000ull;
 }
 // Exact descriptor-proof failure for klog: qualified=0 alone
 // did not say whether submit, fence, pixels or the table
@@ -50,7 +50,7 @@ static inline const char* pne_descriptor_proof_blocker(
     return "descriptor_pixels_incomplete";
   if (in->mismatches != 0) return "descriptor_pixel_mismatches";
   if (in->descriptor_table_addr == 0 ||
-      in->descriptor_table_addr >= 0x100000000ull)
+      in->descriptor_table_addr + 16u > 0x100000000ull)
     return "descriptor_table_not_low";
   return "none";
 }
