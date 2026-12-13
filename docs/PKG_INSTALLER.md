@@ -181,3 +181,30 @@ holds that name. Not transferred or installed; proof
 expected after owner authorization: app opens the menu
 without CE-34878-0 and logs
 `menu entered DLSZIKA experimental 0.20 (PKG 020, APP_VER 01.15)`.
+
+## Exit crash fix + Carbon Pro themes — 2026-12-13 (host only)
+
+PKG 019 opened the menu on console, but exiting crashed:
+klog run 49156006239 shows signal 12 (SIGSYS),
+ExceptionCode 12, reason 0xc, rip in libkernel_sys after
+the menu ran. Returning from `main` reaches musl `_exit`,
+which Orbis rejects with SIGSYS + coredump. The installer
+now leaves through `sceSystemServiceLoadExec("exit", NULL)`
+(resolved at runtime, no new direct eboot import; every
+`main` return goes through `exit_app`, which logs
+`app exit code=<n> via LoadExec exit` and waits for the
+system to close the process instead of falling through to
+`_exit`). Menu teardown also unregisters VideoOut buffers
+before deleting the flip equeue and releases pad/direct
+memory on close. Not yet proven on console.
+
+Same change: menu themes. The THEMES row opens a submenu
+with the 10 themes in Deniz's exact order (1 Apple Glass,
+2 PS5 Clean, 3 Neon Jelly, 4 Carbon Pro -- the default,
+5 Aurora, 6 Minimal White, 7 Cyber HUD, 8 Sunset,
+9 Deep Lens, 10 GoldHEN Dark), live preview on up/down,
+confirm saves, back discards. The theme persists in the
+config store (format V8; V1-V6 configs open in Carbon Pro
+and V7 theme values migrate to the nearest theme) and the
+menu log records `menu theme=<n>` on entry (3 = Carbon
+Pro). See docs/RENDER_CONFIG_MENU.md.

@@ -435,6 +435,10 @@ std::uint32_t row_value_percent(const TitleRenderConfig& c,
         case RenderMenuRow::bubble_size:
             return static_cast<std::uint32_t>(c.bubble_size_index) *
                    100 / (kBubbleSizeCount - 1);
+        case RenderMenuRow::themes:
+            return static_cast<std::uint32_t>(c.menu_theme) * 100 /
+                   (static_cast<std::uint32_t>(MenuTheme::count) -
+                    1);
         case RenderMenuRow::reset_default:
         case RenderMenuRow::close:
         case RenderMenuRow::count: return 0;
@@ -448,6 +452,80 @@ std::uint32_t row_value_percent_clamped(
 }
 }  // namespace
 
+// Menu theme palettes (MenuTheme, Deniz's exact order):
+// panel, carbon-weave alt (Carbon Pro only), selected row,
+// accent (bar/frame/value), text, muted text. Apple Glass,
+// PS5 Clean and Minimal White are the light themes (dark
+// text); the rest are dark panels with light text, each
+// accent matching its name.
+struct MenuPalette {
+    Rgba panel, weave, selected, accent, text, muted;
+    bool carbon_weave;
+};
+MenuPalette menu_palette(MenuTheme theme) noexcept {
+    switch (theme) {
+        case MenuTheme::apple_glass:  // frosted light glass
+            return {{222, 230, 240, 255}, {222, 230, 240, 255},
+                    {190, 214, 242, 255}, {0, 122, 255, 255},
+                    {28, 28, 30, 255}, {92, 102, 116, 255},
+                    false};
+        case MenuTheme::ps5_clean:  // clean white, PS blue
+            return {{245, 247, 250, 255}, {245, 247, 250, 255},
+                    {214, 229, 250, 255}, {0, 112, 204, 255},
+                    {17, 24, 39, 255}, {100, 116, 139, 255},
+                    false};
+        case MenuTheme::neon_jelly:  // purple jelly, pink neon
+            return {{28, 8, 42, 255}, {28, 8, 42, 255},
+                    {92, 30, 140, 255}, {255, 45, 149, 255},
+                    {253, 244, 255, 255}, {216, 180, 254, 255},
+                    false};
+        case MenuTheme::carbon_pro:  // default, carbon weave
+            return {{18, 20, 24, 255}, {28, 31, 38, 255},
+                    {40, 47, 58, 255}, {45, 212, 191, 255},
+                    {245, 247, 250, 255}, {148, 163, 184, 255},
+                    true};
+        case MenuTheme::aurora:  // northern-lights green
+            return {{4, 34, 34, 255}, {4, 34, 34, 255},
+                    {16, 86, 66, 255}, {110, 231, 160, 255},
+                    {240, 253, 244, 255}, {150, 220, 190, 255},
+                    false};
+        case MenuTheme::minimal_white:  // plain white/black
+            return {{255, 255, 255, 255}, {255, 255, 255, 255},
+                    {229, 231, 235, 255}, {17, 24, 39, 255},
+                    {17, 24, 39, 255}, {107, 114, 128, 255},
+                    false};
+        case MenuTheme::cyber_hud:  // black HUD, cyan lines
+            return {{2, 14, 18, 255}, {2, 14, 18, 255},
+                    {8, 52, 64, 255}, {0, 255, 255, 255},
+                    {207, 250, 254, 255}, {103, 232, 249, 255},
+                    false};
+        case MenuTheme::sunset:  // warm dusk orange
+            return {{42, 18, 16, 255}, {42, 18, 16, 255},
+                    {124, 45, 18, 255}, {251, 146, 60, 255},
+                    {255, 247, 237, 255}, {253, 186, 116, 255},
+                    false};
+        case MenuTheme::deep_lens:  // deep blue glass lens
+            return {{8, 22, 52, 255}, {8, 22, 52, 255},
+                    {30, 62, 126, 255}, {125, 211, 252, 255},
+                    {240, 249, 255, 255}, {147, 197, 253, 255},
+                    false};
+        case MenuTheme::goldhen_dark:  // black and gold
+            return {{18, 15, 8, 255}, {18, 15, 8, 255},
+                    {74, 58, 18, 255}, {251, 191, 36, 255},
+                    {255, 251, 235, 255}, {217, 199, 160, 255},
+                    false};
+        case MenuTheme::count:
+            return menu_palette(MenuTheme::carbon_pro);
+    }
+    return menu_palette(MenuTheme::carbon_pro);
+}
+MenuTheme valid_theme(MenuTheme theme) noexcept {
+    return static_cast<std::uint8_t>(theme) <
+                   static_cast<std::uint8_t>(MenuTheme::count)
+               ? theme
+               : MenuTheme::carbon_pro;
+}
+
 std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
                                     Rgba8Staging* s) noexcept {
     if (!menu.open || !s || !s->pixels || s->width == 0 ||
@@ -459,7 +537,9 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
     const std::uint32_t row_h = s->height / 24;
     if (panel_w < 40 || row_h < 4 || row_h * rows > s->height) return 0;
     const std::uint32_t x0 = s->width / 32;
-    const std::uint32_t y0 = s->height / 16;
+    // 23 rows at height/24: top margin height/32 keeps the
+    // panel inside the frame (height/16 overflowed).
+    const std::uint32_t y0 = s->height / 32;
     if (x0 + panel_w > s->width || y0 + row_h * rows > s->height)
         return 0;
     static const char* const kLabels[] = {
@@ -468,7 +548,7 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
         "VIBRANCE", "CLARITY", "DEEP BLACKS", "COLOR TEMP",
         "ENHANCE", "FPS COUNTER", "PREDICTION", "FRAME GEN",
         "TEMP SHOW", "TEMP ALERT", "BUBBLE STYLE",
-        "BUBBLE SIZE", "RESET",
+        "BUBBLE SIZE", "THEMES", "RESET",
         "CLOSE"};
     static_assert(sizeof(kLabels) / sizeof(kLabels[0]) ==
                       static_cast<std::size_t>(
@@ -480,7 +560,7 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
     // AUTO, or 30 from UNLOCKED. Font scale follows the row
     // height (the old fixed scale 2 was 6x10 px glyphs on a
     // 2160p panel), shrunk until the longest label and the
-    // longest value ("STRONG FRAME") both fit their areas.
+    // longest value ("MINIMAL WHITE") both fit their areas.
     const std::uint32_t label_w = panel_w * 52 / 100;
     const std::uint32_t value_w = panel_w - label_w - 8;
     std::uint32_t scale = row_h / 14;
@@ -488,11 +568,87 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
     if (scale > 8) scale = 8;
     while (scale > 1 &&
            (overlay_text_width("BUBBLE STYLE", scale) > label_w ||
-            overlay_text_width("STRONG FRAME", scale) > value_w ||
+            overlay_text_width("MINIMAL WHITE", scale) > value_w ||
             5 * scale > row_h))
         --scale;
     const std::uint32_t bar_h = row_h >= 12 ? 3 : 1;
+    const MenuTheme theme = valid_theme(menu.pending.menu_theme);
+    const MenuPalette pal = menu_palette(theme);
+    const std::uint32_t weave_cell = row_h / 8 >= 2 ? row_h / 8 : 2;
+    const std::uint32_t accent_w = panel_w / 80 >= 2 ? panel_w / 80 : 2;
+    auto panel_pixel = [&](std::uint32_t x, std::uint32_t y) {
+        if (pal.carbon_weave &&
+            ((x / weave_cell + y / weave_cell) % 2 == 0))
+            return pal.weave;
+        return pal.panel;
+    };
     std::uint32_t written = 0;
+    if (menu.themes_open) {
+        // Themes submenu: header + the 10 themes, each row
+        // previewing its own palette (swatch + accent), the
+        // cursor row in the previewed theme, "ACTIVE" on the
+        // saved theme. Panel frame uses the preview palette.
+        const std::uint32_t theme_rows =
+            static_cast<std::uint32_t>(MenuTheme::count);
+        const std::uint32_t total_rows = theme_rows + 1;
+        for (std::uint32_t r = 0; r < total_rows; ++r) {
+            const std::uint32_t row_y = y0 + r * row_h;
+            const bool header = r == 0;
+            const auto row_theme = static_cast<MenuTheme>(
+                header ? 0 : r - 1);
+            const MenuPalette row_pal =
+                header ? pal : menu_palette(row_theme);
+            const bool cursor =
+                !header && (r - 1) == menu.theme_cursor;
+            for (std::uint32_t y = row_y; y < row_y + row_h; ++y)
+                for (std::uint32_t x = x0; x < x0 + panel_w; ++x) {
+                    Rgba px = cursor ? pal.selected
+                                     : panel_pixel(x, y);
+                    if (x < x0 + accent_w)
+                        px = cursor ? pal.accent : row_pal.accent;
+                    // Swatch of this theme's selected color.
+                    if (!header && x >= x0 + label_w + 4 &&
+                        x < x0 + label_w + 4 + value_w / 3 &&
+                        y >= row_y + row_h / 4 &&
+                        y < row_y + row_h - row_h / 4)
+                        px = row_pal.selected;
+                    put(s, x, y, px.r, px.g, px.b);
+                    ++written;
+                }
+            if (5 * scale > row_h) continue;
+            const std::uint32_t text_y =
+                row_y + (row_h - 5 * scale) / 2;
+            if (header) {
+                overlay_text_rasterize(s, x0 + accent_w + 4,
+                                       text_y, scale, "THEMES",
+                                       pal.accent.r, pal.accent.g,
+                                       pal.accent.b);
+                continue;
+            }
+            TitleRenderConfig probe = menu.pending;
+            probe.menu_theme = row_theme;
+            char name[24];
+            if (render_menu_row_value_text(
+                    probe, RenderMenuRow::themes, name,
+                    sizeof(name)) &&
+                overlay_text_width(name, scale) <= label_w)
+                overlay_text_rasterize(
+                    s, x0 + accent_w + 4, text_y, scale, name,
+                    cursor ? pal.text.r : pal.muted.r,
+                    cursor ? pal.text.g : pal.muted.g,
+                    cursor ? pal.text.b : pal.muted.b);
+            if (row_theme == menu.saved.menu_theme) {
+                const std::uint32_t tw =
+                    overlay_text_width("ACTIVE", scale);
+                if (tw <= value_w)
+                    overlay_text_rasterize(
+                        s, x0 + panel_w - 4 - tw, text_y, scale,
+                        "ACTIVE", pal.accent.r, pal.accent.g,
+                        pal.accent.b);
+            }
+        }
+        return written;
+    }
     for (std::uint32_t r = 0; r < rows; ++r) {
         const bool selected =
             r == static_cast<std::uint32_t>(menu.row);
@@ -508,20 +664,22 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
                     x < x0 + label_w + 4 + bar_w &&
                     y >= row_y + row_h - bar_h - 1 &&
                     y < row_y + row_h - 1;
-                if (in_bar)
-                    put(s, x, y, 240, 240, 245);
-                else if (selected)
-                    put(s, x, y, 40, 90, 200);
-                else
-                    put(s, x, y, 16, 16, 20);
+                Rgba px = selected ? pal.selected
+                                   : panel_pixel(x, y);
+                if (in_bar) px = pal.accent;
+                if (selected && x < x0 + accent_w) px = pal.accent;
+                put(s, x, y, px.r, px.g, px.b);
                 ++written;
             }
         if (5 * scale > row_h) continue;
         const std::uint32_t text_y =
             row_y + (row_h - 5 * scale) / 2;
         if (overlay_text_width(kLabels[r], scale) <= label_w)
-            overlay_text_rasterize(s, x0 + 4, text_y, scale,
-                                   kLabels[r], 255, 255, 255);
+            overlay_text_rasterize(
+                s, x0 + accent_w + 4, text_y, scale, kLabels[r],
+                selected ? pal.text.r : pal.muted.r,
+                selected ? pal.text.g : pal.muted.g,
+                selected ? pal.text.b : pal.muted.b);
         char value[24];
         if (render_menu_row_value_text(menu.pending, row, value,
                                        sizeof(value))) {
@@ -530,7 +688,9 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
             if (text_w <= value_w)
                 overlay_text_rasterize(
                     s, x0 + panel_w - 4 - text_w, text_y, scale,
-                    value, 255, 255, 255);
+                    value, selected ? pal.accent.r : pal.text.r,
+                    selected ? pal.accent.g : pal.text.g,
+                    selected ? pal.accent.b : pal.text.b);
         }
     }
     return written;

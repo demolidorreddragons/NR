@@ -596,6 +596,54 @@ static int run_menu(void) {
     return menu_code;
 }
 
+/* Clean app exit (PKG 019 Exit crash, klog run 49156006239):
+   returning from main reaches musl _exit, which Orbis
+   rejects with SIGSYS (signal 12, ExceptionCode 12,
+   reason 0xc, rip in libkernel_sys) and a coredump -- the
+   menu closed, then the app crashed instead of exiting.
+   Titles leave through sceSystemServiceLoadExec("exit")
+   and wait for the system to close the process. Resolved
+   at runtime (VideoOut bootstrap pattern) so the eboot
+   gains no new direct import. Never returns: if the call
+   cannot be made, wait to be closed from the system UI
+   rather than fall through to the crashing _exit. */
+static int exit_app(int code) {
+    char line[128];
+    snprintf(line, sizeof(line),
+             "app exit code=%d via LoadExec exit", code);
+    int fd = open(STATUS, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        size_t length = strlen(line);
+        size_t offset = 0;
+        while (offset < length) {
+            ssize_t written = write(fd, line + offset,
+                                    length - offset);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) break;
+            offset += (size_t)written;
+        }
+        if (offset == length) (void)write(fd, "\n", 1);
+        fsync(fd);
+        close(fd);
+    }
+    typedef int (*LoadExecFn)(const char*, const char* const*);
+    LoadExecFn load_exec = NULL;
+    int32_t module = (int32_t)sceKernelLoadStartModule(
+        "libSceSystemService.sprx", 0, NULL, 0, NULL, NULL);
+    if (module < 0)
+        module = (int32_t)sceKernelLoadStartModule(
+            "/system/common/lib/libSceSystemService.sprx",
+            0, NULL, 0, NULL, NULL);
+    void* address = NULL;
+    if (module >= 0 &&
+        sceKernelDlsym(module, "sceSystemServiceLoadExec",
+                       &address) == 0 && address)
+        load_exec = (LoadExecFn)address;
+    if (load_exec) (void)load_exec("exit", NULL);
+    for (;;) sceKernelUsleep(1000000);
+    return code; /* unreachable */
+}
+
 int main(void) {
     char error[256];
     if (mkdir("/data/GoldHEN", 0755) != 0 && errno != EEXIST) {
@@ -603,14 +651,14 @@ int main(void) {
         write_status(error);
         notify("PNE: falha ao preparar pasta GoldHEN. Veja install.log via FTP.");
         sceKernelUsleep(3000000);
-        return 1;
+        return exit_app(1);
     }
     if (mkdir(DEST_DIR, 0755) != 0 && errno != EEXIST) {
         snprintf(error, sizeof(error), "ERROR: cannot create plugin directory (errno=%d).", errno);
         write_status(error);
         notify("PNE: falha ao criar pasta de plugins. Veja install.log via FTP.");
         sceKernelUsleep(3000000);
-        return 1;
+        return exit_app(1);
     }
 
     /* Menu first: after this PKG installed once, opening the
@@ -635,7 +683,7 @@ int main(void) {
     if (decision == PNE_MENU_ONLY_ALREADY_INSTALLED) {
         write_status("OK: menu only; this PKG PRX was already installed "
                      "and registered, installed PRX left untouched.");
-        return run_menu() == 0 ? 0 : 4;
+        return exit_app(run_menu() == 0 ? 0 : 4);
     }
     if (decision == PNE_CONFIGURE_ONLY) {
         /* Only plugins.ini is incomplete: repair it without
@@ -651,8 +699,8 @@ int main(void) {
                          "installed PRX left untouched.");
         }
         int menu_code = run_menu();
-        if (menu_code != 0 && install_code == 0) return 4;
-        return install_code;
+        if (menu_code != 0 && install_code == 0) return exit_app(4);
+        return exit_app(install_code);
     }
 
     /* Preflight plugins.ini before copying: an unreadable or
@@ -697,7 +745,7 @@ int main(void) {
     if (menu_code != 0 && install_code == 0) {
         notify("PNE instalado. Menu indisponivel; reinicie o GoldHEN/PS4.");
         sceKernelUsleep(3000000);
-        return 4;
+        return exit_app(4);
     }
-    return install_code;
+    return exit_app(install_code);
 }

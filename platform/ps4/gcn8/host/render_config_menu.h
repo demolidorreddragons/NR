@@ -67,6 +67,30 @@ enum class RenderMode : std::uint8_t {
     quality,      // Qualidade
 };
 
+// Menu app themes ("Temas"): 10 selectable palettes for the
+// configuration menu panel, in the exact order chosen by
+// Deniz: 1 Apple Glass, 2 PS5 Clean, 3 Neon Jelly,
+// 4 Carbon Pro (the app default: dark carbon-weave panel,
+// graphite selection, teal accent), 5 Aurora,
+// 6 Minimal White, 7 Cyber HUD, 8 Sunset, 9 Deep Lens,
+// 10 GoldHEN Dark. The THEMES row opens a submenu listing
+// all ten in this order with live preview. Values are
+// persisted (config V8; V7 values migrate, see
+// render_config_menu.cpp); do not renumber.
+enum class MenuTheme : std::uint8_t {
+    apple_glass = 0,    // 1 Apple Glass (light frosted)
+    ps5_clean = 1,      // 2 PS5 Clean (white/blue)
+    neon_jelly = 2,     // 3 Neon Jelly (purple/pink neon)
+    carbon_pro = 3,     // 4 Carbon Pro (default)
+    aurora = 4,         // 5 Aurora (deep green/teal)
+    minimal_white = 5,  // 6 Minimal White (white/black)
+    cyber_hud = 6,      // 7 Cyber HUD (black/cyan)
+    sunset = 7,         // 8 Sunset (warm orange)
+    deep_lens = 8,      // 9 Deep Lens (deep blue glass)
+    goldhen_dark = 9,   // 10 GoldHEN Dark (black/gold)
+    count = 10,
+};
+
 enum class FpsTarget : std::uint8_t {
     fps30,
     fps60,
@@ -172,6 +196,11 @@ struct TitleRenderConfig {
     // lens style Deniz chose.
     BubbleStyle bubble_style = BubbleStyle::deep_lens;
     std::uint8_t bubble_size_index = kBubbleSizeDefaultIndex;
+    // Menu panel theme; universal default is Carbon Pro.
+    // Persisted with the profile, so the menu app (universal
+    // title key) keeps the chosen theme across launches and
+    // the in-game menu follows the title's saved theme.
+    MenuTheme menu_theme = MenuTheme::carbon_pro;
 };
 
 // Universal default profile for any game (Deniz: rendering
@@ -210,8 +239,10 @@ bool render_config_reset(RenderConfigStore* store,
                          std::uint64_t title_key,
                          bool* changed = nullptr) noexcept;
 
-// Persistence as caller-owned versioned text (V6; V1-V5 text
-// still parses, absent fields taking the universal default).
+// Persistence as caller-owned versioned text (V8; V1-V7 text
+// still parses, absent fields taking the universal default,
+// so a pre-theme config opens in Carbon Pro, and a V7 theme
+// value migrates to the nearest V8 theme).
 // Serialize returns bytes needed incl. NUL; too-small
 // buffer writes only an empty string. Deserialize clears to
 // defaults and returns false on any malformed/duplicate/
@@ -246,6 +277,7 @@ enum class RenderMenuRow : std::uint8_t {
     temperature_alert,
     bubble_style,
     bubble_size,
+    themes,  // confirm opens the Themes submenu (10 themes)
     reset_default,
     close,
     count
@@ -261,6 +293,14 @@ struct RenderMenuState {
     RenderMenuRow row = RenderMenuRow::multiplier;
     TitleRenderConfig pending;  // edits, unsaved until confirm
     TitleRenderConfig saved;
+    // Themes submenu: while open, up/down (or left/right)
+    // move theme_cursor and preview it in pending.menu_theme;
+    // confirm saves the theme and returns to the main menu,
+    // back returns restoring the saved theme.
+    bool themes_open = false;
+    // Matches the Carbon Pro default in pending/saved.
+    std::uint8_t theme_cursor =
+        static_cast<std::uint8_t>(MenuTheme::carbon_pro);
 };
 
 struct RenderMenuVerdict {
@@ -289,10 +329,15 @@ bool render_menu_open(RenderMenuState* state,
 // Up/down wrap between rows; left/right adjust the pending
 // value on the row (multiplier 1..10 clamp, mode/FPS cycle,
 // booleans toggle, strengths/budget step 10 clamp); confirm
-// saves pending (any setting row), resets to defaults
-// (reset row) or closes discarding edits (close row); back
-// closes discarding edits. Closed menu: no-op. Failed save
-// keeps the menu open with saved=false.
+// saves pending (any setting row), opens the Themes submenu
+// (themes row), resets to defaults (reset row, theme back
+// to Carbon Pro) or closes discarding edits (close row);
+// back closes discarding edits. In the Themes submenu,
+// up/down/left/right preview themes, confirm saves the
+// chosen theme (cosmetic: no temporal-cache flush for a
+// theme-only change) and back discards the preview. Closed
+// menu: no-op. Failed save keeps the menu (or submenu) open
+// with saved=false.
 RenderMenuVerdict render_menu_update(RenderMenuState* state,
                                      RenderConfigStore* store,
                                      RenderMenuAction action) noexcept;

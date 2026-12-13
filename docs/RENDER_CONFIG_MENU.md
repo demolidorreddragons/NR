@@ -90,8 +90,27 @@ temporal cache.
   synthesis is future device work behind the qualified
   framebuffer adapter.
 
-Persistence is versioned text (V6; V1-V5 still parse, absent
+- **Menu themes (Temas)**: the **THEMES** row opens a
+  submenu listing the 10 menu-panel themes in Deniz's exact
+  order -- 1 **Apple Glass** (light frosted, Apple blue),
+  2 **PS5 Clean** (white, PS blue), 3 **Neon Jelly**
+  (purple, pink neon), 4 **Carbon Pro** (the app default:
+  dark carbon-weave panel, graphite selection, teal accent),
+  5 **Aurora** (deep green), 6 **Minimal White** (white,
+  black), 7 **Cyber HUD** (black, cyan), 8 **Sunset** (warm
+  orange), 9 **Deep Lens** (deep blue glass) and
+  10 **GoldHEN Dark** (black, gold). Up/down previews the
+  theme live, confirm saves it, back discards the preview.
+  The theme persists in the config profile (the menu app's
+  universal profile, so it survives launches; the in-game
+  menu follows the title's saved theme). Reset returns to
+  Carbon Pro. A theme-only save does not flush the temporal
+  cache.
+
+Persistence is versioned text (V8; V1-V7 still parse, absent
 fields taking the universal default -- deep lens before V5,
-default bubble size before V6). Corrupt data (including an
-out-of-range bubble style/size) clears the store and enables
-nothing by itself.
+default bubble size before V6, Carbon Pro before V7; a V7
+theme value migrates to the nearest theme above, so the old
+Carbon Pro default stays Carbon Pro).
+Corrupt data (including an out-of-range bubble style/size/
+theme) clears the store and enables nothing by itself.
