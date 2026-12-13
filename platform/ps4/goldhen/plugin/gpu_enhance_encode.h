@@ -27,13 +27,21 @@ extern "C" {
 // while writing nothing, a DCB of zeros would have been
 // armed for submit.
 //
-// The sceGnmDispatchDirect footprint is NOT closable on
-// the host: the pinned OpenGNM sources disagree (9 vs 12
-// vs 13 dwords; see gnm_enhance_dispatch.h) and the size
-// argument's unit (dwords vs bytes) is part of the same
-// unknown. This header therefore does not guess a new
-// footprint. It makes the next console run decisive and
-// safe:
+// Device evidence 2026-12-13 (klog a600648) closed the
+// footprint question: sceGnmSetCsShader(cmdbuf, 25, regs)
+// returned 0 and wrote extent=15; sceGnmDispatchDirect
+// with size=12 returned -1, while the non-submitted probe
+// with size=9 returned 0 and wrote extent=7. The size
+// argument is therefore the driver's exact RESERVED slot
+// in dwords (Set 25, Dispatch 9), not the written extent
+// and not a minimum: a larger size is rejected, and the
+// unwritten tail of each reserved slot (10 and 2 dwords)
+// must be padded with a PM4 NOP packet before submit, or
+// the GPU would parse sentinel/stale dwords as PM4. The
+// old layout conflated reservation with extent (budgeted
+// Dispatch 12, demanded Set extent 25), so the encode
+// verdict could never arm. This header keeps the encode
+// decisive and safe:
 // - The DCB slots are sentinel-filled before encoding, so
 //   the written extent of each driver packet is measured,
 //   not assumed.
@@ -46,23 +54,28 @@ extern "C" {
 //   logs result+extent+head per candidate, which closes
 //   footprint and size-unit in one console run.
 
-#define PNE_GPU_ENHANCE_SET_DWORDS 25u
+// Reserved slot = exact size argument the driver accepts;
+// written extent = dwords it actually writes (device
+// 2026-12-13). The tail of each reserved slot is NOP pad.
+#define PNE_GPU_ENHANCE_SET_RESERVED_DWORDS 25u
+#define PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS 15u
 #define PNE_GPU_ENHANCE_USER_DATA_DWORDS 10u
-#define PNE_GPU_ENHANCE_DISPATCH_DWORDS 12u
+#define PNE_GPU_ENHANCE_DISPATCH_RESERVED_DWORDS 9u
+#define PNE_GPU_ENHANCE_DISPATCH_WRITTEN_DWORDS 7u
 #define PNE_GPU_ENHANCE_FENCE_DWORDS 6u
 #define PNE_GPU_ENHANCE_DCB_DWORDS                       \
-  (PNE_GPU_ENHANCE_SET_DWORDS +                          \
+  (PNE_GPU_ENHANCE_SET_RESERVED_DWORDS +                 \
    PNE_GPU_ENHANCE_USER_DATA_DWORDS +                    \
-   PNE_GPU_ENHANCE_DISPATCH_DWORDS +                     \
-   PNE_GPU_ENHANCE_FENCE_DWORDS) /* 53 */
+   PNE_GPU_ENHANCE_DISPATCH_RESERVED_DWORDS +            \
+   PNE_GPU_ENHANCE_FENCE_DWORDS) /* 50 */
 #define PNE_GPU_ENHANCE_DISPATCH_OFFSET                  \
-  (PNE_GPU_ENHANCE_SET_DWORDS +                          \
+  (PNE_GPU_ENHANCE_SET_RESERVED_DWORDS +                 \
    PNE_GPU_ENHANCE_USER_DATA_DWORDS) /* 35 */
 #define PNE_GPU_ENHANCE_FENCE_OFFSET                     \
   (PNE_GPU_ENHANCE_DISPATCH_OFFSET +                     \
-   PNE_GPU_ENHANCE_DISPATCH_DWORDS) /* 47 */
+   PNE_GPU_ENHANCE_DISPATCH_RESERVED_DWORDS) /* 44 */
 // Sentinel + guard: fill this many dwords at the arena
-// base; the guard past the 53-dword DCB must survive.
+// base; the guard past the 50-dword DCB must survive.
 #define PNE_GPU_ENHANCE_DCB_GUARD_DWORDS 64u
 #define PNE_GPU_ENHANCE_ENCODE_SENTINEL 0xA5A5A5A5u
 // Scratch size for the non-submitted candidate probe:
@@ -71,24 +84,18 @@ extern "C" {
 #define PNE_GPU_ENHANCE_PROBE_SCRATCH_DWORDS 32u
 
 // Candidate sceGnmDispatchDirect size arguments for the
-// diagnostic probe: the three footprint readings in
-// dwords (9/12/13) and the same three in bytes
-// (36/48/52). Exactly one reading should return 0 with a
-// matching written extent on device.
+// diagnostic probe, kept for regression diagnosis if the
+// encode verdict ever fails again: device 2026-12-13
+// proved size=9 -> result 0, extent 7 (size=12 -> -1).
 static const uint32_t kPneGpuEnhanceDispatchSizeCandidates[] = {
     9u, 12u, 13u, 36u, 48u, 52u};
 #define PNE_GPU_ENHANCE_DISPATCH_SIZE_CANDIDATES \
   (sizeof(kPneGpuEnhanceDispatchSizeCandidates) / \
    sizeof(kPneGpuEnhanceDispatchSizeCandidates[0]))
 
-// Candidate sceGnmSetCsShader size arguments. Device
-// 2026-12-12: size=25 returned 0 but wrote extent=15, so
-// the budgeted 25-dword slot is not the driver's packet.
-// Probe the observed extent (15), the budget (25) and both
-// readings in bytes (60/100) into sentinel scratch, never
-// submitted; the arm verdict above stays exact-25 until a
-// console run proves the real footprint and the DCB layout
-// is rebuilt around it.
+// Candidate sceGnmSetCsShader size arguments for the same
+// regression probe: device size=25 -> result 0, extent 15
+// (the reserved slot, NOP-padded in the real DCB).
 static const uint32_t kPneGpuEnhanceSetSizeCandidates[] = {
     15u, 25u, 60u, 100u};
 #define PNE_GPU_ENHANCE_SET_SIZE_CANDIDATES \
@@ -129,19 +136,45 @@ static inline int pne_gpu_enhance_encode_guard_intact(
   return 1;
 }
 
-// Arm verdict for the enhance DCB. Exact extents only: a
-// short packet leaves sentinel/zero gap dwords the GPU
-// would parse as PM4, a long one overwrites the fence.
-// Either way the DCB must not reach the GPU.
+// Pad the unwritten tail of a reserved slot with one PM4
+// type-3 NOP packet (opcode 0x10, count = total-2, the
+// same header convention as pm4_direct.h) covering exactly
+// [written, reserved). A 1-dword tail uses the type-2
+// filler dword. Returns 0 on any inconsistent range, so
+// the caller fails closed instead of submitting a gap.
+#define PNE_GPU_ENHANCE_PM4_NOP_OPCODE 0x10u
+static inline int pne_gpu_enhance_encode_pad_nop(
+    uint32_t* slot, uint32_t written, uint32_t reserved) {
+  if (!slot || written > reserved) return 0;
+  const uint32_t pad = reserved - written;
+  if (pad == 0) return 1;
+  if (pad == 1) {
+    slot[written] = 0x80000000u;  // PM4 type-2 filler
+    return 1;
+  }
+  slot[written] = (3u << 30) | ((pad - 2u) << 16) |
+                  (PNE_GPU_ENHANCE_PM4_NOP_OPCODE << 8);
+  for (uint32_t i = written + 1u; i < reserved; ++i)
+    slot[i] = 0;
+  return 1;
+}
+
+// Arm verdict for the enhance DCB. Exact written extents
+// only (Set 15 of 25 reserved, Dispatch 7 of 9 reserved,
+// device 2026-12-13) and both reserved tails NOP-padded:
+// a short packet leaves a gap the GPU would parse as PM4,
+// a long one overwrites the next slot. Either way the DCB
+// must not reach the GPU.
 static inline int pne_gpu_enhance_encode_ok(
     int32_t set_result, uint32_t set_extent,
     int32_t dispatch_result, uint32_t dispatch_extent,
-    int fence_ok, int guard_intact) {
+    int pad_ok, int fence_ok, int guard_intact) {
   return set_result == 0 &&
-         set_extent == PNE_GPU_ENHANCE_SET_DWORDS &&
+         set_extent == PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS &&
          dispatch_result == 0 &&
-         dispatch_extent == PNE_GPU_ENHANCE_DISPATCH_DWORDS &&
-         fence_ok && guard_intact;
+         dispatch_extent ==
+             PNE_GPU_ENHANCE_DISPATCH_WRITTEN_DWORDS &&
+         pad_ok && fence_ok && guard_intact;
 }
 
 // Exact first encode failure, for klog: a bare arm_failed
@@ -151,14 +184,16 @@ static inline int pne_gpu_enhance_encode_ok(
 static inline const char* pne_gpu_enhance_encode_blocker(
     int32_t set_result, uint32_t set_extent,
     int32_t dispatch_result, uint32_t dispatch_extent,
-    int fence_ok, int guard_intact) {
+    int pad_ok, int fence_ok, int guard_intact) {
   if (set_result != 0) return "gpu_enhance_encode_set_failed";
-  if (set_extent != PNE_GPU_ENHANCE_SET_DWORDS)
+  if (set_extent != PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS)
     return "gpu_enhance_encode_set_extent_mismatch";
   if (dispatch_result != 0)
     return "gpu_enhance_encode_dispatch_failed";
-  if (dispatch_extent != PNE_GPU_ENHANCE_DISPATCH_DWORDS)
+  if (dispatch_extent !=
+      PNE_GPU_ENHANCE_DISPATCH_WRITTEN_DWORDS)
     return "gpu_enhance_encode_dispatch_extent_mismatch";
+  if (!pad_ok) return "gpu_enhance_encode_pad_failed";
   if (!fence_ok) return "gpu_enhance_encode_fence_build_failed";
   if (!guard_intact) return "gpu_enhance_encode_guard_overwritten";
   return "none";

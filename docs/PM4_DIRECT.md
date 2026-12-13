@@ -3,8 +3,8 @@
 Deniz approved adapting direct-PM4 GPU ideas (Garlic LLM
 class) into NR on 2026-12-12: build compute command packets
 ourselves instead of depending only on
-`sceGnmDispatchDirect`, whose footprint is still unproven
-on device (9/12/13 dwords, see `gpu_enhance_encode.h`).
+`sceGnmDispatchDirect` (device 2026-12-13: reserved slot
+9 dwords, written extent 7; see `gpu_enhance_encode.h`).
 
 ## What exists now
 

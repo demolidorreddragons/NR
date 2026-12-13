@@ -15,10 +15,12 @@ namespace pne::gcn8 {
 //   computepgmrsrc1/2, computenumthreadx/y/z
 //   (opengnm/include/gnm_shader.h). sceGnmCsRegsSetAddress sets
 //   lo = addr >> 8, hi = addr >> 40; sceGnmSetCsShader rejects
-//   hi != 0 and needs 25 cmdbuf dwords
-//   (opengnm/src/driver_generic.c).
-// - sceGnmDispatchDirect needs 12 cmdbuf dwords and writes the
-//   thread counts to COMPUTE_NUM_THREAD_X/Y/Z + DISPATCH_DIRECT.
+//   hi != 0 and reserves 25 cmdbuf dwords, writing 15
+//   (device 2026-12-13; opengnm/src/driver_generic.c).
+// - sceGnmDispatchDirect reserves exactly 9 cmdbuf dwords
+//   (size=12 rejected -1 on device), writes 7, and programs
+//   the dispatch dims + DISPATCH_DIRECT. Unwritten reserved
+//   tails are NOP-padded by the caller before submit.
 // - Every embedded stage .sb carries exactly one input usage
 //   slot: PTR_INDIRECTRESOURCETABLE (0x1c), apislot 0,
 //   startregister 2 (tools/validate_psbc_sb.py layout; slot
@@ -82,8 +84,9 @@ struct CsDispatchPlan {
     std::uint32_t threads_x = 0;
     std::uint32_t threads_y = 0;
     std::uint32_t threads_z = 0;
-    // Cmdbuf budget: SetCsShader 25 + user-data write 4
-    // (SET_SH_REG header+offset+2 dwords pointer) + dispatch 12.
+    // Cmdbuf budget: SetCsShader 25 reserved + user-data
+    // write 4 (SET_SH_REG header+offset+2) + dispatch 9
+    // reserved.
     std::uint32_t cmdbuf_dwords = 0;
 };
 
