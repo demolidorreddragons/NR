@@ -11,7 +11,14 @@ shader/FG coherence-proof change, including
 bubble readable size (#171), shader DCB/CRC/PM4 compare
 (#169/#172), FG presentation deep (#170/#174), menu/config
 fingerprint (#173), QA/installed inspection (#175/#176) and
-DLSZIKA evidence derivation (#177).
+DLSZIKA evidence derivation (#177). Deep host audit
+2026-12-13 on `8fe2090`: full suite 63/63 plus 16 Python
+contract tests green; the same suite under ASan/UBSan found
+one real defect — the DLSZIKA attention reference test
+fixture was undersized for `[seq][c]=[2][2]` (q/out had 2
+floats, not 4), an out-of-bounds read/write plain host-green
+could not see. Fixed with both output rows checked;
+dispatch remains gated and no device claim changes.
 `component_status` is logged at plugin load, on every toggle
 change and throttled from the flip thread after the draw
 (`source=load|toggle|flip`), with `flicker_guard` after the
