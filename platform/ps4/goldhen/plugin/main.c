@@ -2807,12 +2807,14 @@ static void pm4_direct_compare_log(const uint32_t *driver_dcb) {
   cand, cand_n, &cmp);
  final_printf("pm4_direct candidate_dwords=%u valid=%d "
   "packets=%u submit=0 compare=%s driver_packets=%u "
-  "driver_unknown=%u regs=%u/%u/%u user_data_exact=%d "
+  "driver_unknown=%u driver_extra=%u regs=%u/%u/%u "
+  "user_data_exact=%d "
   "fence_exact=%d dispatch_groups=%d initiator=%d "
   "first_mismatch=%d head=%08x %08x %08x %08x\n",
   cand_n, cand_valid, cand_packets, cmp.blocker,
   cmp.driver_packets, cmp.driver_unknown_opcodes,
-  cmp.regs_matched, cmp.regs_mismatched, cmp.regs_missing,
+  cmp.driver_extra_packets, cmp.regs_matched,
+  cmp.regs_mismatched, cmp.regs_missing,
   cmp.user_data_exact, cmp.fence_exact,
   cmp.dispatch_groups_match, cmp.dispatch_initiator_match,
   cmp.first_mismatch_index,
@@ -2957,26 +2959,44 @@ static void gpu_hook_arm_enhance(void) {
   dcb + PNE_GPU_ENHANCE_FENCE_OFFSET);
  const int guard_intact =
   pne_gpu_enhance_encode_guard_intact(dcb);
+ // Packet-stream verdict: extents prove length, not PM4.
+ // The DCB arms only if it also tiles exactly, carries our
+ // user-data/fence byte-identical, one dispatch with the
+ // self-test grid, and PGM_LO == the stage register.
+ uint32_t expected_fence[PNE_GPU_ENHANCE_FENCE_DWORDS];
+ (void)pne_nr_runtime_gpu_probe_build_dcb(
+  (uint64_t)(uintptr_t)gpu_hook_label(), expected_fence);
+ const PneGpuEnhanceDcbVerdict dcb_verdict =
+  pne_gpu_enhance_dcb_validate(
+   dcb, g_gpu_enhance_t.user_data_dcb, expected_fence,
+   g_gpu_enhance_t.groups_x, g_gpu_enhance_t.groups_y,
+   g_gpu_enhance_t.stage_registers[0]);
  final_printf("gpu_enhance_encode set=%d set_extent=%u "
   "set0=%08x set_pad=%08x dispatch=%d dispatch_extent=%u "
-  "pad_ok=%d fence_ok=%d guard=%d "
+  "pad_ok=%d fence_ok=%d guard=%d dcb_valid=%d "
+  "dcb_blocker=%s dcb_packets=%u "
   "disp=%08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
   set_result, set_extent, dcb[0],
   dcb[PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS], dispatch_result,
-  dispatch_extent, pad_ok, fence_ok, guard_intact, dcb[35],
-  dcb[36], dcb[37], dcb[38], dcb[39], dcb[40], dcb[41],
-  dcb[42], dcb[43]);
+  dispatch_extent, pad_ok, fence_ok, guard_intact,
+  dcb_verdict.valid, dcb_verdict.blocker, dcb_verdict.packets,
+  dcb[35], dcb[36], dcb[37], dcb[38], dcb[39], dcb[40],
+  dcb[41], dcb[42], dcb[43]);
  pm4_direct_compare_log(dcb);
  if (!pne_gpu_enhance_encode_ok(set_result, set_extent,
       dispatch_result, dispatch_extent, pad_ok, fence_ok,
-      guard_intact)) {
+      guard_intact) ||
+     !dcb_verdict.valid) {
   gpu_enhance_set_encode_probe();
   gpu_enhance_encode_probe();
+  const char* encode_blocker = pne_gpu_enhance_encode_blocker(
+   set_result, set_extent, dispatch_result, dispatch_extent,
+   pad_ok, fence_ok, guard_intact);
   final_printf("gpu_hook_submit arm_failed stage=enhance "
    "blocker=%s set=%d dispatch=%d fence_ok=%d\n",
-   pne_gpu_enhance_encode_blocker(set_result, set_extent,
-    dispatch_result, dispatch_extent, pad_ok, fence_ok,
-    guard_intact),
+   encode_blocker[0] == 'n' && encode_blocker[1] == 'o'
+    ? dcb_verdict.blocker
+    : encode_blocker,
    set_result, dispatch_result, fence_ok);
   atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
   // Re-log the plan so klog does not end on the pre-probe

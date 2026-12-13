@@ -24,14 +24,23 @@ ourselves instead of depending only on
   and on every enhance arm (encode success or failure)
   `pm4_direct candidate_dwords=... valid=... packets=...
   submit=0 compare=<blocker> driver_packets=...
-  driver_unknown=... regs=<matched>/<mismatched>/<missing>
+  driver_unknown=... driver_extra=...
+  regs=<matched>/<mismatched>/<missing>
   user_data_exact=... fence_exact=... dispatch_groups=...
   initiator=... first_mismatch=...`, built in scratch
   memory only, never submitted. The comparison is
   register-level (`pne_pm4_compare_driver`): the driver
   SetCsShader packet need not split registers like the
-  candidate, unknown driver opcodes block equivalence, and
-  `compare=none` still authorizes no submit.
+  candidate (last write wins, as on the GPU), `regs=`
+  counts driver-encoded registers only (the user-data
+  packet is copied by us into both DCBs, reported
+  separately as `user_data_exact`), initiator
+  mismatch/unknown blocks equivalence, and driver packets
+  the candidate does not reproduce (e.g. an EVENT_WRITE
+  flush in the dispatch slot) block it as
+  `pm4_compare_driver_extra_packet` with `driver_extra=`
+  counting them. `compare=none` still authorizes no
+  submit.
 - Host proof: `tests/test_pm4_direct.cpp` (packet shapes,
   register offsets, corruption rejection, gate).
 

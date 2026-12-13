@@ -96,8 +96,9 @@ approval) must show, in order: blockers 111 pre-probe,
 fence `label=1`, blockers=96, then exactly
 `gpu_enhance_encode set=0 set_extent=15
 set_pad=c0081000 dispatch=0 dispatch_extent=7 pad_ok=1
-fence_ok=1 guard=1 disp=<9 dwords, last two
-c0001000 00000000>`, `pm4_direct ... submit=0`, armed
+fence_ok=1 guard=1 dcb_valid=1 dcb_blocker=none
+disp=<9 dwords, last two c0001000 00000000>`,
+`pm4_direct ... submit=0`, armed
 `dcb_bytes=200`, and the self-test verdict
 `gpu_enhance_selftest ctx=hook submit=0 done=0 label=1
 pixels=4096 mismatches=0 ...` plus
@@ -116,3 +117,47 @@ DCB/descriptor decode, the blocker arithmetic (111
 pre-probe, 96 post-probe), the reserved/written layout
 and NOP pad, and that a zeroed/short/long/unpadded
 encode can no longer reach the GPU.
+
+## Deep audit 2026-12-13 (post-#169, host only)
+
+Four gaps that could have wasted or falsified the next
+console run, fixed fail-closed with host tests:
+
+- Extents proved packet length, not PM4: a zeroed/garbage
+  packet of extent 15/7 would have armed. The DCB now
+  must also tile exactly as PM4 (`dcb_valid=1` above):
+  Set/Dispatch segments packet-tiled, NOP pads exact,
+  user-data/fence byte-identical to ours, exactly one
+  DISPATCH_DIRECT with the self-test grid, PGM_LO equal
+  to the staged code address. Corruptions keep their
+  extents and still refuse, each with a named
+  `gpu_enhance_dcb_*` blocker.
+- The runtime .sb parser was weaker than
+  `tools/validate_psbc_sb.py`: no OrbShdr trailer, no
+  CRC, no exact-size check, so a corrupted embedded
+  shader could reach dispatch. It now mirrors the
+  validator in full (trailer, PSBC crc32_sb, exact
+  code/trailer/param-info fill, PSSL codesize); every
+  embedded shader passes, corrupted-code fixtures fail
+  `bad_crc`. Prepare also checks registry CRC/threadgroup
+  /scratch against the parsed blob and bounds code size
+  to its arena slot (code must not memcpy over the
+  descriptor table).
+- Boundary checks used start-below instead of
+  end-below: descriptor table straddling 4 GiB (user-data
+  builder, dispatch plan, descriptor proof) and surface
+  straddling the 44-bit V# base now fail closed.
+- PM4 compare could report `compare=none` while the
+  driver dispatch slot carried an EVENT_WRITE flush the
+  candidate does not reproduce, counted our own copied
+  user-data packet as 8 driver-agreeing registers, used
+  first-write instead of last-write register values, and
+  ignored initiator mismatch/unknown. All four now block
+  or count honestly (`driver_extra=`, `regs=` counts
+  driver-encoded registers only; see docs/PM4_DIRECT.md).
+  If the device dispatch slot is flush+dispatch as
+  suspected, the expected compare line is
+  `compare=pm4_compare_driver_extra_packet driver_extra=1
+  regs=7/0/0` -- that names the exact packet a future
+  PM4 submit must reproduce, from the logged `disp=`
+  dwords.

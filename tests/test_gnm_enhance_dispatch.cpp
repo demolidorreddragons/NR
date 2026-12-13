@@ -24,6 +24,14 @@ int main() {
            EnhanceDispatchError::bad_address);
     assert(build_enhance_buffer_descriptor(1ull << 44, 16, desc) ==
            EnhanceDispatchError::bad_address);
+    // Surface starting inside the 44-bit V# base but
+    // crossing it also fails; ending exactly at it passes.
+    assert(build_enhance_buffer_descriptor(
+               (1ull << 44) - 8, 16, desc) ==
+           EnhanceDispatchError::bad_address);
+    assert(build_enhance_buffer_descriptor(
+               (1ull << 44) - 16, 16, desc) ==
+           EnhanceDispatchError::none);
     assert(build_enhance_buffer_descriptor(0x1000, 0, desc) ==
            EnhanceDispatchError::bad_size);
     assert(build_enhance_buffer_descriptor(0x1000, 16, nullptr) ==
@@ -50,6 +58,11 @@ int main() {
            EnhanceDispatchError::bad_address);
     assert(build_enhance_user_data_dcb(0, ud) ==
            EnhanceDispatchError::bad_address);
+    // Whole 16-byte table below 4 GiB, not just its start.
+    assert(build_enhance_user_data_dcb(0xFFFFFFF8ull, ud) ==
+           EnhanceDispatchError::bad_address);
+    assert(build_enhance_user_data_dcb(0xFFFFFFF0ull, ud) ==
+           EnhanceDispatchError::none);
 
     // Geometry: 8x8 groups of 8x8 threads cover 64x64.
     assert(kEnhanceSelfTestGroupsX * 8 == kEnhanceSelfTestWidth);
