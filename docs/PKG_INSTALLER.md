@@ -154,3 +154,14 @@ transferred or installed: console proof still requires
 Deniz's go-ahead, then a launch showing the menu log's
 `menu entered DLSZIKA experimental 0.18` line (or the
 stage=9 resolve failure) instead of CE-34878-0.
+
+## DLSZIKA experimental 0.19 (PKG 019) — host only
+
+PKG 018 / APP_VER 01.13 is installed and crashed before main;
+its version is claimed by those bytes. PKG 019 defaults to
+APP_VER/VERSION 01.14, user-facing **DLSZIKA experimental
+0.19**, and the build refuses APP_VERSION <= 01.13. It carries
+the eboot unresolved-import fix from PR #186. Not transferred
+or installed; proof expected after owner authorization:
+app opens the menu without CE-34878-0 and logs
+`menu entered DLSZIKA experimental 0.19 (PKG 019, APP_VER 01.14)`.
