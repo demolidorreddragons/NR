@@ -443,6 +443,20 @@ Fail-closed, unchanged invariants:
   console synthesis cost cross as 0 today, so the gate names the
   first missing proof (`fg_synthesis_tiled_surface_unproven` on
   the evidenced tiled 3840x2160 surface, before any pixel read).
+- Stage/cost status always logs once per generation and on
+  every verdict change, opt-ins on or off: `fg_stage
+  stage1=<unproven|proven_raw_copy_only> stage2=<blocker|proven>
+  substitute_opt_in= synthesis_opt_in= cost_us=0
+  cost_blocker=fg_synthesis_cost_unproven interval_us=
+  budget_us=<interval/2> pixels= tiling=
+  may_present_generated=`. Stage 1 is the executed raw-copy
+  substitution proof only; stage 2 names the first missing
+  proof in order (`fg_substitute_opt_in_missing`,
+  `fg_stage2_waiting_stage1_proof`,
+  `fg_synthesis_opt_in_missing`, then the synthesis gate
+  blocker). A console-measured cost over the half-interval
+  budget blocks as `fg_synthesis_cost_over_budget`, distinct
+  from an uncalibrated cost and from a missed deadline.
 
 Host synthesis cost after the integer/coarse-to-fine
 optimization (2026-12-12, gradient pair, -O2, shared AMD EPYC

@@ -129,6 +129,26 @@ static inline int pne_gpu_enhance_encode_ok(
          fence_ok && guard_intact;
 }
 
+// Exact first encode failure, for klog: a bare arm_failed
+// left the console run ambiguous about which segment the
+// driver rejected. "none" only when pne_gpu_enhance_encode_ok
+// would arm. Order mirrors the DCB layout.
+static inline const char* pne_gpu_enhance_encode_blocker(
+    int32_t set_result, uint32_t set_extent,
+    int32_t dispatch_result, uint32_t dispatch_extent,
+    int fence_ok, int guard_intact) {
+  if (set_result != 0) return "gpu_enhance_encode_set_failed";
+  if (set_extent != PNE_GPU_ENHANCE_SET_DWORDS)
+    return "gpu_enhance_encode_set_extent_mismatch";
+  if (dispatch_result != 0)
+    return "gpu_enhance_encode_dispatch_failed";
+  if (dispatch_extent != PNE_GPU_ENHANCE_DISPATCH_DWORDS)
+    return "gpu_enhance_encode_dispatch_extent_mismatch";
+  if (!fence_ok) return "gpu_enhance_encode_fence_build_failed";
+  if (!guard_intact) return "gpu_enhance_encode_guard_overwritten";
+  return "none";
+}
+
 // Enhance arena low enough for the 32-bit user SGPR: the
 // whole descriptor table (table offset 8192 in
 // gnm_enhance_dispatch.h, one 16-byte V# at binding 0)
