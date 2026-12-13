@@ -37,6 +37,23 @@ static inline int pne_descriptor_qualified(
          in->mismatches == 0 && in->descriptor_table_addr != 0 &&
          in->descriptor_table_addr < 0x100000000ull;
 }
+// Exact descriptor-proof failure for klog: qualified=0 alone
+// did not say whether submit, fence, pixels or the table
+// address blocked it. "none" == pne_descriptor_qualified.
+static inline const char* pne_descriptor_proof_blocker(
+    const PneDescriptorProofInput* in) {
+  if (!in) return "descriptor_proof_input_missing";
+  if (in->submit_result != 0) return "descriptor_submit_failed";
+  if (in->done_result != 0) return "descriptor_submit_done_failed";
+  if (!in->fence_label_seen) return "descriptor_fence_label_missing";
+  if (in->pixels_checked != 4096u)
+    return "descriptor_pixels_incomplete";
+  if (in->mismatches != 0) return "descriptor_pixel_mismatches";
+  if (in->descriptor_table_addr == 0 ||
+      in->descriptor_table_addr >= 0x100000000ull)
+    return "descriptor_table_not_low";
+  return "none";
+}
 typedef struct PneSemanticsProofInput {
   uint32_t transition_blocks_with_vectors;  // of 4: 48/56/62/66
   uint32_t samples_per_block;
