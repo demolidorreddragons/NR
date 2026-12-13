@@ -165,3 +165,28 @@ the eboot unresolved-import fix from PR #186. Not transferred
 or installed; proof expected after owner authorization:
 app opens the menu without CE-34878-0 and logs
 `menu entered DLSZIKA experimental 0.19 (PKG 019, APP_VER 01.14)`.
+
+## Exit crash fix + Carbon Pro themes — 2026-12-13 (host only)
+
+PKG 019 opened the menu on console, but exiting crashed:
+klog run 49156006239 shows signal 12 (SIGSYS),
+ExceptionCode 12, reason 0xc, rip in libkernel_sys after
+the menu ran. Returning from `main` reaches musl `_exit`,
+which Orbis rejects with SIGSYS + coredump. The installer
+now leaves through `sceSystemServiceLoadExec("exit", NULL)`
+(resolved at runtime, no new direct eboot import; every
+`main` return goes through `exit_app`, which logs
+`app exit code=<n> via LoadExec exit` and waits for the
+system to close the process instead of falling through to
+`_exit`). Menu teardown also unregisters VideoOut buffers
+before deleting the flip equeue and releases pad/direct
+memory on close. Not yet proven on console.
+
+Same change: menu themes. Carbon Pro is the default menu
+theme; the THEMES row opens a submenu with 10 themes
+(Carbon Pro, Midnight, Neon Cyan, Sunset, Emerald, Violet,
+Crimson, Amber, Frost, Monochrome), live preview on
+up/down, confirm saves, back discards. The theme persists
+in the config store (format V7; V1-V6 configs open in
+Carbon Pro) and the menu log records `menu theme=<n>` on
+entry. See docs/RENDER_CONFIG_MENU.md.

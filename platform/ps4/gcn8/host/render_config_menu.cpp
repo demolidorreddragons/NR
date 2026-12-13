@@ -27,8 +27,9 @@ constexpr std::int32_t kTenthsPerDegree = 10;
 constexpr std::uint32_t kFrameTime30FpsUs = 33333;
 constexpr std::uint32_t kFrameTime60FpsUs = 16667;
 
-// Serialized store: V6 has 20 fields per entry; older versions fewer.
-constexpr int kMaxSerializedFields = 20;
+// Serialized store: V7 has 21 fields per entry (menu theme
+// last); older versions fewer, theme defaulting to Carbon Pro.
+constexpr int kMaxSerializedFields = 21;
 constexpr std::size_t kSerializedEntryScratchBytes = 128;
 constexpr std::uint64_t kSerializedBoolMax = 1;
 
@@ -76,7 +77,8 @@ bool configs_equal(const TitleRenderConfig& a,
            a.temperature_display == b.temperature_display &&
            a.temperature_alert_c == b.temperature_alert_c &&
            a.bubble_style == b.bubble_style &&
-           a.bubble_size_index == b.bubble_size_index;
+           a.bubble_size_index == b.bubble_size_index &&
+           a.menu_theme == b.menu_theme;
 }
 
 // Plain fail-closed profile for unknown/corrupt config:
@@ -91,6 +93,7 @@ TitleRenderConfig plain_for(std::uint64_t title_key) noexcept {
     config.temperature_display = false;
     config.bubble_style = BubbleStyle::deep_lens;
     config.bubble_size_index = kBubbleSizeDefaultIndex;
+    config.menu_theme = MenuTheme::carbon_pro;
     return config;
 }
 
@@ -103,6 +106,7 @@ RenderMenuVerdict verdict_for(const RenderMenuState& state) noexcept {
     return verdict;
 }
 
+constexpr char kHeaderV7[] = "PNE_RENDER_CONFIG_V7\n";
 constexpr char kHeaderV6[] = "PNE_RENDER_CONFIG_V6\n";
 constexpr char kHeaderV5[] = "PNE_RENDER_CONFIG_V5\n";
 constexpr char kHeaderV4[] = "PNE_RENDER_CONFIG_V4\n";
@@ -122,6 +126,7 @@ bool consume_header(const char*& p, std::size_t length,
 
 int serialized_field_count(int version) noexcept {
     switch (version) {
+        case 7: return 21;
         case 6: return 20;
         case 5: return 19;
         case 4: return 18;
@@ -242,6 +247,7 @@ TitleRenderConfig universal_default_render_config(
     config.temperature_alert_c = kTemperatureAlertDefaultC;
     config.bubble_style = BubbleStyle::deep_lens;
     config.bubble_size_index = kBubbleSizeDefaultIndex;
+    config.menu_theme = MenuTheme::carbon_pro;
     return config;
 }
 
@@ -265,7 +271,9 @@ bool title_render_config_valid(const TitleRenderConfig& c) noexcept {
            c.temperature_alert_c <= kTemperatureAlertMaxC &&
            static_cast<std::uint8_t>(c.bubble_style) <
                static_cast<std::uint8_t>(BubbleStyle::count) &&
-           c.bubble_size_index < kBubbleSizeCount;
+           c.bubble_size_index < kBubbleSizeCount &&
+           static_cast<std::uint8_t>(c.menu_theme) <
+               static_cast<std::uint8_t>(MenuTheme::count);
 }
 
 TitleRenderConfig render_config_for_title(
@@ -337,9 +345,9 @@ std::size_t render_config_store_serialize(
     std::size_t capacity) noexcept {
     if (out != nullptr && capacity > 0) out[0] = '\0';
     if (!store_sane(store)) return 0;
-    char scratch[sizeof(kHeaderV6) +
+    char scratch[sizeof(kHeaderV7) +
                  kMaxTitleRenderConfigs * kSerializedEntryScratchBytes];
-    int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV6);
+    int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV7);
     if (n < 0) return 0;
     std::size_t used = static_cast<std::size_t>(n);
     for (std::size_t i = 0; i < store->count; ++i) {
@@ -347,7 +355,7 @@ std::size_t render_config_store_serialize(
         if (!title_render_config_valid(e)) return 0;
         n = std::snprintf(
             scratch + used, sizeof(scratch) - used,
-            "%llu %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+            "%llu %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
             static_cast<unsigned long long>(e.title_key),
             static_cast<unsigned>(e.multiplier),
             static_cast<unsigned>(e.mode),
@@ -367,7 +375,8 @@ std::size_t render_config_store_serialize(
             e.temperature_display ? 1u : 0u,
             static_cast<unsigned>(e.temperature_alert_c),
             static_cast<unsigned>(e.bubble_style),
-            static_cast<unsigned>(e.bubble_size_index));
+            static_cast<unsigned>(e.bubble_size_index),
+            static_cast<unsigned>(e.menu_theme));
         if (n < 0 || static_cast<std::size_t>(n) >= sizeof(scratch) - used) {
             return 0;
         }
@@ -388,7 +397,9 @@ bool render_config_store_deserialize(RenderConfigStore* store,
     const char* p = text;
     const char* end = text + length;
     int version = 1;
-    if (consume_header(p, length, kHeaderV6)) {
+    if (consume_header(p, length, kHeaderV7)) {
+        version = 7;
+    } else if (consume_header(p, length, kHeaderV6)) {
         version = 6;
     } else if (consume_header(p, length, kHeaderV5)) {
         version = 5;
@@ -444,8 +455,11 @@ bool render_config_store_deserialize(RenderConfigStore* store,
                       (version >= 5 &&
                        (fields[18] >= static_cast<std::uint64_t>(
                             BubbleStyle::count) ||
-                        (version == 6 &&
-                         fields[19] >= kBubbleSizeCount)))))) {
+                        (version >= 6 &&
+                         fields[19] >= kBubbleSizeCount) ||
+                        (version == 7 &&
+                         fields[20] >= static_cast<std::uint64_t>(
+                             MenuTheme::count))))))) {
                     return false;
                 }
                 config.veil_reduction = static_cast<std::uint8_t>(fields[8]);
@@ -469,14 +483,18 @@ bool render_config_store_deserialize(RenderConfigStore* store,
                     config.bubble_style =
                         static_cast<BubbleStyle>(fields[18]);
                 }
-                if (version == 6) {
+                if (version >= 6) {
                     config.bubble_size_index =
                         static_cast<std::uint8_t>(fields[19]);
+                }
+                if (version == 7) {
+                    config.menu_theme =
+                        static_cast<MenuTheme>(fields[20]);
                 }
                 // Older versions: absent fields take the
                 // universal default already in `config`
                 // (deep lens before V5, default size
-                // before V6).
+                // before V6, Carbon Pro before V7).
             } else {
                 config.fps_counter = fields[8] != 0;
                 config.frame_prediction = fields[9] != 0;
@@ -612,6 +630,24 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
             }
             break;
         }
+        case RenderMenuRow::themes: {
+            static const char* const kThemeNames[] = {
+                "CARBON PRO", "MIDNIGHT", "NEON CYAN", "SUNSET",
+                "EMERALD",    "VIOLET",   "CRIMSON",   "AMBER",
+                "FROST",      "MONOCHROME"};
+            static_assert(sizeof(kThemeNames) /
+                                  sizeof(kThemeNames[0]) ==
+                              static_cast<std::size_t>(
+                                  MenuTheme::count),
+                          "one name per menu theme");
+            const auto theme =
+                static_cast<std::size_t>(config.menu_theme);
+            text = theme < sizeof(kThemeNames) /
+                               sizeof(kThemeNames[0])
+                       ? kThemeNames[theme]
+                       : "INVALID";
+            break;
+        }
         case RenderMenuRow::reset_default:
             text = "DEFAULT";
             break;
@@ -640,6 +676,9 @@ bool render_menu_open(RenderMenuState* state,
     state->row = RenderMenuRow::multiplier;
     state->pending = render_config_for_title(store, title_key);
     state->saved = state->pending;
+    state->themes_open = false;
+    state->theme_cursor =
+        static_cast<std::uint8_t>(state->pending.menu_theme);
     return true;
 }
 
@@ -658,7 +697,9 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
         state->pending.title_key != state->title_key ||
         state->saved.title_key != state->title_key ||
         static_cast<std::uint8_t>(state->row) >=
-            static_cast<std::uint8_t>(RenderMenuRow::count)) {
+            static_cast<std::uint8_t>(RenderMenuRow::count) ||
+        state->theme_cursor >=
+            static_cast<std::uint8_t>(MenuTheme::count)) {
         *state = RenderMenuState{};
         RenderMenuVerdict verdict = verdict_for(*state);
         verdict.plain_flip = true;
@@ -668,6 +709,59 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
 
     RenderMenuVerdict extra;
     TitleRenderConfig& pending = state->pending;
+    if (state->themes_open) {
+        // Themes submenu: move = live preview in pending,
+        // confirm = save theme + back to main menu, back =
+        // discard preview. Other pending edits are untouched.
+        constexpr auto kThemes =
+            static_cast<std::uint8_t>(MenuTheme::count);
+        switch (action) {
+            case RenderMenuAction::none:
+                break;
+            case RenderMenuAction::down:
+            case RenderMenuAction::right:
+                state->theme_cursor = static_cast<std::uint8_t>(
+                    (state->theme_cursor + 1) % kThemes);
+                pending.menu_theme =
+                    static_cast<MenuTheme>(state->theme_cursor);
+                break;
+            case RenderMenuAction::up:
+            case RenderMenuAction::left:
+                state->theme_cursor = static_cast<std::uint8_t>(
+                    (state->theme_cursor + kThemes - 1) % kThemes);
+                pending.menu_theme =
+                    static_cast<MenuTheme>(state->theme_cursor);
+                break;
+            case RenderMenuAction::confirm: {
+                pending.menu_theme =
+                    static_cast<MenuTheme>(state->theme_cursor);
+                // Cosmetic change: flush only when a render
+                // setting also moved since the last save.
+                TitleRenderConfig before = state->saved;
+                TitleRenderConfig after = pending;
+                before.menu_theme = after.menu_theme;
+                bool changed = false;
+                if (render_config_set(store, pending, &changed)) {
+                    extra.saved = true;
+                    extra.flush_temporal_cache =
+                        !configs_equal(before, after);
+                    state->saved = pending;
+                    state->themes_open = false;
+                }
+                break;
+            }
+            case RenderMenuAction::back:
+                pending.menu_theme = state->saved.menu_theme;
+                state->theme_cursor = static_cast<std::uint8_t>(
+                    state->saved.menu_theme);
+                state->themes_open = false;
+                break;
+        }
+        RenderMenuVerdict result = verdict_for(*state);
+        result.saved = extra.saved;
+        result.flush_temporal_cache = extra.flush_temporal_cache;
+        return result;
+    }
     const bool right = action == RenderMenuAction::right;
     const bool left = action == RenderMenuAction::left;
     switch (action) {
@@ -781,6 +875,8 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                              (right ? 1 : kBubbleSizeCount - 1)) %
                             kBubbleSizeCount);
                     break;
+                case RenderMenuRow::themes:
+                    break;  // confirm opens the Themes submenu
                 case RenderMenuRow::reset_default:
                 case RenderMenuRow::close:
                 case RenderMenuRow::count:
@@ -788,6 +884,12 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
             }
             break;
         case RenderMenuAction::confirm:
+            if (state->row == RenderMenuRow::themes) {
+                state->themes_open = true;
+                state->theme_cursor = static_cast<std::uint8_t>(
+                    pending.menu_theme);
+                break;
+            }
             if (state->row == RenderMenuRow::close) {
                 state->pending = state->saved;
                 state->open = false;
@@ -805,6 +907,8 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                     state->pending = universal_default_render_config(
                         state->title_key);
                     state->saved = state->pending;
+                    state->theme_cursor = static_cast<std::uint8_t>(
+                        MenuTheme::carbon_pro);
                 }
                 break;
             }
