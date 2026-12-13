@@ -42,7 +42,7 @@ def main(root=None):
             "own executor dependency unclear")
 
     shader = read("platform/ps4/gcn8/shaders/image_enhance.comp")
-    for token in ["leaky_relu_permille", "72*h0", "mult * recip",
+    for token in ["leaky_relu_permille", "112*h0", "mult * recip",
                   "(push.ten_bit >> 8)"]:
         require(token in shader, f"shader missing {token}")
 

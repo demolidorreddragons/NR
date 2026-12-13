@@ -141,7 +141,7 @@ std::uint32_t simulate_enhance_pixel(
     }
 
     // Vibrance is folded into the MLP residual (.comp mirror).
-    const std::int32_t avg = sum / 3;
+    (void)sum;
     std::int32_t vib = static_cast<std::int32_t>(params.vibrance);
     if (hi - lo > mx / 2) vib /= 2;
     std::int32_t base[3];
@@ -151,7 +151,7 @@ std::uint32_t simulate_enhance_pixel(
             (packed >> sh) & static_cast<std::uint32_t>(mx));
     }
     // DLSZIKA own residual MLP transliteration (.comp):
-    // 3 -> 4 integer leaky-ReLU -> 3, relevance blend vs base.
+    // 3 -> 3 integer leaky-ReLU -> 3, relevance blend vs base.
     auto relu = [](std::int32_t x) {
         return x > 0 ? x : x / 8;
     };
@@ -164,25 +164,26 @@ std::uint32_t simulate_enhance_pixel(
         if (base[i] < lo2) lo2 = base[i];
     }
     const std::int32_t sat = hi2 - lo2;
-    const std::int32_t h[4] = {
-        relu(2 * luma - 1000), relu(1000 - 2 * luma),
-        relu(2 * sat - 500),
+    const std::int32_t h[3] = {
+        relu(2 * luma - 1000), relu(2 * sat - 500),
         relu(2 * (base[0] - base[2]))};
-    const std::int32_t w[12] = {
-        72, -40, 40, 88,
-        64, -36, 32, 0,
-        56, -32, 32, -88};
+    const std::int32_t w[9] = {
+        112, 40, 88, 100, 32, 0, 88, 32, -88};
+    const std::int32_t dev[3] = {
+        2 * base[0] - base[1] - base[2],
+        2 * base[1] - base[0] - base[2],
+        2 * base[2] - base[0] - base[1]};
     const std::int32_t m =
         static_cast<std::int32_t>(params.multiplier);
     std::uint32_t out_px =
         px & (ten ? 0xc0000000u : 0xff000000u);
     for (std::uint32_t i = 0; i < 3; ++i) {
         std::int32_t residual = 0;
-        for (std::uint32_t j = 0; j < 4; ++j)
-            residual += w[i * 4 + j] * h[j];
+        for (std::uint32_t j = 0; j < 3; ++j)
+            residual += w[i * 3 + j] * h[j];
         const std::int32_t neural = clamp_chan(
             base[i] + ((residual * mx) >> 20) +
-                ((base[i] - avg) * vib >> 8),
+                (dev[i] * vib >> 9),
             mx);
         const std::int32_t v = clamp_chan(
             base[i] + ((neural - base[i]) * m *

@@ -1,6 +1,6 @@
 #pragma once
 // DLSZIKA own neural executor: a fixed-weight residual MLP
-// (3 -> 4 leaky-ReLU -> 3) designed for this project. It does not
+// (3 -> 3 leaky-ReLU -> 3) designed for this project. It does not
 // read, dispatch, or depend on the ceded graph/weights; the
 // ceded semantics blockers therefore cannot gate this path.
 // Integer fixed-point only, so the CPU reference, the FG
@@ -16,8 +16,8 @@
 
 namespace pne::gcn8 {
 
-inline constexpr std::uint32_t kDlszikaOwnHidden = 4;
-inline constexpr std::uint32_t kDlszikaOwnWeightCount = 21;
+inline constexpr std::uint32_t kDlszikaOwnHidden = 3;
+inline constexpr std::uint32_t kDlszikaOwnWeightCount = 18;
 
 struct DlszikaOwnStats {
   std::uint64_t pixels = 0;

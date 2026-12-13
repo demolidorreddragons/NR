@@ -97,7 +97,6 @@ void main() {
     // accumulated here for the vibrance pass (v is clamped to 0..mx,
     // so hi/lo seeds 0/mx are exact).
     uint packed = 0u;
-    int sum = 0;
     int hi = 0;
     int lo = mx;
     [[dont_unroll]]
@@ -108,7 +107,6 @@ void main() {
         v = enhance_channel(v, temp_off * (1 - int(i)), mx, factor,
                             veil_off, mid);
         packed |= uint(v) << sh;
-        sum += v;
         hi = max(hi, v);
         lo = min(lo, v);
     }
@@ -117,23 +115,21 @@ void main() {
     int br = int((packed >> (2u * step)) & uint(mx));
     int bg = int((packed >> step) & uint(mx));
     int bb = int(packed & uint(mx));
-    int avg = sum / 3;
     int vib = int(push.vibrance);
     if (hi - lo > mx / 2) vib /= 2;
-    // DLSZIKA own residual MLP: 3 -> 4 integer leaky-ReLU -> 3.
+    // DLSZIKA own residual MLP: 3 -> 3 integer leaky-ReLU -> 3.
     // Fixed weights mirror dlszika_own_neural.cpp exactly.
     int luma = (54 * br + 182 * bg + 18 * bb) >> (ten ? 8 : 6);
     int sat = hi - lo;
     int h0 = leaky_relu_permille(2 * luma - 1000);
-    int h1 = leaky_relu_permille(1000 - 2 * luma);
-    int h2 = leaky_relu_permille(2 * sat - 500);
-    int h3 = leaky_relu_permille(2 * (br - bb));
-    int rr = (72*h0 - 40*h1 + 40*h2 + 88*h3);
-    int rg = (64*h0 - 36*h1 + 32*h2);
-    int rb = (56*h0 - 32*h1 + 32*h2 - 88*h3);
-    int nr = clamp(br + ((rr * mx) >> 20) + ((br - avg) * vib >> 8), 0, mx);
-    int ng = clamp(bg + ((rg * mx) >> 20) + ((bg - avg) * vib >> 8), 0, mx);
-    int nb = clamp(bb + ((rb * mx) >> 20) + ((bb - avg) * vib >> 8), 0, mx);
+    int h1 = leaky_relu_permille(2 * sat - 500);
+    int h2 = leaky_relu_permille(2 * (br - bb));
+    int rr = (112*h0 + 40*h1 + 88*h2);
+    int rg = (100*h0 + 32*h1);
+    int rb = (88*h0 + 32*h1 - 88*h2);
+    int nr = clamp(br + ((rr * mx) >> 20) + ((2*br-bg-bb) * vib >> 9), 0, mx);
+    int ng = clamp(bg + ((rg * mx) >> 20) + ((2*bg-br-bb) * vib >> 9), 0, mx);
+    int nb = clamp(bb + ((rb * mx) >> 20) + ((2*bb-br-bg) * vib >> 9), 0, mx);
     // Relevance: 1x = 1:1 vs base, 2x doubles, 10x = 10:1.
     int recip = 65536 / (1 + mult);
     nr = clamp(br + ((nr - br) * mult * recip >> 16), 0, mx);

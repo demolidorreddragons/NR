@@ -9,17 +9,17 @@ constexpr std::int32_t kFmtA8R8G8B8 =
     static_cast<std::int32_t>(0x80000000u);
 
 // Fixed own-network weights. Hidden layer (permille):
-//   h0 highlight, h1 shadow, h2 saturation, h3 warm-cool.
+//   h0 highlight/shadow (signed), h1 saturation, h2 warm-cool.
 //   Output rows are residual permille of mx.
 // The shader and simulator mirror these exact integers.
 constexpr std::int32_t kWeights[kDlszikaOwnWeightCount] = {
     // Input feature scales/biases are encoded in the
     // feature formulas below; output weights follow.
-    72, -40, 40, 88,   // R residual
-    64, -36, 32, 0,      // G residual
-    56, -32, 32, -88,    // B residual
+    112, 40, 88,   // R residual
+    100, 32, 0,    // G residual
+    88, 32, -88,   // B residual
     // Feature audit constants (luma + scales + biases).
-    54, 182, 18, 2, 2, 500, 1000, 8, 1000};
+    54, 182, 18, 2, 2, 500, 1000, 8, 256};
 
 std::int32_t clamp_chan(std::int32_t v,
                         std::int32_t mx) noexcept {
@@ -89,12 +89,12 @@ void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
   const std::int32_t sat = hi - lo;
   const std::int32_t h[kDlszikaOwnHidden] = {
       leaky_relu_permille(2 * luma - 1000),
-      leaky_relu_permille(1000 - 2 * luma),
       leaky_relu_permille(2 * sat - 500),
       leaky_relu_permille(2 * (r - b))};
   std::int32_t neural[3];
   const std::int32_t base[3] = {r, g, b};
-  const std::int32_t avg = (r + g + b) / 3;
+  const std::int32_t dev[3] = {2 * r - g - b, 2 * g - r - b,
+                               2 * b - r - g};
   std::int32_t vib = static_cast<std::int32_t>(vibrance);
   if (hi - lo > mx / 2) vib /= 2;
   for (int c = 0; c < 3; ++c) {
@@ -104,7 +104,7 @@ void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
           kWeights[c * kDlszikaOwnHidden + i] * h[i];
     neural[c] = clamp_chan(
         base[c] + ((residual_permille * mx) >> 20) +
-            ((base[c] - avg) * vib >> 8),
+            (dev[c] * vib >> 9),
         mx);
   }
   const std::uint32_t m =

@@ -192,7 +192,7 @@ saved 73 B then `config corrupt` same FNV, DLSZIKA
 - Ceded semantics remain unproven (7 blockers) and are no
   longer a dependency or app-generation gate. The visible
   path is the project's own fixed-weight residual MLP
-  (`dlszika_own_neural`: 3 -> 4 integer leaky-ReLU -> 3), mirrored
+  (`dlszika_own_neural`: 3 -> 3 integer leaky-ReLU -> 3), mirrored
   bit-exact in CPU reference, host simulator, and
   `image_enhance.comp`; multiplier relevance is
   `(base+m*neural)/(1+m)` (500/667/909 permille at
