@@ -97,3 +97,5 @@ $report = [ordered]@{
 }
 [IO.File]::WriteAllText((Join-Path $root "remote-probe.json"),($report | ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))
 Write-Host "REMOTE_PROBE_COMPLETE=true"
+
+exit 0
