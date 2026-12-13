@@ -111,6 +111,18 @@ class ComponentStatus(unittest.TestCase):
         self.assertIn("no_present_unproven", s)
         # DLSZIKA dispatch stays off in the status line.
         self.assertIn("dlszika=graph106_wiring_gated_dispatch_off", s)
+        # Wiring numbers are host-derived from the pinned
+        # manifest, never a device measurement, and re-logged
+        # with component_status (load/toggle/flip): exactly
+        # one definition, inside log_component_status, labeled
+        # host_pinned_manifest=1 with the source. A load-only
+        # line predates every klog capture.
+        self.assertEqual(s.count("dlszika_wiring blocks=106"), 1)
+        self.assertIn("host_pinned_manifest=1", s)
+        fn = s[s.index("static void log_component_status"):]
+        fn = fn[:fn.index("\n}\n")]
+        self.assertIn("dlszika_wiring blocks=106", fn)
+        self.assertIn("source=%s", fn)
         # Menu/config remain unproven on console.
         self.assertIn("menu=install_once_configure_only_menu_only_unproven", s)
         self.assertIn("config=read_on_toggle_fnv1a64_reset_default_unproven", s)

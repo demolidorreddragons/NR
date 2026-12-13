@@ -77,7 +77,11 @@ enum class CededError : std::uint8_t {
 };
 const char* ceded_error_string(CededError) noexcept;
 // weights_path pode ser nullptr (so manifesto). require_ceded_profile
-// exige o grafo real provado 2026-12-12: 106 blocos / 157 tensores,
+// exige o grafo real provado 2026-12-12, nao so as contagens:
+// 106 blocos (Input/Conv64/Attention16/Linear16/LayerNorm8/
+// Output, attrs vazios, topo 0..105, no 104 "block70" ->
+// output_block), 157 tensores (153 pesos reference+40 no
+// framing medido, 3 entradas e 1 saida com shapes evidenciadas),
 // DLSS-NR 310.8.3, source_commit 9d08f41, total_weights_size
 // 147689898 e, com weights, tamanho+SHA evidenciados.
 // Fail-closed: chaves top-level/de tensor fora do schema real,
