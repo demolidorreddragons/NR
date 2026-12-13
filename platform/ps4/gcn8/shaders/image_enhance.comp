@@ -122,8 +122,6 @@ void main() {
     int b = int(packed & uint(mx));
     int excess = 6 * int(push.vibrance);
     if (hi - lo > mx / 2) excess /= 2;
-    if (r > g && g > b && r - b > mx / 16 && r - b < mx / 2)
-        excess = excess * 7 / 10;
     int gain = 1000 + excess;
     int avg = sum / 3;
 
@@ -132,20 +130,20 @@ void main() {
     int bb = clamp(avg + (b - avg) * gain / 1000, 0, mx);
     // DLSZIKA own residual MLP: 3 -> 4 integer leaky-ReLU -> 3.
     // Fixed weights mirror dlszika_own_neural.cpp exactly.
-    int luma = (212 * br + 715 * bg + 72 * bb) / mx;
+    int luma = (212 * br + 715 * bg + 72 * bb) >> (ten ? 10 : 8);
     int hi2 = max(br, max(bg, bb));
     int lo2 = min(br, min(bg, bb));
-    int sat = (hi2 - lo2) * 1000 / mx;
+    int sat = hi2 - lo2;
     int h0 = leaky_relu_permille(2 * luma - 1000);
     int h1 = leaky_relu_permille(1000 - 2 * luma);
     int h2 = leaky_relu_permille(2 * sat - 500);
-    int h3 = leaky_relu_permille(2 * (br - bb) * 1000 / mx);
+    int h3 = leaky_relu_permille(2 * (br - bb));
     int rr = (72*h0 - 40*h1 + 40*h2 + 88*h3);
     int rg = (64*h0 - 36*h1 + 32*h2);
     int rb = (56*h0 - 32*h1 + 32*h2 - 88*h3);
-    int nr = clamp(br + rr * mx / 1000000, 0, mx);
-    int ng = clamp(bg + rg * mx / 1000000, 0, mx);
-    int nb = clamp(bb + rb * mx / 1000000, 0, mx);
+    int nr = clamp(br + (rr * mx) >> 20, 0, mx);
+    int ng = clamp(bg + (rg * mx) >> 20, 0, mx);
+    int nb = clamp(bb + (rb * mx) >> 20, 0, mx);
     // Relevance: 1x = 1:1 vs base, 2x doubles, 10x = 10:1.
     nr = clamp((br + mult * nr) / (1 + mult), 0, mx);
     ng = clamp((bg + mult * ng) / (1 + mult), 0, mx);

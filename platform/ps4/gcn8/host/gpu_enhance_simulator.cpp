@@ -151,8 +151,6 @@ std::uint32_t simulate_enhance_pixel(
     std::int32_t excess =
         6 * static_cast<std::int32_t>(params.vibrance);
     if (hi - lo > mx / 2) excess /= 2;
-    if (r > g && g > b && r - b > mx / 16 && r - b < mx / 2)
-        excess = excess * 7 / 10;
     const std::int32_t gain = 1000 + excess;
     const std::int32_t avg = sum / 3;
 
@@ -169,17 +167,18 @@ std::uint32_t simulate_enhance_pixel(
         return x > 0 ? x : x / 8;
     };
     const std::int32_t luma =
-        (212 * base[0] + 715 * base[1] + 72 * base[2]) / mx;
+        (212 * base[0] + 715 * base[1] + 72 * base[2]) >>
+        (mx > 255 ? 10 : 8);
     std::int32_t hi2 = base[0], lo2 = base[0];
     for (int i = 1; i < 3; ++i) {
         if (base[i] > hi2) hi2 = base[i];
         if (base[i] < lo2) lo2 = base[i];
     }
-    const std::int32_t sat = (hi2 - lo2) * 1000 / mx;
+    const std::int32_t sat = hi2 - lo2;
     const std::int32_t h[4] = {
         relu(2 * luma - 1000), relu(1000 - 2 * luma),
         relu(2 * sat - 500),
-        relu(2 * (base[0] - base[2]) * 1000 / mx)};
+        relu(2 * (base[0] - base[2]))};
     const std::int32_t w[12] = {
         72, -40, 40, 88,
         64, -36, 32, 0,
@@ -193,7 +192,7 @@ std::uint32_t simulate_enhance_pixel(
         for (std::uint32_t j = 0; j < 4; ++j)
             residual += w[i * 4 + j] * h[j];
         const std::int32_t neural = clamp_chan(
-            base[i] + residual * mx / 1000000, mx);
+            base[i] + ((residual * mx) >> 20), mx);
         const std::int32_t v = clamp_chan(
             (base[i] + m * neural) / (1 + m), mx);
         out_px |= static_cast<std::uint32_t>(v)

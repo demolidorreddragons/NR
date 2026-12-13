@@ -109,23 +109,19 @@ std::int32_t enhance_channel(std::int32_t v, int channel,
     c -= c * (mx - c) / mx * p.deep_blacks / 200;
   return clamp_chan(c, mx);
 }
-// Vibrance damping variant: bit0 already saturated, bit1
-// skin-like (menu skin/HUD protection intent).
+// Vibrance damping variant: bit0 already saturated.
 int vibrance_variant(std::int32_t r, std::int32_t g,
                      std::int32_t b, std::int32_t mx) {
   const std::int32_t hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
   const std::int32_t lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
   int variant = 0;
   if (hi - lo > mx / 2) variant |= 1;
-  if (r > g && g > b && r - b > mx / 16 && r - b < mx / 2)
-    variant |= 2;
   return variant;
 }
 // Saturation excess (permille over 1000) for a variant.
 std::int32_t vibrance_excess(std::uint8_t vibrance, int variant) {
   std::int32_t excess = 6 * vibrance;
   if (variant & 1) excess /= 2;
-  if (variant & 2) excess = excess * 7 / 10;
   return excess;
 }
 struct Rgb {

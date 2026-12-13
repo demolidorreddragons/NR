@@ -78,17 +78,17 @@ void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
   g = clamp_chan(g, mx);
   b = clamp_chan(b, mx);
   const std::int32_t luma =
-      (212 * r + 715 * g + 72 * b) / mx;
+      (212 * r + 715 * g + 72 * b) >> (mx > 255 ? 10 : 8);
   const std::int32_t hi = r > g ? (r > b ? r : b)
                                 : (g > b ? g : b);
   const std::int32_t lo = r < g ? (r < b ? r : b)
                                 : (g < b ? g : b);
-  const std::int32_t sat = (hi - lo) * 1000 / mx;
+  const std::int32_t sat = hi - lo;
   const std::int32_t h[kDlszikaOwnHidden] = {
       leaky_relu_permille(2 * luma - 1000),
       leaky_relu_permille(1000 - 2 * luma),
       leaky_relu_permille(2 * sat - 500),
-      leaky_relu_permille(2 * (r - b) * 1000 / mx)};
+      leaky_relu_permille(2 * (r - b))};
   std::int32_t neural[3];
   const std::int32_t base[3] = {r, g, b};
   for (int c = 0; c < 3; ++c) {
@@ -97,7 +97,7 @@ void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
       residual_permille +=
           kWeights[c * kDlszikaOwnHidden + i] * h[i];
     neural[c] = clamp_chan(
-        base[c] + residual_permille * mx / 1000000,
+        base[c] + ((residual_permille * mx) >> 20),
         mx);
   }
   const std::uint32_t m =
