@@ -62,13 +62,13 @@ int leaky_relu_permille(int x) {
 int enhance_channel(int v, int temp_delta, int mx, int factor,
                     int veil_off, int mid) {
     int c = v + temp_delta - veil_off;
-    c = mid + (c - mid) * factor / 1000;
+    c = mid + (((c - mid) * factor) >> 10);
     if (c > 0 && c < mx) {
         // One division by the runtime mx (1023 or 255): identical value
         // to the CPU term, and smaller than two per-format constant
         // division sequences selected by ten_bit.
-        int q = c * (mx - c) / mx;
-        c -= q * int(push.deep_blacks) / 200;
+        int q = c * (mx - c) >> (mx > 255 ? 10 : 8);
+        c -= (q * int(push.deep_blacks)) >> 8;
     }
     return clamp(c, 0, mx);
 }
@@ -122,7 +122,7 @@ void main() {
     if (hi - lo > mx / 2) vib /= 2;
     // DLSZIKA own residual MLP: 3 -> 4 integer leaky-ReLU -> 3.
     // Fixed weights mirror dlszika_own_neural.cpp exactly.
-    int luma = (212 * br + 715 * bg + 72 * bb) >> (ten ? 10 : 8);
+    int luma = (54 * br + 182 * bg + 18 * bb) >> (ten ? 8 : 6);
     int sat = hi - lo;
     int h0 = leaky_relu_permille(2 * luma - 1000);
     int h1 = leaky_relu_permille(1000 - 2 * luma);
@@ -135,9 +135,10 @@ void main() {
     int ng = clamp(bg + ((rg * mx) >> 20) + ((bg - avg) * vib >> 8), 0, mx);
     int nb = clamp(bb + ((rb * mx) >> 20) + ((bb - avg) * vib >> 8), 0, mx);
     // Relevance: 1x = 1:1 vs base, 2x doubles, 10x = 10:1.
-    nr = clamp((br + mult * nr) / (1 + mult), 0, mx);
-    ng = clamp((bg + mult * ng) / (1 + mult), 0, mx);
-    nb = clamp((bb + mult * nb) / (1 + mult), 0, mx);
+    int recip = 65536 / (1 + mult);
+    nr = clamp(br + ((nr - br) * mult * recip >> 16), 0, mx);
+    ng = clamp(bg + ((ng - bg) * mult * recip >> 16), 0, mx);
+    nb = clamp(bb + ((nb - bb) * mult * recip >> 16), 0, mx);
     uint out_px = px & (ten ? 0xc0000000u : 0xff000000u);
     out_px |= uint(nr) << (2u * step);
     out_px |= uint(ng) << step;

@@ -28,12 +28,11 @@ std::int32_t enhance_channel(std::int32_t v,
                              std::int32_t veil_off, std::int32_t mid,
                              std::int32_t deep_blacks) noexcept {
     std::int32_t c = v + temp_delta - veil_off;
-    c = mid + (c - mid) * factor / 1000;
+    c = mid + (((c - mid) * factor) >> 10);
     if (c > 0 && c < mx) {
-        // .comp: int q = c * (mx - c) / mx;
-        //        c -= q * int(push.deep_blacks) / 200;
-        const std::int32_t q = c * (mx - c) / mx;
-        c -= q * deep_blacks / 200;
+        const std::int32_t q =
+            c * (mx - c) >> (mx > 255 ? 10 : 8);
+        c -= (q * deep_blacks) >> 8;
     }
     return clamp_chan(c, mx);
 }
@@ -157,8 +156,8 @@ std::uint32_t simulate_enhance_pixel(
         return x > 0 ? x : x / 8;
     };
     const std::int32_t luma =
-        (212 * base[0] + 715 * base[1] + 72 * base[2]) >>
-        (mx > 255 ? 10 : 8);
+        (54 * base[0] + 182 * base[1] + 18 * base[2]) >>
+        (mx > 255 ? 8 : 6);
     std::int32_t hi2 = base[0], lo2 = base[0];
     for (int i = 1; i < 3; ++i) {
         if (base[i] > hi2) hi2 = base[i];
@@ -186,7 +185,9 @@ std::uint32_t simulate_enhance_pixel(
                 ((base[i] - avg) * vib >> 8),
             mx);
         const std::int32_t v = clamp_chan(
-            (base[i] + m * neural) / (1 + m), mx);
+            base[i] + ((neural - base[i]) * m *
+                       (65536 / (1 + m)) >> 16),
+            mx);
         out_px |= static_cast<std::uint32_t>(v)
                   << ((2u - i) * step);
     }

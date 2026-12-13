@@ -104,9 +104,9 @@ std::int32_t enhance_channel(std::int32_t v, int channel,
       1000 + p.veil_reduction * 4 + p.clarity * 3;
   c -= p.veil_reduction * mx / 1000;
   const std::int32_t mid = mx / 2;
-  c = mid + (c - mid) * factor / 1000;
+  c = mid + (((c - mid) * factor) >> 10);
   if (c > 0 && c < mx)
-    c -= c * (mx - c) / mx * p.deep_blacks / 200;
+    c -= ((c * (mx - c) >> (mx > 255 ? 10 : 8)) * p.deep_blacks) >> 8;
   return clamp_chan(c, mx);
 }
 struct Rgb {

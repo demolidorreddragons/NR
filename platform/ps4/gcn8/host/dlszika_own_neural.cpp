@@ -19,7 +19,7 @@ constexpr std::int32_t kWeights[kDlszikaOwnWeightCount] = {
     64, -36, 32, 0,      // G residual
     56, -32, 32, -88,    // B residual
     // Feature audit constants (luma + scales + biases).
-    212, 715, 72, 2, 2, 500, 1000, 8, 1000};
+    54, 182, 18, 2, 2, 500, 1000, 8, 1000};
 
 std::int32_t clamp_chan(std::int32_t v,
                         std::int32_t mx) noexcept {
@@ -38,7 +38,9 @@ std::int32_t blend_channel(std::int32_t base,
                            std::int32_t mx) noexcept {
   const std::int32_t m =
       static_cast<std::int32_t>(multiplier);
-  return clamp_chan((base + m * neural) / (1 + m), mx);
+  return clamp_chan(
+      base + ((neural - base) * m * (65536 / (1 + m)) >> 16),
+      mx);
 }
 
 }  // namespace
@@ -79,7 +81,7 @@ void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
   g = clamp_chan(g, mx);
   b = clamp_chan(b, mx);
   const std::int32_t luma =
-      (212 * r + 715 * g + 72 * b) >> (mx > 255 ? 10 : 8);
+      (54 * r + 182 * g + 18 * b) >> (mx > 255 ? 8 : 6);
   const std::int32_t hi = r > g ? (r > b ? r : b)
                                 : (g > b ? g : b);
   const std::int32_t lo = r < g ? (r < b ? r : b)
