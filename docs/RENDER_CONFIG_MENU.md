@@ -90,8 +90,20 @@ temporal cache.
   synthesis is future device work behind the qualified
   framebuffer adapter.
 
-Persistence is versioned text (V6; V1-V5 still parse, absent
+- **Menu themes (Temas)**: the **THEMES** row opens a
+  submenu listing 10 menu-panel themes -- **Carbon Pro**
+  (the app default: dark carbon-weave panel, graphite
+  selection, teal accent), Midnight, Neon Cyan, Sunset,
+  Emerald, Violet, Crimson, Amber, Frost (light panel) and
+  Monochrome. Up/down previews the theme live, confirm
+  saves it, back discards the preview. The theme persists
+  in the config profile (the menu app's universal profile,
+  so it survives launches; the in-game menu follows the
+  title's saved theme). Reset returns to Carbon Pro. A
+  theme-only save does not flush the temporal cache.
+
+Persistence is versioned text (V7; V1-V6 still parse, absent
 fields taking the universal default -- deep lens before V5,
-default bubble size before V6). Corrupt data (including an
-out-of-range bubble style/size) clears the store and enables
-nothing by itself.
+default bubble size before V6, Carbon Pro before V7).
+Corrupt data (including an out-of-range bubble style/size/
+theme) clears the store and enables nothing by itself.

@@ -194,6 +194,11 @@ struct RuntimeFns {
     int32_t (*pad_open)(int32_t, int32_t, int32_t, void*);
     int32_t (*pad_get_handle)(int32_t, uint32_t, uint32_t);
     int32_t (*pad_read_state)(int32_t, OrbisPadData*);
+    // Teardown-only, resolved optionally (NULL = skip): a
+    // missing symbol must not keep the menu from opening,
+    // and process exit reclaims anything left behind.
+    int32_t (*pad_close)(int32_t);
+    int32_t (*release_direct_memory)(off_t, std::size_t);
 };
 
 int32_t load_module(const char* name) {
@@ -214,7 +219,8 @@ bool resolve_runtime(RuntimeFns* fns) {
     const int32_t user = load_module("libSceUserService.sprx");
     const int32_t pad = load_module("libScePad.sprx");
     if (kernel < 0 || user < 0 || pad < 0) return false;
-    return resolve(kernel, "sceKernelGetDirectMemorySize",
+    const bool ok =
+        resolve(kernel, "sceKernelGetDirectMemorySize",
                    &fns->get_direct_memory_size) &&
            resolve(kernel, "sceKernelAllocateDirectMemory",
                    &fns->allocate_direct_memory) &&
@@ -234,6 +240,11 @@ bool resolve_runtime(RuntimeFns* fns) {
            resolve(pad, "scePadOpen", &fns->pad_open) &&
            resolve(pad, "scePadGetHandle", &fns->pad_get_handle) &&
            resolve(pad, "scePadReadState", &fns->pad_read_state);
+    if (!ok) return false;
+    (void)resolve(pad, "scePadClose", &fns->pad_close);
+    (void)resolve(kernel, "sceKernelReleaseDirectMemory",
+                  &fns->release_direct_memory);
+    return true;
 }
 
 void load_store(RenderConfigStore* store) {
@@ -425,8 +436,8 @@ extern "C" int pne_menu_app_run(void) {
     OrbisKernelEqueue queue = 0;
     if (rt.create_equeue(&queue, "pne menu flips") != 0 ||
         vo.add_flip_event(queue, handle, nullptr) != 0) {
-        if (queue) (void)rt.delete_equeue(queue);
         vo.unregister_buffers(handle, 0);
+        if (queue) (void)rt.delete_equeue(queue);
         vo.close(handle);
         return menu_exit(16, "flip_event");
     }
@@ -442,10 +453,18 @@ extern "C" int pne_menu_app_run(void) {
     load_store(&store);
     RenderMenuState menu{};
     if (!render_menu_open(&menu, &store, kUniversalTitleKey)) {
-        (void)rt.delete_equeue(queue);
         vo.unregister_buffers(handle, 0);
+        (void)rt.delete_equeue(queue);
         vo.close(handle);
         return menu_exit(17, "menu_open");
+    }
+    {
+        // Theme proof line: reopening the app after saving a
+        // theme logs the persisted value (0 = Carbon Pro).
+        char line[64];
+        std::snprintf(line, sizeof(line), "menu theme=%u\n",
+                      static_cast<unsigned>(menu.pending.menu_theme));
+        menu_log(line);
     }
     // Last store known to be on disk. A failed file save
     // restores it (the model already mutated `store`) and
@@ -507,8 +526,8 @@ extern "C" int pne_menu_app_run(void) {
                 }
             }
         } else if (++frames_without_pad > kMaxFramesWithoutPad) {
-            (void)rt.delete_equeue(queue);
             vo.unregister_buffers(handle, 0);
+            (void)rt.delete_equeue(queue);
             vo.close(handle);
             return menu_exit(18, "no_pad_timeout");
         }
@@ -523,8 +542,8 @@ extern "C" int pne_menu_app_run(void) {
             // from a hang; give up loudly after ~2 s of
             // consecutive failures instead of looping forever.
             if (++flip_failures > 120) {
-                (void)rt.delete_equeue(queue);
                 vo.unregister_buffers(handle, 0);
+                (void)rt.delete_equeue(queue);
                 vo.close(handle);
                 return menu_exit(19, "submit_flip_failed");
             }
@@ -543,8 +562,12 @@ extern "C" int pne_menu_app_run(void) {
                                 &timeout_us) != 0 || out < 1)
             sceKernelUsleep(1000);
     }
-    (void)rt.delete_equeue(queue);
     vo.unregister_buffers(handle, 0);
+    (void)rt.delete_equeue(queue);
     vo.close(handle);
+    if (pad > 0 && rt.pad_close) (void)rt.pad_close(pad);
+    if (rt.release_direct_memory)
+        (void)rt.release_direct_memory(direct,
+                                       stride * kBufferCount);
     return menu_exit(0, "closed");
 }

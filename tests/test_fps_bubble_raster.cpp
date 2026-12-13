@@ -32,7 +32,8 @@ int main() {
     Rgba8Staging bad{nullptr, 640, 360, 640 * 4};
     assert(fps_bubble_rasterize(o, &bad) == 0);
     // Menu panel: closed draws nothing, open draws all rows
-    // with the selected row highlighted blue.
+    // in the Carbon Pro default theme (graphite selection,
+    // teal accent strip on the selected row's left edge).
     RenderMenuState menu;
     assert(render_menu_rasterize(menu, &s) == 0);
     menu.open = true;
@@ -43,14 +44,19 @@ int main() {
     assert(m == (640 / 3) * (360 / 24) *
                     static_cast<std::uint32_t>(RenderMenuRow::count));
     const std::uint8_t* sel =
-        &px[((360 / 16) * 640 + 640 / 32) * 4];
-    assert(sel[2] == 200 && sel[3] == 255);  // selected blue
-    // Row labels are drawn (white glyph pixels in label area).
+        &px[((360 / 32 + 2) * 640 + 640 / 32 + 640 / 3 / 2) * 4];
+    assert(sel[0] == 40 && sel[1] == 47 && sel[2] == 58 &&
+           sel[3] == 255);  // Carbon Pro graphite selection
+    const std::uint8_t* strip =
+        &px[((360 / 32 + 2) * 640 + 640 / 32) * 4];
+    assert(strip[0] == 45 && strip[1] == 212 &&
+           strip[2] == 191);  // Carbon Pro teal accent
+    // Row labels are drawn (near-white glyph pixels).
     bool label_white = false;
-    for (std::uint32_t y = 360 / 16; y < 360 / 16 + 360 / 24; ++y)
+    for (std::uint32_t y = 360 / 32; y < 360 / 32 + 360 / 24; ++y)
         for (std::uint32_t x = 640 / 32; x < 640 / 32 + 100; ++x) {
             const std::uint8_t* q = &px[(y * 640 + x) * 4];
-            if (q[0] == 255 && q[1] == 255 && q[2] == 255)
+            if (q[0] > 200 && q[1] > 200 && q[2] > 200)
                 label_white = true;
         }
     assert(label_white);
@@ -333,7 +339,7 @@ int main() {
         // Value area of row 0: right half of the panel.
         const std::uint32_t panel_w = 1920 / 3;
         const std::uint32_t x0 = 1920 / 32;
-        const std::uint32_t y0 = 1080 / 16;
+        const std::uint32_t y0 = 1080 / 32;
         const std::uint32_t row_h = 1080 / 24;
         bool value_differs = false;
         bool value_white = false;
@@ -344,11 +350,69 @@ int main() {
                 if (a[at] != b[at] || a[at + 1] != b[at + 1] ||
                     a[at + 2] != b[at + 2])
                     value_differs = true;
-                if (a[at] == 255 && a[at + 1] == 255 &&
-                    a[at + 2] == 255)
+                // Selected value is drawn in the theme
+                // accent (Carbon Pro teal, green > 200).
+                if (a[at + 1] > 200 && a[at] < 100)
                     value_white = true;
             }
         assert(value_white && value_differs);
+    }
+    // Themes: every theme renders the panel, palettes
+    // differ, and the Themes submenu draws header + 10 rows
+    // with the cursor preview changing pixels.
+    {
+        std::vector<std::uint8_t> a(1920 * 1080 * 4, 0);
+        std::vector<std::uint8_t> b(1920 * 1080 * 4, 0);
+        Rgba8Staging sa{a.data(), 1920, 1080, 1920 * 4};
+        Rgba8Staging sb{b.data(), 1920, 1080, 1920 * 4};
+        RenderMenuState menu;
+        menu.open = true;
+        menu.pending = universal_default_render_config(1);
+        menu.saved = menu.pending;
+        assert(menu.pending.menu_theme ==
+               MenuTheme::carbon_pro);
+        const std::uint32_t panel_px =
+            (1920 / 3) * (1080 / 24) *
+            static_cast<std::uint32_t>(RenderMenuRow::count);
+        for (int t = 0;
+             t < static_cast<int>(MenuTheme::count); ++t) {
+            std::fill(a.begin(), a.end(), 0);
+            menu.pending.menu_theme = static_cast<MenuTheme>(t);
+            assert(render_menu_rasterize(menu, &sa) == panel_px);
+        }
+        // Carbon Pro vs Frost panel pixels differ (dark/light).
+        menu.pending.menu_theme = MenuTheme::carbon_pro;
+        std::fill(a.begin(), a.end(), 0);
+        assert(render_menu_rasterize(menu, &sa) == panel_px);
+        menu.pending.menu_theme = MenuTheme::frost;
+        std::fill(b.begin(), b.end(), 0);
+        assert(render_menu_rasterize(menu, &sb) == panel_px);
+        assert(a != b);
+        // Invalid theme: palette falls back to Carbon Pro
+        // (selected-row pixel identical) but the THEMES row
+        // value reads INVALID, so the panels differ.
+        menu.pending.menu_theme = static_cast<MenuTheme>(99);
+        std::fill(b.begin(), b.end(), 0);
+        assert(render_menu_rasterize(menu, &sb) == panel_px);
+        const std::size_t sel_at =
+            ((1080 / 32 + 2) * 1920 + 1920 / 32 + 1920 / 3 / 2) * 4;
+        assert(a[sel_at] == b[sel_at] &&
+               a[sel_at + 1] == b[sel_at + 1] &&
+               a[sel_at + 2] == b[sel_at + 2]);
+        assert(a != b);
+        // Themes submenu: header + 10 theme rows.
+        menu.pending.menu_theme = MenuTheme::carbon_pro;
+        menu.themes_open = true;
+        menu.theme_cursor = 0;
+        std::fill(a.begin(), a.end(), 0);
+        assert(render_menu_rasterize(menu, &sa) ==
+               (1920 / 3) * (1080 / 24) * 11);
+        menu.theme_cursor = 8;
+        menu.pending.menu_theme = MenuTheme::frost;
+        std::fill(b.begin(), b.end(), 0);
+        assert(render_menu_rasterize(menu, &sb) ==
+               (1920 / 3) * (1080 / 24) * 11);
+        assert(a != b);
     }
     return 0;
 }

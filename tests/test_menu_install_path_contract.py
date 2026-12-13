@@ -50,6 +50,23 @@ assert installer.rindex("run_menu()") > installer.index("install_code = 2")
 # after a full-buffer fread (capacity-1 bytes exactly).
 assert installer.count("fgetc(in) != EOF") >= 2
 assert "Exact-fit is not oversize" in installer
+# Exit crash (PKG 019, klog 49156006239): returning from
+# main reaches musl _exit -> SIGSYS (signal 12). Every main
+# return must go through exit_app -> LoadExec("exit"),
+# resolved at runtime (no new direct eboot import).
+for token in ("sceSystemServiceLoadExec", 'load_exec("exit", NULL)',
+              "app exit code=%d via LoadExec exit",
+              "libSceSystemService.sprx"):
+    assert token in installer, token
+main_body = installer[installer.index("int main(void)"):]
+returns = re.findall(r"return ([^;]+);", main_body)
+assert returns and all(r.startswith("exit_app(") for r in returns), returns
+# Menu teardown: unregister VideoOut buffers before deleting
+# the flip equeue; pad/direct-memory released on close.
+assert menu.index("vo.unregister_buffers(handle, 0);\n    (void)rt.delete_equeue(queue);") >= 0
+for token in ("scePadClose", "sceKernelReleaseDirectMemory",
+              "menu theme=%u"):
+    assert token in menu, token
 print("menu install path contract PASS")
 
 # One shared FNV-1a fingerprint: installer marker, menu save
