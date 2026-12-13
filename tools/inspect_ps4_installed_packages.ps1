@@ -1,40 +1,24 @@
 $ErrorActionPreference = "Stop"
-if (-not $env:EVIDENCE_DIR -or -not (Test-Path -LiteralPath $env:EVIDENCE_DIR -PathType Container)) { throw "EVIDENCE_DIR is missing." }
-if (-not $env:PKGTOOL -or -not (Test-Path -LiteralPath $env:PKGTOOL -PathType Leaf)) { throw "Pinned OrbisPkgTool DLL is missing." }
-if (-not $env:RUNNER_TEMP) { throw "RUNNER_TEMP is missing." }
-$controlPath = Join-Path $env:EVIDENCE_DIR "control-plane-preflight.json"
-if (-not (Test-Path -LiteralPath $controlPath -PathType Leaf)) { throw "Control-plane evidence manifest is missing." }
-$control = Get-Content -LiteralPath $controlPath -Raw | ConvertFrom-Json
-if ($control.schema -ne "nr.ps4.control-plane-preflight.v3") { throw "Unexpected control-plane evidence schema." }
-if (-not $env:EXPECTED_PREFLIGHT_RUN_ID -or [string]$control.preflight_run_id -ne $env:EXPECTED_PREFLIGHT_RUN_ID) { throw "Evidence artifact does not belong to the triggering preflight run." }
-if ([string]$control.collector_commit -notmatch "^[a-fA-F0-9]{40}$") { throw "Collector source commit is missing from evidence manifest." }
-if ($env:EXPECTED_COLLECTOR_COMMIT -and [string]$control.collector_commit -ne $env:EXPECTED_COLLECTOR_COMMIT) { throw "Inspector source revision does not match the collector commit in the evidence manifest." }
-$entries = @($control.ftp_evidence)
-$output = Join-Path $env:GITHUB_WORKSPACE "installed-package-inspection"
-New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
+# Create the output directory and failure reporter before any validation:
+# inspection runs kept failing with no artifact at all because early and
+# optional-target throws happened before installed-package-inspection.json
+# existed, erasing the exact reason. Every failure path below now leaves
+# that report first; required failures still throw (fail-closed).
+$workspaceRoot = if ($env:GITHUB_WORKSPACE) { $env:GITHUB_WORKSPACE } else { (Get-Location).Path }
+$output = Join-Path $workspaceRoot "installed-package-inspection"
+New-Item -ItemType Directory -Path $output -Force -ErrorAction Stop | Out-Null
 $results = [System.Collections.Generic.List[object]]::new()
-
-function Get-EvidenceEntry([string]$remotePath) {
-  return $entries | Where-Object { $_.operation -eq "GET" -and $_.path -eq $remotePath } | Select-Object -First 1
-}
-function Get-ListingEntry([string]$remotePath) {
-  return $entries | Where-Object { $_.operation -eq "LIST" -and $_.path -eq $remotePath } | Select-Object -First 1
-}
-
+$control = $null
+$entries = @()
 function Write-FailureReport([string]$reason, [string]$detail) {
-  # A required-evidence failure must leave a diagnostic artifact: the
-  # workflow uploads installed-package-inspection/* with if: always(),
-  # but a bare throw before any output file exists uploads nothing and
-  # the collector verdict is lost. Report first, then the caller throws;
-  # the gate stays fail-closed.
   $failure = [ordered]@{
     schema="nr.ps4.installed-package-inspection.v1"
     status="fail"
     reason=$reason
     detail=$detail
     inspected_utc=[DateTime]::UtcNow.ToString("o")
-    preflight_run_id=$control.preflight_run_id
-    collector_commit=$control.collector_commit
+    preflight_run_id=$(if ($control) { $control.preflight_run_id } else { $env:EXPECTED_PREFLIGHT_RUN_ID })
+    collector_commit=$(if ($control) { $control.collector_commit } else { $env:EXPECTED_COLLECTOR_COMMIT })
     results=@($results)
     hardware_validation="not_performed"
   }
@@ -42,6 +26,28 @@ function Write-FailureReport([string]$reason, [string]$detail) {
   [IO.File]::WriteAllText((Join-Path $output "installed-package-inspection.json"),$json,[Text.UTF8Encoding]::new($false))
   if ($env:GITHUB_STEP_SUMMARY) { $json | Set-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 }
   Write-Host $json
+}
+function Fail-Inspection([string]$reason, [string]$detail) {
+  Write-FailureReport $reason $detail
+  throw $detail
+}
+if (-not $env:EVIDENCE_DIR -or -not (Test-Path -LiteralPath $env:EVIDENCE_DIR -PathType Container)) { Fail-Inspection "evidence_dir_missing" "EVIDENCE_DIR is missing." }
+if (-not $env:PKGTOOL -or -not (Test-Path -LiteralPath $env:PKGTOOL -PathType Leaf)) { Fail-Inspection "pkgtool_missing" "Pinned OrbisPkgTool DLL is missing." }
+if (-not $env:RUNNER_TEMP) { Fail-Inspection "runner_temp_missing" "RUNNER_TEMP is missing." }
+$controlPath = Join-Path $env:EVIDENCE_DIR "control-plane-preflight.json"
+if (-not (Test-Path -LiteralPath $controlPath -PathType Leaf)) { Fail-Inspection "evidence_manifest_missing" "Control-plane evidence manifest is missing." }
+try { $control = Get-Content -LiteralPath $controlPath -Raw | ConvertFrom-Json }
+catch { Fail-Inspection "evidence_manifest_unparseable" "Control-plane evidence manifest is not valid JSON: $($_.Exception.Message)" }
+if ($control.schema -ne "nr.ps4.control-plane-preflight.v3") { Fail-Inspection "evidence_schema_unexpected" "Unexpected control-plane evidence schema: $($control.schema)" }
+if (-not $env:EXPECTED_PREFLIGHT_RUN_ID -or [string]$control.preflight_run_id -ne $env:EXPECTED_PREFLIGHT_RUN_ID) { Fail-Inspection "evidence_run_mismatch" "Evidence artifact does not belong to the triggering preflight run." }
+if ([string]$control.collector_commit -notmatch "^[a-fA-F0-9]{40}$") { Fail-Inspection "collector_commit_missing" "Collector source commit is missing from evidence manifest." }
+if ($env:EXPECTED_COLLECTOR_COMMIT -and [string]$control.collector_commit -ne $env:EXPECTED_COLLECTOR_COMMIT) { Fail-Inspection "collector_commit_mismatch" "Inspector source revision does not match the collector commit in the evidence manifest." }
+$entries = @($control.ftp_evidence)
+function Get-EvidenceEntry([string]$remotePath) {
+  return $entries | Where-Object { $_.operation -eq "GET" -and $_.path -eq $remotePath } | Select-Object -First 1
+}
+function Get-ListingEntry([string]$remotePath) {
+  return $entries | Where-Object { $_.operation -eq "LIST" -and $_.path -eq $remotePath } | Select-Object -First 1
 }
 
 $targets = @(
@@ -90,10 +96,18 @@ foreach ($target in $targets) {
     continue
   }
   $pkg = Join-Path $env:EVIDENCE_DIR $entry.local_file
-  if (-not (Test-Path -LiteralPath $pkg -PathType Leaf)) { if ($target.required) { Write-FailureReport "evidence_file_missing" "$($target.path) local_file=$($entry.local_file) collector_result=$($entry.result)" }; throw "Evidence file missing: $($entry.local_file)" }
+  if (-not (Test-Path -LiteralPath $pkg -PathType Leaf)) {
+    $results.Add([pscustomobject]@{remote_path=$target.path;role=$target.role;status="evidence_file_missing";required=$target.required;collector_result=[string]$entry.result})
+    if ($target.required) { Fail-Inspection "evidence_file_missing" "$($target.path) local_file=$($entry.local_file) collector_result=$($entry.result)" }
+    continue
+  }
   $size = (Get-Item -LiteralPath $pkg).Length
   $hash = (Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash.ToLowerInvariant()
-  if ($size -ne [int64]$entry.local_bytes -or $hash -ne [string]$entry.sha256) { if ($target.required) { Write-FailureReport "evidence_identity_mismatch" "$($target.path) collector_result=$($entry.result) local_bytes=$size manifest_bytes=$($entry.local_bytes)" }; throw "Local artifact identity differs from collector manifest: $($target.path)" }
+  if ($size -ne [int64]$entry.local_bytes -or $hash -ne [string]$entry.sha256) {
+    $results.Add([pscustomobject]@{remote_path=$target.path;role=$target.role;status="evidence_identity_mismatch";bytes=$size;sha256=$hash;required=$target.required;collector_result=[string]$entry.result})
+    if ($target.required) { Fail-Inspection "evidence_identity_mismatch" "$($target.path) collector_result=$($entry.result) local_bytes=$size manifest_bytes=$($entry.local_bytes)" }
+    continue
+  }
   if ($entry.result -ne "ok") {
     $results.Add([pscustomobject]@{remote_path=$target.path;role=$target.role;status=$entry.result;bytes=$size;sha256=$hash;required=$target.required})
     if ($target.required) { Write-FailureReport "snapshot_not_size_stable" "$($target.path) collector_result=$($entry.result) bytes=$size"; throw "Required installed app.pkg snapshot is not size-stable (collector_result=$($entry.result) bytes=$size)." }
@@ -124,7 +138,11 @@ foreach ($target in $targets) {
     continue
   }
   $sfoText = (dotnet $env:PKGTOOL sfo read $sfo.FullName 2>&1) -join [Environment]::NewLine
-  if ($LASTEXITCODE -ne 0) { throw "PARAM.SFO parser failed for $($target.path)." }
+  if ($LASTEXITCODE -ne 0) {
+    $results.Add([pscustomobject]@{remote_path=$target.path;role=$target.role;status="param_sfo_parser_failed";bytes=$size;sha256=$hash;required=$target.required})
+    if ($target.required) { Fail-Inspection "param_sfo_parser_failed" "$($target.path) bytes=$size sha256=$hash" }
+    continue
+  }
   $sfoText | Out-File -LiteralPath (Join-Path $output ($stem + ".param-sfo.txt")) -Encoding utf8
   $appVerMatch = [regex]::Match($sfoText, '(?m)^APP_VER\s*=\s*([^\r\n]+)')
   $versionMatch = [regex]::Match($sfoText, '(?m)^VERSION\s*=\s*([^\r\n]+)')
@@ -193,10 +211,10 @@ foreach ($path in $prxSnapshotPaths) {
     continue
   }
   $file = Join-Path $env:EVIDENCE_DIR $entry.local_file
-  if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "PRX evidence file is missing: $($entry.local_file)" }
+  if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { $prxSnapshots.Add([pscustomobject]@{remote_path=$path;status="evidence_file_missing"}); continue }
   $bytes = (Get-Item -LiteralPath $file).Length
   $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-  if ($bytes -ne [int64]$entry.local_bytes -or $hash -ne [string]$entry.sha256) { throw "PRX evidence differs from collector manifest: $path" }
+  if ($bytes -ne [int64]$entry.local_bytes -or $hash -ne [string]$entry.sha256) { $prxSnapshots.Add([pscustomobject]@{remote_path=$path;status="evidence_identity_mismatch";bytes=$bytes;sha256=$hash}); continue }
   $fileName = [IO.Path]::GetFileName($path)
   $listingSize = Get-PluginListingSize $fileName
   $listGetMatch = if ($null -ne $listingSize) { $listingSize -eq $bytes } else { $null }
@@ -233,9 +251,10 @@ foreach ($path in $pluginsIniPaths) {
     continue
   }
   $pluginsIniPath = Join-Path $env:EVIDENCE_DIR $entry.local_file
+  if (-not (Test-Path -LiteralPath $pluginsIniPath -PathType Leaf)) { $pluginsIniSnapshots.Add([pscustomobject]@{remote_path=$path;status="evidence_file_missing"}); continue }
   $pluginsIniBytes = (Get-Item -LiteralPath $pluginsIniPath).Length
   $pluginsIniHash = (Get-FileHash -LiteralPath $pluginsIniPath -Algorithm SHA256).Hash.ToLowerInvariant()
-  if ($pluginsIniBytes -ne [int64]$entry.local_bytes -or $pluginsIniHash -ne [string]$entry.sha256) { throw "plugins.ini evidence differs from collector manifest: $path" }
+  if ($pluginsIniBytes -ne [int64]$entry.local_bytes -or $pluginsIniHash -ne [string]$entry.sha256) { $pluginsIniSnapshots.Add([pscustomobject]@{remote_path=$path;status="evidence_identity_mismatch";bytes=$pluginsIniBytes;sha256=$pluginsIniHash}); continue }
   $pluginsIniText = Get-Content -LiteralPath $pluginsIniPath -Raw
   $registers = [regex]::IsMatch($pluginsIniText, '(?im)^\s*/data/GoldHEN/plugins/ps4_neural_engine\.prx\s*\z')
   $pluginsIniSnapshots.Add([pscustomobject]@{remote_path=$path;status="ok";bytes=$pluginsIniBytes;sha256=$pluginsIniHash;registers_nr_prx=[bool]$registers})
@@ -287,5 +306,5 @@ $report = [ordered]@{
 }
 $json = $report | ConvertTo-Json -Depth 10
 [IO.File]::WriteAllText((Join-Path $output "installed-package-inspection.json"),$json,[Text.UTF8Encoding]::new($false))
-$json | Set-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+if ($env:GITHUB_STEP_SUMMARY) { $json | Set-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 }
 Write-Host $json
