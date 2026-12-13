@@ -27,8 +27,11 @@ constexpr std::int32_t kTenthsPerDegree = 10;
 constexpr std::uint32_t kFrameTime30FpsUs = 33333;
 constexpr std::uint32_t kFrameTime60FpsUs = 16667;
 
-// Serialized store: V7 has 21 fields per entry (menu theme
-// last); older versions fewer, theme defaulting to Carbon Pro.
+// Serialized store: V8 has 21 fields per entry (menu theme
+// last, in Deniz's exact theme order); V7 also has 21 but
+// its theme values used the old order, so they migrate to
+// the nearest V8 theme on load. Older versions have fewer
+// fields, theme defaulting to Carbon Pro.
 constexpr int kMaxSerializedFields = 21;
 constexpr std::size_t kSerializedEntryScratchBytes = 128;
 constexpr std::uint64_t kSerializedBoolMax = 1;
@@ -106,6 +109,7 @@ RenderMenuVerdict verdict_for(const RenderMenuState& state) noexcept {
     return verdict;
 }
 
+constexpr char kHeaderV8[] = "PNE_RENDER_CONFIG_V8\n";
 constexpr char kHeaderV7[] = "PNE_RENDER_CONFIG_V7\n";
 constexpr char kHeaderV6[] = "PNE_RENDER_CONFIG_V6\n";
 constexpr char kHeaderV5[] = "PNE_RENDER_CONFIG_V5\n";
@@ -113,6 +117,29 @@ constexpr char kHeaderV4[] = "PNE_RENDER_CONFIG_V4\n";
 constexpr char kHeaderV3[] = "PNE_RENDER_CONFIG_V3\n";
 constexpr char kHeaderV2[] = "PNE_RENDER_CONFIG_V2\n";
 constexpr char kHeaderV1[] = "PNE_RENDER_CONFIG_V1\n";
+
+// V7 theme values (old order: Carbon Pro, Midnight, Neon
+// Cyan, Sunset, Emerald, Violet, Crimson, Amber, Frost,
+// Monochrome) mapped to the nearest V8 theme by hue/mood,
+// so a saved V7 theme -- above all the Carbon Pro default
+// (0) -- does not silently become a different theme.
+MenuTheme migrate_v7_theme(std::uint64_t value) noexcept {
+    static constexpr MenuTheme kV7ToV8[] = {
+        MenuTheme::carbon_pro,   // Carbon Pro -> Carbon Pro
+        MenuTheme::deep_lens,    // Midnight -> Deep Lens
+        MenuTheme::cyber_hud,    // Neon Cyan -> Cyber HUD
+        MenuTheme::sunset,       // Sunset -> Sunset
+        MenuTheme::aurora,       // Emerald -> Aurora
+        MenuTheme::neon_jelly,   // Violet -> Neon Jelly
+        MenuTheme::sunset,       // Crimson -> Sunset (warm)
+        MenuTheme::goldhen_dark, // Amber -> GoldHEN Dark
+        MenuTheme::apple_glass,  // Frost -> Apple Glass
+        MenuTheme::carbon_pro,   // Monochrome -> Carbon Pro
+    };
+    return value < static_cast<std::uint64_t>(MenuTheme::count)
+               ? kV7ToV8[value]
+               : MenuTheme::carbon_pro;
+}
 
 template <std::size_t N>
 bool consume_header(const char*& p, std::size_t length,
@@ -126,6 +153,7 @@ bool consume_header(const char*& p, std::size_t length,
 
 int serialized_field_count(int version) noexcept {
     switch (version) {
+        case 8:
         case 7: return 21;
         case 6: return 20;
         case 5: return 19;
@@ -345,9 +373,9 @@ std::size_t render_config_store_serialize(
     std::size_t capacity) noexcept {
     if (out != nullptr && capacity > 0) out[0] = '\0';
     if (!store_sane(store)) return 0;
-    char scratch[sizeof(kHeaderV7) +
+    char scratch[sizeof(kHeaderV8) +
                  kMaxTitleRenderConfigs * kSerializedEntryScratchBytes];
-    int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV7);
+    int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV8);
     if (n < 0) return 0;
     std::size_t used = static_cast<std::size_t>(n);
     for (std::size_t i = 0; i < store->count; ++i) {
@@ -397,7 +425,9 @@ bool render_config_store_deserialize(RenderConfigStore* store,
     const char* p = text;
     const char* end = text + length;
     int version = 1;
-    if (consume_header(p, length, kHeaderV7)) {
+    if (consume_header(p, length, kHeaderV8)) {
+        version = 8;
+    } else if (consume_header(p, length, kHeaderV7)) {
         version = 7;
     } else if (consume_header(p, length, kHeaderV6)) {
         version = 6;
@@ -457,7 +487,7 @@ bool render_config_store_deserialize(RenderConfigStore* store,
                             BubbleStyle::count) ||
                         (version >= 6 &&
                          fields[19] >= kBubbleSizeCount) ||
-                        (version == 7 &&
+                        (version >= 7 &&
                          fields[20] >= static_cast<std::uint64_t>(
                              MenuTheme::count))))))) {
                     return false;
@@ -487,9 +517,12 @@ bool render_config_store_deserialize(RenderConfigStore* store,
                     config.bubble_size_index =
                         static_cast<std::uint8_t>(fields[19]);
                 }
-                if (version == 7) {
+                if (version >= 8) {
                     config.menu_theme =
                         static_cast<MenuTheme>(fields[20]);
+                } else if (version == 7) {
+                    config.menu_theme =
+                        migrate_v7_theme(fields[20]);
                 }
                 // Older versions: absent fields take the
                 // universal default already in `config`
@@ -631,10 +664,15 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
             break;
         }
         case RenderMenuRow::themes: {
+            // Deniz's exact theme order (menu font is
+            // uppercase): Apple Glass, PS5 Clean, Neon
+            // Jelly, Carbon Pro, Aurora, Minimal White,
+            // Cyber HUD, Sunset, Deep Lens, GoldHEN Dark.
             static const char* const kThemeNames[] = {
-                "CARBON PRO", "MIDNIGHT", "NEON CYAN", "SUNSET",
-                "EMERALD",    "VIOLET",   "CRIMSON",   "AMBER",
-                "FROST",      "MONOCHROME"};
+                "APPLE GLASS", "PS5 CLEAN",   "NEON JELLY",
+                "CARBON PRO",  "AURORA",      "MINIMAL WHITE",
+                "CYBER HUD",   "SUNSET",      "DEEP LENS",
+                "GOLDHEN DARK"};
             static_assert(sizeof(kThemeNames) /
                                   sizeof(kThemeNames[0]) ==
                               static_cast<std::size_t>(

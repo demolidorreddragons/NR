@@ -182,11 +182,13 @@ system to close the process instead of falling through to
 before deleting the flip equeue and releases pad/direct
 memory on close. Not yet proven on console.
 
-Same change: menu themes. Carbon Pro is the default menu
-theme; the THEMES row opens a submenu with 10 themes
-(Carbon Pro, Midnight, Neon Cyan, Sunset, Emerald, Violet,
-Crimson, Amber, Frost, Monochrome), live preview on
-up/down, confirm saves, back discards. The theme persists
-in the config store (format V7; V1-V6 configs open in
-Carbon Pro) and the menu log records `menu theme=<n>` on
-entry. See docs/RENDER_CONFIG_MENU.md.
+Same change: menu themes. The THEMES row opens a submenu
+with the 10 themes in Deniz's exact order (1 Apple Glass,
+2 PS5 Clean, 3 Neon Jelly, 4 Carbon Pro -- the default,
+5 Aurora, 6 Minimal White, 7 Cyber HUD, 8 Sunset,
+9 Deep Lens, 10 GoldHEN Dark), live preview on up/down,
+confirm saves, back discards. The theme persists in the
+config store (format V8; V1-V6 configs open in Carbon Pro
+and V7 theme values migrate to the nearest theme) and the
+menu log records `menu theme=<n>` on entry (3 = Carbon
+Pro). See docs/RENDER_CONFIG_MENU.md.

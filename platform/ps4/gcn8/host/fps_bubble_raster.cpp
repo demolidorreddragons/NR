@@ -452,66 +452,70 @@ std::uint32_t row_value_percent_clamped(
 }
 }  // namespace
 
-// Menu theme palettes (MenuTheme): panel, carbon-weave alt
-// (Carbon Pro only), selected row, accent (bar/frame/value),
-// text, muted text. Frost is the one light theme.
+// Menu theme palettes (MenuTheme, Deniz's exact order):
+// panel, carbon-weave alt (Carbon Pro only), selected row,
+// accent (bar/frame/value), text, muted text. Apple Glass,
+// PS5 Clean and Minimal White are the light themes (dark
+// text); the rest are dark panels with light text, each
+// accent matching its name.
 struct MenuPalette {
     Rgba panel, weave, selected, accent, text, muted;
     bool carbon_weave;
 };
 MenuPalette menu_palette(MenuTheme theme) noexcept {
     switch (theme) {
-        case MenuTheme::carbon_pro:
+        case MenuTheme::apple_glass:  // frosted light glass
+            return {{222, 230, 240, 255}, {222, 230, 240, 255},
+                    {190, 214, 242, 255}, {0, 122, 255, 255},
+                    {28, 28, 30, 255}, {92, 102, 116, 255},
+                    false};
+        case MenuTheme::ps5_clean:  // clean white, PS blue
+            return {{245, 247, 250, 255}, {245, 247, 250, 255},
+                    {214, 229, 250, 255}, {0, 112, 204, 255},
+                    {17, 24, 39, 255}, {100, 116, 139, 255},
+                    false};
+        case MenuTheme::neon_jelly:  // purple jelly, pink neon
+            return {{28, 8, 42, 255}, {28, 8, 42, 255},
+                    {92, 30, 140, 255}, {255, 45, 149, 255},
+                    {253, 244, 255, 255}, {216, 180, 254, 255},
+                    false};
+        case MenuTheme::carbon_pro:  // default, carbon weave
             return {{18, 20, 24, 255}, {28, 31, 38, 255},
                     {40, 47, 58, 255}, {45, 212, 191, 255},
                     {245, 247, 250, 255}, {148, 163, 184, 255},
                     true};
-        case MenuTheme::midnight:
-            return {{10, 16, 38, 255}, {10, 16, 38, 255},
-                    {30, 58, 138, 255}, {96, 165, 250, 255},
-                    {239, 246, 255, 255}, {147, 197, 253, 255},
+        case MenuTheme::aurora:  // northern-lights green
+            return {{4, 34, 34, 255}, {4, 34, 34, 255},
+                    {16, 86, 66, 255}, {110, 231, 160, 255},
+                    {240, 253, 244, 255}, {150, 220, 190, 255},
                     false};
-        case MenuTheme::neon_cyan:
-            return {{2, 24, 32, 255}, {2, 24, 32, 255},
-                    {8, 74, 90, 255}, {34, 211, 238, 255},
-                    {236, 254, 255, 255}, {103, 232, 249, 255},
+        case MenuTheme::minimal_white:  // plain white/black
+            return {{255, 255, 255, 255}, {255, 255, 255, 255},
+                    {229, 231, 235, 255}, {17, 24, 39, 255},
+                    {17, 24, 39, 255}, {107, 114, 128, 255},
                     false};
-        case MenuTheme::sunset:
+        case MenuTheme::cyber_hud:  // black HUD, cyan lines
+            return {{2, 14, 18, 255}, {2, 14, 18, 255},
+                    {8, 52, 64, 255}, {0, 255, 255, 255},
+                    {207, 250, 254, 255}, {103, 232, 249, 255},
+                    false};
+        case MenuTheme::sunset:  // warm dusk orange
             return {{42, 18, 16, 255}, {42, 18, 16, 255},
                     {124, 45, 18, 255}, {251, 146, 60, 255},
                     {255, 247, 237, 255}, {253, 186, 116, 255},
                     false};
-        case MenuTheme::emerald:
-            return {{6, 32, 24, 255}, {6, 32, 24, 255},
-                    {6, 78, 59, 255}, {52, 211, 153, 255},
-                    {236, 253, 245, 255}, {110, 231, 183, 255},
+        case MenuTheme::deep_lens:  // deep blue glass lens
+            return {{8, 22, 52, 255}, {8, 22, 52, 255},
+                    {30, 62, 126, 255}, {125, 211, 252, 255},
+                    {240, 249, 255, 255}, {147, 197, 253, 255},
                     false};
-        case MenuTheme::violet:
-            return {{30, 16, 52, 255}, {30, 16, 52, 255},
-                    {76, 29, 149, 255}, {192, 132, 252, 255},
-                    {245, 243, 255, 255}, {196, 181, 253, 255},
+        case MenuTheme::goldhen_dark:  // black and gold
+            return {{18, 15, 8, 255}, {18, 15, 8, 255},
+                    {74, 58, 18, 255}, {251, 191, 36, 255},
+                    {255, 251, 235, 255}, {217, 199, 160, 255},
                     false};
-        case MenuTheme::crimson:
-            return {{42, 10, 16, 255}, {42, 10, 16, 255},
-                    {127, 29, 29, 255}, {248, 113, 113, 255},
-                    {254, 242, 242, 255}, {252, 165, 165, 255},
-                    false};
-        case MenuTheme::amber:
-            return {{40, 28, 6, 255}, {40, 28, 6, 255},
-                    {120, 80, 10, 255}, {251, 191, 36, 255},
-                    {255, 251, 235, 255}, {252, 211, 77, 255},
-                    false};
-        case MenuTheme::frost:
-            return {{226, 232, 240, 255}, {226, 232, 240, 255},
-                    {186, 220, 245, 255}, {2, 132, 199, 255},
-                    {15, 23, 42, 255}, {71, 85, 105, 255},
-                    false};
-        case MenuTheme::monochrome:
         case MenuTheme::count:
-            return {{24, 24, 24, 255}, {24, 24, 24, 255},
-                    {64, 64, 64, 255}, {255, 255, 255, 255},
-                    {255, 255, 255, 255}, {163, 163, 163, 255},
-                    false};
+            return menu_palette(MenuTheme::carbon_pro);
     }
     return menu_palette(MenuTheme::carbon_pro);
 }
@@ -556,7 +560,7 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
     // AUTO, or 30 from UNLOCKED. Font scale follows the row
     // height (the old fixed scale 2 was 6x10 px glyphs on a
     // 2160p panel), shrunk until the longest label and the
-    // longest value ("STRONG FRAME") both fit their areas.
+    // longest value ("MINIMAL WHITE") both fit their areas.
     const std::uint32_t label_w = panel_w * 52 / 100;
     const std::uint32_t value_w = panel_w - label_w - 8;
     std::uint32_t scale = row_h / 14;
@@ -564,7 +568,7 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
     if (scale > 8) scale = 8;
     while (scale > 1 &&
            (overlay_text_width("BUBBLE STYLE", scale) > label_w ||
-            overlay_text_width("STRONG FRAME", scale) > value_w ||
+            overlay_text_width("MINIMAL WHITE", scale) > value_w ||
             5 * scale > row_h))
         --scale;
     const std::uint32_t bar_h = row_h >= 12 ? 3 : 1;
