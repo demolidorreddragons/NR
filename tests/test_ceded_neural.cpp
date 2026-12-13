@@ -1,6 +1,7 @@
 #include "ceded_neural.h"
 #include "packed_model_loader.h"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -226,7 +227,14 @@ int main() {
     CHECK(std::fabs(ln[0] + 1) < 1e-3 && std::fabs(ln[1] - 1) < 1e-3);
     float att[2] = {};
     float q[2] = {1, 0}, kk[2] = {1, 0}, vv[2] = {5, 7};
-    CHECK(ceded_attention_reference(q, kk, vv, 1, 2, att));
+    CHECK(ceded_attention_reference(q, kk, vv, 1, 2, 0.5f, att));
+    CHECK(!ceded_attention_reference(q, kk, vv, 1, 2, NAN, att));
+    {  // scale is applied: seq=2, scale 0 -> uniform average
+      float q2[2] = {10, 0}, k2[4] = {1, 0, 0, 1},
+            v2[4] = {2, 4, 6, 8}, o2[2] = {};
+      CHECK(ceded_attention_reference(q2, k2, v2, 2, 2, 0.0f, o2));
+      CHECK(o2[0] == 4 && o2[1] == 6);
+    }
     CHECK(att[0] == 5 && att[1] == 7);
     float cin[4] = {1, 2, 3, 4}, cw[1] = {1}, cout[4] = {};
     CHECK(ceded_conv2d_reference(cin, cw, nullptr, 1, 2, 2, 1, 1, 1,
@@ -251,17 +259,24 @@ int main() {
     CHECK(wiring.nodes.size() == 3 && !wiring.dispatch_allowed);
     CHECK(wiring.weight_refs == 1 && wiring.input_refs == 1 &&
           wiring.output_refs == 1);
-    CHECK(wiring.resolved_refs == 4 && wiring.unresolved_refs == 1);
+    CHECK(wiring.resolved_refs == 5 && wiring.unresolved_refs == 0);
+    CHECK(wiring.block_refs == 1);  // output_block <- "block0"
     CHECK(wiring.nodes[1].weight_bytes == 16 &&
           wiring.nodes[1].weight_tensors.size() == 1);
     using B = CededWiringBlocker;
     CHECK(wiring.nodes[1].blockers & (std::uint32_t)B::attrs_empty);
     CHECK(wiring.nodes[1].blockers & (std::uint32_t)B::kernel_geometry);
     CHECK(wiring.nodes[1].blockers & (std::uint32_t)B::activation_source);
-    CHECK(wiring.nodes[2].blockers & (std::uint32_t)B::unresolved_reference);
+    CHECK(!(wiring.nodes[2].blockers &
+            (std::uint32_t)B::unresolved_reference));
     CHECK(ceded_wiring_log_line(wiring) ==
-          "dlszika_wiring blocks=3 resolved=4 unresolved=1 "
-          "weight_refs=1 dispatch=0");
+          "dlszika_wiring blocks=3 resolved=5 unresolved=0 "
+          "weight_refs=1 block_refs=1 dispatch=0");
+    wm.blocks[2].inputs = {"no_such_block"};
+    CHECK(ceded_wiring_plan(wm, &wiring));
+    CHECK(wiring.unresolved_refs == 1 && wiring.block_refs == 0);
+    CHECK(wiring.nodes[2].blockers &
+          (std::uint32_t)B::unresolved_reference);
     wm.blocks[1].op = "Bogus";
     CHECK(!ceded_wiring_plan(wm, &wiring));  // unknown op fails
   }
@@ -329,27 +344,40 @@ int main() {
     CHECK(!ceded_record_layout("block99.layer0.layer", &bogus));
     CHECK(!ceded_record_layout("input_color", &bogus));
   }
-  {  // Derivation over a synthetic model shaped like the evidence:
-     // every record reference+40, contiguous slices from 5536
-     // (extent = 5536 + total), output fed by block name block70.
+  {  // Derivation over a synthetic model shaped like the real
+     // manifest (discovery 2026-12-12): lexicographic name
+     // order, first offset 67, every gap 16 + len(next name),
+     // every record reference+40, blend_scale owner mismatch
+     // (declared block_id 0, name owner 70), extent = file+24.
     CededModel dm;
-    std::uint64_t off = 5536;
-    for (auto& kv : pne::gcn8::packed_reference_layout_sizes()) {
+    dm.weights_bytes = kCededWeightsBytes;
+    const auto ref_sizes =
+        pne::gcn8::packed_reference_layout_sizes();
+    std::vector<std::pair<std::string, std::uint64_t>> recs(
+        ref_sizes.begin(), ref_sizes.end());
+    std::sort(recs.begin(), recs.end());
+    std::uint64_t off = 67;
+    for (auto& kv : recs) {
       CededRecordLayout l;
       CHECK(ceded_record_layout(kv.first, &l));
       CededTensor t;
       t.name = kv.first;
-      t.block_id = l.owner;
+      t.block_id = l.param == "blend_scale" ? 0 : l.owner;
       t.dtype = "float16";
       t.layout = "nchw";
       t.shape = {(kv.second + 40) / 2};
-      t.offset = off;
+      t.offset = 0;  // set by the framing pass below
       t.size = kv.second + 40;
       t.is_weight = true;
-      off += t.size;
       dm.tensors.push_back(t);
     }
-    CHECK(off == 5536ull + 147689898ull);  // = evidenced extent
+    // Offsets with the exact framing gap per name.
+    for (std::size_t i = 0; i < dm.tensors.size(); i++) {
+      if (i) off += 16 + dm.tensors[i].name.size();
+      dm.tensors[i].offset = off;
+      off += dm.tensors[i].size;
+    }
+    CHECK(off == 147695434ull);  // evidenced extent, file + 24
     dm.blocks = {
         {0, "input_block", "Input", 0, {}, {"input_color"}, {}},
         {104, "block70", "Conv", 0, {}, {}, {}},
@@ -365,24 +393,29 @@ int main() {
     CHECK(ceded_derive(dm, &d));
     CHECK(d.weight_tensors == 153 && d.reference_matched == 153);
     CHECK(d.delta_plus40 == 153 && d.delta_zero == 0 &&
-          d.delta_other == 0 && d.owner_mismatch == 0);
+          d.delta_other == 0 && d.owner_mismatch == 1);
     CHECK(d.transition_records == 4 && d.blend_scale_records == 1);
-    CHECK(d.first_offset == 5536 && d.slices_contiguous &&
-          d.slice_gaps == 0);
+    CHECK(d.first_offset == 67 && !d.slices_contiguous &&
+          d.slice_gaps == 152 && d.max_gap == 42);
+    CHECK(d.lexicographic_order && d.framing_gap_matches == 152 &&
+          d.framing_gaps_total == 152);
+    CHECK(d.stream_extent == 147695434ull &&
+          d.extent_minus_file_valid && d.extent_minus_file == 24);
     CHECK(d.block_refs_resolved == 1 && d.unresolved_refs == 0);
     CHECK(!d.dispatch_allowed && d.blockers != 0);
     CHECK(d.blockers &
           (std::uint32_t)CededDerivedBlocker::record_header_position);
     CHECK(ceded_derivation_log_line(d) ==
           "dlszika_derive weights=153 ref=153 plus40=153 other=0 "
-          "contiguous=1 block_refs=1 unresolved=0 dispatch=0");
-    // A gap / wrong delta / owner mismatch is reported, not hidden.
+          "contiguous=0 first_offset=67 framing=152/152 lex=1 "
+          "block_refs=1 unresolved=0 dispatch=0");
+    // Broken framing / wrong delta / owner mismatch is reported.
     dm.tensors[10].offset += 8;
     dm.tensors[1].size += 2;
     dm.tensors[2].block_id = 99;
     CHECK(ceded_derive(dm, &d));
-    CHECK(!d.slices_contiguous && d.slice_gaps >= 1);
-    CHECK(d.delta_other == 1 && d.owner_mismatch == 1);
+    CHECK(d.framing_gap_matches < 152);
+    CHECK(d.delta_other == 1 && d.owner_mismatch == 2);
     CHECK(!ceded_derive(dm, nullptr));
   }
   {  // Per-channel transition scale: equivalence with scalar form
@@ -412,6 +445,36 @@ int main() {
     }
     CHECK(!ceded_transition_reference_per_channel(
         in2, w2, sk2, nullptr, 1, 1, 2, o_pc));
+  }
+  {  // Transition geometry, pinned-graph conditional: exact
+     // 1920x1080 capture-plan dims (docs/REFERENCE_DUMP_ROUTE.md).
+    CededTransitionGeometry g;
+    CHECK(ceded_transition_geometry(1920, 1080, &g));
+    CHECK(g.stages[0].block == 48 && g.stages[0].channels == 256 &&
+          g.stages[0].skip_source_block == 22 &&
+          g.stages[0].in_w == 60 && g.stages[0].in_h == 36 &&
+          g.stages[0].out_w == 120 && g.stages[0].out_h == 72);
+    CHECK(g.stages[1].block == 56 && g.stages[1].channels == 128 &&
+          g.stages[1].skip_source_block == 14 &&
+          g.stages[1].in_w == 120 && g.stages[1].out_w == 240);
+    CHECK(g.stages[2].block == 62 && g.stages[2].channels == 64 &&
+          g.stages[2].skip_source_block == 8 &&
+          g.stages[2].in_w == 240 && g.stages[2].out_w == 480);
+    CHECK(g.stages[3].block == 66 && g.stages[3].channels == 32 &&
+          g.stages[3].skip_source_block == 4 &&
+          g.stages[3].in_w == 480 && g.stages[3].in_h == 288 &&
+          g.stages[3].out_w == 960 && g.stages[3].out_h == 576);
+    CHECK(!ceded_transition_geometry(0, 1080, &g));
+    CHECK(!ceded_transition_geometry(1920, 1080, nullptr));
+    // FFN segment split keeps the exact partition.
+    CededRecordLayout l48b;
+    CHECK(ceded_record_layout("block48.layer0.layer", &l48b));
+    const auto* fa = ceded_find_segment(l48b, "ffn_weights_a");
+    const auto* fb = ceded_find_segment(l48b, "ffn_weights_b");
+    CHECK(fa && fb && fa->offset == 0 &&
+          fb->offset == fa->size &&
+          ceded_find_segment(l48b, "transition_projection")->offset ==
+              fa->size + fb->size);
   }
   printf("ceded_neural: %d checks PASSED transition48_cpu_us=%lld "
          "macs=%llu\n",
