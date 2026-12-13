@@ -13,7 +13,7 @@ unanimous/exact on pads; otherwise the blocker stays named.
 DLL handling is strings-only (ASCII/UTF-16 keyword counts), the DLL
 is never loaded or executed.
 """
-import argparse, hashlib, json, mmap, re, struct, sys
+import argparse, collections, hashlib, json, math, mmap, re, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tools.validate_model_manifest import reference_layout_sizes
@@ -77,6 +77,47 @@ def discover(manifest_path, weights_path, dll_path=None):
                            "attrs_empty": sum(1 for b in manifest.get("blocks", [])
                                               if not b.get("attrs"))},
               "blockers": []}
+    blocks = manifest.get("blocks", [])
+    all_tensors = manifest.get("tensors", [])
+    by_name = {t.get("name"): t for t in all_tensors}
+    weight_names = {t["name"] for t in tensors}
+    io_names = {t.get("name") for t in all_tensors if not t.get("is_weight")}
+    edges = collections.Counter(); activation_edges = 0
+    for b in blocks:
+        for src in b.get("inputs", []) or []:
+            kind = ("weight" if src in weight_names else
+                    "io" if src in io_names else "undeclared")
+            edges[kind] += 1
+            if kind == "io" and b.get("op_type") != "Output":
+                activation_edges += 1
+    result["graph"] = {
+        "op_counts": dict(sorted(collections.Counter(
+            b.get("op_type") for b in blocks).items(), key=lambda kv: str(kv[0]))),
+        "topo_order_is_sequential": manifest.get("topo_order") == list(range(len(blocks))),
+        "input_edge_kinds": dict(edges),
+        "declared_activation_edges": activation_edges,
+        "intermediate_tensors": sum(1 for t in all_tensors
+            if not t.get("is_weight") and t.get("name") not in
+            {"input_color", "input_depth", "input_motion_vectors", "output_color"}),
+        "io_shapes": {t.get("name"): t.get("shape") for t in all_tensors
+                      if not t.get("is_weight")},
+        "weight_shape_kinds": dict(collections.Counter(
+            "flat" if len(t.get("shape") or []) == 1 else
+            f"rank{len(t.get('shape') or [])}" for t in tensors)),
+        "attrs_nonempty": sum(1 for b in blocks if b.get("attrs")),
+    }
+    manifest_keys = set()
+    def collect_keys(obj):
+        if isinstance(obj, dict):
+            manifest_keys.update(str(k).lower() for k in obj)
+            for v in obj.values(): collect_keys(v)
+        elif isinstance(obj, list):
+            for v in obj: collect_keys(v)
+    collect_keys(manifest)
+    result["boundary_vectors"] = {
+        "manifest_keys_present": sorted(k for k in manifest_keys
+            if "vector" in k or "expected" in k or "golden" in k),
+        "pinned": False}
     with open(weights_path, "rb") as fh:
         mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
         result["weights_bytes"] = len(mm)
@@ -94,7 +135,7 @@ def discover(manifest_path, weights_path, dll_path=None):
                                  max(t["offset"]+t["size"] for t in tensors) - len(mm)}
         # Payload-shift probe over known structural segments.
         scores = {s: {"pad_zero":0,"pad":0,"f16_ok":0,"f16":0,
-                      "e4m3_nan":0,"e4m3":0,"records":0} for s in range(41)}
+                      "e4m3_nan":0,"e4m3":0,"f32_ok":0,"f32":0,"records":0} for s in range(41)}
         for t in tensors:
             segs = segments(t["name"])
             if not segs or t["name"] not in ref: continue
@@ -110,6 +151,11 @@ def discover(manifest_path, weights_path, dll_path=None):
                     elif kind == "f16":
                         ok, total = f16_finite(mm, base+off, size)
                         sc["f16_ok"] += ok; sc["f16"] += total
+                    elif kind == "f32":
+                        for i in range(base+off, base+off+size-3, 4):
+                            sc["f32"] += 1
+                            v = struct.unpack_from("<f", mm, i)[0]
+                            if math.isfinite(v) and abs(v) < 1e4: sc["f32_ok"] += 1
                     elif kind == "e4m3":
                         sc["e4m3"] += size
                         sc["e4m3_nan"] += chunk.count(0x7f) + chunk.count(0xff)
@@ -124,6 +170,18 @@ def discover(manifest_path, weights_path, dll_path=None):
         result["payload_shift"] = best_shift if unique else None
         result["payload_shift_verdict"] = (
             "derived_exact_zero_pads" if unique else "unproven")
+        result["shift_margin"] = {
+            "best_pad_zero_ratio": best["pad_zero"]/best["pad"] if best["pad"] else 0,
+            "second_shift": ranked[1][0],
+            "second_pad_zero_ratio": second["pad_zero"]/second["pad"] if second["pad"] else 0,
+            "best_f16_finite_ratio": best["f16_ok"]/best["f16"] if best["f16"] else 0,
+            "best_f32_sane_ratio": best["f32_ok"]/best["f32"] if best["f32"] else 0,
+            "best_e4m3_nan_ratio": best["e4m3_nan"]/best["e4m3"] if best["e4m3"] else 0}
+        # Segment order is only corroborated, never proven, by these
+        # statistics: a permuted internal order can share them.
+        result["internal_order_verdict"] = (
+            "corroborated_by_segment_statistics_not_proven" if unique
+            else "unproven")
         if not unique:
             result["blockers"].append("record_framing_payload_unproven")
         mm.close()
