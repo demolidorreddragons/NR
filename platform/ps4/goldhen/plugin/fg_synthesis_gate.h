@@ -160,11 +160,46 @@ static inline const char* pne_fg_synthesis_gate_blocker(
     return "fg_synthesis_cadence_unstable";
   if (!in->synthesis_cost_us)
     return "fg_synthesis_cost_unproven";
+  // Half-interval budget, named separately from the deadline:
+  // synthesis must finish inside half the frame interval or
+  // the generated frame cannot hold its slot (midpoint or
+  // substitute). A console-measured cost over budget -- the
+  // expected 3840x2160 CPU result -- blocks here by name
+  // instead of masquerading as a missed deadline.
+  if (in->synthesis_cost_us > in->interval_us / 2)
+    return "fg_synthesis_cost_over_budget";
   if (!in->now_us || !in->submit_by_us ||
       in->now_us > in->submit_by_us ||
       in->synthesis_cost_us > in->submit_by_us - in->now_us)
     return "fg_synthesis_deadline_missed";
   return "none";
+}
+// Console-cost verdict alone, for the fg_stage log line:
+// cost is console-measured only (0 = uncalibrated); host
+// numbers are never fed in. Budget is half the interval.
+static inline const char* pne_fg_synthesis_cost_blocker(
+    uint64_t synthesis_cost_us, uint64_t interval_us) {
+  if (!synthesis_cost_us) return "fg_synthesis_cost_unproven";
+  if (!interval_us || synthesis_cost_us > interval_us / 2)
+    return "fg_synthesis_cost_over_budget";
+  return "none";
+}
+
+// Stage-2 (synthesized substitute) readiness for klog, in
+// proof order: stage 1 is the executed raw-copy substitution
+// proof (queue order/pacing only, never generated content);
+// stage 2 additionally needs both opt-ins and a synthesis
+// gate verdict of "none". Anything else names the first
+// missing proof; this never authorizes presenting.
+static inline const char* pne_fg_stage2_blocker(
+    int stage1_proven, int substitute_opt_in,
+    int synthesis_opt_in, const char* synthesis_blocker) {
+  if (!substitute_opt_in)
+    return "fg_substitute_opt_in_missing";
+  if (!stage1_proven) return "fg_stage2_waiting_stage1_proof";
+  if (!synthesis_opt_in) return "fg_synthesis_opt_in_missing";
+  if (!synthesis_blocker) return "fg_synthesis_input_missing";
+  return synthesis_blocker;
 }
 #ifdef __cplusplus
 }

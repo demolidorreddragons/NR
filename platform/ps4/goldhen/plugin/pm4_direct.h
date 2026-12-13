@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <string.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -208,6 +209,187 @@ static inline PnePm4Error pne_pm4_validate_dcb(
   }
   if (!saw_dispatch || !saw_fence) return PNE_PM4_BAD_PACKET;
   return PNE_PM4_OK;
+}
+
+// Driver-vs-candidate comparison (host-provable, device
+// decisive): walk both DCBs packet by packet and compare at
+// register level, because the driver SetCsShader packet
+// (25 dwords) need not split registers the way the candidate
+// does -- a wider driver SET_SH_REG covering a candidate
+// register still counts. Unknown driver opcodes are counted,
+// never guessed; a malformed driver stream stops the walk
+// and is named. This comparison authorizes nothing: submit
+// stays gated off (below) whatever it reports; its job is to
+// make one console run say exactly which candidate dwords
+// the driver encoder agrees with.
+typedef struct PnePm4Compare {
+  uint32_t driver_packets;
+  uint32_t candidate_packets;
+  uint32_t driver_unknown_opcodes;
+  uint32_t regs_matched;     // candidate SH values driver agrees
+  uint32_t regs_mismatched;  // present in driver, different
+  uint32_t regs_missing;     // no driver SET_SH_REG covers it
+  int user_data_exact;       // USER_DATA packet regs all matched
+  int fence_exact;           // EOP packet dword-identical
+  int dispatch_groups_match; // driver dispatch body[0..2]
+  int32_t dispatch_initiator_match;  // -1 unknown, 0/1 compared
+  int32_t first_mismatch_index;      // candidate dword, -1 none
+  const char* blocker;
+} PnePm4Compare;
+
+// One packet step: total dwords, or 0 when malformed.
+static inline uint32_t pne_pm4_packet_total(const uint32_t* pkt,
+                                            uint32_t dwords) {
+  if (!pkt || dwords < 2u) return 0;
+  if ((pkt[0] & 0xc0000000u) != PNE_PM4_PKT3_TYPE ||
+      (pkt[0] & 0xffu) != 0u)
+    return 0;
+  const uint32_t total = ((pkt[0] >> 16) & 0x3fffu) + 2u;
+  return total <= dwords ? total : 0;
+}
+
+// Driver value for one SH register offset, scanning every
+// driver SET_SH_REG packet (any split). 1 when covered.
+static inline int pne_pm4_driver_reg_value(
+    const uint32_t* driver, uint32_t driver_dwords,
+    uint32_t offset, uint32_t* value) {
+  uint32_t i = 0;
+  while (i < driver_dwords) {
+    const uint32_t total =
+        pne_pm4_packet_total(driver + i, driver_dwords - i);
+    if (!total) return 0;
+    if (((driver[i] >> 8) & 0xffu) == PNE_PM4_OP_SET_SH_REG &&
+        total >= 3u) {
+      const uint32_t base = driver[i + 1];
+      const uint32_t values = total - 2u;
+      if (offset >= base && offset - base < values) {
+        *value = driver[i + 2u + (offset - base)];
+        return 1;
+      }
+    }
+    i += total;
+  }
+  return 0;
+}
+
+static inline void pne_pm4_compare_driver(
+    const uint32_t* driver, uint32_t driver_dwords,
+    const uint32_t* candidate, uint32_t candidate_dwords,
+    PnePm4Compare* out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  out->dispatch_initiator_match = -1;
+  out->first_mismatch_index = -1;
+  out->blocker = "pm4_compare_input_missing";
+  if (!driver || !candidate || !driver_dwords ||
+      !candidate_dwords)
+    return;
+  uint32_t cand_packets = 0;
+  if (pne_pm4_validate_dcb(candidate, candidate_dwords,
+                           &cand_packets) != PNE_PM4_OK) {
+    out->blocker = "pm4_compare_candidate_invalid";
+    return;
+  }
+  out->candidate_packets = cand_packets;
+  // Driver walk: count packets/unknown opcodes, locate the
+  // dispatch + fence packets. Malformed stops the walk.
+  uint32_t drv_dispatch = 0, drv_fence = 0;
+  int drv_malformed = 0;
+  for (uint32_t i = 0; i < driver_dwords;) {
+    const uint32_t total =
+        pne_pm4_packet_total(driver + i, driver_dwords - i);
+    if (!total) { drv_malformed = 1; break; }
+    const uint32_t opcode = (driver[i] >> 8) & 0xffu;
+    ++out->driver_packets;
+    if (opcode == PNE_PM4_OP_DISPATCH_DIRECT && !drv_dispatch)
+      drv_dispatch = i + 1u;  // stored +1: 0 means absent
+    else if (opcode == PNE_PM4_OP_EVENT_WRITE_EOP && !drv_fence)
+      drv_fence = i + 1u;
+    else if (opcode != PNE_PM4_OP_SET_SH_REG &&
+             opcode != PNE_PM4_OP_NOP &&
+             opcode != PNE_PM4_OP_DISPATCH_DIRECT &&
+             opcode != PNE_PM4_OP_EVENT_WRITE_EOP)
+      ++out->driver_unknown_opcodes;
+    i += total;
+  }
+  // Candidate walk: register-level compare + tail packets.
+  int user_data_seen = 0, user_data_ok = 1;
+  for (uint32_t i = 0; i < candidate_dwords;) {
+    const uint32_t total = pne_pm4_packet_total(
+        candidate + i, candidate_dwords - i);
+    const uint32_t opcode = (candidate[i] >> 8) & 0xffu;
+    if (opcode == PNE_PM4_OP_SET_SH_REG) {
+      const uint32_t base = candidate[i + 1];
+      const int is_user_data =
+          base >= pne_pm4_sh_offset(PNE_PM4_REG_COMPUTE_USER_DATA_0);
+      if (is_user_data) user_data_seen = 1;
+      for (uint32_t v = 0; v + 2u < total; ++v) {
+        uint32_t drv_value = 0;
+        const int covered = pne_pm4_driver_reg_value(
+            driver, driver_dwords, base + v, &drv_value);
+        if (!covered) {
+          ++out->regs_missing;
+          if (is_user_data) user_data_ok = 0;
+          if (out->first_mismatch_index < 0)
+            out->first_mismatch_index = (int32_t)(i + 2u + v);
+        } else if (drv_value != candidate[i + 2u + v]) {
+          ++out->regs_mismatched;
+          if (is_user_data) user_data_ok = 0;
+          if (out->first_mismatch_index < 0)
+            out->first_mismatch_index = (int32_t)(i + 2u + v);
+        } else {
+          ++out->regs_matched;
+        }
+      }
+    } else if (opcode == PNE_PM4_OP_DISPATCH_DIRECT &&
+               drv_dispatch) {
+      const uint32_t d = drv_dispatch - 1u;
+      const uint32_t dtotal = pne_pm4_packet_total(
+          driver + d, driver_dwords - d);
+      out->dispatch_groups_match =
+          dtotal >= 4u && driver[d + 1] == candidate[i + 1] &&
+          driver[d + 2] == candidate[i + 2] &&
+          driver[d + 3] == candidate[i + 3];
+      if (!out->dispatch_groups_match &&
+          out->first_mismatch_index < 0)
+        out->first_mismatch_index = (int32_t)(i + 1u);
+      if (dtotal >= 5u)
+        out->dispatch_initiator_match =
+            driver[d + 4] == candidate[i + 4] ? 1 : 0;
+    } else if (opcode == PNE_PM4_OP_EVENT_WRITE_EOP &&
+               drv_fence) {
+      const uint32_t d = drv_fence - 1u;
+      const uint32_t dtotal = pne_pm4_packet_total(
+          driver + d, driver_dwords - d);
+      out->fence_exact = dtotal == total;
+      for (uint32_t v = 0; out->fence_exact && v < total; ++v)
+        if (driver[d + v] != candidate[i + v]) {
+          out->fence_exact = 0;
+          if (out->first_mismatch_index < 0)
+            out->first_mismatch_index = (int32_t)(i + v);
+        }
+    }
+    i += total;
+  }
+  out->user_data_exact = user_data_seen && user_data_ok;
+  if (drv_malformed)
+    out->blocker = "pm4_compare_driver_malformed";
+  else if (!drv_dispatch)
+    out->blocker = "pm4_compare_driver_no_dispatch";
+  else if (out->regs_mismatched)
+    out->blocker = "pm4_compare_regs_mismatch";
+  else if (out->regs_missing)
+    out->blocker = "pm4_compare_regs_missing";
+  else if (!out->dispatch_groups_match)
+    out->blocker = "pm4_compare_dispatch_groups_mismatch";
+  else if (!drv_fence || !out->fence_exact)
+    out->blocker = "pm4_compare_fence_mismatch";
+  else if (out->driver_unknown_opcodes)
+    // Extra driver work the candidate does not reproduce:
+    // agreement on the compared packets is not equivalence.
+    out->blocker = "pm4_compare_driver_unknown_opcode";
+  else
+    out->blocker = "none";
 }
 
 // Gate: building/logging a candidate is allowed only behind

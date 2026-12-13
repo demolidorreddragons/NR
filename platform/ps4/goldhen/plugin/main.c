@@ -1289,6 +1289,9 @@ static void *flip_event_thread(void *arg) {
  int fg_synthesis_opt_in = -1;
  int fg_substitute_opt_in = -1;
  const char *last_fg_substitute_blocker = NULL;
+ const char *last_fg_synthesis_blocker = NULL;
+ uint64_t fg_stage_logged_generation = 0;
+ const char *last_fg_stage_blocker = NULL;
  int fg_synthesis_attempted = 0;
  pthread_mutex_lock(&g_fg_substitute_lock);
  pne_fg_substitute_init(&g_fg_substitute);
@@ -1959,6 +1962,7 @@ static void *flip_event_thread(void *arg) {
       prior_real_index, pne_now_us};
      const PneNrFgSynthesisResult fg =
          pne_nr_runtime_fg_synthesize(&fg_in);
+     last_fg_synthesis_blocker = fg.blocker;
      final_printf("fg_synthesis_substitute blocker=%s "
       "synthesized=%d may_present_generated=%d "
       "blocks=%u/%u/%u measured_us=%llu pair=%llu/%llu "
@@ -2086,6 +2090,54 @@ static void *flip_event_thread(void *arg) {
       pending_evidence.min_pending,
       pending_evidence.max_pending, pending_evidence.samples,
       (unsigned long long)disp.generation);
+    }
+   }
+   if (fg_synthesis_opt_in >= 0 && fg_substitute_opt_in >= 0) {
+    pthread_mutex_lock(&g_fg_substitute_lock);
+    const int stage1_proven =
+        g_fg_substitute.state == PNE_FG_SUB_DONE &&
+        !g_fg_substitute.content_synthesized &&
+        g_fg_substitute.generation == disp.generation &&
+        pne_fg_substitute_proven(&g_fg_substitute);
+    const int stage2_done =
+        g_fg_substitute.state == PNE_FG_SUB_DONE &&
+        g_fg_substitute.content_synthesized &&
+        pne_fg_substitute_proven(&g_fg_substitute);
+    pthread_mutex_unlock(&g_fg_substitute_lock);
+    const char *stage2_blocker = stage2_done
+        ? "proven"
+        : pne_fg_stage2_blocker(stage1_proven,
+           fg_substitute_opt_in == 1,
+           fg_synthesis_opt_in == 1,
+           last_fg_synthesis_blocker);
+    if (fg_stage_logged_generation == disp.generation &&
+        stage2_blocker == last_fg_stage_blocker) {
+     // Same generation, same verdict: already logged.
+    } else {
+    fg_stage_logged_generation = disp.generation;
+    last_fg_stage_blocker = stage2_blocker;
+    // Console-measured synthesis cost: none exists yet, so
+    // 0 crosses honestly and the cost gate names it. Host
+    // numbers (1080p in budget, 4K over) are never fed in.
+    const uint64_t fg_cost_us = 0;
+    final_printf("fg_stage stage1=%s stage2=%s "
+     "substitute_opt_in=%d synthesis_opt_in=%d "
+     "cost_us=%llu cost_blocker=%s interval_us=%llu "
+     "budget_us=%llu pixels=%ux%u tiling=%d "
+     "may_present_generated=%d gen=%llu\n",
+     (stage1_proven || stage2_done)
+                   ? "proven_raw_copy_only"
+                   : "unproven",
+     stage2_blocker,
+     fg_substitute_opt_in, fg_synthesis_opt_in,
+     (unsigned long long)fg_cost_us,
+     pne_fg_synthesis_cost_blocker(fg_cost_us,
+      plan.interval_us),
+     (unsigned long long)plan.interval_us,
+     (unsigned long long)(plan.interval_us / 2),
+     disp.attr.width, disp.attr.height,
+     disp.attr.tilingMode, stage2_done ? 1 : 0,
+     (unsigned long long)disp.generation);
     }
    }
    if (own_flip_exec.state == PNE_OWN_FLIP_IDLE &&
@@ -2469,6 +2521,45 @@ static void gpu_hook_arm_fence(void) {
  gpu_hook_arm_common(next, 6u * sizeof(uint32_t));
 }
 
+// PM4-direct candidate vs the driver DCB just encoded
+// (pm4_direct.h): built in scratch, compared register by
+// register, logged, NEVER submitted (submit=0). Runs on
+// every enhance arm -- encode success or failure -- because
+// the comparison is only decisive against the real driver
+// packets of this load; the old probe-only path logged a
+// candidate head only when the driver encode had already
+// failed, i.e. exactly when there was nothing to compare.
+static void pm4_direct_compare_log(const uint32_t *driver_dcb) {
+ uint32_t cand[PNE_PM4_MAX_DCB_DWORDS];
+ const uint32_t cand_n = pne_pm4_build_compute_dcb(
+  g_gpu_enhance_t.stage_registers,
+  g_gpu_enhance_t.user_data_dcb,
+  PNE_GPU_ENHANCE_USER_DATA_DWORDS, g_gpu_enhance_t.groups_x,
+  g_gpu_enhance_t.groups_y, 1,
+  (uint64_t)(uintptr_t)gpu_hook_label(), 1, cand,
+  PNE_PM4_MAX_DCB_DWORDS);
+ uint32_t cand_packets = 0;
+ const int cand_valid = cand_n != 0 &&
+  pne_pm4_validate_dcb(cand, cand_n, &cand_packets) ==
+   PNE_PM4_OK;
+ PnePm4Compare cmp;
+ pne_pm4_compare_driver(driver_dcb, PNE_GPU_ENHANCE_DCB_DWORDS,
+  cand, cand_n, &cmp);
+ final_printf("pm4_direct candidate_dwords=%u valid=%d "
+  "packets=%u submit=0 compare=%s driver_packets=%u "
+  "driver_unknown=%u regs=%u/%u/%u user_data_exact=%d "
+  "fence_exact=%d dispatch_groups=%d initiator=%d "
+  "first_mismatch=%d head=%08x %08x %08x %08x\n",
+  cand_n, cand_valid, cand_packets, cmp.blocker,
+  cmp.driver_packets, cmp.driver_unknown_opcodes,
+  cmp.regs_matched, cmp.regs_mismatched, cmp.regs_missing,
+  cmp.user_data_exact, cmp.fence_exact,
+  cmp.dispatch_groups_match, cmp.dispatch_initiator_match,
+  cmp.first_mismatch_index,
+  cand_n > 0 ? cand[0] : 0, cand_n > 1 ? cand[1] : 0,
+  cand_n > 2 ? cand[2] : 0, cand_n > 3 ? cand[3] : 0);
+}
+
 // Diagnostic only, never submitted: re-encode
 // DispatchDirect into a sentinel scratch buffer at each
 // candidate size (9/12/13 dwords, 36/48/52 bytes) and log
@@ -2494,28 +2585,6 @@ static void gpu_enhance_encode_probe(void) {
     scratch, PNE_GPU_ENHANCE_PROBE_SCRATCH_DWORDS),
    scratch[0], scratch[1], scratch[2], scratch[3]);
  }
- // PM4-direct candidate in scratch only (pm4_direct.h):
- // build + validate + log, never submitted. Compare with
- // the driver packets above on device before any submit.
- {
-  uint32_t cand[PNE_PM4_MAX_DCB_DWORDS];
-  const uint32_t cand_n = pne_pm4_build_compute_dcb(
-   g_gpu_enhance_t.stage_registers,
-   g_gpu_enhance_t.user_data_dcb,
-   PNE_GPU_ENHANCE_USER_DATA_DWORDS, g_gpu_enhance_t.groups_x,
-   g_gpu_enhance_t.groups_y, 1,
-   (uint64_t)(uintptr_t)gpu_hook_label(), 1, cand,
-   PNE_PM4_MAX_DCB_DWORDS);
-  uint32_t cand_packets = 0;
-  const int cand_valid = cand_n != 0 &&
-   pne_pm4_validate_dcb(cand, cand_n, &cand_packets) ==
-    PNE_PM4_OK;
-  final_printf("pm4_direct candidate_dwords=%u valid=%d "
-   "packets=%u submit=0 head=%08x %08x %08x %08x\n",
-   cand_n, cand_valid, cand_packets,
-   cand_n > 0 ? cand[0] : 0, cand_n > 1 ? cand[1] : 0,
-   cand_n > 2 ? cand[2] : 0, cand_n > 3 ? cand[3] : 0);
- }
 }
 
 // Pre-stage + arm the enhance dispatch DCB (input thread).
@@ -2537,7 +2606,7 @@ static void gpu_hook_arm_enhance(void) {
  g_gpu_hook_stage_enhance = 1;
  if (!gpu_hook_ensure_enhance_arena()) {
   final_printf("gpu_enhance_selftest skipped=arena_high "
-   "arena_hi=%u\n",
+   "blocker=gpu_selftest_arena_not_low arena_hi=%u\n",
    (uint32_t)((uint64_t)(uintptr_t)g_gpu_probe_arena >> 32));
   atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
   return;
@@ -2551,11 +2620,12 @@ static void gpu_hook_arm_enhance(void) {
   // prepare still received the probe arena (arena_hi=8), so
   // the 32-bit table gate skipped the self-test and the
   // hook stage failed terminally without submitting.
-  if (!pne_nr_runtime_gpu_enhance_selftest_prepare(
+  const char *prepare_blocker = "none";
+  if (!pne_nr_runtime_gpu_enhance_selftest_prepare_ex(
        (uint64_t)(uintptr_t)g_gpu_enhance_arena,
-       &g_gpu_enhance_t)) {
+       &g_gpu_enhance_t, &prepare_blocker)) {
    final_printf("gpu_enhance_selftest skipped=gate "
-    "arena_hi=%u\n",
+    "blocker=%s arena_hi=%u\n", prepare_blocker,
     (uint32_t)((uint64_t)(uintptr_t)g_gpu_enhance_arena >> 32));
    atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
    return;
@@ -2605,13 +2675,16 @@ static void gpu_hook_arm_enhance(void) {
   dispatch_result, dispatch_extent, fence_ok, guard_intact,
   dcb[35], dcb[36], dcb[37], dcb[38], dcb[39], dcb[40],
   dcb[41], dcb[42], dcb[43], dcb[44], dcb[45], dcb[46]);
+ pm4_direct_compare_log(dcb);
  if (!pne_gpu_enhance_encode_ok(set_result, set_extent,
       dispatch_result, dispatch_extent, fence_ok,
       guard_intact)) {
   gpu_enhance_encode_probe();
   final_printf("gpu_hook_submit arm_failed stage=enhance "
-   "set=%d dispatch=%d fence_ok=%d\n", set_result,
-   dispatch_result, fence_ok);
+   "blocker=%s set=%d dispatch=%d fence_ok=%d\n",
+   pne_gpu_enhance_encode_blocker(set_result, set_extent,
+    dispatch_result, dispatch_extent, fence_ok, guard_intact),
+   set_result, dispatch_result, fence_ok);
   atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
   // Re-log the plan so klog does not end on the pre-probe
   // blockers=111 snapshot when the probe bits have cleared.
@@ -2795,9 +2868,10 @@ static void gpu_hook_service(void) {
    pne_descriptor_qualified(&dproof);
   atomic_store(&g_descriptor_qualified,
    descriptor_qualified != 0);
-  final_printf("descriptor_proof qualified=%d mismatches=%u "
-   "pixels=%u label=%d\n", descriptor_qualified, mismatches,
-   g_gpu_enhance_t.pixel_count, label_seen);
+  final_printf("descriptor_proof qualified=%d blocker=%s "
+   "mismatches=%u pixels=%u label=%d\n",
+   descriptor_qualified, pne_descriptor_proof_blocker(&dproof),
+   mismatches, g_gpu_enhance_t.pixel_count, label_seen);
   uint32_t next;
   if (pne_gpu_hook_complete(state,
        label_seen && mismatches == 0, &next))
@@ -3285,16 +3359,17 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // raw-copy proof frame, never a generated frame); menu is
  // a separate package.
  final_printf("component_status bubble=simple_code_unproven_screen "
-  "pixels=probe_proven_device shader_gpu=selftest_gated "
+  "pixels=probe_proven_device shader_gpu=selftest_gated_blockers_logged "
   "dlszika=graph106_plan_gated_dispatch_off "
-  "fg=substitute_synthesis_opt_in_off_raw_copy_proof_only "
+  "fg=stage1_raw_copy_proof_stage2_synthesis_gated_"
+  "cost_unproven "
   "export=verify_thread_staging_fixed_unproven_console "
   "menu=separate_pkg_unproven config=read_on_toggle_unproven "
   "toggle=up_cross flicker=no_load_toast_input_dormant "
   "own_flip=gated adaptive_sr=host_planning_only "
   "installer=pkg_newer_than_installed_unproven "
   "deploy=head_pinned "
-  "pm4=encoder_validator_gated_submit_off\n");
+  "pm4=encoder_validator_driver_compare_submit_off\n");
  // Flicker guard proof line: load does no visual work. Any
  // future load-time toast/hook/thread must update this line
  // and the contract test, or the klog claim becomes false.

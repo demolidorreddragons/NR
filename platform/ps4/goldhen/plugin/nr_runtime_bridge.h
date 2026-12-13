@@ -252,6 +252,13 @@ typedef struct PneNrGpuEnhanceSelfTest {
 } PneNrGpuEnhanceSelfTest;
 int pne_nr_runtime_gpu_enhance_selftest_prepare(
     uint64_t arena_base, PneNrGpuEnhanceSelfTest* out);
+// Same prepare, naming the exact first failure for klog
+// (blocker may be NULL): fence unproven, arena shape, shader
+// absent/parse/shape, or which DCB piece failed to build.
+// A bare skipped=gate left the console run ambiguous.
+int pne_nr_runtime_gpu_enhance_selftest_prepare_ex(
+    uint64_t arena_base, PneNrGpuEnhanceSelfTest* out,
+    const char** blocker);
 // Fill the self-test surface with the pattern and verify it
 // after the fence: returns mismatch count vs the CPU
 // reference; first mismatch index/expected/got via out
