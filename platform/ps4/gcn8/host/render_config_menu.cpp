@@ -211,6 +211,9 @@ void disable_neural(EffectiveRenderConfig* effective) noexcept {
     effective->adapter.schedule.max_scale = SrScale::fallback;
     effective->max_scale = SrScale::fallback;
     effective->cost_factor = 0;
+    effective->neural_relevance_weight = 0;
+    effective->neural_blend_permille = 0;
+    effective->base_blend_permille = 1000;
 }
 
 SrScale min_scale(SrScale a, SrScale b) noexcept {
@@ -247,9 +250,10 @@ bool render_multiplier_valid(std::uint8_t multiplier) noexcept {
 }
 
 SrScale render_multiplier_max_scale(std::uint8_t multiplier) noexcept {
-    if (!render_multiplier_valid(multiplier) || multiplier == 1) {
+    if (!render_multiplier_valid(multiplier)) {
         return SrScale::fallback;
     }
+    if (multiplier == 1) return SrScale::x1;
     if (multiplier == 2) return SrScale::x2;
     if (multiplier <= 4) return SrScale::x4;
     if (multiplier <= 8) return SrScale::x8;
@@ -258,9 +262,37 @@ SrScale render_multiplier_max_scale(std::uint8_t multiplier) noexcept {
 
 std::uint32_t render_multiplier_cost_factor(
     std::uint8_t multiplier) noexcept {
-    if (!render_multiplier_valid(multiplier) || multiplier == 1) return 0;
+    if (!render_multiplier_valid(multiplier)) return 0;
     const std::uint32_t m = multiplier;
     return (m * m + 3) / 4;
+}
+
+std::uint32_t render_multiplier_relevance_weight(
+    std::uint8_t multiplier) noexcept {
+    return render_multiplier_valid(multiplier) ? multiplier : 0;
+}
+
+std::uint32_t render_multiplier_neural_blend_permille(
+    std::uint8_t multiplier) noexcept {
+    if (!render_multiplier_valid(multiplier)) return 0;
+    const std::uint32_t m = multiplier;
+    return (1000 * m + (m + 1) / 2) / (m + 1);
+}
+
+std::uint32_t render_multiplier_base_blend_permille(
+    std::uint8_t multiplier) noexcept {
+    if (!render_multiplier_valid(multiplier)) return 1000;
+    return 1000 - render_multiplier_neural_blend_permille(multiplier);
+}
+
+std::uint8_t render_multiplier_blend_channel(
+    std::uint8_t base, std::uint8_t neural,
+    std::uint8_t multiplier) noexcept {
+    if (!render_multiplier_valid(multiplier)) return base;
+    const std::uint32_t m = multiplier;
+    const std::uint32_t v =
+        (base + m * neural + (m + 1) / 2) / (m + 1);
+    return static_cast<std::uint8_t>(v > 255 ? 255 : v);
 }
 
 TitleRenderConfig universal_default_render_config(
@@ -281,6 +313,60 @@ TitleRenderConfig universal_default_render_config(
     config.bubble_size_index = kBubbleSizeDefaultIndex;
     config.menu_theme = MenuTheme::carbon_pro;
     return config;
+}
+
+// Title id <-> title_key: 9 base-36 digits (4 letters +
+// 5 digits) packed into the u64 key, offset by 2 so no id
+// collides with 0 (unknown) or 1 (Default profile).
+constexpr std::uint64_t kTitleKeyOffset = 2;
+constexpr std::uint64_t kTitleKeyPackedMax = 101559956668416ull;  // 36^9
+
+bool title_key_from_title_id(const char* title_id,
+                             std::uint64_t* key_out) noexcept {
+    if (title_id == nullptr || key_out == nullptr) return false;
+    std::uint64_t packed = 0;
+    for (int i = 0; i < 9; ++i) {
+        const char c = title_id[i];
+        std::uint64_t digit;
+        if (i < 4) {
+            if (c < 'A' || c > 'Z') return false;
+            digit = static_cast<std::uint64_t>(c - 'A' + 10);
+        } else {
+            if (c < '0' || c > '9') return false;
+            digit = static_cast<std::uint64_t>(c - '0');
+        }
+        packed = packed * 36 + digit;
+    }
+    if (title_id[9] != '\0') return false;
+    *key_out = packed + kTitleKeyOffset;
+    return true;
+}
+
+bool title_id_from_title_key(std::uint64_t title_key,
+                             char* out,
+                             std::size_t capacity) noexcept {
+    if (out == nullptr || capacity < 10) return false;
+    if (title_key < kTitleKeyOffset ||
+        title_key - kTitleKeyOffset >= kTitleKeyPackedMax)
+        return false;
+    std::uint64_t packed = title_key - kTitleKeyOffset;
+    char id[10];
+    id[9] = '\0';
+    for (int i = 8; i >= 0; --i) {
+        const std::uint64_t digit = packed % 36;
+        packed /= 36;
+        id[i] = digit < 10
+                    ? static_cast<char>('0' + digit)
+                    : static_cast<char>('A' + digit - 10);
+    }
+    // Only the canonical 4-letters + 5-digits shape decodes;
+    // other packed values are opaque legacy keys.
+    std::uint64_t round_trip = 0;
+    if (!title_key_from_title_id(id, &round_trip) ||
+        round_trip != title_key)
+        return false;
+    std::memcpy(out, id, sizeof(id));
+    return true;
 }
 
 bool title_render_config_valid(const TitleRenderConfig& c) noexcept {
@@ -315,7 +401,21 @@ TitleRenderConfig render_config_for_title(
     }
     const std::size_t i = find_entry(store, title_key);
     if (i >= store->count) {
-        // No saved profile: universal default for any game.
+        // No saved per-game profile: inherit the saved
+        // Default profile (tray app Default tab) retargeted
+        // to this title; absent that, universal default. A
+        // corrupt Default entry fails closed, never enables.
+        if (title_key != kUniversalTitleKey) {
+            const std::size_t d =
+                find_entry(store, kUniversalTitleKey);
+            if (d < store->count) {
+                if (!title_render_config_valid(store->entries[d]))
+                    return plain_for(title_key);
+                TitleRenderConfig inherited = store->entries[d];
+                inherited.title_key = title_key;
+                return inherited;
+            }
+        }
         return universal_default_render_config(title_key);
     }
     if (!title_render_config_valid(store->entries[i])) {
@@ -427,6 +527,12 @@ bool render_config_store_deserialize(RenderConfigStore* store,
     if (store == nullptr) return false;
     *store = RenderConfigStore{};
     if (text == nullptr) return false;
+    // In-game saves before the n-1 fix wrote the serializer's
+    // NUL terminator into the file (saved bytes=73, then
+    // corrupt on load with the same fnv). Accept exactly
+    // that one trailing NUL so those configs recover; any
+    // other stray byte still fails closed below.
+    if (length > 0 && text[length - 1] == '\0') --length;
     const char* p = text;
     const char* end = text + length;
     int version = 1;
@@ -718,6 +824,62 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
     return true;
 }
 
+namespace {
+
+// Tray-app tab helpers. Loading a profile always discards
+// unsaved pending edits (pending == saved on entry).
+void menu_load_profile(RenderMenuState* state,
+                       const RenderConfigStore* store,
+                       std::uint64_t title_key) noexcept {
+    state->title_key = title_key;
+    state->pending = render_config_for_title(store, title_key);
+    state->saved = state->pending;
+    state->row = RenderMenuRow::effects;
+    state->themes_open = false;
+    state->theme_cursor =
+        static_cast<std::uint8_t>(state->pending.menu_theme);
+}
+
+void menu_refresh_per_game_list(
+    RenderMenuState* state,
+    const RenderConfigStore* store) noexcept {
+    state->per_game_count = 0;
+    for (std::size_t i = 0; i < store->count; ++i) {
+        const std::uint64_t key = store->entries[i].title_key;
+        if (key == kUniversalTitleKey || key == 0) continue;
+        state->per_game_keys[state->per_game_count++] = key;
+    }
+    // Cursor may sit on "+ NEW GAME" (== count); clamp only
+    // past it (e.g. after a reset removed the last profile).
+    if (state->per_game_cursor > state->per_game_count)
+        state->per_game_cursor = state->per_game_count;
+}
+
+void menu_show_tab(RenderMenuState* state,
+                   const RenderConfigStore* store,
+                   RenderMenuTab tab) noexcept {
+    state->tab = tab;
+    state->title_editor_open = false;
+    if (tab == RenderMenuTab::per_game) {
+        menu_refresh_per_game_list(state, store);
+        state->per_game_list_open = true;
+        // Keep pending/saved on the Default profile behind
+        // the list so the panel theme stays the app's.
+        menu_load_profile(state, store, kUniversalTitleKey);
+    } else {
+        state->per_game_list_open = false;
+        menu_load_profile(state, store, kUniversalTitleKey);
+    }
+}
+
+bool title_editor_valid(const RenderMenuState& state) noexcept {
+    std::uint64_t key = 0;
+    return state.title_editor_cursor < 9 &&
+           title_key_from_title_id(state.title_editor, &key);
+}
+
+}  // namespace
+
 bool render_menu_open(RenderMenuState* state,
                       const RenderConfigStore* store,
                       std::uint64_t title_key) noexcept {
@@ -732,6 +894,16 @@ bool render_menu_open(RenderMenuState* state,
     state->themes_open = false;
     state->theme_cursor =
         static_cast<std::uint8_t>(state->pending.menu_theme);
+    return true;
+}
+
+bool render_menu_open_tabs(RenderMenuState* state,
+                           const RenderConfigStore* store) noexcept {
+    if (!render_menu_open(state, store, kUniversalTitleKey))
+        return false;
+    state->tabs_enabled = true;
+    state->tab = RenderMenuTab::default_profile;
+    menu_refresh_per_game_list(state, store);
     return true;
 }
 
@@ -752,7 +924,15 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
         static_cast<std::uint8_t>(state->row) >=
             static_cast<std::uint8_t>(RenderMenuRow::count) ||
         state->theme_cursor >=
-            static_cast<std::uint8_t>(MenuTheme::count)) {
+            static_cast<std::uint8_t>(MenuTheme::count) ||
+        static_cast<std::uint8_t>(state->tab) >
+            static_cast<std::uint8_t>(RenderMenuTab::per_game) ||
+        state->per_game_count > kMaxTitleRenderConfigs ||
+        state->per_game_cursor > state->per_game_count ||
+        (state->title_editor_open && !title_editor_valid(*state)) ||
+        (state->per_game_list_open &&
+         (!state->tabs_enabled ||
+          state->tab != RenderMenuTab::per_game))) {
         *state = RenderMenuState{};
         RenderMenuVerdict verdict = verdict_for(*state);
         verdict.plain_flip = true;
@@ -770,7 +950,9 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
             static_cast<std::uint8_t>(MenuTheme::count);
         switch (action) {
             case RenderMenuAction::none:
-                break;
+            case RenderMenuAction::tab_prev:
+            case RenderMenuAction::tab_next:
+                break;  // no tab switch mid-theme-preview
             case RenderMenuAction::down:
             case RenderMenuAction::right:
                 state->theme_cursor = static_cast<std::uint8_t>(
@@ -815,11 +997,140 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
         result.flush_temporal_cache = extra.flush_temporal_cache;
         return result;
     }
+    if (state->tabs_enabled && state->title_editor_open) {
+        // Title-id editor: left/right pick the slot, up/down
+        // cycle it (letters in slots 0-3, digits in 4-8),
+        // confirm creates (seeded from Default, persisted
+        // now) or opens the existing profile for that id.
+        const std::uint8_t slot = state->title_editor_cursor;
+        switch (action) {
+            case RenderMenuAction::left:
+                state->title_editor_cursor =
+                    static_cast<std::uint8_t>((slot + 8) % 9);
+                break;
+            case RenderMenuAction::right:
+                state->title_editor_cursor =
+                    static_cast<std::uint8_t>((slot + 1) % 9);
+                break;
+            case RenderMenuAction::up:
+            case RenderMenuAction::down: {
+                const bool up = action == RenderMenuAction::up;
+                char& c = state->title_editor[slot];
+                if (slot < 4) {
+                    c = static_cast<char>(
+                        'A' + (c - 'A' + (up ? 1 : 25)) % 26);
+                } else {
+                    c = static_cast<char>(
+                        '0' + (c - '0' + (up ? 1 : 9)) % 10);
+                }
+                break;
+            }
+            case RenderMenuAction::confirm: {
+                std::uint64_t key = 0;
+                if (title_key_from_title_id(state->title_editor,
+                                            &key)) {
+                    TitleRenderConfig profile =
+                        render_config_for_title(store, key);
+                    bool changed = false;
+                    // Persist at creation so the profile is
+                    // in the list (and on disk) even if the
+                    // user backs out without tweaking a row.
+                    // Full store: stay in the editor.
+                    if (render_config_set(store, profile,
+                                          &changed)) {
+                        extra.saved = true;
+                        extra.flush_temporal_cache = changed;
+                        state->title_editor_open = false;
+                        state->per_game_list_open = false;
+                        menu_load_profile(state, store, key);
+                        menu_refresh_per_game_list(state, store);
+                    }
+                }
+                break;
+            }
+            case RenderMenuAction::back:
+                state->title_editor_open = false;
+                state->per_game_list_open = true;
+                menu_refresh_per_game_list(state, store);
+                break;
+            case RenderMenuAction::none:
+            case RenderMenuAction::tab_prev:
+            case RenderMenuAction::tab_next:
+                break;
+        }
+        RenderMenuVerdict result = verdict_for(*state);
+        result.saved = extra.saved;
+        result.flush_temporal_cache = extra.flush_temporal_cache;
+        return result;
+    }
+    if (state->tabs_enabled && state->per_game_list_open) {
+        const std::uint8_t items =
+            static_cast<std::uint8_t>(state->per_game_count + 1);
+        switch (action) {
+            case RenderMenuAction::up:
+                state->per_game_cursor = static_cast<std::uint8_t>(
+                    (state->per_game_cursor + items - 1) % items);
+                break;
+            case RenderMenuAction::down:
+                state->per_game_cursor = static_cast<std::uint8_t>(
+                    (state->per_game_cursor + 1) % items);
+                break;
+            case RenderMenuAction::confirm:
+                if (state->per_game_cursor <
+                    state->per_game_count) {
+                    const std::uint64_t key = state->per_game_keys
+                        [state->per_game_cursor];
+                    state->per_game_list_open = false;
+                    menu_load_profile(state, store, key);
+                } else {
+                    state->per_game_list_open = false;
+                    state->title_editor_open = true;
+                    std::memcpy(state->title_editor, "CUSA00000",
+                                10);
+                    state->title_editor_cursor = 0;
+                }
+                break;
+            case RenderMenuAction::back:
+            case RenderMenuAction::tab_prev:
+                menu_show_tab(state, store,
+                              RenderMenuTab::default_profile);
+                break;
+            case RenderMenuAction::tab_next:
+                break;  // already on the last tab
+            case RenderMenuAction::none:
+            case RenderMenuAction::left:
+            case RenderMenuAction::right:
+                break;
+        }
+        RenderMenuVerdict result = verdict_for(*state);
+        result.saved = extra.saved;
+        result.flush_temporal_cache = extra.flush_temporal_cache;
+        return result;
+    }
+    if (state->tabs_enabled &&
+        (action == RenderMenuAction::tab_prev ||
+         action == RenderMenuAction::tab_next)) {
+        // L1/R1 from either config view; unsaved edits are
+        // discarded, saved profiles are already in the store.
+        if (action == RenderMenuAction::tab_next &&
+            state->tab == RenderMenuTab::default_profile)
+            menu_show_tab(state, store, RenderMenuTab::per_game);
+        else if (action == RenderMenuAction::tab_prev &&
+                 state->tab == RenderMenuTab::per_game)
+            menu_show_tab(state, store,
+                          RenderMenuTab::default_profile);
+        RenderMenuVerdict result = verdict_for(*state);
+        result.saved = extra.saved;
+        result.flush_temporal_cache = extra.flush_temporal_cache;
+        return result;
+    }
     const bool right = action == RenderMenuAction::right;
     const bool left = action == RenderMenuAction::left;
     switch (action) {
         case RenderMenuAction::none:
-            break;
+        case RenderMenuAction::tab_prev:
+        case RenderMenuAction::tab_next:
+            break;  // in-game menu has no tabs
         case RenderMenuAction::up:
         case RenderMenuAction::down: {
             constexpr auto count =
@@ -948,6 +1259,14 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                 break;
             }
             if (state->row == RenderMenuRow::close) {
+                if (state->tabs_enabled &&
+                    state->tab == RenderMenuTab::per_game) {
+                    // CLOSE inside a per-game profile returns
+                    // to the game list, not out of the app.
+                    menu_show_tab(state, store,
+                                  RenderMenuTab::per_game);
+                    break;
+                }
                 state->pending = state->saved;
                 state->open = false;
                 break;
@@ -961,11 +1280,14 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
                                         &changed)) {
                     extra.saved = true;
                     extra.flush_temporal_cache = changed;
-                    state->pending = universal_default_render_config(
-                        state->title_key);
+                    // Back to what the title now inherits:
+                    // the Default profile (per-game) or the
+                    // universal default (Default tab itself).
+                    state->pending = render_config_for_title(
+                        store, state->title_key);
                     state->saved = state->pending;
                     state->theme_cursor = static_cast<std::uint8_t>(
-                        MenuTheme::carbon_pro);
+                        state->pending.menu_theme);
                 }
                 break;
             }
@@ -982,6 +1304,13 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
             }
             break;
         case RenderMenuAction::back:
+            if (state->tabs_enabled &&
+                state->tab == RenderMenuTab::per_game) {
+                // Back from a per-game profile: game list.
+                menu_show_tab(state, store,
+                              RenderMenuTab::per_game);
+                break;
+            }
             state->pending = state->saved;
             state->open = false;
             break;
@@ -1174,6 +1503,12 @@ EffectiveRenderConfig resolve_render_config(
         render_multiplier_max_scale(effective.multiplier);
     effective.cost_factor =
         render_multiplier_cost_factor(effective.multiplier);
+    effective.neural_relevance_weight =
+        render_multiplier_relevance_weight(effective.multiplier);
+    effective.neural_blend_permille =
+        render_multiplier_neural_blend_permille(effective.multiplier);
+    effective.base_blend_permille =
+        render_multiplier_base_blend_permille(effective.multiplier);
     effective.target_frame_time_us =
         config_ok ? fps_target_frame_time_us(title.fps_target) : 0;
     effective.fps_counter_visible = config_ok && title.fps_counter;
@@ -1192,8 +1527,11 @@ EffectiveRenderConfig resolve_render_config(
             kTenthsPerDegree;
     }
 
+    // 1x already applies neural (relevance 1:1, native
+    // scale); only toggle/menu/config/effects gate it.
     const bool allowed = config_ok && toggle.enabled && !menu_open &&
-                         effective.multiplier > kRenderMultiplierMin;
+                         render_multiplier_valid(effective_multiplier) &&
+                         effective_multiplier <= title.multiplier;
     if (!allowed) {
         disable_neural(&effective);
         return effective;

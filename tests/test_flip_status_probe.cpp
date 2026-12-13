@@ -164,8 +164,7 @@ int main() {
     assert(std::strcmp(pne_flip_identity_bubble_blocker(&id),
                        "scanout_timing_unproven") == 0);
   }
-  // Too few, constant index, failures, or lagging current:
-  // identity unproven.
+  // Too few or constant index: identity unproven.
   {
     PneFlipIdentity id{};
     for (std::uint32_t i = 0; i < 29; ++i) {
@@ -183,6 +182,11 @@ int main() {
       pne_flip_identity_add(&constant, &s);
     }
     assert(!pne_flip_identity_index_proven(&constant));
+    // One-buffer scanout lag at submit time still proves
+    // the index numbering (device 0.21: window fell to
+    // 27/30 exact matches under menu-blit load, gate closed
+    // after ready, bubble vanished). Lagging current is
+    // the previously submitted buffer, in range.
     PneFlipIdentity lagging{};
     for (std::uint32_t i = 0; i < 30; ++i) {
       s = sample();
@@ -190,9 +194,37 @@ int main() {
       s.current_buffer = static_cast<std::int32_t>((i + 2) % 3);
       pne_flip_identity_add(&lagging, &s);
     }
-    assert(!pne_flip_identity_index_proven(&lagging));
-    assert(std::strcmp(pne_flip_identity_bubble_blocker(&lagging),
-                       "index_identity_unproven") == 0);
+    assert(pne_flip_identity_index_proven(&lagging));
+    // Device shape: 27 exact + 3 lagging in the window.
+    PneFlipIdentity mixed{};
+    for (std::uint32_t i = 0; i < 30; ++i) {
+      s = sample();
+      s.submitted_index = i % 3;
+      s.current_buffer = static_cast<std::int32_t>(
+          i < 27 ? i % 3 : (i + 2) % 3);
+      pne_flip_identity_add(&mixed, &s);
+    }
+    assert(pne_flip_identity_window_matches(&mixed) == 30);
+    assert(pne_flip_identity_index_proven(&mixed));
+    // Not relaxed: out-of-range current never matches, and
+    // with 2 buffers lag is ambiguous so only exact counts.
+    PneFlipIdentity out_of_range{};
+    for (std::uint32_t i = 0; i < 30; ++i) {
+      s = sample();
+      s.submitted_index = i % 3;
+      s.current_buffer = 7;
+      pne_flip_identity_add(&out_of_range, &s);
+    }
+    assert(!pne_flip_identity_index_proven(&out_of_range));
+    PneFlipIdentity two_buffer_lag{};
+    for (std::uint32_t i = 0; i < 30; ++i) {
+      s = sample();
+      s.disp_num = 2;
+      s.submitted_index = i % 2;
+      s.current_buffer = static_cast<std::int32_t>((i + 1) % 2);
+      pne_flip_identity_add(&two_buffer_lag, &s);
+    }
+    assert(!pne_flip_identity_index_proven(&two_buffer_lag));
     assert(!pne_flip_identity_index_proven(nullptr));
     pne_flip_identity_add(nullptr, &s);
     pne_flip_identity_add(&id, nullptr);

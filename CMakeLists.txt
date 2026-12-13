@@ -223,6 +223,10 @@ add_test(NAME display_overlay COMMAND test_display_overlay)
 add_executable(test_menu_input tests/test_menu_input.cpp)
 add_test(NAME menu_input COMMAND test_menu_input)
 
+add_executable(test_pad_suppress tests/test_pad_suppress.cpp)
+target_include_directories(test_pad_suppress PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME pad_suppress COMMAND test_pad_suppress)
+
 # PRX bridge seam (host contracts behind the plugin C ABI)
 add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator_executor.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
 target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/gcn8/ps4 platform/ps4/goldhen/plugin)
@@ -368,6 +372,12 @@ add_test(NAME block_upsample_reference COMMAND test_block_upsample_reference)
 add_executable(test_ceded_neural tests/test_ceded_neural.cpp platform/ps4/gcn8/host/ceded_neural.cpp platform/ps4/gcn8/host/packed_model_loader.cpp)
 target_include_directories(test_ceded_neural PRIVATE platform/ps4/gcn8/host)
 add_test(NAME ceded_neural COMMAND test_ceded_neural)
+
+# DLSZIKA CPU executor kernels (dispatch of ceded graph stays
+# gated on evidenced semantics; kernels take explicit attrs)
+add_executable(test_dlszika_executor tests/test_dlszika_executor.cpp platform/ps4/gcn8/host/dlszika_executor.cpp)
+target_include_directories(test_dlszika_executor PRIVATE platform/ps4/gcn8/host)
+add_test(NAME dlszika_executor COMMAND test_dlszika_executor)
 
 # PM4-direct candidate encoder/validator (gated, no submit)
 add_executable(test_pm4_direct tests/test_pm4_direct.cpp)

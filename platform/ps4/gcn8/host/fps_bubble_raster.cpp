@@ -528,27 +528,34 @@ MenuTheme valid_theme(MenuTheme theme) noexcept {
 
 
 // Menu panel geometry shared by the menu app (pane-sized
-// VideoOut buffer) and the in-game overlay (display buffer):
-// one centered card, capped so the in-game CPU blit into a
-// 3840x2160 tiled frame stays bounded. The old layout was a
-// width/3 panel with 23 full-height rows and a 3x5 font --
-// on device (2026-12-13 photo) it read as a stretched,
-// washed-out list with values floating away from labels.
+// VideoOut buffer) and the in-game overlay (display buffer).
+// Proportional to the frame, matching the presented
+// 1920x1080 Carbon Pro preview (panel 760x1015 = 39.6% x
+// 94% of frame, x=40, font scale 2), capped at 960x1440:
+// full proportionality at 3840x2160 would be 1520x2030 =
+// 3.08M pixels, and the device log (0.21) shows the old
+// 941k-pixel panel already costing draw_us=6.8ms per flip
+// of CPU blit -- a 3.08M panel cannot fit a frame. The cap
+// keeps 2160p at 960x1440 with font scale 3 (vs the old
+// 760x1240 scale 2 that read as a small floating card in
+// the 0.21 photo), and per-buffer redraw-only-on-change in
+// the bridge plus paired span stores pay the rest.
 bool render_menu_panel_geometry(std::uint32_t width,
                                 std::uint32_t height,
                                 RenderMenuPanel* out) noexcept {
     if (!out || width < 320 || height < 240) return false;
-    const std::uint32_t unit = height >= 1440 ? 2 : 1;
+    const std::uint32_t unit = height >= 1800 ? 2 : 1;
     // Left-side panel (Deniz spec 2026-12-13): dark opaque
     // card anchored to the left edge, game visible right.
-    std::uint32_t panel_w = width * 46 / 100;
-    if (panel_w > 760) panel_w = 760;
+    std::uint32_t panel_w = width * 396 / 1000;
+    if (panel_w > 960) panel_w = 960;
     if (panel_w < 300) panel_w = 300;
+    if (panel_w > width) panel_w = width;
     std::uint32_t panel_h = height * 94 / 100;
-    if (panel_h > 1240) panel_h = 1240;
-    std::uint32_t header_h = 64 * unit;
+    if (panel_h > 1440) panel_h = 1440;
+    std::uint32_t header_h = height * 64 / 1080;
     if (header_h > height / 10) header_h = height / 10;
-    std::uint32_t footer_h = 40 * unit;
+    std::uint32_t footer_h = height * 40 / 1080;
     if (footer_h > height / 16) footer_h = height / 16;
     const std::uint32_t rows =
         static_cast<std::uint32_t>(RenderMenuRow::count);
@@ -711,13 +718,21 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
     const MenuTheme theme = valid_theme(menu.pending.menu_theme);
     const MenuPalette pal = menu_palette(theme);
     const std::uint32_t unit = panel.unit;
-    const std::uint32_t pad = 28 * unit;
-    const std::uint32_t radius = 18 * unit;
-    const std::uint32_t scale = panel.row_h >= 30 ? 2 : 1;
+    // Layout metrics scale with frame height (1080p values
+    // are the presented preview's): pad 28, radius 18, weave
+    // cell 8, font scale 2 at 1080p -> 56/36/16/4 at 2160p.
+    auto px1080 = [frame_h](std::uint32_t v) {
+        const std::uint32_t r = v * frame_h / 1080;
+        return r ? r : 1;
+    };
+    const std::uint32_t pad = px1080(28);
+    const std::uint32_t radius = px1080(18);
+    std::uint32_t scale = (panel.row_h + 9) / 19;
+    if (scale == 0) scale = 1;
     const std::uint32_t text_h = 14 * scale;
     auto panel_pixel = [&](std::uint32_t x, std::uint32_t y) {
         if (pal.carbon_weave) {
-            const std::uint32_t cell = 8 * unit;
+            const std::uint32_t cell = px1080(8);
             if (((x / cell + y / cell) & 1u) == 0)
                 return pal.weave;
         }
@@ -753,12 +768,63 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             ++written;
         }
     // Header: title left, theme name right, accent rule.
+    // Tray app (tabs_enabled) adds the Default/Per-game tab
+    // bar under the title, in the same palette as the
+    // in-game panel (Carbon Pro by default): selected tab
+    // graphite with the teal accent underline.
     {
-        const std::uint32_t ty =
-            panel.y + (panel.header_h - text_h) / 2;
+        const std::uint32_t tab_h =
+            menu.tabs_enabled ? 22 * unit : 0;
+        const std::uint32_t ty = panel.y +
+            (panel.header_h - tab_h > text_h
+                 ? (panel.header_h - tab_h - text_h) / 2
+                 : 0);
+        char title_id[10] = {};
+        const bool per_game_profile =
+            menu.tabs_enabled &&
+            menu.tab == RenderMenuTab::per_game &&
+            !menu.per_game_list_open && !menu.title_editor_open &&
+            title_id_from_title_key(menu.title_key, title_id,
+                                    sizeof(title_id));
         menu_text(s, ox, oy, panel.x + pad, ty, scale,
-                  menu.themes_open ? "THEMES" : "DLSZIKA",
+                  menu.themes_open ? "THEMES"
+                  : menu.title_editor_open ? "NEW GAME"
+                  : menu.per_game_list_open ? "PER-GAME"
+                  : per_game_profile ? title_id
+                                     : "DLSZIKA",
                   pal.text);
+        if (menu.tabs_enabled && tab_h > 0) {
+            const std::uint32_t tab_y =
+                panel.y + panel.header_h - tab_h;
+            const char* const kTabLabels[2] = {"DEFAULT",
+                                               "PER-GAME"};
+            std::uint32_t tab_x = panel.x + pad;
+            for (std::uint32_t t = 0; t < 2; ++t) {
+                const bool active =
+                    static_cast<std::uint32_t>(menu.tab) == t;
+                const std::uint32_t tw =
+                    menu_text_width(kTabLabels[t], scale);
+                const std::uint32_t pill_w = tw + 24 * unit;
+                if (active)
+                    for (std::uint32_t y = tab_y;
+                         y < tab_y + tab_h; ++y)
+                        for (std::uint32_t x = tab_x;
+                             x < tab_x + pill_w; ++x) {
+                            if (!inside_panel(x, y)) continue;
+                            put_at(x, y,
+                                   y >= tab_y + tab_h - 3 * unit
+                                       ? pal.accent
+                                       : pal.selected);
+                        }
+                menu_text(s, ox, oy, tab_x + 12 * unit,
+                          tab_y + (tab_h > text_h
+                                       ? (tab_h - text_h) / 2
+                                       : 0),
+                          scale, kTabLabels[t],
+                          active ? pal.text : pal.muted);
+                tab_x += pill_w + 12 * unit;
+            }
+        }
         char value[24];
         if (render_menu_row_value_text(menu.pending,
                                        RenderMenuRow::themes,
@@ -779,16 +845,152 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
     // Footer: controls hint.
     {
         const char* hint =
-            "UP/DOWN MOVE  LEFT/RIGHT ADJUST  X SAVE  O BACK";
-        const std::uint32_t tw = menu_text_width(hint, 1);
+            menu.title_editor_open
+                ? "UP/DOWN CHAR  LEFT/RIGHT SLOT  X CREATE  O BACK"
+            : menu.per_game_list_open
+                ? "UP/DOWN MOVE  X OPEN  L1/R1 TAB  O DEFAULT"
+            : menu.tabs_enabled
+                ? "L1/R1 TAB  LEFT/RIGHT ADJUST  X SAVE  O BACK"
+                : "UP/DOWN MOVE  LEFT/RIGHT ADJUST  X SAVE  O BACK";
+        const std::uint32_t hint_scale = scale > 1 ? scale / 2 : 1;
+        const std::uint32_t tw = menu_text_width(hint, hint_scale);
         const std::uint32_t ty = panel.y + panel.h -
                                  panel.footer_h +
-                                 (panel.footer_h - 14) / 2;
+                                 (panel.footer_h > 14 * hint_scale
+                                      ? (panel.footer_h -
+                                         14 * hint_scale) / 2
+                                      : 0);
         if (tw + pad * 2 <= panel.w)
-            menu_text(s, ox, oy, panel.x + (panel.w - tw) / 2, ty, 1,
-                      hint, pal.muted);
+            menu_text(s, ox, oy, panel.x + (panel.w - tw) / 2, ty,
+                      hint_scale, hint, pal.muted);
     }
     const std::uint32_t rows_top = panel.y + panel.header_h;
+    if (menu.tabs_enabled && menu.title_editor_open) {
+        // Title-id editor: 9 slots (4 letters + 5 digits),
+        // cursor slot graphite with accent frame.
+        std::uint32_t slot_w = 52 * unit;
+        const std::uint32_t slot_fit =
+            panel.w > pad * 2 + 64 * unit
+                ? (panel.w - pad * 2 - 64 * unit) / 9
+                : 12 * unit;
+        if (slot_w > slot_fit) slot_w = slot_fit;
+        const std::uint32_t slot_h = 64 * unit;
+        const std::uint32_t total_w = slot_w * 9 + 8 * 8 * unit;
+        const std::uint32_t x0 =
+            panel.x + (panel.w > total_w
+                           ? (panel.w - total_w) / 2
+                           : pad);
+        const std::uint32_t y0 = rows_top + 48 * unit;
+        menu_text(s, ox, oy, x0, rows_top + 16 * unit, scale,
+                  "TITLE ID", pal.muted);
+        for (std::uint32_t i = 0; i < 9; ++i) {
+            const std::uint32_t sx = x0 + i * (slot_w + 8 * unit);
+            const bool cursor = i == menu.title_editor_cursor;
+            for (std::uint32_t y = y0; y < y0 + slot_h; ++y)
+                for (std::uint32_t x = sx; x < sx + slot_w; ++x) {
+                    if (!inside_panel(x, y)) continue;
+                    const bool frame =
+                        x < sx + 2 * unit || y < y0 + 2 * unit ||
+                        x >= sx + slot_w - 2 * unit ||
+                        y >= y0 + slot_h - 2 * unit;
+                    put_at(x, y,
+                           cursor && frame ? pal.accent
+                           : cursor        ? pal.selected
+                                           : panel_pixel(x, y));
+                }
+            char glyph[2] = {menu.title_editor[i], '\0'};
+            const std::uint32_t tw = menu_text_width(glyph, scale);
+            menu_text(s, ox, oy, sx + (slot_w - tw) / 2,
+                      y0 + (slot_h - text_h) / 2, scale, glyph,
+                      cursor ? pal.text : pal.muted);
+        }
+        menu_text(s, ox, oy, x0, y0 + slot_h + 24 * unit, scale,
+                  "FROM DEFAULT PROFILE", pal.muted);
+        return written;
+    }
+    if (menu.tabs_enabled && menu.per_game_list_open) {
+        // Saved per-game profiles + "+ NEW GAME", windowed
+        // around the cursor when they outgrow the panel.
+        const std::uint32_t items =
+            static_cast<std::uint32_t>(menu.per_game_count) + 1;
+        const std::uint32_t visible =
+            (panel.h - panel.header_h - panel.footer_h) /
+            panel.row_h;
+        std::uint32_t first = 0;
+        if (items > visible &&
+            menu.per_game_cursor >= visible)
+            first = menu.per_game_cursor - visible + 1;
+        if (menu.per_game_count == 0)
+            menu_text(s, ox, oy, panel.x + pad,
+                      rows_top + panel.row_h / 4, scale,
+                      "NO GAME PROFILES YET", pal.muted);
+        for (std::uint32_t v = 0; v < visible && first + v < items;
+             ++v) {
+            const std::uint32_t item = first + v;
+            const bool cursor = item == menu.per_game_cursor;
+            const std::uint32_t row_y =
+                rows_top + v * panel.row_h +
+                (menu.per_game_count == 0 ? panel.row_h : 0);
+            if (row_y + panel.row_h >
+                panel.y + panel.h - panel.footer_h)
+                break;
+            if (cursor)
+                for (std::uint32_t y = row_y;
+                     y < row_y + panel.row_h; ++y)
+                    for (std::uint32_t x = panel.x + 2 * unit;
+                         x < panel.x + panel.w - 2 * unit; ++x) {
+                        if (!inside_panel(x, y)) continue;
+                        put_at(x, y,
+                               x < panel.x + 2 * unit + 6 * unit
+                                   ? pal.accent
+                                   : pal.selected);
+                    }
+            char label[24];
+            if (item < menu.per_game_count) {
+                if (!title_id_from_title_key(
+                        menu.per_game_keys[item], label,
+                        sizeof(label))) {
+                    // Opaque legacy key: show it, never guess
+                    // a title id for it.
+                    std::uint64_t key = menu.per_game_keys[item];
+                    char digits[20];
+                    int n = 0;
+                    if (key == 0) digits[n++] = '0';
+                    while (key) {
+                        digits[n++] =
+                            static_cast<char>('0' + key % 10);
+                        key /= 10;
+                    }
+                    int o = 0;
+                    for (const char* pre = "KEY "; *pre; ++pre)
+                        label[o++] = *pre;
+                    while (n) label[o++] = digits[--n];
+                    label[o] = '\0';
+                }
+            } else {
+                const char* add = "+ NEW GAME";
+                std::uint32_t o = 0;
+                while (add[o]) { label[o] = add[o]; ++o; }
+                label[o] = '\0';
+            }
+            const std::uint32_t ty =
+                row_y + (panel.row_h > text_h
+                             ? (panel.row_h - text_h) / 2
+                             : 0);
+            menu_text(s, ox, oy, panel.x + pad, ty, scale, label,
+                      cursor ? pal.text
+                      : item < menu.per_game_count ? pal.muted
+                                                   : pal.accent);
+            if (item < menu.per_game_count) {
+                const std::uint32_t tw =
+                    menu_text_width("CUSTOM", scale);
+                menu_text(s, ox, oy,
+                          panel.x + panel.w - pad - tw, ty, scale,
+                          "CUSTOM", pal.accent);
+            }
+        }
+        return written;
+    }
     if (menu.themes_open) {
         const std::uint32_t theme_rows =
             static_cast<std::uint32_t>(MenuTheme::count);
@@ -841,7 +1043,10 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
     }
     const std::uint32_t rows =
         static_cast<std::uint32_t>(RenderMenuRow::count);
-    const std::uint32_t bar_x = panel.x + panel.w * 40 / 100;
+    // Bar starts past the longest numeric label at font
+    // scale 3 ("TILE BUDGET" ends at pad+396 on the 960px
+    // 2160p panel); 52% clears it at every scale.
+    const std::uint32_t bar_x = panel.x + panel.w * 52 / 100;
     const std::uint32_t bar_w = panel.w * 18 / 100;
     for (std::uint32_t r = 0; r < rows; ++r) {
         const bool selected =

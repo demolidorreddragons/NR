@@ -30,7 +30,10 @@ namespace pne::gcn8 {
 // (D-pad Up + Cross (X), a plain press; neural_toggle.h).
 //
 // Fail-closed semantics:
-// - 1x = no amplification (plain flip).
+// - Multiplier = neural relevance weight vs the base image
+//   (Deniz spec): 1x already applies neural with strong
+//   relevance (weight 1:1 vs base), 2x doubles that relevance
+//   (2:1), ..., 10x is 10:1. Blend: out=(base+m*neural)/(1+m).
 // - A title with no saved configuration starts from the
 //   universal default profile (universal_default_render_
 //   config): Equilibrado, 4x ceiling with dynamic resolution,
@@ -60,6 +63,21 @@ inline constexpr std::uint8_t kTemperatureAlertMinC = 60;
 inline constexpr std::uint8_t kTemperatureAlertMaxC = 100;
 inline constexpr std::uint8_t kTemperatureAlertDefaultC = 85;
 inline constexpr std::size_t kMaxTitleRenderConfigs = 64;
+// Title key of the saved Default profile (the tray app's
+// Default tab): every title without its own saved profile
+// inherits it; absent, the universal default below applies.
+inline constexpr std::uint64_t kUniversalTitleKey = 1;
+
+// Per-game persistence is keyed by the game's title id
+// ("CUSA12345": 4 letters + 5 digits), packed base-36 into
+// the opaque title_key so the store format is unchanged and
+// the id round-trips for display in the Per-game tab. Keys
+// outside the packed range (legacy/opaque) do not decode.
+bool title_key_from_title_id(const char* title_id,
+                             std::uint64_t* key_out) noexcept;
+bool title_id_from_title_key(std::uint64_t title_key,
+                             char* out,
+                             std::size_t capacity) noexcept;
 
 enum class RenderMode : std::uint8_t {
     performance,  // Desempenho: framerate first
@@ -141,8 +159,24 @@ std::uint32_t fps_target_frame_time_us(FpsTarget target) noexcept;
 
 bool render_multiplier_valid(std::uint8_t multiplier) noexcept;
 SrScale render_multiplier_max_scale(std::uint8_t multiplier) noexcept;
-// ceil(m^2/4); 0 for 1x/invalid (no neural work).
+// ceil(m^2/4); 1 for 1x (neural work at native scale),
+// 0 only for invalid.
 std::uint32_t render_multiplier_cost_factor(
+    std::uint8_t multiplier) noexcept;
+// Neural relevance weight vs base image: exactly the
+// multiplier (1x=1, 2x=2, ...); 0 for invalid.
+std::uint32_t render_multiplier_relevance_weight(
+    std::uint8_t multiplier) noexcept;
+// Blend shares in permille: neural=m/(1+m), base=1/(1+m).
+// 1x -> 500/500, 2x -> 667/333, 10x -> 909/91; 0 invalid.
+std::uint32_t render_multiplier_neural_blend_permille(
+    std::uint8_t multiplier) noexcept;
+std::uint32_t render_multiplier_base_blend_permille(
+    std::uint8_t multiplier) noexcept;
+// out=(base+m*neural)/(1+m) per channel, clamped 0..255.
+// Invalid multiplier returns base unchanged (fail-closed).
+std::uint8_t render_multiplier_blend_channel(
+    std::uint8_t base, std::uint8_t neural,
     std::uint8_t multiplier) noexcept;
 
 // One saved per-title configuration. title_key is opaque and
@@ -224,8 +258,11 @@ struct RenderConfigStore {
     std::size_t count = 0;
 };
 
-// Saved config; universal default when absent; plain
-// fail-closed profile (1x, all off) when unknown/corrupt.
+// Saved config; when absent, the saved Default profile
+// (kUniversalTitleKey) retargeted to this title, else the
+// universal default; plain fail-closed profile (1x, all
+// off) when unknown/corrupt (a corrupt Default entry also
+// fails closed instead of silently enabling the universal).
 TitleRenderConfig render_config_for_title(
     const RenderConfigStore* store, std::uint64_t title_key) noexcept;
 
@@ -289,7 +326,19 @@ enum class RenderMenuRow : std::uint8_t {
 };
 
 enum class RenderMenuAction : std::uint8_t {
-    none, up, down, left, right, confirm, back
+    none, up, down, left, right, confirm, back,
+    // Tray-app tabs (L1/R1); appended so the in-game pad
+    // mapping (1..6) never renumbers. Ignored in game.
+    tab_prev, tab_next
+};
+
+// Tray-app tabs (Deniz): Default edits the profile every
+// game inherits; Per-game lists/creates one customized
+// profile per title id. The in-game menu stays single-
+// profile (tabs_enabled=false) with identical behavior.
+enum class RenderMenuTab : std::uint8_t {
+    default_profile,
+    per_game,
 };
 
 struct RenderMenuState {
@@ -306,6 +355,24 @@ struct RenderMenuState {
     // Matches the Carbon Pro default in pending/saved.
     std::uint8_t theme_cursor =
         static_cast<std::uint8_t>(MenuTheme::carbon_pro);
+    // Tray-app tabs (render_menu_open_tabs only). Per-game
+    // tab first shows the saved per-title profiles plus a
+    // "+ NEW GAME" entry (cursor == per_game_count) opening
+    // the title-id editor; confirming a profile (or creating
+    // one, seeded from the Default profile and persisted at
+    // once) edits it with the same rows as Default. Back
+    // from a per-game profile returns to the list, back
+    // from the list/editor returns to the Default tab;
+    // switching tabs discards unsaved pending edits.
+    bool tabs_enabled = false;
+    RenderMenuTab tab = RenderMenuTab::default_profile;
+    bool per_game_list_open = false;
+    std::uint64_t per_game_keys[kMaxTitleRenderConfigs] = {};
+    std::uint8_t per_game_count = 0;
+    std::uint8_t per_game_cursor = 0;
+    bool title_editor_open = false;
+    char title_editor[10] = "CUSA00000";
+    std::uint8_t title_editor_cursor = 0;
 };
 
 struct RenderMenuVerdict {
@@ -331,6 +398,10 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
 bool render_menu_open(RenderMenuState* state,
                       const RenderConfigStore* store,
                       std::uint64_t title_key) noexcept;
+// Tray app: opens on the Default tab with Per-game beside
+// it (L1/R1), same Carbon Pro panel as the in-game menu.
+bool render_menu_open_tabs(RenderMenuState* state,
+                           const RenderConfigStore* store) noexcept;
 // Up/down wrap between rows; left/right adjust the pending
 // value on the row (multiplier 1..10 clamp, mode/FPS cycle,
 // booleans toggle, strengths/budget step 10 clamp); confirm
@@ -463,13 +534,18 @@ struct EffectiveRenderConfig {
     std::uint8_t multiplier = kRenderMultiplierDefault;
     SrScale max_scale = SrScale::fallback;
     std::uint32_t cost_factor = 0;
+    // Neural relevance vs base (Deniz scale): weight=m,
+    // blend permille neural=m/(1+m). Zero when plain flip.
+    std::uint32_t neural_relevance_weight = 0;
+    std::uint32_t neural_blend_permille = 0;
+    std::uint32_t base_blend_permille = 1000;
     std::uint8_t sharpness = 0;       // post-SR pass strength
     ImageEnhanceSettings image_enhance;
     bool prediction_enabled = false;
     bool fps_counter_visible = false;
     std::uint32_t target_frame_time_us = 0;
     // Frame Generator as gated by this resolution: Off
-    // whenever plain_flip (toggle OFF / menu open / 1x /
+    // whenever plain_flip (toggle OFF / menu open /
     // invalid), else the title's saved mode.
     FrameGeneratorMode frame_generator = FrameGeneratorMode::off;
     bool temperature_display = false;

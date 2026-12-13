@@ -35,6 +35,7 @@
 #include "fg_submit_history.h"
 #include "fg_pair_coherence.h"
 #include "nr_runtime_bridge.h"
+#include "pad_suppress.h"
 #include "../../../../installer/fnv1a64.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -276,6 +277,142 @@ static void remove_display_probe_hook(void) {
  UNHOOK(sceVideoOutRegisterBuffers);
  g_display_hook_installed = false;
 }
+// Pad detours: consume input while the in-game menu is open.
+// Until 0.21 the plugin only observed the pad through its own
+// handle, so every D-pad/button press also acted on the game
+// and menu navigation lost (device 2026-12-13). Detour the
+// title's scePadRead/scePadReadState in libScePad (resolved
+// by dlsym like the VideoOut symbols above, fail-closed if
+// unresolved: input then behaves exactly as 0.21) and run
+// each returned sample through pad_suppress.h: menu open ->
+// no buttons/neutral analogs for the title; closing latches
+// suppression until a fully neutral sample so the closing
+// button is not a fresh press; menu closed -> pass through
+// except the Up+Cross combo is stripped. The plugin's own
+// input thread bypasses suppression by thread identity (its
+// handle may be the very same handle the title opened, so
+// the handle cannot distinguish caller). Installed from the
+// input thread after pad init, never at plugin_load (flicker
+// guard: no load-time work beyond registration capture).
+int32_t scePadRead(int32_t handle, OrbisPadData *data,
+ int32_t count);
+HOOK_INIT(scePadRead);
+HOOK_INIT(scePadReadState);
+// OrbisPadData is 120 bytes (OpenOrbis _types/pad.h): buttons
+// u32 at 0, left/right stick x/y bytes at 4..7, analog L2/R2
+// bytes at 8..9. Only buttons is named in this repo, so the
+// analog bytes are masked by offset behind a size assert:
+// if the pinned header ever disagrees the PRX build fails
+// instead of corrupting a differently-laid-out struct.
+_Static_assert(sizeof(OrbisPadData) == 120,
+ "OrbisPadData layout assumption for pad suppression");
+static atomic_uintptr_t g_input_thread_id =
+ ATOMIC_VAR_INIT(0);
+static atomic_int g_pad_suppress_latch = ATOMIC_VAR_INIT(0);
+static atomic_ullong g_pad_suppressed_samples =
+ ATOMIC_VAR_INIT(0);
+static bool g_pad_read_hook_installed = false;
+static bool g_pad_read_state_hook_installed = false;
+static bool pad_analog_active(const OrbisPadData *data) {
+ const uint8_t *bytes = (const uint8_t *)data;
+ for (int i = 4; i < 8; ++i)
+  if (bytes[i] < 96 || bytes[i] > 160) return true;
+ return bytes[8] > 16 || bytes[9] > 16;
+}
+static void pad_suppress_apply(OrbisPadData *data, int32_t count) {
+ if (!data || count <= 0) return;
+ if ((uintptr_t)pthread_self() ==
+     atomic_load(&g_input_thread_id))
+  return;  // our own navigation reads stay physical
+ const bool menu_open = pne_nr_runtime_menu_is_open() != 0;
+ const uint32_t combo =
+  ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_CROSS;
+ // Latch shared across title threads: load/compute/store.
+ // A race can at worst leak or suppress one sample; taking a
+ // mutex on the title's input path is the worse failure.
+ PnePadSuppressState state = {
+  atomic_load(&g_pad_suppress_latch) != 0};
+ for (int32_t i = 0; i < count; ++i) {
+  const PnePadSuppressResult r = pne_pad_suppress_sample(
+   &state, menu_open, combo, data[i].buttons,
+   pad_analog_active(&data[i]));
+  if (r.buttons != data[i].buttons || r.neutralize_analog) {
+   data[i].buttons = r.buttons;
+   if (r.neutralize_analog) {
+    uint8_t *bytes = (uint8_t *)&data[i];
+    bytes[4] = bytes[5] = bytes[6] = bytes[7] = 128;
+    bytes[8] = bytes[9] = 0;
+   }
+   atomic_fetch_add(&g_pad_suppressed_samples, 1);
+  }
+ }
+ atomic_store(&g_pad_suppress_latch,
+  state.suppress_until_neutral ? 1 : 0);
+}
+int32_t scePadRead_hook(int32_t handle, OrbisPadData *data,
+ int32_t count) {
+ const int32_t result = HOOK_CONTINUE(scePadRead, handle,
+  data, count);
+ if (result > 0)
+  pad_suppress_apply(data, result < count ? result : count);
+ return result;
+}
+int32_t scePadReadState_hook(int32_t handle,
+ OrbisPadData *data) {
+ const int32_t result = HOOK_CONTINUE(scePadReadState,
+  handle, data);
+ if (result == 0) pad_suppress_apply(data, 1);
+ return result;
+}
+static void install_pad_hooks(void) {
+ if (g_pad_read_hook_installed &&
+     g_pad_read_state_hook_installed)
+  return;
+ int32_t module = (int32_t)sceKernelLoadStartModule(
+  "libScePad.sprx", 0, NULL, 0, NULL, NULL);
+ if (module < 0)
+  module = (int32_t)sceKernelLoadStartModule(
+   "/system/common/lib/libScePad.sprx", 0, NULL, 0,
+   NULL, NULL);
+ void *read_address = NULL;
+ void *read_state_address = NULL;
+ if (module >= 0) {
+  (void)sceKernelDlsym(module, "scePadRead", &read_address);
+  (void)sceKernelDlsym(module, "scePadReadState",
+   &read_state_address);
+ }
+ if (!g_pad_read_hook_installed && read_address) {
+  Detour_Construct(&Detour_scePadRead, DetourMode_x32);
+  g_pad_read_hook_installed = Detour_DetourFunction(
+   &Detour_scePadRead, (uint64_t)read_address,
+   (void *)&scePadRead_hook);
+ }
+ if (!g_pad_read_state_hook_installed && read_state_address) {
+  Detour_Construct(&Detour_scePadReadState, DetourMode_x32);
+  g_pad_read_state_hook_installed = Detour_DetourFunction(
+   &Detour_scePadReadState, (uint64_t)read_state_address,
+   (void *)&scePadReadState_hook);
+ }
+ final_printf("pad_hooks read=%d read_state=%d "
+  "menu_input=%s\n",
+  g_pad_read_hook_installed ? 1 : 0,
+  g_pad_read_state_hook_installed ? 1 : 0,
+  (g_pad_read_hook_installed ||
+   g_pad_read_state_hook_installed)
+   ? "suppressed_while_menu_open"
+   : "unresolved_game_sees_all_input");
+}
+static void remove_pad_hooks(void) {
+ if (g_pad_read_hook_installed) {
+  UNHOOK(scePadRead);
+  g_pad_read_hook_installed = false;
+ }
+ if (g_pad_read_state_hook_installed) {
+  UNHOOK(scePadReadState);
+  g_pad_read_state_hook_installed = false;
+ }
+ atomic_store(&g_pad_suppress_latch, 0);
+}
 // Submit detour stays lazy: NO flip/submit hook at
 // plugin_load while display writes are gated and recording
 // is off (flicker suspects, device 2026-12-09/10). It
@@ -300,6 +437,7 @@ static void install_hooks_once(const char *why) {
 }
 static void remove_hooks(void) {
  pthread_mutex_lock(&g_hooks_lock);
+ remove_pad_hooks();
  remove_display_probe_hook();
  if (g_submit_hook_installed) {
   UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
@@ -467,6 +605,14 @@ static atomic_bool g_bubble_gpu_fence_proven = ATOMIC_VAR_INIT(false);
 // Set only by an exact own-surface enhance self-test pass
 // (pne_descriptor_qualified); never asserted by default.
 static atomic_bool g_descriptor_qualified = ATOMIC_VAR_INIT(false);
+// FG opt-ins mirrored for log_component_status (load/toggle
+// callers are not the flip thread that owns PneFgOptIns):
+// without this the status line could not say the exact
+// reason FG presents nothing by default -- all three
+// exact-token files absent, menu config alone arms nothing.
+static atomic_int g_fg_own_flip_opt_in = ATOMIC_VAR_INIT(0);
+static atomic_int g_fg_synthesis_opt_in = ATOMIC_VAR_INIT(0);
+static atomic_int g_fg_substitute_opt_in = ATOMIC_VAR_INIT(0);
 static uint64_t g_load_us = 0;
 static atomic_bool g_running = ATOMIC_VAR_INIT(false);
 static uint64_t g_frequency = 0;
@@ -529,20 +675,44 @@ static void log_component_status(const char* source) {
   "gated_mismatches_qualified_unproven_device "
   "dlszika=graph106_wiring_gated_dispatch_off "
   "dlszika_export_verified=%d dlszika_export_state=%d "
+  // Live gate inputs, not static tokens: the neural gate
+  // reads the PACKED export verdict (g_export_verified),
+  // never the DLSZIKA pair above, so a capture with
+  // dlszika_export_verified=1 could still be blocked on
+  // export_unverified with nothing naming it here. The
+  // authorized dispatch verdict has no executor consumer
+  // yet (log-only) and the enhance shader only ever ran
+  // on our own 64x64 self-test surface: both say so, so
+  // no token here can read as a visible effect.
+  "packed_export_verified=%d packed_export_state=%d "
+  "descriptor_qualified=%d gpu_fence_proven=%d "
+  "neural_executor=absent_authorized_log_only "
+  "enhance_visible=0_selftest_own_surface_only "
+  "fg_opt_ins=own_flip:%d,synthesis:%d,substitute:%d "
   "fg=stage1_substitute_submit_history_pair_stage2_"
   "detile_layout_decision_cost_queued_pair_coherence_"
   "no_present_unproven "
   "export=verify_thread_packed_and_dlszika "
-  "menu=install_once_configure_only_menu_only_unproven "
+  "menu=in_game_left_panel_pad_detour_suppress_"
+  "unproven_device pad_suppressed=%llu "
   "config=read_on_toggle_fnv1a64_reset_default_unproven "
   "toggle=up_cross flicker=no_load_toast_input_dormant "
   "own_flip=gated adaptive_sr=host_planning_only "
-  "installer=pkg021_appver0116_newer_unproven "
+  "installer=pkg022_appver0117_newer_unproven "
   "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off "
   "source=%s\n",
   atomic_load(&g_dlszika_verified),
-  atomic_load(&g_dlszika_state), source);
+  atomic_load(&g_dlszika_state),
+  atomic_load(&g_export_verified),
+  atomic_load(&g_export_state),
+  atomic_load(&g_descriptor_qualified) ? 1 : 0,
+  atomic_load(&g_bubble_gpu_fence_proven) ? 1 : 0,
+  atomic_load(&g_fg_own_flip_opt_in),
+  atomic_load(&g_fg_synthesis_opt_in),
+  atomic_load(&g_fg_substitute_opt_in),
+  (unsigned long long)atomic_load(&g_pad_suppressed_samples),
+  source);
  // DLSZIKA wiring numbers are derived on host from the
  // pinned manifest (discovery 2026-12-12), not measured on
  // this console: label them host_pinned_manifest=1 so the
@@ -900,6 +1070,29 @@ static void fg_refresh_opt_ins(PneFgOptIns *o, uint64_t now_us) {
   o->substitute = fg_substitute_read_opt_in();
   o->substitute_read_us = now_us;
  }
+ // Menu config is the user-facing opt-in (0.22): Frame Gen
+ // x2/auto in the menu arms synthesis+substitute (x2 also
+ // own-flip midpoint); the exact-token files above remain a
+ // test override. Before this, nothing created those files,
+ // so FG could never arm from the menu Deniz actually uses.
+ // Downstream gates (cadence, surface, calibrated cost,
+ // coherence) are unchanged and still decide presentation.
+ {
+  static int last_config_mode = -1;
+  const int mode = pne_nr_runtime_fg_config_mode();
+  if (mode != last_config_mode) {
+   final_printf("fg_opt_ins source=config mode=%d\n", mode);
+   last_config_mode = mode;
+  }
+  if (mode == 1 || mode == 2) {
+   o->synthesis = 1;
+   o->substitute = 1;
+   if (mode == 1) o->own_flip = 1;
+  }
+ }
+ atomic_store(&g_fg_own_flip_opt_in, o->own_flip);
+ atomic_store(&g_fg_synthesis_opt_in, o->synthesis);
+ atomic_store(&g_fg_substitute_opt_in, o->substitute);
 }
 // Hook side, begin: 1 = substitute this flip (pass
 // *effective_index to the game submit, then finish() queues
@@ -1542,6 +1735,8 @@ static void *flip_event_thread(void *arg) {
  const char *last_fg_synthesis_blocker = NULL;
  uint64_t fg_stage_logged_generation = 0;
  const char *last_fg_stage_blocker = NULL;
+ uint64_t neural_gate_logged_generation = 0;
+ const char *last_neural_gate_blocker = NULL;
  int fg_synthesis_attempts = 0;
  int fg_calibration_attempts = 0;
  int fg_cost_calibrated = 0;
@@ -1901,6 +2096,13 @@ static void *flip_event_thread(void *arg) {
    pne_nr_runtime_set_bubble_write_authorized(0);
    continue;
   }
+  // This buffer is on scanout now; after display the title
+  // re-renders it, so clear its redraw mark -- the next
+  // queueing redraws menu/bubble, while still-queued
+  // buffers with unchanged state skip the blit (device
+  // 0.21: 941124 px / 6.8ms into every pending buffer on
+  // every flip).
+  pne_nr_runtime_overlay_buffer_displayed(disp.buffers[rel]);
   // Scanout evidence: 30 consecutive flip events whose
   // status currentBuffer is inside this registration.
   (void)pne_bubble_scanout_add_current(&scanout,
@@ -2034,6 +2236,37 @@ static void *flip_event_thread(void *arg) {
       fg_decision_blocker, fg_pair_blocker,
       (unsigned long long)disp.generation);
     }
+    // Same silence on the neural side: this continue skips
+    // the dispatch evaluation below, so a title whose
+    // bubble never proves (the default no-opt-in path)
+    // logged no neural blocker at all and "DLSZIKA sem
+    // efeito" was undiagnosable from the capture. Name the
+    // first gate blocker once per generation/change; this
+    // is the gate input verdict only, dispatch itself
+    // still waits for bubble-ready + export_done below.
+    {
+     const PneNeuralFgGateInput nfg = {
+      registration_stored, gate.identity_proven,
+      gate.layout_qualified, gate.scanout_proven,
+      gate.gpu_fence_proven, pixels_ok_cached,
+      atomic_load(&g_export_verified)};
+     const char *gate_blocker =
+         pne_neural_fg_gate_blocker(&nfg);
+     if (neural_gate_logged_generation != disp.generation ||
+         gate_blocker != last_neural_gate_blocker) {
+      neural_gate_logged_generation = disp.generation;
+      last_neural_gate_blocker = gate_blocker;
+      final_printf("neural_fg_gate ready=%d blocker=%s "
+       "gen=%llu export_state=%d export_verified=%d "
+       "dlszika_verified=%d dispatch_evaluated=0 "
+       "reason=bubble_not_ready_no_fg_opt_in\n",
+       pne_neural_fg_gate_ready(&nfg), gate_blocker,
+       (unsigned long long)disp.generation,
+       atomic_load(&g_export_state),
+       atomic_load(&g_export_verified),
+       atomic_load(&g_dlszika_verified));
+     }
+    }
     continue;
    }
   }
@@ -2089,14 +2322,18 @@ static void *flip_event_thread(void *arg) {
    final_printf("%s written=%u index=%d current=%d "
     "pending=%d targets=%d gen=%llu "
     "diameter_px=%u frame_height_px=%u "
-    "draw_delay_us=%u draw_us=%u/%u drawn=%llu\n",
+    "draw_delay_us=%u draw_us=%u/%u drawn=%llu "
+    "menu_redraws=%llu bubble_redraws=%llu redraw_skips=%llu\n",
     d.menu_open ? "menu_drawn" : "bubble_drawn",
     written, drawn_index, st.currentBuffer,
     st.numFlipPending, target_count,
     (unsigned long long)disp.generation,
     d.bubble_diameter_px, d.bubble_frame_height_px,
     d.draw_delay_last_us, d.draw_last_us, d.draw_max_us,
-    (unsigned long long)d.drawn_frames);
+    (unsigned long long)d.drawn_frames,
+    (unsigned long long)d.menu_redraws,
+    (unsigned long long)d.bubble_redraws,
+    (unsigned long long)d.redraw_skips);
   }
   // Throttled diag after the draw, so it reports this
   // flip's reason/written/draw_us (see !ready branch).
@@ -2755,18 +2992,35 @@ static void *flip_event_thread(void *arg) {
      "tiles=%llu dispatches=%llu gen=%llu "
      "semantics=%s descriptor=%d own_flip=%s plan=%s "
      "interval_us=%llu jitter_us=%llu min_pending=%d "
-     "opt_in=%d\n",
+     "opt_in=%d executor=absent_log_only\n",
      dv.authorized, dv.blocker,
      (unsigned long long)dv.tiles,
      (unsigned long long)dv.dispatches,
      (unsigned long long)disp.generation,
-     boundary.blocker,
+     // Semantics verdict, not the raw boundary-file
+     // blocker: a pinned file with the packed export
+     // unverified is still shader_semantics_incomplete,
+     // and boundary.blocker alone would print "none".
+     pne_semantics_proof_blocker(&sproof),
      din.descriptor_qualified,
      own_flip_blocker, plan.blocker,
      (unsigned long long)plan.interval_us,
      (unsigned long long)plan.jitter_us,
      pending_evidence.min_pending, own_flip_opt_in);
    }
+   } else if (last_blocker != "export_verify_pending") {
+   // Export thread still dormant/hashing (registration +
+   // 10 s, then 147 MB streamed): dispatch is not even
+   // evaluated, and silence here read as "gate passed".
+   last_blocker = "export_verify_pending";
+   final_printf("neural_fg_dispatch authorized=0 "
+    "blocker=export_verify_pending gen=%llu "
+    "export_state=%d export_verified=%d "
+    "dlszika_verified=%d executor=absent_log_only\n",
+    (unsigned long long)disp.generation,
+    atomic_load(&g_export_state),
+    atomic_load(&g_export_verified),
+    atomic_load(&g_dlszika_verified));
    }
   }
   // Bubble draw lives above, right after the gate-ready
@@ -2865,6 +3119,11 @@ static void save_saved_config(void) {
   final_printf("menu config save failed stage=serialize\n");
   return;
  }
+ // Serialize returns bytes incl. the NUL terminator; the
+ // file holds n-1 text bytes, exactly like the tray app
+ // save. Writing all n left a trailing NUL in the config
+ // and the next load parsed it as corrupt (same fnv).
+ n -= 1;
  const char *tmp_path =
   "/data/GoldHEN/ps4_neural_engine_config.txt.tmp";
  const char *bak_path =
@@ -2905,9 +3164,39 @@ static void log_gpu_enhance_plan(void) {
  (void)pne_nr_runtime_gpu_enhance_plan(disp.attr.pixelFormat,
   disp.attr.tilingMode, disp.attr.width, disp.attr.height,
   disp.attr.pitchInPixel, &plan);
- final_printf("gpu_enhance ready=%d blockers=%u groups=%ux%u "
-  "pixels=%llu\n", plan.ready, plan.blockers, plan.groups_x,
-  plan.groups_y, (unsigned long long)plan.pixel_count);
+ // Named bits: blockers=96 alone never told the capture
+ // reader that descriptor(32)+hook_submit(64) are the two
+ // bits no code path clears today (evaluate_gpu_probe
+ // always sets them; the plan only clears shader_absent),
+ // so ready=0 is structural, not a device failure.
+ char names[160];
+ names[0] = '\0';
+ static const struct { uint32_t bit; const char* name; }
+  kBlockerNames[] = {
+   {PNE_NR_GPU_BLOCK_SYMBOLS, "symbols"},
+   {PNE_NR_GPU_BLOCK_SUBMITS, "submits"},
+   {PNE_NR_GPU_BLOCK_ARENA, "arena"},
+   {PNE_NR_GPU_BLOCK_FENCE, "fence"},
+   {PNE_NR_GPU_BLOCK_SHADER_ABSENT, "shader_absent"},
+   {PNE_NR_GPU_BLOCK_DESCRIPTOR, "display_descriptor"},
+   {PNE_NR_GPU_BLOCK_HOOK_SUBMIT, "hook_submit"},
+   {PNE_NR_GPU_BLOCK_OVERLAY_OFF, "overlay_off"},
+   {PNE_NR_GPU_BLOCK_SURFACE, "surface"}};
+ for (unsigned i = 0;
+      i < sizeof(kBlockerNames) / sizeof(kBlockerNames[0]);
+      ++i) {
+  if (!(plan.blockers & kBlockerNames[i].bit)) continue;
+  const size_t used = strlen(names);
+  if (used + 1 < sizeof(names))
+   snprintf(names + used, sizeof(names) - used, "%s%s",
+    used ? "," : "", kBlockerNames[i].name);
+ }
+ final_printf("gpu_enhance ready=%d blockers=%u "
+  "blocker_names=%s groups=%ux%u pixels=%llu "
+  "visible=0_selftest_own_surface_only\n",
+  plan.ready, plan.blockers, names[0] ? names : "none",
+  plan.groups_x, plan.groups_y,
+  (unsigned long long)plan.pixel_count);
 }
 
 // GPU proof probe + enhance self-test, submitted from the
@@ -3876,20 +4165,30 @@ static void *input_thread(void *arg) {
  }
  final_printf("input_init pad load_offset_us=%llu\n",
   (unsigned long long)(pne_now_us() - g_load_us));
+ // Pad suppression detours (see pad_suppress.h): publish this
+ // thread's identity first so our own reads bypass, then
+ // detour the title's reads. After pad init, never at load.
+ atomic_store(&g_input_thread_id, (uintptr_t)pthread_self());
+ install_pad_hooks();
  bool was_down = false, auth_was_down = false, upload_was_down = false, disconnect_was_down = false;
  bool nr_combo_was_down = false;
  uint32_t menu_nav_prev = 0;
  bool menu_nav_latched = true;
+ uint32_t menu_nav_held_action = 0;
+ uint64_t menu_nav_held_since_us = 0;
+ uint64_t menu_nav_last_repeat_us = 0;
+ int gpu_service_polls = 0;
  bool pad_was_connected = false;
  int handle = 0;
  int pad_open_backoff_polls = 0;
  int combo_settle_polls = 0;
  while (atomic_load(&g_running)) {
-  // Pad-open retry backoff (~1 s): reopening every 50 ms
-  // poll when no pad is available is pure load.
+  // Pad-open retry backoff (~1 s at the 8 ms poll):
+  // reopening every poll when no pad is available is pure
+  // load.
   if (handle <= 0 && pad_open_backoff_polls-- <= 0) {
    handle = open_pad();
-   if (handle <= 0) pad_open_backoff_polls = 20;
+   if (handle <= 0) pad_open_backoff_polls = 125;
   }
   OrbisPadData data = {0};
   if (handle > 0 && scePadReadState(handle, &data) == 0 && data.connected) {
@@ -3948,16 +4247,16 @@ static void *input_thread(void *arg) {
    // against the title's own bindings on device.
    const uint32_t nr_combo = ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_CROSS;
    const bool nr_combo_down = (data.buttons & nr_combo) == nr_combo;
-   // Sample every poll (50 ms), not only on level change:
+   // Sample every poll (8 ms), not only on level change:
    // the bridge debounce (150 ms) can ignore a fast release,
    // and only repeated samples let it accept the release
    // instead of latching combo_down forever.
    // Idle skip: only sample the bridge while the combo is
    // held or for a few polls after a level change (debounce
-   // settle). Sampling every 50 ms forever takes the bridge
+   // settle). Sampling every 8 ms forever takes the bridge
    // state lock for no state change.
    if (nr_combo_down != nr_combo_was_down)
-    combo_settle_polls = 6;
+    combo_settle_polls = 40;  // ~320 ms at 8 ms poll
    if (nr_combo_down || combo_settle_polls > 0) {
     if (combo_settle_polls > 0) --combo_settle_polls;
     const uint32_t flags = pne_nr_runtime_combo_sample(
@@ -4005,10 +4304,14 @@ static void *input_thread(void *arg) {
    nr_combo_was_down = nr_combo_down;
    // In-game menu navigation (menu opens on the Up+X ON
    // edge in the bridge). Edge-triggered D-pad/X/O at the
-   // 50 ms poll; latched until every nav button is released
-   // after opening so the Up+X combo itself cannot move or
-   // confirm. Buttons still reach the game (the plugin
-   // cannot consume pad input) -- documented, not hidden.
+   // 8 ms poll, directions auto-repeat after 400 ms held
+   // (then every 120 ms); latched until every nav button is
+   // released after opening so the Up+X combo itself cannot
+   // move or confirm. The title does not see these presses:
+   // the pad detours suppress them while the menu is open
+   // (pad_suppress.h). menu_is_open is lock-free now -- the
+   // old try-lock read "closed" under flip-thread contention
+   // and reset this latch every poll, eating navigation.
    if (pne_nr_runtime_menu_is_open()) {
     const uint32_t nav_mask = ORBIS_PAD_BUTTON_UP |
      ORBIS_PAD_BUTTON_DOWN | ORBIS_PAD_BUTTON_LEFT |
@@ -4017,6 +4320,7 @@ static void *input_thread(void *arg) {
     const uint32_t nav = data.buttons & nav_mask;
     if (menu_nav_latched) {
      if (nav == 0) menu_nav_latched = false;
+     menu_nav_held_action = 0;
     } else {
      const uint32_t pressed = nav & ~menu_nav_prev;
      uint32_t action = 0;
@@ -4026,6 +4330,24 @@ static void *input_thread(void *arg) {
      else if (pressed & ORBIS_PAD_BUTTON_RIGHT) action = 4;
      else if (pressed & ORBIS_PAD_BUTTON_CROSS) action = 5;
      else if (pressed & ORBIS_PAD_BUTTON_CIRCLE) action = 6;
+     const uint64_t now_us = pne_now_us();
+     if (action >= 1 && action <= 4) {
+      menu_nav_held_action = action;
+      menu_nav_held_since_us = now_us;
+      menu_nav_last_repeat_us = now_us;
+     } else if (action == 0 && menu_nav_held_action != 0) {
+      // Direction still held (no fresh edge): repeat it.
+      static const uint32_t held_bit[5] = {0,
+       ORBIS_PAD_BUTTON_UP, ORBIS_PAD_BUTTON_DOWN,
+       ORBIS_PAD_BUTTON_LEFT, ORBIS_PAD_BUTTON_RIGHT};
+      if (!(nav & held_bit[menu_nav_held_action]))
+       menu_nav_held_action = 0;
+      else if (now_us - menu_nav_held_since_us >= 400000 &&
+               now_us - menu_nav_last_repeat_us >= 120000) {
+       action = menu_nav_held_action;
+       menu_nav_last_repeat_us = now_us;
+      }
+     }
      if (action != 0 && !nr_combo_down) {
       const uint32_t mflags =
        pne_nr_runtime_menu_action(action);
@@ -4033,14 +4355,17 @@ static void *input_thread(void *arg) {
        (unsigned)action, (unsigned)mflags);
       if (mflags & PNE_NR_MENU_FLAG_SAVED)
        save_saved_config();
-      if (!(mflags & PNE_NR_MENU_FLAG_OPEN))
+      if (!(mflags & PNE_NR_MENU_FLAG_OPEN)) {
        menu_nav_latched = true;
+       menu_nav_held_action = 0;
+      }
      }
     }
     menu_nav_prev = nav;
    } else {
     menu_nav_prev = 0;
     menu_nav_latched = true;
+    menu_nav_held_action = 0;
    }
    const uint32_t quit = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 |
     ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_SQUARE;
@@ -4063,9 +4388,16 @@ static void *input_thread(void *arg) {
    if (handle > 0) handle = 0;
   }
   // Hook-context GPU self-test service: expiry, label
-  // verdicts, enhance arming, surface verification.
-  gpu_hook_service();
-  sceKernelUsleep(50000);
+  // verdicts, enhance arming, surface verification. Its
+  // cadence stays ~50 ms (every 6th poll); the pad poll
+  // itself is 8 ms so combo/menu edges land within a frame
+  // instead of up to 50 ms late (device 2026-12-13: menu
+  // felt slow to open, short taps could fall between polls).
+  if (++gpu_service_polls >= 6) {
+   gpu_service_polls = 0;
+   gpu_hook_service();
+  }
+  sceKernelUsleep(8000);
  }
  atomic_store(&g_flip_probe, false);
  if (atomic_exchange(&g_recording, false)) pne_telemetry_stop();

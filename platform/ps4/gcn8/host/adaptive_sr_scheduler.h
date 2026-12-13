@@ -17,6 +17,7 @@ namespace pne::gcn8 {
 
 enum class SrScale : std::uint8_t {
     fallback,  // no neural pass; bilinear/temporal reuse of input tile
+    x1,  // neural pass at native scale (1x relevance)
     x2,
     x4,
     x8,   // chained 4x then 2x
@@ -30,6 +31,7 @@ enum class SrScale : std::uint8_t {
 inline constexpr std::uint32_t sr_scale_cost(SrScale scale) noexcept {
     switch (scale) {
         case SrScale::fallback: return 0;
+        case SrScale::x1: return 1;
         case SrScale::x2: return 1;
         case SrScale::x4: return 4;
         case SrScale::x8: return 4 + 4 * 1;    // 4x pass + 2x on 4x area

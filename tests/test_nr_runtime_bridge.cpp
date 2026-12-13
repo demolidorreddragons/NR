@@ -261,6 +261,32 @@ int main() {
   // bubble. Closing it (back) returns to the bubble.
   assert(pne_nr_runtime_menu_is_open() == 1);
   assert(pne_nr_runtime_overlay_diag().menu_open == 1);
+  // Menu (left) and bubble (top-right) draw together, and
+  // redraw is only on change per buffer (device 0.21:
+  // 941124 px / 6.8ms menu blit every flip into every
+  // pending buffer, bubble absent with menu open). Same
+  // buffer + same shown state: both parts skip, written
+  // still reports the pixels present. After the buffer is
+  // reported displayed (title re-renders it), both redraw.
+  {
+    const PneNrOverlayDiag d0 = pne_nr_runtime_overlay_diag();
+    assert(d0.menu_redraws == 1 && d0.bubble_redraws == 1);
+    assert(d0.bubble_diameter_px == 77);  // bubble with menu
+    assert(pne_nr_runtime_draw_bubble(
+               frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+               1920, 1080, 1920, 16667, 0, fake_now_fast) ==
+           authorized_written);
+    const PneNrOverlayDiag d1 = pne_nr_runtime_overlay_diag();
+    assert(d1.menu_redraws == 1 && d1.bubble_redraws == 1);
+    assert(d1.redraw_skips == d0.redraw_skips + 2);
+    pne_nr_runtime_overlay_buffer_displayed(frame);
+    assert(pne_nr_runtime_draw_bubble(
+               frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+               1920, 1080, 1920, 16667, 0, fake_now_fast) ==
+           authorized_written);
+    const PneNrOverlayDiag d2 = pne_nr_runtime_overlay_diag();
+    assert(d2.menu_redraws == 2 && d2.bubble_redraws == 2);
+  }
   assert((pne_nr_runtime_menu_action(6) & 1u) == 0);
   assert(pne_nr_runtime_menu_is_open() == 0);
   {
@@ -342,11 +368,11 @@ int main() {
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
       0, fake_now_fast) > 0);
-  assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
+  assert(pne_nr_runtime_overlay_diag().raster_runs == 2 /* menu + bubble */);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
       0, fake_now_fast) > 0);
-  assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
+  assert(pne_nr_runtime_overlay_diag().raster_runs == 2 /* menu + bubble */);
   pne_nr_runtime_reset();
   assert(pne_nr_runtime_display_write_enabled() == 0);
 
@@ -357,9 +383,12 @@ int main() {
   // excluded the scoring cost entirely, so the klog could
   // not tell a fast blit from a late one. Smooth 4K tiled
   // frame (Neo-written gradient, like a real game frame):
-  // exactly 3 scoring runs lock the layout -- scores on
-  // attempts 1, 16, 31 -- first draw on the 31st attempt,
-  // then the cached blit draws every flip.
+  // exactly 3 scoring runs lock the layout. The combo also
+  // opened the menu, so scoring runs unthrottled while it is
+  // open (kMenuLayoutFastScores): scores on attempts 1, 2, 3
+  // and the menu draws on the 3rd attempt -- the old 1/16/31
+  // throttle made the menu take ~0.5-1 s to appear on device
+  // (2026-12-13). Then the cached blit draws every flip.
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);
   pne_nr_runtime_combo_sample(0, 1200000);
@@ -378,7 +407,7 @@ int main() {
                                x, y),
                   &packed, 4);
     }
-  for (int i = 0; i < 30; ++i)
+  for (int i = 0; i < 2; ++i)
     assert(pne_nr_runtime_draw_bubble(smooth, sizeof(smooth),
         (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
         0, fake_now_fast) == 0);
@@ -391,16 +420,18 @@ int main() {
   diag = pne_nr_runtime_overlay_diag();
   assert(diag.layout_locked == 1 && diag.layout_scores == 3);
   assert(diag.layout_streak == 3 && diag.blit_cached == 1);
-  assert(diag.drawn_frames == 1 && diag.raster_runs == 1);
+  assert(diag.drawn_frames == 1 && diag.raster_runs == 2 /* menu + bubble */);
   assert(pne_nr_runtime_draw_bubble(smooth, sizeof(smooth),
       (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
       0, fake_now_fast) > 0);
   diag = pne_nr_runtime_overlay_diag();
   assert(diag.layout_scores == 3 && diag.drawn_frames == 2);
-  // Uniform 4K tiled frame (layouts tie 0 vs 0): scoring is
-  // throttled to 3 runs in 31 attempts, the layout never
-  // locks, nothing is drawn, and a throttled attempt pauses
-  // (never resets) the streak.
+  // Uniform 4K tiled frame (layouts tie 0 vs 0): the menu is
+  // open, so the first 6 attempts score unthrottled, then
+  // the fast-score cap hands back to the 1-in-15 throttle
+  // (scores on attempts 7 and 22): 8 runs in 31 attempts,
+  // the layout never locks, nothing is drawn, and a
+  // throttled attempt pauses (never resets) the streak.
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);
   pne_nr_runtime_combo_sample(0, 1200000);
@@ -410,15 +441,15 @@ int main() {
         (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
         0, fake_now_fast) == 0);
   diag = pne_nr_runtime_overlay_diag();
-  assert(diag.layout_scores == 3 && diag.layout_locked == 0);
+  assert(diag.layout_scores == 8 && diag.layout_locked == 0);
   assert(diag.drawn_frames == 0 &&
-         diag.reason == PNE_NR_REASON_LAYOUT_AMBIGUOUS);
+         diag.reason == PNE_NR_REASON_LAYOUT_STREAK);
   for (int i = 0; i < 14; ++i)
     assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
         (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
         0, fake_now_fast) == 0);
   diag = pne_nr_runtime_overlay_diag();
-  assert(diag.layout_scores == 3 && diag.layout_locked == 0);
+  assert(diag.layout_scores == 9 && diag.layout_locked == 0);
   assert(diag.reason == PNE_NR_REASON_LAYOUT_STREAK);
   // Event-to-draw delay: settable clock fixed at 1000us,
   // flip event at 900us -> delay is exactly 100us, and the

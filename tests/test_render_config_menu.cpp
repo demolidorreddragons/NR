@@ -39,17 +39,34 @@ TitleRenderConfig title(std::uint64_t key, std::uint8_t multiplier) {
 }  // namespace
 
 int main() {
-    // Multiplier mapping/cost, monotonic, 1x = no work.
-    assert(render_multiplier_max_scale(1) == SrScale::fallback);
+    // Multiplier mapping/cost/relevance, monotonic; 1x is
+    // neural at native scale with relevance weight 1.
+    assert(render_multiplier_max_scale(1) == SrScale::x1);
     assert(render_multiplier_max_scale(2) == SrScale::x2);
     assert(render_multiplier_max_scale(4) == SrScale::x4);
     assert(render_multiplier_max_scale(8) == SrScale::x8);
     assert(render_multiplier_max_scale(10) == SrScale::x16);
     assert(render_multiplier_max_scale(0) == SrScale::fallback);
     assert(render_multiplier_max_scale(11) == SrScale::fallback);
-    assert(render_multiplier_cost_factor(1) == 0);
+    assert(render_multiplier_cost_factor(1) == 1);
     assert(render_multiplier_cost_factor(2) == 1);
     assert(render_multiplier_cost_factor(10) == 25);
+    // Deniz relevance scale: 1x neural weight 1 vs base,
+    // 2x doubles it, ..., 10x is 10:1.
+    for (std::uint8_t m = 1; m <= 10; ++m) {
+        assert(render_multiplier_relevance_weight(m) == m);
+        assert(render_multiplier_neural_blend_permille(m) +
+                   render_multiplier_base_blend_permille(m) ==
+               1000);
+    }
+    assert(render_multiplier_neural_blend_permille(1) == 500);
+    assert(render_multiplier_neural_blend_permille(2) == 667);
+    assert(render_multiplier_neural_blend_permille(10) == 909);
+    assert(render_multiplier_relevance_weight(0) == 0);
+    assert(render_multiplier_blend_channel(0, 200, 1) == 100);
+    assert(render_multiplier_blend_channel(0, 210, 2) == 140);
+    assert(render_multiplier_blend_channel(0, 220, 10) == 200);
+    assert(render_multiplier_blend_channel(77, 200, 0) == 77);
     for (std::uint8_t m = 2; m < 10; ++m) {
         assert(render_multiplier_cost_factor(m) <=
                render_multiplier_cost_factor(m + 1));
@@ -125,6 +142,19 @@ int main() {
     assert(render_config_store_deserialize(&loaded, text, needed - 1));
     assert(render_config_for_title(&loaded, 42).multiplier == 8);
     assert(render_config_for_title(&loaded, 42).fps_counter);
+    // Regression (device log: saved bytes=73, then corrupt
+    // with the same fnv): serialize returns bytes incl. NUL,
+    // the in-game save wrote all of them, and the parser
+    // rejected the trailing NUL. The file form is needed-1;
+    // one trailing NUL now loads (recovering those files),
+    // a second NUL or an embedded one stays corrupt.
+    assert(text[needed - 1] == '\0');
+    assert(render_config_store_deserialize(&loaded, text, needed));
+    assert(render_config_for_title(&loaded, 42).multiplier == 8);
+    text[needed] = '\0';
+    assert(!render_config_store_deserialize(&loaded, text,
+                                            needed + 1));
+    assert(loaded.count == 0);
     assert(render_config_store_serialize(&store, text, 4) == needed);
     const char v1[] = "PNE_RENDER_CONFIG_V1\n42 5\n";
     assert(render_config_store_deserialize(&loaded, v1, sizeof(v1) - 1));
@@ -309,11 +339,18 @@ int main() {
     v = render_menu_update(&menu, &menu_store, RenderMenuAction::right);
     assert(!v.open);  // closed menu is a no-op
 
-    // Effective config: 1x / toggle OFF / menu open = plain.
+    // Effective config: 1x already applies neural (relevance
+    // 1:1 at native scale); toggle OFF / menu open = plain.
     const auto base = base_config();
     auto eff = resolve_render_config(base, title(42, 1), toggle_on(), false);
-    assert(eff.plain_flip && !eff.neural_allowed);
-    assert(eff.adapter.schedule.budget == 0);
+    assert(!eff.plain_flip && eff.neural_allowed);
+    assert(eff.max_scale == SrScale::x1);
+    assert(eff.neural_relevance_weight == 1);
+    assert(eff.neural_blend_permille == 500);
+    assert(eff.base_blend_permille == 500);
+    eff = resolve_render_config(base, title(42, 2), toggle_on(), false);
+    assert(eff.neural_relevance_weight == 2);
+    assert(eff.neural_blend_permille == 667);
     NeuralToggleState off;
     eff = resolve_render_config(base, title(42, 10), off, false);
     assert(eff.plain_flip);
@@ -792,6 +829,177 @@ int main() {
         v = render_menu_update(&tm, &theme_store,
                                RenderMenuAction::down);
         assert(!v.open && v.plain_flip);
+    }
+
+    // Title id codec: round-trips, rejects bad shapes, and
+    // never collides with unknown (0) or Default (1).
+    {
+        std::uint64_t key = 0;
+        assert(title_key_from_title_id("CUSA12345", &key));
+        assert(key > kUniversalTitleKey);
+        char id[10];
+        assert(title_id_from_title_key(key, id, sizeof(id)));
+        assert(std::strcmp(id, "CUSA12345") == 0);
+        assert(title_key_from_title_id("PNEU00001", &key));
+        assert(title_id_from_title_key(key, id, sizeof(id)));
+        assert(std::strcmp(id, "PNEU00001") == 0);
+        assert(!title_key_from_title_id("CUSA1234", &key));
+        assert(!title_key_from_title_id("CUSA123456", &key));
+        assert(!title_key_from_title_id("cusa12345", &key));
+        assert(!title_key_from_title_id("CUS112345", &key));
+        assert(!title_key_from_title_id("CUSA1234A", &key));
+        assert(!title_key_from_title_id(nullptr, &key));
+        assert(!title_id_from_title_key(0, id, sizeof(id)));
+        assert(!title_id_from_title_key(kUniversalTitleKey, id,
+                                        sizeof(id)));
+        assert(!title_id_from_title_key(42, id, sizeof(id)));
+    }
+
+    // Tray-app tabs: Default profile is inherited by games
+    // without their own; Per-game creates/edits a profile
+    // persisted per title id, isolated from Default.
+    {
+        RenderConfigStore tab_store;
+        RenderMenuState tabs;
+        assert(render_menu_open_tabs(&tabs, &tab_store));
+        assert(tabs.tabs_enabled && tabs.open);
+        assert(tabs.tab == RenderMenuTab::default_profile);
+        assert(tabs.title_key == kUniversalTitleKey);
+        assert(tabs.per_game_count == 0);
+        // Customize Default: multiplier 4x -> 6x, save.
+        auto tv = render_menu_update(&tabs, &tab_store,
+                                     RenderMenuAction::down);
+        assert(tabs.row == RenderMenuRow::multiplier);
+        render_menu_update(&tabs, &tab_store,
+                           RenderMenuAction::right);
+        render_menu_update(&tabs, &tab_store,
+                           RenderMenuAction::right);
+        tv = render_menu_update(&tabs, &tab_store,
+                                RenderMenuAction::confirm);
+        assert(tv.saved && tv.open);
+        assert(render_config_for_title(&tab_store,
+                                       kUniversalTitleKey)
+                   .multiplier == 6);
+        // A game with no profile inherits Default (6x), not
+        // the factory universal (4x).
+        std::uint64_t game_key = 0;
+        assert(title_key_from_title_id("CUSA12345", &game_key));
+        const auto inherited =
+            render_config_for_title(&tab_store, game_key);
+        assert(inherited.multiplier == 6);
+        assert(inherited.title_key == game_key);
+        // R1 to Per-game: empty list, cursor on + NEW GAME.
+        tv = render_menu_update(&tabs, &tab_store,
+                                RenderMenuAction::tab_next);
+        assert(tabs.tab == RenderMenuTab::per_game);
+        assert(tabs.per_game_list_open);
+        assert(tabs.per_game_count == 0);
+        assert(tabs.per_game_cursor == 0);
+        // Open the editor, type CUSA12345 over CUSA00000.
+        render_menu_update(&tabs, &tab_store,
+                           RenderMenuAction::confirm);
+        assert(tabs.title_editor_open);
+        assert(std::strcmp(tabs.title_editor, "CUSA00000") == 0);
+        const char* digits = "12345";
+        for (int i = 0; i < 4; ++i)
+            render_menu_update(&tabs, &tab_store,
+                               RenderMenuAction::right);
+        for (int i = 0; i < 5; ++i) {
+            for (int d = 0; d < digits[i] - '0'; ++d)
+                render_menu_update(&tabs, &tab_store,
+                                   RenderMenuAction::up);
+            render_menu_update(&tabs, &tab_store,
+                               RenderMenuAction::right);
+        }
+        assert(std::strcmp(tabs.title_editor, "CUSA12345") == 0);
+        tv = render_menu_update(&tabs, &tab_store,
+                                RenderMenuAction::confirm);
+        // Created + persisted at once, seeded from Default.
+        assert(tv.saved && tv.open);
+        assert(!tabs.title_editor_open &&
+               !tabs.per_game_list_open);
+        assert(tabs.title_key == game_key);
+        assert(tabs.pending.multiplier == 6);
+        assert(tabs.per_game_count == 1);
+        // Customize only this game: 6x -> 2x, save.
+        render_menu_update(&tabs, &tab_store,
+                           RenderMenuAction::down);
+        for (int i = 0; i < 4; ++i)
+            render_menu_update(&tabs, &tab_store,
+                               RenderMenuAction::left);
+        tv = render_menu_update(&tabs, &tab_store,
+                                RenderMenuAction::confirm);
+        assert(tv.saved);
+        assert(render_config_for_title(&tab_store, game_key)
+                   .multiplier == 2);
+        assert(render_config_for_title(&tab_store,
+                                       kUniversalTitleKey)
+                   .multiplier == 6);
+        // Back returns to the list (app stays open), back
+        // again to the Default tab; L1/R1 also switch.
+        tv = render_menu_update(&tabs, &tab_store,
+                                RenderMenuAction::back);
+        assert(tv.open && tabs.per_game_list_open);
+        assert(tabs.per_game_count == 1);
+        tv = render_menu_update(&tabs, &tab_store,
+                                RenderMenuAction::back);
+        assert(tv.open &&
+               tabs.tab == RenderMenuTab::default_profile);
+        assert(tabs.pending.multiplier == 6);
+        render_menu_update(&tabs, &tab_store,
+                           RenderMenuAction::tab_next);
+        assert(tabs.per_game_list_open);
+        // Reopen the saved game from the list.
+        render_menu_update(&tabs, &tab_store,
+                           RenderMenuAction::confirm);
+        assert(tabs.title_key == game_key);
+        assert(tabs.pending.multiplier == 2);
+        render_menu_update(&tabs, &tab_store,
+                           RenderMenuAction::tab_prev);
+        assert(tabs.tab == RenderMenuTab::default_profile);
+        // Persistence: both profiles survive serialize/load,
+        // keyed by title id.
+        char tab_text[8192];
+        const std::size_t tab_needed =
+            render_config_store_serialize(&tab_store, tab_text,
+                                          sizeof(tab_text));
+        assert(tab_needed > 0);
+        RenderConfigStore tab_loaded;
+        assert(render_config_store_deserialize(
+            &tab_loaded, tab_text, tab_needed - 1));
+        assert(tab_loaded.count == 2);
+        assert(render_config_for_title(&tab_loaded, game_key)
+                   .multiplier == 2);
+        assert(render_config_for_title(&tab_loaded,
+                                       kUniversalTitleKey)
+                   .multiplier == 6);
+        // Resetting the game drops only its profile; it then
+        // inherits Default again.
+        assert(render_menu_open_tabs(&tabs, &tab_loaded));
+        render_menu_update(&tabs, &tab_loaded,
+                           RenderMenuAction::tab_next);
+        render_menu_update(&tabs, &tab_loaded,
+                           RenderMenuAction::confirm);
+        while (tabs.row != RenderMenuRow::reset_default)
+            render_menu_update(&tabs, &tab_loaded,
+                               RenderMenuAction::down);
+        tv = render_menu_update(&tabs, &tab_loaded,
+                                RenderMenuAction::confirm);
+        assert(tv.saved);
+        assert(tabs.pending.multiplier == 6);
+        assert(tab_loaded.count == 1);
+        // In-game menu (no tabs): tab actions are no-ops and
+        // back still closes.
+        RenderMenuState game_menu;
+        assert(render_menu_open(&game_menu, &tab_loaded,
+                                game_key));
+        assert(!game_menu.tabs_enabled);
+        tv = render_menu_update(&game_menu, &tab_loaded,
+                                RenderMenuAction::tab_next);
+        assert(tv.open && !game_menu.per_game_list_open);
+        tv = render_menu_update(&game_menu, &tab_loaded,
+                                RenderMenuAction::back);
+        assert(!tv.open);
     }
     return 0;
 }

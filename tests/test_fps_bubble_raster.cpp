@@ -85,11 +85,20 @@ int main() {
         assert(render_menu_rasterize_panel(menu, &ps, 640,
                                            360) == m);
     }
-    // 4K geometry stays capped and left-anchored.
+    // 4K geometry: left-anchored, capped at 960x1440 (the
+    // presented 1080p proportions would be 1520x2030 =
+    // 3.08M px, unaffordable as a per-flip CPU blit; device
+    // 0.21 measured 6.8ms for the old 941k panel), row
+    // height giving font scale 3 instead of the old 2.
     RenderMenuPanel panel4k{};
     assert(render_menu_panel_geometry(3840, 2160, &panel4k));
-    assert(panel4k.w <= 760 && panel4k.h <= 1240);
+    assert(panel4k.w == 960 && panel4k.h == 1440);
     assert(panel4k.x == 3840 / 48);
+    assert(panel4k.row_h == 51);  // (1440-128-80)/24, scale 3
+    RenderMenuPanel panel1080{};
+    assert(render_menu_panel_geometry(1920, 1080, &panel1080));
+    assert(panel1080.w == 760 && panel1080.h == 1015);
+    assert(panel1080.row_h == 37);  // presented preview, scale 2
     // Bitmap font: width, clipping, unknown glyph = space.
     assert(overlay_text_width("FPS", 2) == 3 * 4 * 2 - 2);
     assert(overlay_text_width("", 2) == 0);
@@ -449,6 +458,38 @@ int main() {
         assert(render_menu_rasterize(menu, &sa) == panel_px);
         menu.theme_cursor = 5;
         menu.pending.menu_theme = MenuTheme::minimal_white;
+        std::fill(b.begin(), b.end(), 0);
+        assert(render_menu_rasterize(menu, &sb) == panel_px);
+        assert(a != b);
+        // Tray-app tabs: Default vs Per-game list vs title-id
+        // editor all draw the full Carbon Pro card and differ
+        // from each other (tab bar + body), same panel size
+        // as the in-game menu.
+        menu.themes_open = false;
+        menu.pending.menu_theme = MenuTheme::carbon_pro;
+        menu.saved.menu_theme = MenuTheme::carbon_pro;
+        menu.tabs_enabled = true;
+        menu.tab = RenderMenuTab::default_profile;
+        std::fill(a.begin(), a.end(), 0);
+        assert(render_menu_rasterize(menu, &sa) == panel_px);
+        menu.tab = RenderMenuTab::per_game;
+        menu.per_game_list_open = true;
+        menu.per_game_count = 1;
+        std::uint64_t game_key = 0;
+        assert(title_key_from_title_id("CUSA12345", &game_key));
+        menu.per_game_keys[0] = game_key;
+        menu.per_game_cursor = 0;
+        std::fill(b.begin(), b.end(), 0);
+        assert(render_menu_rasterize(menu, &sb) == panel_px);
+        assert(a != b);
+        // Carbon Pro teal accent present in the tab view.
+        bool teal = false;
+        for (std::size_t i = 0; i + 3 < b.size(); i += 4)
+            if (b[i] == 45 && b[i + 1] == 212 && b[i + 2] == 191)
+                teal = true;
+        assert(teal);
+        menu.per_game_list_open = false;
+        menu.title_editor_open = true;
         std::fill(b.begin(), b.end(), 0);
         assert(render_menu_rasterize(menu, &sb) == panel_px);
         assert(a != b);

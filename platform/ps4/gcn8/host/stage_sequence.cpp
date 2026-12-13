@@ -53,6 +53,7 @@ std::uint32_t passes_for(const SrTileDecision* decisions,
         std::uint32_t needed = 0;
         switch (decisions[i].scale) {
             case SrScale::fallback: needed = 0; break;
+            case SrScale::x1:
             case SrScale::x2:
             case SrScale::x4: needed = 1; break;
             case SrScale::x8:

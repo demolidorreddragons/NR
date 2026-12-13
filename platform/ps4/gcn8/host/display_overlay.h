@@ -221,4 +221,11 @@ std::uint32_t display_overlay_draw_sorted_spans(
     std::uint64_t buffer_bytes,
     const DisplayOverlaySpan* spans,
     std::uint32_t count) noexcept;
+// Same store stream without the per-draw validation walk,
+// for a span list validated at build time whose max end
+// the caller checked against the buffer size. Paired
+// 64-bit pattern stores where alignment allows.
+std::uint32_t display_overlay_draw_sorted_spans_unchecked(
+    std::uint8_t* buffer, const DisplayOverlaySpan* spans,
+    std::uint32_t count) noexcept;
 }  // namespace pne::gcn8

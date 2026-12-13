@@ -127,8 +127,42 @@ class ComponentStatus(unittest.TestCase):
         fn = fn[:fn.index("\n}\n")]
         self.assertIn("dlszika_wiring blocks=106", fn)
         self.assertIn("source=%s", fn)
-        # Menu/config remain unproven on console.
-        self.assertIn("menu=install_once_configure_only_menu_only_unproven", s)
+        # Live gate inputs in component_status: packed
+        # export (the actual neural gate input) is named
+        # separately from the DLSZIKA pair, descriptor/fence
+        # are live atomics, FG opt-ins are mirrored, and
+        # the absent executor / invisible enhance say so.
+        for token in ["packed_export_verified=%d",
+                      "packed_export_state=%d",
+                      "descriptor_qualified=%d",
+                      "gpu_fence_proven=%d",
+                      "neural_executor=absent_authorized_log_only",
+                      "enhance_visible=0_selftest_own_surface_only",
+                      "fg_opt_ins=own_flip:%d,synthesis:%d,substitute:%d",
+                      "atomic_store(&g_fg_substitute_opt_in"]:
+            self.assertIn(token, s)
+        # Neural blocker is named even on the default
+        # bubble-not-ready/no-opt-in path (previously the
+        # continue skipped dispatch evaluation silently),
+        # and while the export hash is still pending.
+        self.assertIn("dispatch_evaluated=0", s)
+        self.assertIn("reason=bubble_not_ready_no_fg_opt_in", s)
+        self.assertIn("blocker=export_verify_pending", s)
+        self.assertIn("executor=absent_log_only", s)
+        # Semantics log is the proof verdict, not the raw
+        # boundary-file blocker (which can print "none"
+        # while semantics is still incomplete).
+        self.assertIn("pne_semantics_proof_blocker(&sproof)", s)
+        # gpu_enhance blockers are named, not a bare number:
+        # descriptor+hook_submit bits are structural today.
+        self.assertIn("blocker_names=%s", s)
+        self.assertIn('"display_descriptor"', s)
+        self.assertIn('"hook_submit"', s)
+        # Menu/config remain unproven on console. The menu is
+        # the in-game left panel now; pad suppression via the
+        # scePadRead/ReadState detours is host-tested only.
+        self.assertIn("menu=in_game_left_panel_pad_detour_suppress_", s)
+        self.assertIn("pad_suppressed=%llu", s)
         self.assertIn("config=read_on_toggle_fnv1a64_reset_default_unproven", s)
     def test_audit_doc_lists_components(self):
         d = (ROOT/"docs/NEXT_VERSION_AUDIT.md").read_text()

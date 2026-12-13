@@ -15,7 +15,7 @@ constexpr float kMotionDiscount = 0.6f;
 
 // Scales from highest to lowest, for downgrade-before-skip selection.
 constexpr SrScale kScalesDescending[] = {SrScale::x16, SrScale::x8,
-                                         SrScale::x4, SrScale::x2};
+                                         SrScale::x4, SrScale::x2, SrScale::x1};
 
 }  // namespace
 

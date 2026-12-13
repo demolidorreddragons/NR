@@ -339,7 +339,9 @@ uint32_t pne_nr_runtime_menu_action(uint32_t action);
 int pne_nr_runtime_menu_is_open(void);
 // Serialize the config store (after a menu save) for the
 // device layer to persist to the menu app's config path.
-// Returns bytes written (0 = buffer too small/invalid).
+// Returns bytes needed incl. the NUL terminator (0 =
+// invalid store); persist return-1 text bytes, never the
+// NUL -- a trailing NUL in the file reads back corrupt.
 uint32_t pne_nr_runtime_serialize_config(char* out,
                                          uint32_t capacity);
 // Rasterize menu (when open) or FPS bubble into RGBA8 staging.
@@ -450,6 +452,10 @@ int pne_nr_runtime_overlay_on(void);
 // only after pne_bubble_gate_ready() in the same load and
 // registration generation; toggle-off/desync/unload clear it.
 void pne_nr_runtime_set_bubble_write_authorized(int authorized);
+// Report that a display buffer reached scanout, clearing
+// its redraw mark (the title re-renders it after display,
+// so the next queueing must redraw menu/bubble into it).
+void pne_nr_runtime_overlay_buffer_displayed(void* buffer);
 int pne_nr_runtime_display_write_enabled(void);
 // Build identity logged at plugin_load and on every toggle
 // edge so a klog capture proves WHICH plugin binary is
@@ -535,6 +541,11 @@ typedef struct PneNrOverlayDiag {
   uint32_t draw_max_us;
   uint32_t blit_cached;  // last draw used precomputed offsets
   uint64_t raster_runs;  // times fps_bubble_rasterize ran
+  // Redraw-only-on-change: actual menu/bubble blits vs
+  // per-buffer skips (state already in that buffer).
+  uint64_t menu_redraws;
+  uint64_t bubble_redraws;
+  uint64_t redraw_skips;
   uint64_t layout_scores;  // layout-scoring runs (throttled while unlocked)
   uint32_t draw_delay_last_us;  // flip-event instant to draw start
   uint32_t draw_delay_max_us;
