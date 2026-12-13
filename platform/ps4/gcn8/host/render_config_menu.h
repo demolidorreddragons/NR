@@ -68,21 +68,26 @@ enum class RenderMode : std::uint8_t {
 };
 
 // Menu app themes ("Temas"): 10 selectable palettes for the
-// configuration menu panel. carbon_pro is the app default
-// (dark carbon-weave panel, graphite selection, teal accent);
-// the THEMES row opens a submenu listing all ten with live
-// preview. Values are persisted; do not renumber.
+// configuration menu panel, in the exact order chosen by
+// Deniz: 1 Apple Glass, 2 PS5 Clean, 3 Neon Jelly,
+// 4 Carbon Pro (the app default: dark carbon-weave panel,
+// graphite selection, teal accent), 5 Aurora,
+// 6 Minimal White, 7 Cyber HUD, 8 Sunset, 9 Deep Lens,
+// 10 GoldHEN Dark. The THEMES row opens a submenu listing
+// all ten in this order with live preview. Values are
+// persisted (config V8; V7 values migrate, see
+// render_config_menu.cpp); do not renumber.
 enum class MenuTheme : std::uint8_t {
-    carbon_pro = 0,  // default
-    midnight = 1,
-    neon_cyan = 2,
-    sunset = 3,
-    emerald = 4,
-    violet = 5,
-    crimson = 6,
-    amber = 7,
-    frost = 8,       // light panel, dark text
-    monochrome = 9,
+    apple_glass = 0,    // 1 Apple Glass (light frosted)
+    ps5_clean = 1,      // 2 PS5 Clean (white/blue)
+    neon_jelly = 2,     // 3 Neon Jelly (purple/pink neon)
+    carbon_pro = 3,     // 4 Carbon Pro (default)
+    aurora = 4,         // 5 Aurora (deep green/teal)
+    minimal_white = 5,  // 6 Minimal White (white/black)
+    cyber_hud = 6,      // 7 Cyber HUD (black/cyan)
+    sunset = 7,         // 8 Sunset (warm orange)
+    deep_lens = 8,      // 9 Deep Lens (deep blue glass)
+    goldhen_dark = 9,   // 10 GoldHEN Dark (black/gold)
     count = 10,
 };
 
@@ -234,9 +239,10 @@ bool render_config_reset(RenderConfigStore* store,
                          std::uint64_t title_key,
                          bool* changed = nullptr) noexcept;
 
-// Persistence as caller-owned versioned text (V7; V1-V6 text
+// Persistence as caller-owned versioned text (V8; V1-V7 text
 // still parses, absent fields taking the universal default,
-// so a pre-theme config opens in Carbon Pro).
+// so a pre-theme config opens in Carbon Pro, and a V7 theme
+// value migrates to the nearest V8 theme).
 // Serialize returns bytes needed incl. NUL; too-small
 // buffer writes only an empty string. Deserialize clears to
 // defaults and returns false on any malformed/duplicate/
@@ -292,7 +298,9 @@ struct RenderMenuState {
     // confirm saves the theme and returns to the main menu,
     // back returns restoring the saved theme.
     bool themes_open = false;
-    std::uint8_t theme_cursor = 0;
+    // Matches the Carbon Pro default in pending/saved.
+    std::uint8_t theme_cursor =
+        static_cast<std::uint8_t>(MenuTheme::carbon_pro);
 };
 
 struct RenderMenuVerdict {

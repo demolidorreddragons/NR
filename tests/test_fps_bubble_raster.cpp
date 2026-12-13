@@ -380,11 +380,12 @@ int main() {
             menu.pending.menu_theme = static_cast<MenuTheme>(t);
             assert(render_menu_rasterize(menu, &sa) == panel_px);
         }
-        // Carbon Pro vs Frost panel pixels differ (dark/light).
+        // Carbon Pro vs Minimal White panel pixels differ
+        // (dark/light), as do the three light themes.
         menu.pending.menu_theme = MenuTheme::carbon_pro;
         std::fill(a.begin(), a.end(), 0);
         assert(render_menu_rasterize(menu, &sa) == panel_px);
-        menu.pending.menu_theme = MenuTheme::frost;
+        menu.pending.menu_theme = MenuTheme::minimal_white;
         std::fill(b.begin(), b.end(), 0);
         assert(render_menu_rasterize(menu, &sb) == panel_px);
         assert(a != b);
@@ -402,13 +403,14 @@ int main() {
         assert(a != b);
         // Themes submenu: header + 10 theme rows.
         menu.pending.menu_theme = MenuTheme::carbon_pro;
+        menu.saved.menu_theme = MenuTheme::carbon_pro;
         menu.themes_open = true;
-        menu.theme_cursor = 0;
+        menu.theme_cursor = 3;  // Carbon Pro, the default
         std::fill(a.begin(), a.end(), 0);
         assert(render_menu_rasterize(menu, &sa) ==
                (1920 / 3) * (1080 / 24) * 11);
-        menu.theme_cursor = 8;
-        menu.pending.menu_theme = MenuTheme::frost;
+        menu.theme_cursor = 5;
+        menu.pending.menu_theme = MenuTheme::minimal_white;
         std::fill(b.begin(), b.end(), 0);
         assert(render_menu_rasterize(menu, &sb) ==
                (1920 / 3) * (1080 / 24) * 11);

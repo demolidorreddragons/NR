@@ -460,7 +460,8 @@ extern "C" int pne_menu_app_run(void) {
     }
     {
         // Theme proof line: reopening the app after saving a
-        // theme logs the persisted value (0 = Carbon Pro).
+        // theme logs the persisted value (3 = Carbon Pro,
+        // the default; order in render_config_menu.h).
         char line[64];
         std::snprintf(line, sizeof(line), "menu theme=%u\n",
                       static_cast<unsigned>(menu.pending.menu_theme));
