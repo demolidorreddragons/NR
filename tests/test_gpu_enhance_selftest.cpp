@@ -127,6 +127,18 @@ int main() {
         assert(pre.pixel_count == 8294400ull);
     }
 
+    // Prepare before any fence proof: named exactly, and the
+    // failure does not consume the one-shot (section 2 works).
+    {
+        PneNrGpuEnhanceSelfTest early{};
+        const char* blocker = nullptr;
+        assert(pne_nr_runtime_gpu_enhance_selftest_prepare_ex(
+                   kArena, &early, &blocker) == 0);
+        assert(blocker != nullptr &&
+               std::strcmp(blocker,
+                           "gpu_selftest_fence_unproven") == 0);
+    }
+
     // ---- 1. Fully-proven fence probe at the low arena ----
     assert(pne_nr_runtime_gpu_probe_begin() == 1);
     PneNrGpuProbeResult probe{};
@@ -192,9 +204,21 @@ int main() {
            kEnhanceSelfTestSurfaceOffset);
     assert(selftest.code_data != nullptr &&
            selftest.code_bytes == 904);
-    // One-shot: second prepare fails closed.
+    // One-shot: second prepare fails closed, named exactly.
     assert(pne_nr_runtime_gpu_enhance_selftest_prepare(
                kArena, &selftest) == 0);
+    {
+        const char* blocker = nullptr;
+        assert(pne_nr_runtime_gpu_enhance_selftest_prepare_ex(
+                   kArena, &selftest, &blocker) == 0);
+        assert(blocker != nullptr &&
+               std::strcmp(blocker,
+                           "gpu_selftest_already_attempted") == 0);
+        assert(pne_nr_runtime_gpu_enhance_selftest_prepare_ex(
+                   kArena, nullptr, &blocker) == 0);
+        assert(std::strcmp(blocker,
+                           "gpu_selftest_output_missing") == 0);
+    }
 
     // Stage registers for sceGnmSetCsShader: code address
     // 256-aligned and < 2^40 (hi dword 0), RSRC1/2 from the

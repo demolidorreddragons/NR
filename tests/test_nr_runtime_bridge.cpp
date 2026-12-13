@@ -765,6 +765,31 @@ int main() {
                      "fg_synthesis_tiled_surface_unproven"); }
     { auto bad = in; bad.synthesis_cost_us = 0;
       expect_blocked(bad, "fg_synthesis_cost_unproven"); }
+    // Console cost over the half-interval budget (the 4K CPU
+    // case) blocks by its own name, before any pixel read.
+    { auto bad = in; bad.synthesis_cost_us = 20000;
+      expect_blocked(bad, "fg_synthesis_cost_over_budget"); }
+    assert(std::strcmp(pne_fg_synthesis_cost_blocker(0, 33332),
+                       "fg_synthesis_cost_unproven") == 0);
+    assert(std::strcmp(pne_fg_synthesis_cost_blocker(
+                           20000, 33332),
+                       "fg_synthesis_cost_over_budget") == 0);
+    assert(std::strcmp(pne_fg_synthesis_cost_blocker(
+                           16666, 33332), "none") == 0);
+    // Stage-2 readiness in proof order; raw-copy stage 1 alone
+    // never reads as generated-ready.
+    assert(std::strcmp(pne_fg_stage2_blocker(0, 0, 0, nullptr),
+                       "fg_substitute_opt_in_missing") == 0);
+    assert(std::strcmp(pne_fg_stage2_blocker(0, 1, 1, "none"),
+                       "fg_stage2_waiting_stage1_proof") == 0);
+    assert(std::strcmp(pne_fg_stage2_blocker(1, 1, 0, nullptr),
+                       "fg_synthesis_opt_in_missing") == 0);
+    assert(std::strcmp(pne_fg_stage2_blocker(
+                           1, 1, 1,
+                           "fg_synthesis_tiled_surface_unproven"),
+                       "fg_synthesis_tiled_surface_unproven") == 0);
+    assert(std::strcmp(pne_fg_stage2_blocker(1, 1, 1, "none"),
+                       "none") == 0);
     { auto bad = in; bad.identity_proven = 0;
       expect_blocked(bad, "fg_synthesis_identity_unproven"); }
     { auto bad = in; bad.pixels_coherent = 0;
