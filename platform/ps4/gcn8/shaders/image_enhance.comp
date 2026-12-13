@@ -55,10 +55,8 @@ layout(set = 0, binding = 0, std430) buffer DisplayBuffer {
 // temp_off = color_temperature * mx / 500; factor = 1000 +
 // veil_reduction * 4 + clarity * 3; veil_off = veil_reduction * mx /
 // 1000; mid = mx / 2.
-int silu_permille(int x) {
-    if (x <= -1000) return 0;
-    if (x >= 1000) return x;
-    return x * (x + 1000) / 2000;
+int leaky_relu_permille(int x) {
+    return x > 0 ? x : x / 8;
 }
 
 int enhance_channel(int v, int temp_delta, int mx, int factor,
@@ -132,18 +130,18 @@ void main() {
     int br = clamp(avg + (r - avg) * gain / 1000, 0, mx);
     int bg = clamp(avg + (g - avg) * gain / 1000, 0, mx);
     int bb = clamp(avg + (b - avg) * gain / 1000, 0, mx);
-    // DLSZIKA own residual MLP: 3 -> 6 integer SiLU -> 3.
+    // DLSZIKA own residual MLP: 3 -> 6 integer leaky-ReLU -> 3.
     // Fixed weights mirror dlszika_own_neural.cpp exactly.
     int luma = (212 * br + 715 * bg + 72 * bb) / mx;
     int hi2 = max(br, max(bg, bb));
     int lo2 = min(br, min(bg, bb));
     int sat = (hi2 - lo2) * 1000 / mx;
-    int h0 = silu_permille(2 * luma - 1000);
-    int h1 = silu_permille(1000 - 2 * luma);
-    int h2 = silu_permille(2 * (br - bg) * 1000 / mx);
-    int h3 = silu_permille(2 * (bg - bb) * 1000 / mx);
-    int h4 = silu_permille(2 * (bb - br) * 1000 / mx);
-    int h5 = silu_permille(2 * sat - 500);
+    int h0 = leaky_relu_permille(2 * luma - 1000);
+    int h1 = leaky_relu_permille(1000 - 2 * luma);
+    int h2 = leaky_relu_permille(2 * (br - bg) * 1000 / mx);
+    int h3 = leaky_relu_permille(2 * (bg - bb) * 1000 / mx);
+    int h4 = leaky_relu_permille(2 * (bb - br) * 1000 / mx);
+    int h5 = leaky_relu_permille(2 * sat - 500);
     int rr = (18*h0 - 10*h1 + 22*h2 - 14*h4 + 10*h5) / 1000;
     int rg = (16*h0 - 9*h1 - 12*h2 + 20*h3 + 8*h5) / 1000;
     int rb = (14*h0 - 8*h1 - 12*h3 + 20*h4 + 8*h5) / 1000;

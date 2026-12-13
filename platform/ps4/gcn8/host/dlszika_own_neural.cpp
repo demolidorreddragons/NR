@@ -26,12 +26,10 @@ std::int32_t clamp_chan(std::int32_t v,
   return v < 0 ? 0 : (v > mx ? mx : v);
 }
 
-// Integer SiLU approximation in permille. Exact mirror in
+// Integer leaky-ReLU approximation in permille. Exact mirror in
 // image_enhance.comp and gpu_enhance_simulator.cpp.
-std::int32_t silu_permille(std::int32_t x) noexcept {
-  if (x <= -1000) return 0;
-  if (x >= 1000) return x;
-  return x * (x + 1000) / 2000;
+std::int32_t leaky_relu_permille(std::int32_t x) noexcept {
+  return x > 0 ? x : x / 8;
 }
 
 std::int32_t blend_channel(std::int32_t base,
@@ -87,12 +85,12 @@ void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
                                 : (g < b ? g : b);
   const std::int32_t sat = (hi - lo) * 1000 / mx;
   const std::int32_t h[kDlszikaOwnHidden] = {
-      silu_permille(2 * luma - 1000),
-      silu_permille(1000 - 2 * luma),
-      silu_permille(2 * (r - g) * 1000 / mx),
-      silu_permille(2 * (g - b) * 1000 / mx),
-      silu_permille(2 * (b - r) * 1000 / mx),
-      silu_permille(2 * sat - 500)};
+      leaky_relu_permille(2 * luma - 1000),
+      leaky_relu_permille(1000 - 2 * luma),
+      leaky_relu_permille(2 * (r - g) * 1000 / mx),
+      leaky_relu_permille(2 * (g - b) * 1000 / mx),
+      leaky_relu_permille(2 * (b - r) * 1000 / mx),
+      leaky_relu_permille(2 * sat - 500)};
   std::int32_t neural[3];
   const std::int32_t base[3] = {r, g, b};
   for (int c = 0; c < 3; ++c) {

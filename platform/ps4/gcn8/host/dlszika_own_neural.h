@@ -1,6 +1,6 @@
 #pragma once
 // DLSZIKA own neural executor: a fixed-weight residual MLP
-// (3 -> 6 SiLU -> 3) designed for this project. It does not
+// (3 -> 6 leaky-ReLU -> 3) designed for this project. It does not
 // read, dispatch, or depend on the ceded graph/weights; the
 // ceded semantics blockers therefore cannot gate this path.
 // Integer fixed-point only, so the CPU reference, the FG

@@ -164,11 +164,9 @@ std::uint32_t simulate_enhance_pixel(
         base[i] = clamp_chan(avg + (v - avg) * gain / 1000, mx);
     }
     // DLSZIKA own residual MLP transliteration (.comp):
-    // 3 -> 6 integer SiLU -> 3, relevance blend vs base.
-    auto silu = [](std::int32_t x) {
-        if (x <= -1000) return 0;
-        if (x >= 1000) return x;
-        return x * (x + 1000) / 2000;
+    // 3 -> 6 integer leaky-ReLU -> 3, relevance blend vs base.
+    auto relu = [](std::int32_t x) {
+        return x > 0 ? x : x / 8;
     };
     const std::int32_t luma =
         (212 * base[0] + 715 * base[1] + 72 * base[2]) / mx;
@@ -179,11 +177,11 @@ std::uint32_t simulate_enhance_pixel(
     }
     const std::int32_t sat = (hi2 - lo2) * 1000 / mx;
     const std::int32_t h[6] = {
-        silu(2 * luma - 1000), silu(1000 - 2 * luma),
-        silu(2 * (base[0] - base[1]) * 1000 / mx),
-        silu(2 * (base[1] - base[2]) * 1000 / mx),
-        silu(2 * (base[2] - base[0]) * 1000 / mx),
-        silu(2 * sat - 500)};
+        relu(2 * luma - 1000), relu(1000 - 2 * luma),
+        relu(2 * (base[0] - base[1]) * 1000 / mx),
+        relu(2 * (base[1] - base[2]) * 1000 / mx),
+        relu(2 * (base[2] - base[0]) * 1000 / mx),
+        relu(2 * sat - 500)};
     const std::int32_t w[18] = {
         18, -10, 22, 0, -14, 10,
         16, -9, -12, 20, 0, 8,

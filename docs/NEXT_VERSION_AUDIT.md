@@ -140,7 +140,7 @@ saved 73 B then `config corrupt` same FNV, DLSZIKA
   on this audit: no PKG is generated from a tree with a
   dead FG gate.
 - DLSZIKA CPU executor kernels landed
-  (`dlszika_executor`: Conv/Linear/LayerNorm/Attention/SiLU/
+  (`dlszika_executor`: Conv/Linear/LayerNorm/Attention/leaky-ReLU/
   add/relevance blend, host-tested). Dispatch of the ceded
   graph remains gated: boundary vectors missing, attrs empty
   106/106 — activating would invent semantics. Derivation
@@ -192,7 +192,7 @@ saved 73 B then `config corrupt` same FNV, DLSZIKA
 - Ceded semantics remain unproven (7 blockers) and are no
   longer a dependency or app-generation gate. The visible
   path is the project's own fixed-weight residual MLP
-  (`dlszika_own_neural`: 3 -> 6 integer SiLU -> 3), mirrored
+  (`dlszika_own_neural`: 3 -> 6 integer leaky-ReLU -> 3), mirrored
   bit-exact in CPU reference, host simulator, and
   `image_enhance.comp`; multiplier relevance is
   `(base+m*neural)/(1+m)` (500/667/909 permille at
