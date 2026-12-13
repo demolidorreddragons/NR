@@ -2822,11 +2822,9 @@ static void pm4_direct_compare_log(const uint32_t *driver_dcb) {
 
 // Diagnostic only, never submitted: re-encode
 // DispatchDirect into a sentinel scratch buffer at each
-// candidate size (9/12/13 dwords, 36/48/52 bytes) and log
-// result + written extent + head dwords. The encoder only
-// writes the cmdbuf it is handed, so this closes the
-// footprint/size-unit unknown in one console run without
-// submitting anything (gpu_enhance_encode.h).
+// candidate size and log result + written extent + head.
+// Regression probe only: device 2026-12-13 already proved
+// size=9 -> 0/extent 7 and size=12 -> -1.
 static void gpu_enhance_encode_probe(void) {
  for (uint32_t i = 0;
       i < PNE_GPU_ENHANCE_DISPATCH_SIZE_CANDIDATES; ++i) {
@@ -2849,8 +2847,8 @@ static void gpu_enhance_encode_probe(void) {
 
 // Diagnostic only, never submitted: re-encode SetCsShader
 // into sentinel scratch at each candidate size and log
-// result + written extent + head. Device size=25 wrote
-// extent=15; this closes footprint/size-unit in one run.
+// result + written extent + head. Regression probe only:
+// device size=25 -> 0/extent 15 (reserved slot).
 static void gpu_enhance_set_encode_probe(void) {
  for (uint32_t i = 0;
       i < PNE_GPU_ENHANCE_SET_SIZE_CANDIDATES; ++i) {
@@ -2872,9 +2870,12 @@ static void gpu_enhance_set_encode_probe(void) {
 }
 
 // Pre-stage + arm the enhance dispatch DCB (input thread).
-// DCB layout: driver SetCsShader (25) + user-data
-// SET_SH_REG (10) + driver DispatchDirect (12) + proven
-// EOP fence (6) = 53 dwords, surface in our own arena.
+// DCB layout: driver SetCsShader (25 reserved, 15 written
+// + 10 NOP pad) + user-data SET_SH_REG (10) + driver
+// DispatchDirect (9 reserved, 7 written + 2 NOP pad) +
+// proven EOP fence (6) = 50 dwords, surface in our own
+// arena. Device 2026-12-13: size is the exact reserved
+// slot (Dispatch size=12 -> -1, size=9 -> 0/extent 7).
 // The slots are sentinel-filled first and the written
 // extent of each driver packet is measured: device
 // 2026-12-12 logged disp= all zero with no return codes,
@@ -2929,46 +2930,53 @@ static void gpu_hook_arm_enhance(void) {
  pne_gpu_enhance_encode_fill_sentinel(
   dcb, PNE_GPU_ENHANCE_DCB_GUARD_DWORDS);
  const int32_t set_result = sceGnmSetCsShader(dcb,
-  PNE_GPU_ENHANCE_SET_DWORDS,
+  PNE_GPU_ENHANCE_SET_RESERVED_DWORDS,
   g_gpu_enhance_t.stage_registers);
  const uint32_t set_extent = pne_gpu_enhance_encode_extent(
   dcb, PNE_GPU_ENHANCE_DCB_GUARD_DWORDS);
- memcpy(dcb + PNE_GPU_ENHANCE_SET_DWORDS,
+ int pad_ok = pne_gpu_enhance_encode_pad_nop(
+  dcb, set_extent, PNE_GPU_ENHANCE_SET_RESERVED_DWORDS);
+ memcpy(dcb + PNE_GPU_ENHANCE_SET_RESERVED_DWORDS,
   g_gpu_enhance_t.user_data_dcb,
   sizeof(g_gpu_enhance_t.user_data_dcb));
  const int32_t dispatch_result = sceGnmDispatchDirect(
   dcb + PNE_GPU_ENHANCE_DISPATCH_OFFSET,
-  PNE_GPU_ENHANCE_DISPATCH_DWORDS, g_gpu_enhance_t.groups_x,
-  g_gpu_enhance_t.groups_y, 1, 0);
+  PNE_GPU_ENHANCE_DISPATCH_RESERVED_DWORDS,
+  g_gpu_enhance_t.groups_x, g_gpu_enhance_t.groups_y, 1, 0);
  // Measure before the fence overwrites any overrun.
  const uint32_t dispatch_extent =
   pne_gpu_enhance_encode_extent(
    dcb + PNE_GPU_ENHANCE_DISPATCH_OFFSET,
    PNE_GPU_ENHANCE_DCB_GUARD_DWORDS -
     PNE_GPU_ENHANCE_DISPATCH_OFFSET);
+ pad_ok = pad_ok && pne_gpu_enhance_encode_pad_nop(
+  dcb + PNE_GPU_ENHANCE_DISPATCH_OFFSET, dispatch_extent,
+  PNE_GPU_ENHANCE_DISPATCH_RESERVED_DWORDS);
  const int fence_ok = pne_nr_runtime_gpu_probe_build_dcb(
   (uint64_t)(uintptr_t)gpu_hook_label(),
   dcb + PNE_GPU_ENHANCE_FENCE_OFFSET);
  const int guard_intact =
   pne_gpu_enhance_encode_guard_intact(dcb);
  final_printf("gpu_enhance_encode set=%d set_extent=%u "
-  "set0=%08x set24=%08x dispatch=%d dispatch_extent=%u "
-  "fence_ok=%d guard=%d "
-  "disp=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
-  "%08x %08x\n", set_result, set_extent, dcb[0], dcb[24],
-  dispatch_result, dispatch_extent, fence_ok, guard_intact,
-  dcb[35], dcb[36], dcb[37], dcb[38], dcb[39], dcb[40],
-  dcb[41], dcb[42], dcb[43], dcb[44], dcb[45], dcb[46]);
+  "set0=%08x set_pad=%08x dispatch=%d dispatch_extent=%u "
+  "pad_ok=%d fence_ok=%d guard=%d "
+  "disp=%08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+  set_result, set_extent, dcb[0],
+  dcb[PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS], dispatch_result,
+  dispatch_extent, pad_ok, fence_ok, guard_intact, dcb[35],
+  dcb[36], dcb[37], dcb[38], dcb[39], dcb[40], dcb[41],
+  dcb[42], dcb[43]);
  pm4_direct_compare_log(dcb);
  if (!pne_gpu_enhance_encode_ok(set_result, set_extent,
-      dispatch_result, dispatch_extent, fence_ok,
+      dispatch_result, dispatch_extent, pad_ok, fence_ok,
       guard_intact)) {
   gpu_enhance_set_encode_probe();
   gpu_enhance_encode_probe();
   final_printf("gpu_hook_submit arm_failed stage=enhance "
    "blocker=%s set=%d dispatch=%d fence_ok=%d\n",
    pne_gpu_enhance_encode_blocker(set_result, set_extent,
-    dispatch_result, dispatch_extent, fence_ok, guard_intact),
+    dispatch_result, dispatch_extent, pad_ok, fence_ok,
+    guard_intact),
    set_result, dispatch_result, fence_ok);
   atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_FAILED);
   // Re-log the plan so klog does not end on the pre-probe

@@ -14,10 +14,14 @@ constexpr std::uint32_t kDwordBytes = 4;
 constexpr std::uint32_t kShdrMagic = 0x72646853u;  // "Shdr"
 constexpr std::uint32_t kShaderSizeMask = 0x7FFFFF;
 constexpr std::uint8_t kMaxTableStartRegister = 15;
-// Cmdbuf budget per stage: SetCsShader + DispatchDirect, plus the
-// user-data packet when an indirect table is bound.
+// Cmdbuf budget per stage: reserved SetCsShader +
+// DispatchDirect slots, plus the user-data packet when an
+// indirect table is bound. Device 2026-12-13: the size
+// argument is the exact reserved slot (Set 25 writes 15,
+// Dispatch 9 writes 7; Dispatch size=12 is rejected -1),
+// so the budget is the reservation, NOP-padded by caller.
 constexpr std::uint32_t kSetCsShaderDwords = 25;
-constexpr std::uint32_t kDispatchDirectDwords = 12;
+constexpr std::uint32_t kDispatchDirectDwords = 9;
 constexpr std::uint32_t kUserDataDwords = 4;
 constexpr std::uint32_t kUserDataRegisterBase = 0x00B900u;
 constexpr std::uint64_t kCodeAddressAlignmentMask = 0xFF;

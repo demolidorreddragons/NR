@@ -60,65 +60,59 @@ a DCB of zeros would have been armed and submitted.
 
 Fix (`gpu_enhance_encode.h`, shared with the host test):
 DCB slots are sentinel-filled (`0xA5A5A5A5`) with guard
-dwords past the 53-dword DCB; the written extent of each
-driver packet is measured; the DCB arms only when both
-encoders returned 0, wrote exactly their budgeted extent
-(Set 25, Dispatch 12), the fence built, and the guard is
-intact. Anything else fails closed — nothing is submitted
-— and the candidate probe below runs. The arena low check
-now requires the whole 16-byte descriptor table at +8192
-to end below 4 GiB, not merely start below it.
+dwords past the DCB; the written extent of each driver
+packet is measured; the DCB arms only on the exact
+device extents below, with reserved tails NOP-padded,
+the fence built, and the guard intact. Anything else
+fails closed — nothing is submitted — and the candidate
+probe runs as a regression diagnostic. The arena low
+check requires the whole 16-byte descriptor table at
++8192 to end below 4 GiB, not merely start below it.
 
-## Not closable on the host: DispatchDirect footprint
+## Root cause of set_extent mismatch / dispatch=-1
 
-Whether `sceGnmDispatchDirect` writes 9, 12 or 13 dwords,
-and whether its size argument counts dwords or bytes, is
-not decidable from the pinned sources (they disagree; see
-`gnm_enhance_dispatch.h`). No new footprint is guessed in
-code. One console run with the fixed build closes it:
+Device klog 2026-12-13 (a600648): SetCsShader with
+size=25 returned 0 and wrote extent=15; DispatchDirect
+with size=12 returned -1; the non-submitted probe with
+size=9 returned 0 and wrote extent=7. The size argument
+is the driver's exact reserved slot in dwords, not the
+written extent and not a minimum — a larger size is
+rejected. The old layout conflated reservation with
+extent (Dispatch budgeted 12, Set extent demanded 25),
+so the verdict could never arm. Fixed layout (50
+dwords): Set 25 reserved / 15 written + 10 NOP pad,
+user-data 10, Dispatch 9 reserved / 7 written + 2 NOP
+pad, EOP fence 6. The NOP pad is one PM4 type-3 NOP
+packet covering exactly the unwritten reserved tail;
+without it the GPU would parse sentinel dwords as PM4.
+No gate was relaxed: extents are still exact, now
+against the measured values, and pad failure is a named
+blocker (`gpu_enhance_encode_pad_failed`).
 
-1. Toggle Up+X on in game. Expect, in order:
-   `gpu_enhance ready=0 blockers=111 ...` (pre-probe),
-   the fence `gpu_probe ctx=hook ... label=1 ...`, then
-   `gpu_enhance ready=0 blockers=96 ...` (bits 0..3
-   cleared by the probe), then `gpu_enhance_encode
-   set=<r> set_extent=<n> ... dispatch=<r>
-   dispatch_extent=<n> fence_ok=<0/1> guard=<0/1>
-   disp=<12 dwords>`.
-2. If `dispatch=0 dispatch_extent=12` and disp dwords are
-   a PM4 packet (nonzero, non-sentinel): footprint 12
-   dwords is proven, the DCB arms, and the self-test
-   verdict line decides the ABI:
-   `gpu_enhance_selftest ctx=hook submit=0 done=0 label=1
-   pixels=4096 mismatches=0 ...` plus
-   `descriptor_proof qualified=1 ...`. That is the
-   console proof of the own-surface dispatch. Any
-   mismatches>0 with label=1 means the dispatch ran but
-   the descriptor/SGPR ABI is wrong; `first=` localises
-   it (e.g. only the first 8x8 block enhanced would mean
-   the dims argument counts threads, not groups).
-3. If the encode verdict fails, expect six
-   `gpu_enhance_encode_probe size=<9|12|13|36|48|52>
-   result=<r> extent=<n> head=<4 dwords>` lines
-   (non-submitted scratch encodes) and
-   `gpu_hook_submit arm_failed stage=enhance ...`, with
-   no submit. The candidate with `result=0` and
-   `extent` equal to its dword reading is the true
-   footprint/size-unit: e.g. `size=9 result=0 extent=9`
-   proves 9 dwords; `size=48 result=0 extent=12` proves
-   size-in-bytes with a 12-dword packet. The follow-up
-   fix is then mechanical: set the dispatch budget/offset
-   constants in `gpu_enhance_encode.h` to the measured
-   footprint, adjust the DCB total, and re-run; the
-   sentinel/extent gate stays.
-4. `set_extent` must read 25 with `set=0`; anything else
-   indicts the SetCsShader budget the same way and the
-   DCB must not arm until it is measured and corrected.
+## Console proof still required
+
+One run with this build (after explicit transfer
+approval) must show, in order: blockers 111 pre-probe,
+fence `label=1`, blockers=96, then exactly
+`gpu_enhance_encode set=0 set_extent=15
+set_pad=c0081000 dispatch=0 dispatch_extent=7 pad_ok=1
+fence_ok=1 guard=1 disp=<9 dwords, last two
+c0001000 00000000>`, `pm4_direct ... submit=0`, armed
+`dcb_bytes=200`, and the self-test verdict
+`gpu_enhance_selftest ctx=hook submit=0 done=0 label=1
+pixels=4096 mismatches=0 ...` plus
+`descriptor_proof qualified=1 ...`. That is the console
+proof of the own-surface dispatch. mismatches>0 with
+label=1 means the dispatch ran but the descriptor/SGPR
+ABI is wrong; `first=` localises it. Any other encode
+line fails closed with its named blocker and the
+regression probes; nothing is submitted.
 
 Until that capture exists: blockers 5+6 remain, display
-dispatch stays gated, and no GPU enhance result is claimed
-on device. The host proves the shader math (4096/4096,
-mismatches=0, differential sweep), the DCB/descriptor
-decode, the blocker arithmetic (111 pre-probe, 96
-post-probe), and that a zeroed/short/long encode can no
-longer reach the GPU.
+dispatch stays gated, and no GPU enhance result is
+claimed on device. The host proves the shader math
+(4096/4096, mismatches=0, differential sweep), the
+DCB/descriptor decode, the blocker arithmetic (111
+pre-probe, 96 post-probe), the reserved/written layout
+and NOP pad, and that a zeroed/short/long/unpadded
+encode can no longer reach the GPU.
