@@ -3360,7 +3360,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // a separate package.
  final_printf("component_status bubble=simple_code_unproven_screen "
   "pixels=probe_proven_device shader_gpu=selftest_gated_blockers_logged "
-  "dlszika=graph106_plan_gated_dispatch_off "
+  "dlszika=graph106_wiring_gated_dispatch_off "
   "fg=stage1_raw_copy_proof_stage2_synthesis_gated_"
   "cost_unproven "
   "export=verify_thread_staging_fixed_unproven_console "
@@ -3370,6 +3370,10 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   "installer=pkg_newer_than_installed_unproven "
   "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off\n");
+ final_printf("dlszika_wiring blocks=106 resolved=310 "
+  "unresolved=1 weight_refs=153 dispatch=0 "
+  "blockers=attrs_empty,activation_shape,activation_source,"
+  "kernel_geometry,weight_internal_order,pre_post_process\n");
  // Flicker guard proof line: load does no visual work. Any
  // future load-time toast/hook/thread must update this line
  // and the contract test, or the klog claim becomes false.

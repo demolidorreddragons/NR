@@ -127,3 +127,16 @@ pesos flat, layout de slice (extent arquivo+24),
 pré/pós-processamento e `transitionScale`. Dispatch GCN8
 segue gated (`dispatch_allowed=false`) até isso ser provado;
 DLSZIKA ainda não é declarado funcionando no PS4 Pro.
+
+Wiring derivado do provado (`ceded_wiring_plan`): nós em
+`topo_order`, nomes inputs/outputs resolvidos contra os 157
+tensores declarados — 310 referências resolvidas, 1 não
+resolvida (entrada `block70` do `output_block`, que não é
+tensor), 153 referências de peso únicas por nó. Blockers
+exatos por op: Conv = attrs vazios + geometria de kernel +
+shape/fonte de ativação + ordem interna do peso;
+Attention/Linear/LayerNorm = attrs vazios + shape/fonte de
+ativação + ordem interna; Input/Output = pré/pós (+ fonte/
+shape de ativação e referência não resolvida no Output).
+Log: `dlszika_wiring blocks=106 resolved=310 unresolved=1
+weight_refs=153 dispatch=0`. Dispatch segue gated.

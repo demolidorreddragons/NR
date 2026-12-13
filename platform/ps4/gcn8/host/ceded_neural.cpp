@@ -793,4 +793,77 @@ bool ceded_graph_plan(const CededModel& model, CededGraphPlan* out) noexcept {
   *out = plan;
   return true;
 }
+
+bool ceded_wiring_plan(const CededModel& model, CededWiring* out) noexcept {
+  if (!out || model.blocks.empty() ||
+      model.topo_order.size() != model.blocks.size())
+    return false;
+  std::map<std::string, std::size_t> tensor_by_name;
+  for (std::size_t i = 0; i < model.tensors.size(); i++)
+    if (!tensor_by_name.emplace(model.tensors[i].name, i).second)
+      return false;  // duplicate tensor name: fail closed
+  std::map<std::uint64_t, const CededBlock*> by_id;
+  for (auto& b : model.blocks) by_id[b.id] = &b;
+  CededWiring wiring;
+  for (auto id : model.topo_order) {
+    auto it = by_id.find(id);
+    if (it == by_id.end()) return false;
+    const CededBlock& b = *it->second;
+    CededWiringNode node;
+    node.block_id = b.id;
+    node.op = b.op;
+    using B = CededWiringBlocker;
+    auto add = [&](B x) { node.blockers |= (std::uint32_t)x; };
+    if (b.attrs_count == 0 && b.op != "Input" && b.op != "Output")
+      add(B::attrs_empty);
+    if (b.op == "Input") add(B::pre_post_process);
+    else if (b.op == "Output") {
+      add(B::pre_post_process); add(B::activation_source);
+      add(B::activation_shape);
+    } else if (b.op == "Conv") {
+      add(B::kernel_geometry); add(B::activation_shape);
+      add(B::activation_source); add(B::weight_internal_order);
+    } else if (b.op == "Attention" || b.op == "Linear" ||
+               b.op == "LayerNorm") {
+      add(B::activation_shape); add(B::activation_source);
+      add(B::weight_internal_order);
+    } else return false;  // unknown op: fail closed
+    // Resolve declared names; a weight listed in inputs and
+    // outputs counts once per node.
+    std::map<std::size_t, bool> seen_weight;
+    auto resolve = [&](const std::string& name) {
+      auto t = tensor_by_name.find(name);
+      if (t == tensor_by_name.end()) {
+        wiring.unresolved_refs++;
+        add(B::unresolved_reference);
+        return;
+      }
+      wiring.resolved_refs++;
+      const CededTensor& tensor = model.tensors[t->second];
+      if (tensor.is_weight) {
+        if (seen_weight.emplace(t->second, true).second) {
+          node.weight_tensors.push_back(t->second);
+          node.weight_bytes += tensor.size;
+          wiring.weight_refs++;
+        }
+      } else if (tensor.is_input) wiring.input_refs++;
+      else if (tensor.is_output) wiring.output_refs++;
+    };
+    for (auto& name : b.inputs) resolve(name);
+    for (auto& name : b.outputs) resolve(name);
+    wiring.nodes.push_back(std::move(node));
+  }
+  wiring.dispatch_allowed = ceded_semantics_blockers() == 0 &&
+      wiring.unresolved_refs == 0;
+  *out = std::move(wiring);
+  return true;
+}
+std::string ceded_wiring_log_line(const CededWiring& wiring) {
+  return "dlszika_wiring blocks=" +
+      std::to_string(wiring.nodes.size()) +
+      " resolved=" + std::to_string(wiring.resolved_refs) +
+      " unresolved=" + std::to_string(wiring.unresolved_refs) +
+      " weight_refs=" + std::to_string(wiring.weight_refs) +
+      " dispatch=" + (wiring.dispatch_allowed ? "1" : "0");
+}
 }  // namespace pne::gcn8::host
