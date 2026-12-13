@@ -453,6 +453,35 @@ int main() {
               "fg_substitute_already_attempted"));
   }
 
+  // Re-registration between stage 1 and stage 2: the DONE
+  // raw proof describes the old buffers, so synthesized
+  // content in the new generation is refused by name, but
+  // the raw stage-1 proof may re-arm there instead of FG
+  // dying for the load. The old proof is not retained.
+  {
+    PneFgSubstituteExec x = submitted();
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
+    assert(pne_fg_substitute_proven(&x));
+    auto in = arm_input();
+    in.generation = 8;
+    in.synthesis_opt_in = 1;
+    in.content_synthesized = 1;
+    in.prior_substitute_proven = 1;
+    in.synthesized_at_us = in.now_us;
+    in.previous_sequence = 20;
+    in.current_sequence = 21;
+    in.submit_sequence = 22;
+    assert(eq(pne_fg_substitute_arm_decide(&x, &in),
+              "fg_substitute_prior_proof_unproven"));
+    in.content_synthesized = 0;
+    in.prior_substitute_proven = 0;
+    assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
+    assert(x.state == PNE_FG_SUB_ARMED && x.generation == 8);
+    assert(!x.prior_substitute_proven);
+    assert(!pne_fg_substitute_may_present_generated(&x));
+  }
+
   // Submit-phase race: arm misses its exact submit, game
   // flip passes through, exec returns to IDLE for a bounded
   // re-arm instead of latching the stage proof away.

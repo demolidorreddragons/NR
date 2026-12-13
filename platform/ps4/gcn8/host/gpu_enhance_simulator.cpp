@@ -57,7 +57,8 @@ EnhanceSimError decode_enhance_dispatch(
     out->table_addr = user_data_dcb[2];
     if (out->table_addr == 0 || (out->table_addr & 3u) != 0)
         return EnhanceSimError::bad_table_address;
-    out->ten_bit = user_data_dcb[3];
+    out->ten_bit = user_data_dcb[3] & 1u;
+    out->multiplier = (user_data_dcb[3] >> 8) & 0xfu;
     out->pixel_count = user_data_dcb[4];
     if (out->pixel_count == 0)
         return EnhanceSimError::bad_pixel_count;
@@ -68,7 +69,9 @@ EnhanceSimError decode_enhance_dispatch(
     out->color_temperature =
         static_cast<std::int32_t>(user_data_dcb[9]);
     // DisplayEnhanceParams ranges (.comp header comment).
-    if (out->ten_bit > 1 || out->veil_reduction > 100 ||
+    if ((user_data_dcb[3] & ~0xf01u) != 0 ||
+        out->multiplier < 1 || out->multiplier > 10 ||
+        out->veil_reduction > 100 ||
         out->vibrance > 100 || out->clarity > 100 ||
         out->deep_blacks > 100 ||
         out->color_temperature < -50 ||
@@ -153,14 +156,52 @@ std::uint32_t simulate_enhance_pixel(
     const std::int32_t gain = 1000 + excess;
     const std::int32_t avg = sum / 3;
 
-    std::uint32_t out_px =
-        px & (ten ? 0xc0000000u : 0xff000000u);
+    std::int32_t base[3];
     for (std::uint32_t i = 0; i < 3; ++i) {
         const std::uint32_t sh = (2u - i) * step;
         std::int32_t v = static_cast<std::int32_t>(
             (packed >> sh) & static_cast<std::uint32_t>(mx));
-        v = clamp_chan(avg + (v - avg) * gain / 1000, mx);
-        out_px |= static_cast<std::uint32_t>(v) << sh;
+        base[i] = clamp_chan(avg + (v - avg) * gain / 1000, mx);
+    }
+    // DLSZIKA own residual MLP transliteration (.comp):
+    // 3 -> 6 integer SiLU -> 3, relevance blend vs base.
+    auto silu = [](std::int32_t x) {
+        if (x <= -1000) return 0;
+        if (x >= 1000) return x;
+        return x * (x + 1000) / 2000;
+    };
+    const std::int32_t luma =
+        (212 * base[0] + 715 * base[1] + 72 * base[2]) / mx;
+    std::int32_t hi2 = base[0], lo2 = base[0];
+    for (int i = 1; i < 3; ++i) {
+        if (base[i] > hi2) hi2 = base[i];
+        if (base[i] < lo2) lo2 = base[i];
+    }
+    const std::int32_t sat = (hi2 - lo2) * 1000 / mx;
+    const std::int32_t h[6] = {
+        silu(2 * luma - 1000), silu(1000 - 2 * luma),
+        silu(2 * (base[0] - base[1]) * 1000 / mx),
+        silu(2 * (base[1] - base[2]) * 1000 / mx),
+        silu(2 * (base[2] - base[0]) * 1000 / mx),
+        silu(2 * sat - 500)};
+    const std::int32_t w[18] = {
+        18, -10, 22, 0, -14, 10,
+        16, -9, -12, 20, 0, 8,
+        14, -8, 0, -12, 20, 8};
+    const std::int32_t m =
+        static_cast<std::int32_t>(params.multiplier);
+    std::uint32_t out_px =
+        px & (ten ? 0xc0000000u : 0xff000000u);
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        std::int32_t residual = 0;
+        for (std::uint32_t j = 0; j < 6; ++j)
+            residual += w[i * 6 + j] * h[j];
+        const std::int32_t neural = clamp_chan(
+            base[i] + (residual / 1000) * mx / 1000, mx);
+        const std::int32_t v = clamp_chan(
+            (base[i] + m * neural) / (1 + m), mx);
+        out_px |= static_cast<std::uint32_t>(v)
+                  << ((2u - i) * step);
     }
     return out_px;
 }
@@ -180,39 +221,16 @@ EnhanceSimError simulate_enhance_dispatch(
         static_cast<std::uint64_t>(groups_y) * local_y;
     if (total > 0xffffffffull)
         return EnhanceSimError::bad_dispatch_dims;
-    // Exact-once coverage bitmap over [0, pixel_count).
-    // 4096 bits = 512 bytes on the stack; bounded by the
-    // self-test size the simulator is built for. Coverage is
-    // validated in a first pass so a bad grid leaves the
-    // surface untouched; the pixel pass runs only after.
-    if (params.pixel_count > 65536)
-        return EnhanceSimError::bad_pixel_count;
-    std::uint64_t hit[1024] = {};
-    const std::uint32_t threads_x = groups_x * local_x;
-    for (std::uint32_t gy = 0; gy < groups_y; ++gy) {
-        for (std::uint32_t gx = 0; gx < groups_x; ++gx) {
-            for (std::uint32_t ly = 0; ly < local_y; ++ly) {
-                for (std::uint32_t lx = 0; lx < local_x; ++lx) {
-                    // .comp gid: GlobalInvocationID.x +
-                    // GlobalInvocationID.y * WorkGroupSize.x *
-                    // NumWorkGroups.x.
-                    const std::uint32_t gid =
-                        (gx * local_x + lx) +
-                        (gy * local_y + ly) * threads_x;
-                    if (gid >= params.pixel_count) continue;
-                    const std::uint32_t word = gid / 64;
-                    const std::uint64_t bit = 1ull << (gid % 64);
-                    if (hit[word] & bit)
-                        return EnhanceSimError::coverage_overlap;
-                    hit[word] |= bit;
-                }
-            }
-        }
-    }
-    for (std::uint32_t i = 0; i < params.pixel_count; ++i) {
-        if ((hit[i / 64] & (1ull << (i % 64))) == 0)
-            return EnhanceSimError::coverage_gap;
-    }
+    // Exact-once coverage, analytically: gid = x +
+    // y*threads_x over the threads rectangle is a bijection
+    // onto [0, total), so coverage of [0, pixel_count) is
+    // exact iff total >= pixel_count (surplus threads return
+    // in the .comp). The old bitmap capped the simulator at
+    // the 64x64 self-test size and could not prove the
+    // display dispatch; a bad grid still leaves the surface
+    // untouched because this check precedes the pixel pass.
+    if (total < params.pixel_count)
+        return EnhanceSimError::coverage_gap;
     for (std::uint32_t i = 0; i < params.pixel_count; ++i)
         surface_io[i] = simulate_enhance_pixel(surface_io[i], params);
     return EnhanceSimError::none;

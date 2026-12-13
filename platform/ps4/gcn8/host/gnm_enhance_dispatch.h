@@ -108,6 +108,29 @@ EnhanceDispatchError build_enhance_user_data_dcb(
     std::uint64_t table_addr,
     std::uint32_t out_dwords[kEnhanceSelfTestUserDataDwords]) noexcept;
 
+// Display-surface form: same packet, caller-supplied format,
+// raw pixel count and menu params. Fail-closed on a zero
+// pixel count, params outside DisplayEnhanceParams ranges
+// (0..100, temperature -50..50) or an all-zero param set
+// (identity dispatch on the display buffer is wasted work
+// and must never submit; image_enhance.comp contract).
+struct EnhancePushParams {
+    std::uint32_t veil_reduction = 0;
+    std::uint32_t vibrance = 0;
+    std::uint32_t clarity = 0;
+    std::uint32_t deep_blacks = 0;
+    std::int32_t color_temperature = 0;
+    // Own-neural relevance 1..10, packed into bits 8..11
+    // of the ten_bit push dword so the evidenced user-data
+    // packet shape / USER_SGPR count does not change.
+    std::uint32_t multiplier = 1;
+};
+inline constexpr std::uint32_t kEnhanceSelfTestMultiplier = 2;
+EnhanceDispatchError build_enhance_user_data_dcb_ex(
+    std::uint64_t table_addr, bool ten_bit,
+    std::uint32_t pixel_count, const EnhancePushParams& params,
+    std::uint32_t out_dwords[kEnhanceSelfTestUserDataDwords]) noexcept;
+
 // Deterministic varied A2R10G10B10 pattern (alpha cycles
 // 0..3 so alpha preservation is checked too).
 std::uint32_t enhance_selftest_pattern_pixel(

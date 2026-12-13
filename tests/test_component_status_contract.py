@@ -92,6 +92,21 @@ class ComponentStatus(unittest.TestCase):
         self.assertIn("pne_nr_runtime_fg_layout_probe(", s)
         self.assertIn("pne_fg_decision_blocker(", s)
         self.assertIn("decision=%s pair=%s", s)
+        # Opt-ins resolve per refresh (menu Off disarms, no
+        # latch), a published arm is cancelled on opt-out at
+        # the hook, calibration burns attempts only when it
+        # measured, FG evidence resets per generation, a
+        # stale surface re-preps instead of latching, and the
+        # midpoint attempt logs its exact circular blocker
+        # instead of synthesizing on hardcoded-zero evidence
+        # and latching (menu x2 arms synthesis+own-flip).
+        self.assertIn("pne_fg_opt_ins_resolve(", s)
+        self.assertIn("fg_substitute_opt_in_missing", s)
+        self.assertIn("pne_fg_calibration_attempt_counts(", s)
+        self.assertIn("fg_evidence_generation != disp.generation", s)
+        self.assertIn("own_flip_surface stale_generation", s)
+        self.assertIn("fg_synthesis_own_flip_unproven", s)
+        self.assertNotIn("own_flip abort reason=fg_synthesis_blocked", s)
     def test_component_status_states_are_current_and_honest(self):
         s = (ROOT/"platform/ps4/goldhen/plugin/main.c").read_text()
         # Bubble: round was proven on device (77532b8) but
@@ -114,7 +129,7 @@ class ComponentStatus(unittest.TestCase):
         self.assertNotIn("pixels_coherent stays 0", s)
         self.assertIn("no_present_unproven", s)
         # DLSZIKA dispatch stays off in the status line.
-        self.assertIn("dlszika=graph106_wiring_gated_dispatch_off", s)
+        self.assertIn("dlszika=own_mlp_visible_path_ceded_optional", s)
         # Wiring numbers are host-derived from the pinned
         # manifest, never a device measurement, and re-logged
         # with component_status (load/toggle/flip): exactly
@@ -136,8 +151,8 @@ class ComponentStatus(unittest.TestCase):
                       "packed_export_state=%d",
                       "descriptor_qualified=%d",
                       "gpu_fence_proven=%d",
-                      "neural_executor=absent_authorized_log_only",
-                      "enhance_visible=0_selftest_own_surface_only",
+                      "neural_executor=own_mlp_gpu_display_default",
+                      "enhance_visible=device_proof_pending",
                       "fg_opt_ins=own_flip:%d,synthesis:%d,substitute:%d",
                       "atomic_store(&g_fg_substitute_opt_in"]:
             self.assertIn(token, s)
@@ -153,11 +168,17 @@ class ComponentStatus(unittest.TestCase):
         # boundary-file blocker (which can print "none"
         # while semantics is still incomplete).
         self.assertIn("pne_semantics_proof_blocker(&sproof)", s)
-        # gpu_enhance blockers are named, not a bare number:
-        # descriptor+hook_submit bits are structural today.
+        # gpu_enhance blockers are named, not a bare number;
+        # descriptor+hook_submit are evidence-fed and the
+        # display submit exact blocker stays named.
         self.assertIn("blocker_names=%s", s)
         self.assertIn('"display_descriptor"', s)
         self.assertIn('"hook_submit"', s)
+        self.assertIn("display_submit_order_unproven", s)
+        self.assertIn("gpu_display_submit_after_flip(", s)
+        self.assertIn(
+            "pne_nr_runtime_gpu_enhance_selftest_report(", s)
+        self.assertNotIn("visible=0_selftest_own_surface_only", s)
         # Menu/config remain unproven on console. The menu is
         # the in-game left panel now; pad suppression via the
         # scePadRead/ReadState detours is host-tested only.

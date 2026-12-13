@@ -103,6 +103,22 @@ enum class CededBlocker : std::uint32_t {
 // entre blocos; ver docs/DLSZIKA.md.
 std::uint32_t ceded_semantics_blockers() noexcept;
 bool ceded_semantics_complete() noexcept;  // false hoje, honesto
+// Exact dispatch blockers, derived only from the evidenced
+// manifest/weights/framing (docs/DLSZIKA.md, 0.22 audit): the
+// manifest proves topo order, op per block, IO shapes, weight
+// identity and framing arithmetic, but declares no activation
+// wiring/shapes (inputs/outputs name weight tensors; 157 =
+// 153 weights + 3 inputs + 1 output, zero intermediates),
+// attrs are empty in 106/106 blocks, weight shapes are flat
+// [(reference+40)/2] with intra-segment order/dtype unproven,
+// the +40 B/record position and gap contents are unproven
+// (extent = file+24), pre/post-process is undeclared, and no
+// boundary vectors are pinned. Wiring the CPU executor
+// (dlszika_executor) to this graph would invent those
+// semantics, so dispatch stays gated and app (PKG) generation
+// is blocked by tools/dlszika_dispatch_gate.py, which reads
+// this canonical list. Empty only when semantics complete.
+std::vector<std::string> ceded_dispatch_blocker_names();
 // Transicao evidenciada (docs/REFERENCE_DUMP_ROUTE.md, grafo pinado):
 // GEMM 2c->c f16, nearest 2x, +skip*scale FMA f16, publica E4M3,
 // token-major NHWC. Layout de peso [c][2c] e parametro do chamador,

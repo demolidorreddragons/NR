@@ -98,19 +98,19 @@ add_test(NAME frame_generator COMMAND test_frame_generator)
 
 # Frame Generator presentation gate (fail-closed, named blockers,
 # plain-flip fallback, no flip/submit ABI) + A2R10G10B10 reference
-add_executable(test_frame_generator_presentation tests/test_frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
+add_executable(test_frame_generator_presentation tests/test_frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp)
 target_include_directories(test_frame_generator_presentation PRIVATE platform/ps4/gcn8/host)
 add_test(NAME frame_generator_presentation COMMAND test_frame_generator_presentation)
 
-add_executable(test_frame_capture_evidence tests/test_frame_capture_evidence.cpp platform/ps4/gcn8/host/frame_capture_evidence.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
+add_executable(test_frame_capture_evidence tests/test_frame_capture_evidence.cpp platform/ps4/gcn8/host/frame_capture_evidence.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp)
 target_include_directories(test_frame_capture_evidence PRIVATE platform/ps4/gcn8/host)
 add_test(NAME frame_capture_evidence COMMAND test_frame_capture_evidence)
 
 # FG synthesis executor (fail-closed, never presents)
-add_executable(test_frame_generator_executor tests/test_frame_generator_executor.cpp platform/ps4/gcn8/host/frame_generator_executor.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
+add_executable(test_frame_generator_executor tests/test_frame_generator_executor.cpp platform/ps4/gcn8/host/frame_generator_executor.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp)
 target_include_directories(test_frame_generator_executor PRIVATE platform/ps4/gcn8/host)
 add_test(NAME frame_generator_executor COMMAND test_frame_generator_executor)
-add_executable(test_fg_block_synthesis tests/test_fg_block_synthesis.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
+add_executable(test_fg_block_synthesis tests/test_fg_block_synthesis.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp)
 target_include_directories(test_fg_block_synthesis PRIVATE platform/ps4/gcn8/host)
 add_test(NAME fg_block_synthesis COMMAND test_fg_block_synthesis)
 
@@ -137,7 +137,7 @@ add_test(NAME gnm_submit_gate COMMAND test_gnm_submit_gate)
 add_executable(test_neural_dispatch_plan tests/test_neural_dispatch_plan.cpp platform/ps4/gcn8/host/neural_dispatch_plan.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp)
 target_include_directories(test_neural_dispatch_plan PRIVATE platform/ps4/gcn8/host)
 add_test(NAME neural_dispatch_plan COMMAND test_neural_dispatch_plan)
-add_executable(test_neural_wiring tests/test_neural_wiring.cpp platform/ps4/gcn8/host/neural_wiring.cpp platform/ps4/gcn8/host/neural_dispatch_plan.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp platform/ps4/gcn8/host/frame_capture_evidence.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp)
+add_executable(test_neural_wiring tests/test_neural_wiring.cpp platform/ps4/gcn8/host/neural_wiring.cpp platform/ps4/gcn8/host/neural_dispatch_plan.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp platform/ps4/gcn8/host/frame_capture_evidence.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp)
 target_include_directories(test_neural_wiring PRIVATE platform/ps4/gcn8/host)
 add_test(NAME neural_wiring COMMAND test_neural_wiring)
 
@@ -165,6 +165,12 @@ add_test(NAME flip_status_probe COMMAND test_flip_status_probe)
 add_executable(test_gpu_hook_submit tests/test_gpu_hook_submit.cpp)
 target_include_directories(test_gpu_hook_submit PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME gpu_hook_submit COMMAND test_gpu_hook_submit)
+# Display enhance dispatch gate (header shared with plugin
+# main.c; queued-only, once-per-cycle, single-flight,
+# exact display_submit_order_unproven blocker)
+add_executable(test_gpu_display_enhance tests/test_gpu_display_enhance.cpp)
+target_include_directories(test_gpu_display_enhance PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME gpu_display_enhance COMMAND test_gpu_display_enhance)
 # Enhance DCB encode verification (header shared with
 # plugin main.c; sentinel extents, exact budgets or no arm)
 add_executable(test_gpu_enhance_encode tests/test_gpu_enhance_encode.cpp)
@@ -216,7 +222,7 @@ add_test(NAME fg_pipeline COMMAND test_fg_pipeline)
 add_executable(test_own_flip_proof_chain tests/test_own_flip_proof_chain.cpp)
 target_include_directories(test_own_flip_proof_chain PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME own_flip_proof_chain COMMAND test_own_flip_proof_chain)
-add_executable(test_display_overlay tests/test_display_overlay.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
+add_executable(test_display_overlay tests/test_display_overlay.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp)
 target_include_directories(test_display_overlay PRIVATE platform/ps4/gcn8/host)
 add_test(NAME display_overlay COMMAND test_display_overlay)
 
@@ -228,7 +234,7 @@ target_include_directories(test_pad_suppress PRIVATE platform/ps4/goldhen/plugin
 add_test(NAME pad_suppress COMMAND test_pad_suppress)
 
 # PRX bridge seam (host contracts behind the plugin C ABI)
-add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator_executor.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
+add_executable(test_nr_runtime_bridge tests/test_nr_runtime_bridge.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator_executor.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
 target_include_directories(test_nr_runtime_bridge PRIVATE platform/ps4/gcn8/host platform/ps4/gcn8/ps4 platform/ps4/goldhen/plugin)
 add_test(NAME nr_runtime_bridge COMMAND test_nr_runtime_bridge)
 # Bubble proof source-order contract (main.c flip thread has
@@ -346,7 +352,7 @@ add_test(NAME gnm_enhance_dispatch COMMAND test_gnm_enhance_dispatch)
 # (mismatches=0), plus a differential sweep over both
 # formats, edge pixels and the param grid. Same bridge
 # sources as test_nr_runtime_bridge, plus the simulator.
-add_executable(test_gpu_enhance_selftest tests/test_gpu_enhance_selftest.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator_executor.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/gpu_enhance_simulator.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
+add_executable(test_gpu_enhance_selftest tests/test_gpu_enhance_selftest.cpp platform/ps4/goldhen/plugin/nr_runtime_bridge.cpp platform/ps4/gcn8/host/plugin_runtime_contract.cpp platform/ps4/gcn8/host/stage_sequence.cpp platform/ps4/gcn8/host/render_config_menu.cpp platform/ps4/gcn8/host/frame_generator.cpp platform/ps4/gcn8/host/frame_generator_presentation.cpp platform/ps4/gcn8/host/frame_generator_executor.cpp platform/ps4/gcn8/host/neural_toggle.cpp platform/ps4/gcn8/host/framebuffer_adapter.cpp platform/ps4/gcn8/host/adaptive_sr_scheduler.cpp platform/ps4/gcn8/host/gnm_cs_backend.cpp platform/ps4/gcn8/host/gnm_device_layer.cpp platform/ps4/gcn8/host/gnm_submit_gate.cpp platform/ps4/gcn8/host/gnm_gpu_probe.cpp platform/ps4/gcn8/host/gnm_enhance_dispatch.cpp platform/ps4/gcn8/host/gpu_enhance_simulator.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_probe.cpp platform/ps4/gcn8/host/display_buffer_probe.cpp platform/ps4/gcn8/host/display_overlay.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp platform/ps4/gcn8/host/fps_bubble_raster.cpp platform/ps4/gcn8/ps4/shader_binaries.cpp)
 target_include_directories(test_gpu_enhance_selftest PRIVATE platform/ps4/gcn8/host platform/ps4/gcn8/ps4 platform/ps4/goldhen/plugin)
 add_test(NAME gpu_enhance_selftest COMMAND test_gpu_enhance_selftest)
 
@@ -383,3 +389,8 @@ add_test(NAME dlszika_executor COMMAND test_dlszika_executor)
 add_executable(test_pm4_direct tests/test_pm4_direct.cpp)
 target_include_directories(test_pm4_direct PRIVATE platform/ps4/goldhen/plugin)
 add_test(NAME pm4_direct COMMAND test_pm4_direct)
+
+# DLSZIKA own fixed-weight residual MLP (no ceded graph dependency)
+add_executable(test_dlszika_own_neural tests/test_dlszika_own_neural.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp)
+target_include_directories(test_dlszika_own_neural PRIVATE platform/ps4/gcn8/host)
+add_test(NAME dlszika_own_neural COMMAND test_dlszika_own_neural)

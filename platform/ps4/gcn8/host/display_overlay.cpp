@@ -1,4 +1,5 @@
 #include "display_overlay.h"
+#include "dlszika_own_neural.h"
 namespace pne::gcn8 {
 namespace {
 constexpr std::int32_t kFmtA2R10G10B10 =
@@ -296,8 +297,10 @@ std::uint64_t display_layout_score(const DisplaySurface& s,
   return samples ? score / samples : kInvalidOffset;
 }
 bool display_enhance_enabled(const DisplayEnhanceParams& p) noexcept {
-  return p.veil_reduction || p.vibrance || p.clarity ||
-         p.deep_blacks || p.color_temperature;
+  // Own neural is always part of the effect pass; EFFECTS
+  // off is decided by config before this pass is staged.
+  (void)p;
+  return true;
 }
 std::uint32_t display_enhance_packed_pixel(
     std::int32_t format, std::uint32_t packed,
@@ -306,7 +309,6 @@ std::uint32_t display_enhance_packed_pixel(
   std::int32_t r = 0, g = 0, b = 0, mx = 0;
   if (!unpack_channels(format, packed, &alpha, &r, &g, &b, &mx))
     return packed;
-  if (!display_enhance_enabled(p)) return packed;
   Rgb rgb{enhance_channel(r, 0, mx, p), enhance_channel(g, 1, mx, p),
           enhance_channel(b, 2, mx, p)};
   if (p.vibrance) {
@@ -315,7 +317,10 @@ std::uint32_t display_enhance_packed_pixel(
                                vibrance_variant(rgb.r, rgb.g, rgb.b, mx));
     rgb = apply_vibrance(rgb, mx, gain, /*fixed_point_1024=*/false);
   }
-  return pack_channels(format, alpha, rgb.r, rgb.g, rgb.b);
+  std::int32_t nr = rgb.r, ng = rgb.g, nb = rgb.b;
+  dlszika_own_neural_rgb(rgb.r, rgb.g, rgb.b, mx,
+                         p.multiplier, &nr, &ng, &nb);
+  return pack_channels(format, alpha, nr, ng, nb);
 }
 std::uint64_t display_surface_bytes(const DisplaySurface& s) noexcept {
   if (!display_surface_qualified(s)) return 0;
@@ -380,7 +385,8 @@ std::uint32_t display_enhance_buffer_timed(
       cache.params.vibrance == p.vibrance &&
       cache.params.clarity == p.clarity &&
       cache.params.deep_blacks == p.deep_blacks &&
-      cache.params.color_temperature == p.color_temperature;
+      cache.params.color_temperature == p.color_temperature &&
+      cache.params.multiplier == p.multiplier;
   if (!same_params) {
     for (int ch = 0; ch < 3; ++ch)
       for (std::int32_t v = 0; v <= mx; ++v)
@@ -424,7 +430,10 @@ std::uint32_t display_enhance_buffer_timed(
       rgb = apply_vibrance(
           rgb, mx, gains[vibrance_variant(rgb.r, rgb.g, rgb.b, mx)],
           /*fixed_point_1024=*/true);
-    px[i] = pack_channels(s.pixel_format, alpha, rgb.r, rgb.g, rgb.b);
+    std::int32_t nr = rgb.r, ng = rgb.g, nb = rgb.b;
+    dlszika_own_neural_rgb(rgb.r, rgb.g, rgb.b, mx,
+                           p.multiplier, &nr, &ng, &nb);
+    px[i] = pack_channels(s.pixel_format, alpha, nr, ng, nb);
     done = i + 1;
   }
   if (elapsed_us_out && now_us) {

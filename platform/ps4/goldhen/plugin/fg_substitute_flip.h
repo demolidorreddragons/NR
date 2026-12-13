@@ -27,11 +27,12 @@ extern "C" {
 // half-interval delay, the standard FG latency trade, instead
 // of a midpoint insertion the queue depth makes impossible.
 //
-// Fail-closed, OFF by default, one-shot per load:
-// - Its own exact-token opt-in file, absent by default,
-//   separate from the own-flip and FG-synthesis opt-ins.
-//   With no opt-in nothing is armed and the submit hook is a
-//   pure passthrough (one atomic load).
+// Fail-closed, one-shot per stage:
+// - Opt-in via its exact-token file (absent by default, test
+//   override) or, since 0.22, the menu Frame Gen x2/auto
+//   mode (pne_fg_opt_ins_resolve; Off disarms, including a
+//   published arm at the hook). With no opt-in nothing is
+//   armed and the submit hook is a pure passthrough.
 // - Arming additionally requires: SubmitFlip resolved, >=30
 //   stable cadence intervals, queue-never-zero evidence
 //   (>=30 pending samples, min_pending>=1, no zero streak --
@@ -230,11 +231,22 @@ static inline const char* pne_fg_substitute_arm_decide(
   if (x->state == PNE_FG_SUB_LATCHED) return x->latch_blocker;
   // One shot per stage: IDLE arms the raw-copy proof; DONE
   // with a raw-copy proof re-arms exactly once with
-  // synthesized content. Every other state is spent.
+  // synthesized content. A registration generation change
+  // voids the DONE proof (it describes the old buffers), so
+  // DONE-raw may re-arm the raw stage-1 proof in the new
+  // generation -- otherwise one re-registration between
+  // stage 1 and stage 2 killed FG presentation for the load
+  // with no named blocker. Synthesized content still needs
+  // the prior proof in THIS generation (checked below).
   const int stage2_rearm =
       x->state == PNE_FG_SUB_DONE && !x->content_synthesized &&
       in->content_synthesized;
-  if (x->state != PNE_FG_SUB_IDLE && !stage2_rearm)
+  const int stage1_rearm_new_generation =
+      x->state == PNE_FG_SUB_DONE && !x->content_synthesized &&
+      !in->content_synthesized && x->generation &&
+      in->generation && x->generation != in->generation;
+  if (x->state != PNE_FG_SUB_IDLE && !stage2_rearm &&
+      !stage1_rearm_new_generation)
     return "fg_substitute_already_attempted";
   // Synthesized content on IDLE is only the bounded re-arm
   // after a submit race consumed the DONE proof state; it
@@ -355,8 +367,14 @@ static inline const char* pne_fg_substitute_arm(
     const PneFgSubstituteArmInput* in) {
   const char* blocker = pne_fg_substitute_arm_decide(x, in);
   if (strcmp(blocker, "none") != 0) return blocker;
+  // Prior proof carries only into the synthesized stage-2
+  // arm. A raw re-arm in a new generation starts stage 1
+  // over: retaining the old generation's proof here would
+  // let a race-missed arm resurrect it as prior proof for
+  // buffers it never proved.
   const int prior_proven =
-      x->state == PNE_FG_SUB_DONE && !x->content_synthesized;
+      x->state == PNE_FG_SUB_DONE && !x->content_synthesized &&
+      in->content_synthesized;
   const uint32_t attempts = x->attempts;
   const uint32_t arm_misses =
       x->state == PNE_FG_SUB_DONE ? 0 : x->arm_misses;

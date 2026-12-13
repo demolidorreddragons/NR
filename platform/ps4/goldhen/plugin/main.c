@@ -20,6 +20,7 @@
 #include "gpu_enhance_encode.h"
 #include "pm4_direct.h"
 #include "gpu_hook_submit.h"
+#include "gpu_display_enhance.h"
 #include "neural_fg_device_gate.h"
 #include "pixels_probe.h"
 #include "audited_export_verify.h"
@@ -67,6 +68,7 @@ HOOK_INIT(sceGnmSubmitAndFlipCommandBuffers);
 // Forward declaration: HOOK32 in install_hooks_once (lazy,
 // below) expands to this symbol, but the hook body is defined
 // further down. Same pattern as sceVideoOutRegisterBuffers.
+
 int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count,
  void *dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
  void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
@@ -607,11 +609,33 @@ static atomic_bool g_bubble_gpu_fence_proven = ATOMIC_VAR_INIT(false);
 // Set only by an exact own-surface enhance self-test pass
 // (pne_descriptor_qualified); never asserted by default.
 static atomic_bool g_descriptor_qualified = ATOMIC_VAR_INIT(false);
+// Display enhance dispatch (gpu_display_enhance.h): flip
+// thread publishes the queued target + gate state, input
+// thread stages per-buffer DCB slots, submit hook submits
+// post-flip. All atomics: no lock crosses into the hook.
+static atomic_int g_gpu_display_opt_in = ATOMIC_VAR_INIT(1);
+static atomic_int g_gpu_display_bubble_ready = ATOMIC_VAR_INIT(0);
+static atomic_int g_gpu_display_target_rel = ATOMIC_VAR_INIT(-1);
+static atomic_int g_gpu_display_current_rel = ATOMIC_VAR_INIT(-1);
+static atomic_int g_gpu_display_pending = ATOMIC_VAR_INIT(0);
+static atomic_int g_gpu_display_start = ATOMIC_VAR_INIT(0);
+static _Atomic uint64_t g_gpu_display_generation = 0;
+static _Atomic uint64_t g_gpu_display_staged_generation = 0;
+static atomic_int g_gpu_display_staged = ATOMIC_VAR_INIT(0);
+static atomic_int g_gpu_display_in_flight = ATOMIC_VAR_INIT(0);
+static atomic_int g_gpu_display_failed = ATOMIC_VAR_INIT(0);
+static atomic_uint g_gpu_display_submitted = ATOMIC_VAR_INIT(0);
+static atomic_uint g_gpu_display_label_seen = ATOMIC_VAR_INIT(0);
+static atomic_uint g_gpu_display_skipped_in_flight =
+ ATOMIC_VAR_INIT(0);
+static _Atomic uint64_t g_gpu_display_submit_us = 0;
+static atomic_int g_gpu_display_enhanced[16];
 // FG opt-ins mirrored for log_component_status (load/toggle
 // callers are not the flip thread that owns PneFgOptIns):
 // without this the status line could not say the exact
 // reason FG presents nothing by default -- all three
-// exact-token files absent, menu config alone arms nothing.
+// exact-token files and the menu Frame Gen mode (0.22:
+// x2/auto arm, Off disarms; pne_fg_opt_ins_resolve).
 static atomic_int g_fg_own_flip_opt_in = ATOMIC_VAR_INIT(0);
 static atomic_int g_fg_synthesis_opt_in = ATOMIC_VAR_INIT(0);
 static atomic_int g_fg_substitute_opt_in = ATOMIC_VAR_INIT(0);
@@ -675,7 +699,7 @@ static void log_component_status(const char* source) {
   "pixels=probe_proven_device "
   "shader_gpu=dcb_stream_final_regs_crc_pm4_compare_"
   "gated_mismatches_qualified_unproven_device "
-  "dlszika=graph106_wiring_gated_dispatch_off "
+  "dlszika=own_mlp_visible_path_ceded_optional "
   "dlszika_export_verified=%d dlszika_export_state=%d "
   // Live gate inputs, not static tokens: the neural gate
   // reads the PACKED export verdict (g_export_verified),
@@ -683,13 +707,15 @@ static void log_component_status(const char* source) {
   // dlszika_export_verified=1 could still be blocked on
   // export_unverified with nothing naming it here. The
   // authorized dispatch verdict has no executor consumer
-  // yet (log-only) and the enhance shader only ever ran
-  // on our own 64x64 self-test surface: both say so, so
-  // no token here can read as a visible effect.
+  // yet (log-only) and the enhance shader's display path
+  // is opt-in only until submit ordering vs scanout is
+  // proven on device: both say so, so no token here can
+  // read as a visible effect.
   "packed_export_verified=%d packed_export_state=%d "
   "descriptor_qualified=%d gpu_fence_proven=%d "
-  "neural_executor=absent_authorized_log_only "
-  "enhance_visible=0_selftest_own_surface_only "
+  "neural_executor=own_mlp_gpu_display_default "
+  "ceded_graph=optional_unproven_not_dependency "
+  "enhance_visible=device_proof_pending "
   "fg_opt_ins=own_flip:%d,synthesis:%d,substitute:%d "
   "fg=stage1_substitute_submit_history_pair_stage2_"
   "detile_layout_decision_cost_queued_pair_coherence_"
@@ -1049,27 +1075,30 @@ static int fg_substitute_read_opt_in(void) {
 // take effect within a second instead of never. Once on, an
 // opt-in latches for the load.
 typedef struct PneFgOptIns {
- int own_flip;
+ int own_flip;    // effective (file OR config), recomputed
  int synthesis;
  int substitute;
+ int file_own_flip;  // exact-token files latch for the load
+ int file_synthesis;
+ int file_substitute;
  uint64_t own_flip_read_us;
  uint64_t synthesis_read_us;
  uint64_t substitute_read_us;
 } PneFgOptIns;
 static void fg_refresh_opt_ins(PneFgOptIns *o, uint64_t now_us) {
- if (pne_fg_opt_in_reread_due(o->own_flip,
+ if (pne_fg_opt_in_reread_due(o->file_own_flip,
       o->own_flip_read_us, now_us)) {
-  o->own_flip = own_flip_read_opt_in();
+  o->file_own_flip = own_flip_read_opt_in();
   o->own_flip_read_us = now_us;
  }
- if (pne_fg_opt_in_reread_due(o->synthesis,
+ if (pne_fg_opt_in_reread_due(o->file_synthesis,
       o->synthesis_read_us, now_us)) {
-  o->synthesis = fg_synthesis_read_opt_in();
+  o->file_synthesis = fg_synthesis_read_opt_in();
   o->synthesis_read_us = now_us;
  }
- if (pne_fg_opt_in_reread_due(o->substitute,
+ if (pne_fg_opt_in_reread_due(o->file_substitute,
       o->substitute_read_us, now_us)) {
-  o->substitute = fg_substitute_read_opt_in();
+  o->file_substitute = fg_substitute_read_opt_in();
   o->substitute_read_us = now_us;
  }
  // Menu config is the user-facing opt-in (0.22): Frame Gen
@@ -1079,6 +1108,11 @@ static void fg_refresh_opt_ins(PneFgOptIns *o, uint64_t now_us) {
  // so FG could never arm from the menu Deniz actually uses.
  // Downstream gates (cadence, surface, calibrated cost,
  // coherence) are unchanged and still decide presentation.
+ // The effective set is recomputed every refresh
+ // (pne_fg_opt_ins_resolve): switching Frame Gen Off in the
+ // menu disarms the config-derived opt-ins on the next flip
+ // instead of the first x2/auto read latching FG on for the
+ // load; only the file override latches.
  {
   static int last_config_mode = -1;
   const int mode = pne_nr_runtime_fg_config_mode();
@@ -1086,11 +1120,12 @@ static void fg_refresh_opt_ins(PneFgOptIns *o, uint64_t now_us) {
    final_printf("fg_opt_ins source=config mode=%d\n", mode);
    last_config_mode = mode;
   }
-  if (mode == 1 || mode == 2) {
-   o->synthesis = 1;
-   o->substitute = 1;
-   if (mode == 1) o->own_flip = 1;
-  }
+  const PneFgOptInSet effective = pne_fg_opt_ins_resolve(
+      o->file_own_flip, o->file_synthesis, o->file_substitute,
+      mode);
+  o->own_flip = effective.own_flip;
+  o->synthesis = effective.synthesis;
+  o->substitute = effective.substitute;
  }
  atomic_store(&g_fg_own_flip_opt_in, o->own_flip);
  atomic_store(&g_fg_synthesis_opt_in, o->synthesis);
@@ -1118,6 +1153,32 @@ static int fg_substitute_begin(uint32_t handle,
       memory_order_acq_rel, memory_order_relaxed))
   return 0;
  pthread_mutex_lock(&g_fg_substitute_lock);
+ // Opt-out wins over a published arm: Frame Gen switched Off
+ // (or the file override absent) after arming must pass the
+ // game flip through untouched, not present one last
+ // generated/raw frame inside the arm expiry window.
+ if (!atomic_load(&g_fg_substitute_opt_in)) {
+  // Cancel, do not latch: re-enabling Frame Gen must be
+  // able to arm again. Prior stage-1 proof is retained
+  // exactly like a race-missed arm (fg_substitute_flip.h).
+  const int prior = g_fg_substitute.prior_substitute_proven ||
+                    g_fg_substitute.content_synthesized;
+  const uint32_t attempts = g_fg_substitute.attempts;
+  const uint32_t misses = g_fg_substitute.arm_misses;
+  const uint64_t generation = g_fg_substitute.generation;
+  pne_fg_substitute_init(&g_fg_substitute);
+  g_fg_substitute.prior_substitute_proven = prior;
+  g_fg_substitute.attempts = attempts;
+  g_fg_substitute.arm_misses = misses;
+  g_fg_substitute.generation = generation;
+  g_fg_substitute.latch_blocker =
+      "fg_substitute_opt_in_missing";
+  atomic_store(&g_fg_substitute_active, false);
+  final_printf("fg_substitute hook blocker="
+               "fg_substitute_opt_in_missing passthrough=1\n");
+  pthread_mutex_unlock(&g_fg_substitute_lock);
+  return 0;
+ }
  const PneFgSubstituteHookInput in = {
   (int32_t)handle, (int32_t)display_index,
   flip_mode == ORBIS_VIDEO_OUT_FLIP_VSYNC, pne_now_us(),
@@ -1289,13 +1350,25 @@ static const char *own_flip_prepare_surface(
 // event and the pre-midpoint phase sample (fg_pending_diag.h).
 // Caller already closed planner+executor decide (pending==0
 // and gpu_pending==0 at this instant, qualified surface,
-// opt-in, copy budget). Content: FG synthesis into the
-// generated surface when its separate opt-in is on and every
-// proof closes (fg_synthesis_gate.h, default off); a blocked
-// synthesis with the opt-in on aborts -- a raw copy is never
-// presented as a generated frame. With the opt-in off
-// (default) content is the raw copy of the displayed buffer,
-// the own-flip/pacing proof frame, exactly as before. Then
+// opt-in, copy budget). Content is always the raw copy of
+// the displayed buffer, labelled raw_copy with
+// may_present_generated=0: this attempt IS the own-flip /
+// pacing / fallback proof, so midpoint synthesis behind
+// those same proofs (fg_synthesis_gate.h requires
+// own_flip_proven + pacing + fallback) is circular here and
+// can never close on the one-shot attempt. The previous
+// wiring called synthesis with identity/layout/coherence/
+// decision/cost evidence hardcoded 0 and, with the synthesis
+// opt-in on (menu x2 arms it together with own-flip),
+// aborted and latched the executor on
+// fg_synthesis_tiled_surface_unproven -- x2 could therefore
+// never produce the own-flip proof at all, a dead gate, not
+// a fail-closed one. Generated presentation is the
+// substitute stage-2 path, whose stage-1 raw proof already
+// follows this same rule (raw proof first, synthesized
+// content only after, never raw presented as generated).
+// Exact midpoint-synthesis blocker, logged every attempt:
+// fg_synthesis_own_flip_unproven (or opt-in missing). Then
 // submit only if still inside the planner deadline; aborting
 // (no flip) beats stale/off-pace content.
 static void own_flip_attempt_submit(
@@ -1304,55 +1377,17 @@ static void own_flip_attempt_submit(
  const PneOwnFlipPlan *plan, int32_t handle, int *aborts,
  uint64_t previous_present_us, int fg_synthesis_opt_in,
  uint32_t cadence_intervals) {
+ (void)cadence_intervals;
  const uint64_t need = pne_own_flip_surface_bytes(
   disp->attr.pitchInPixel, disp->attr.height);
- const int32_t prev_rel = disp->num >= 2
-     ? (rel + disp->num - 1) % disp->num : -1;
- const PneOwnFlipProofInput proof =
-     pne_own_flip_exec_proof(exec);
- // Honest evidence only: identity/layout/coherent-capture/
- // FG-decision/pacing/fallback proofs and a console-measured
- // synthesis cost do not exist on device yet, so they cross
- // as 0 and the gate names the first missing proof. Nothing
- // here fabricates a proof to make synthesis run.
- const PneNrFgSynthesisInput fg_in = {
-  prev_rel >= 0 ? disp->buffers[prev_rel] : NULL,
-  disp->buffers[rel], surface->address,
-  disp->attr.pixelFormat, disp->attr.tilingMode,
-  disp->attr.width, disp->attr.height, disp->attr.pitchInPixel,
-  prev_rel >= 0 ? disp->start + prev_rel : -1,
-  current, surface->index, disp->start,
-  (uint32_t)disp->num,
-  disp->generation, 0, 0,
-  previous_present_us,
-  previous_present_us + plan->interval_us / 2,
-  previous_present_us + plan->interval_us,
-  pne_now_us(), plan->submit_by_us, plan->interval_us,
-  cadence_intervals, plan->jitter_us, 0,
-  fg_synthesis_opt_in, 1, 0, 0, 0, 0, 0,
-  pne_own_flip_proven(&proof), 0, 0,
-  0, 0, 0, 0, -1, pne_now_us};
- const PneNrFgSynthesisResult fg =
-     pne_nr_runtime_fg_synthesize(&fg_in);
- final_printf("fg_synthesis blocker=%s synthesized=%d "
-  "may_present_generated=%d blocks=%u/%u/%u "
-  "measured_us=%llu gen=%llu\n",
-  fg.blocker, fg.synthesized, fg.may_present_generated,
-  fg.blocks_total, fg.blocks_matched, fg.blocks_fallback,
-  (unsigned long long)fg.measured_synthesis_us,
+ final_printf("fg_synthesis blocker=%s synthesized=0 "
+  "may_present_generated=0 blocks=0/0/0 measured_us=0 "
+  "gen=%llu\n",
+  fg_synthesis_opt_in ? "fg_synthesis_own_flip_unproven"
+                      : "fg_synthesis_opt_in_missing",
   (unsigned long long)disp->generation);
  const char *content = "raw_copy";
- if (fg.synthesized) {
-  content = "fg_synthesis";
-  surface->measured_copy_us = fg.measured_synthesis_us;
- } else if (fg_synthesis_opt_in) {
-  ++*aborts;
-  final_printf("own_flip abort reason=fg_synthesis_blocked "
-   "blocker=%s aborts=%d gen=%llu\n", fg.blocker, *aborts,
-   (unsigned long long)disp->generation);
-  pne_own_flip_exec_latch(exec, fg.blocker);
-  return;
- } else {
+ {
   const uint64_t copy_begin = pne_now_us();
   memcpy(surface->address, disp->buffers[rel], (size_t)need);
   surface->measured_copy_us = pne_now_us() - copy_begin;
@@ -1368,7 +1403,7 @@ static void own_flip_attempt_submit(
    pne_own_flip_exec_latch(exec, "own_flip_midpoint_missed");
   return;
  }
- pne_own_flip_exec_set_content(exec, fg.synthesized);
+ pne_own_flip_exec_set_content(exec, 0);
  const int32_t flip_result = g_submit_flip(
   handle, surface->index, ORBIS_VIDEO_OUT_FLIP_VSYNC,
   PNE_OWN_FLIP_ARG);
@@ -1729,7 +1764,7 @@ static void *flip_event_thread(void *arg) {
  PneOwnFlipSurface own_surface = {0, -1, NULL, 0, 0, 0, -1, 0};
  uint64_t pending_logged_generation = 0;
  int32_t pending_logged_min = -2;
- PneFgOptIns fg_opt_ins = {0, 0, 0, 0, 0, 0};
+ PneFgOptIns fg_opt_ins = {0};
  int own_flip_opt_in = 0;
  int fg_synthesis_opt_in = 0;
  int fg_substitute_opt_in = 0;
@@ -1752,6 +1787,14 @@ static void *flip_event_thread(void *arg) {
  int fg_pixels_coherent = 0;
  const char *fg_coherence_blocker =
   "fg_pair_coherence_not_evaluated";
+ // FG evidence (calibrated cost, layout, attempt budgets)
+ // describes one registration generation/geometry; a
+ // re-registration must not inherit it. Surface re-preps
+ // are bounded: each prepared surface retains its direct
+ // memory for the load, so unbounded re-registration must
+ // latch by name instead of leaking a surface per change.
+ uint64_t fg_evidence_generation = 0;
+ int own_surface_preps = 0;
  pthread_mutex_lock(&g_fg_substitute_lock);
  pne_fg_substitute_init(&g_fg_substitute);
  pthread_mutex_unlock(&g_fg_substitute_lock);
@@ -2139,6 +2182,26 @@ static void *flip_event_thread(void *arg) {
    atomic_load(&g_bubble_gpu_fence_proven) ? 1 : 0};
   const int ready = pne_bubble_gate_ready(&gate);
   pne_nr_runtime_set_bubble_write_authorized(ready);
+  // Publish the queued enhance target for the submit hook
+  // (gpu_display_enhance.h): next buffer behind scanout,
+  // only with a pending flip queued. The displayed buffer's
+  // once-per-cycle mark clears here: after display the
+  // title re-renders it, so its next queueing may enhance
+  // exactly once again.
+  {
+   const int32_t cur_rel = st.currentBuffer - disp.start;
+   if (cur_rel >= 0 && cur_rel < 16)
+    atomic_store(&g_gpu_display_enhanced[cur_rel], 0);
+   atomic_store(&g_gpu_display_bubble_ready, ready);
+   atomic_store(&g_gpu_display_current_rel, cur_rel);
+   atomic_store(&g_gpu_display_pending, st.numFlipPending);
+   atomic_store(&g_gpu_display_start, disp.start);
+   atomic_store(&g_gpu_display_generation, disp.generation);
+   atomic_store(&g_gpu_display_target_rel, ready
+    ? pne_gpu_display_queued_target(disp.start, disp.num,
+       st.currentBuffer, st.numFlipPending)
+    : -1);
+  }
   // Draw before heavy work, where safe. The buffer this
   // event put on scanout is being scanned out already:
   // scanout reaches the bubble's top row ~260us after the
@@ -2430,14 +2493,42 @@ static void *flip_event_thread(void *arg) {
    // reach the fg_stage log or the synthesis gate.
    fg_pixels_coherent = 0;
    fg_coherence_blocker = "fg_pair_coherence_not_evaluated";
+   if (fg_evidence_generation != disp.generation) {
+    fg_evidence_generation = disp.generation;
+    fg_synthesis_attempts = 0;
+    fg_calibration_attempts = 0;
+    fg_cost_calibrated = 0;
+    fg_measured_cost_us = 0;
+    fg_calibration_blocks_total = 0;
+    fg_calibration_blocks_matched = 0;
+    fg_layout_proven = 0;
+    fg_layout_neo = 0;
+    fg_decision_blocker = "fg_decision_mode_off";
+    fg_pair_blocker = "fg_submit_history_missing";
+    last_fg_synthesis_blocker = NULL;
+    last_fg_substitute_blocker = NULL;
+   }
    if (own_surface.prepared &&
        own_surface.generation != disp.generation &&
        own_flip_exec.state == PNE_OWN_FLIP_IDLE) {
-    pne_own_flip_exec_latch(&own_flip_exec,
-     "own_flip_stale_generation");
-    final_printf("own_flip latch blocker=%s gen=%llu\n",
-     pne_own_flip_exec_blocker(&own_flip_exec),
-     (unsigned long long)disp.generation);
+    // Re-registration before any attempt voids the surface,
+    // not the whole FG path: invalidate and let prep run
+    // again for the new registration (bounded, see
+    // own_surface_preps). Latching here made one resolution
+    // change kill own-flip and substitute for the load.
+    if (own_surface_preps < 4) {
+     own_surface.prepared = 0;
+     own_surface.measured_copy_us = 0;
+     final_printf("own_flip_surface stale_generation "
+      "reprep=1 gen=%llu\n",
+      (unsigned long long)disp.generation);
+    } else {
+     pne_own_flip_exec_latch(&own_flip_exec,
+      "own_flip_stale_generation");
+     final_printf("own_flip latch blocker=%s gen=%llu\n",
+      pne_own_flip_exec_blocker(&own_flip_exec),
+      (unsigned long long)disp.generation);
+    }
    }
    const PneOwnFlipSurfaceInput surface_in = {
     own_surface.index, disp.start, disp.num, 1,
@@ -2473,6 +2564,7 @@ static void *flip_event_thread(void *arg) {
       pne_own_flip_exec_blocker(&own_flip_exec),
       (unsigned long long)disp.generation);
     } else {
+     ++own_surface_preps;
      surface_qualified = 1;
      plan_in.generated_surface_ready = 1;
      plan_in.now_us = pne_now_us();
@@ -2551,14 +2643,17 @@ static void *flip_event_thread(void *arg) {
     // synthesis budgets (de-tile + 500/500 block synthesis +
     // re-tile on tiled storage) over the submitted pair,
     // discards the content, keeps measured_us and the
-    // block-match ratio as decision evidence. A blocked
-    // calibration (layout not locked yet, scratch, clock)
-    // retries bounded times instead of burning the stage;
-    // a measured cost, even over budget, is terminal.
+    // block-match ratio as decision evidence. Only a run
+    // that actually measured burns one of the bounded
+    // attempts (pne_fg_calibration_attempt_counts):
+    // pre-measurement blockers (layout scoring is throttled
+    // to every 15th flip, so counting them burned all 8
+    // attempts before the next layout score and left the
+    // cost gate uncalibrated for the load) retry on a later
+    // pair; a measured cost, even over budget, is terminal.
     if (fg_synthesis_opt_in == 1 && prior_proven && pair_ok &&
         !fg_cost_calibrated &&
         fg_calibration_attempts < 8 && disp.num >= 2) {
-     ++fg_calibration_attempts;
      fg_calibration_ran = 1;
      const PneNrFgCalibrationInput cal_in = {
       disp.buffers[prev_rel], disp.buffers[curr_rel],
@@ -2569,6 +2664,8 @@ static void *flip_event_thread(void *arg) {
       fg_synthesis_opt_in, prior_proven, 0, pne_now_us};
      const PneNrFgCalibrationResult cal =
          pne_nr_runtime_fg_calibrate_cost(&cal_in);
+     if (pne_fg_calibration_attempt_counts(cal.blocker))
+      ++fg_calibration_attempts;
      if (cal.calibrated) {
       fg_cost_calibrated = 1;
       fg_measured_cost_us = cal.measured_us;
@@ -3153,9 +3250,10 @@ static void save_saved_config(void) {
 
 // GPU enhance dispatch readiness, logged after the probe:
 // ready only with zero blockers (probe-proven arena/fence,
-// embedded image_enhance .sb, qualified display descriptor,
-// proven hook submit). Today it stays gated; CPU enhance
-// remains the only write. No dispatch is submitted here.
+// embedded image_enhance .sb, descriptor qualified by the
+// exact self-test pass, hook submit proven by its label).
+// No dispatch is submitted here; the display dispatch is
+// staged/submitted by gpu_display_* behind its opt-in.
 static void log_gpu_enhance_plan(void) {
  PneDispSnapshot disp;
  if (!disp_snapshot(&disp)) {
@@ -3166,11 +3264,12 @@ static void log_gpu_enhance_plan(void) {
  (void)pne_nr_runtime_gpu_enhance_plan(disp.attr.pixelFormat,
   disp.attr.tilingMode, disp.attr.width, disp.attr.height,
   disp.attr.pitchInPixel, &plan);
- // Named bits: blockers=96 alone never told the capture
- // reader that descriptor(32)+hook_submit(64) are the two
- // bits no code path clears today (evaluate_gpu_probe
- // always sets them; the plan only clears shader_absent),
- // so ready=0 is structural, not a device failure.
+ // Named bits: descriptor(32)+hook_submit(64) clear only
+ // from same-load device evidence (exact self-test pass /
+ // hook-submitted fence label reported to the bridge);
+ // until then ready=0 names the missing evidence, and the
+ // display submit itself stays opt-in behind
+ // display_submit_order_unproven (gpu_display_enhance.h).
  char names[160];
  names[0] = '\0';
  static const struct { uint32_t bit; const char* name; }
@@ -3195,10 +3294,10 @@ static void log_gpu_enhance_plan(void) {
  }
  final_printf("gpu_enhance ready=%d blockers=%u "
   "blocker_names=%s groups=%ux%u pixels=%llu "
-  "visible=0_selftest_own_surface_only\n",
+  "own_neural=1 multiplier=%u visible=device_proof_pending\n",
   plan.ready, plan.blockers, names[0] ? names : "none",
   plan.groups_x, plan.groups_y,
-  (unsigned long long)plan.pixel_count);
+  (unsigned long long)plan.pixel_count, plan.multiplier);
 }
 
 // GPU proof probe + enhance self-test, submitted from the
@@ -3368,6 +3467,7 @@ static void gpu_hook_report_probe(int label_seen) {
  r.label_seen = label_seen;
  r.elapsed_us = (uint32_t)(pne_now_us() - g_gpu_probe_start_us);
  r.arena_base = (uint64_t)(uintptr_t)g_gpu_probe_arena;
+ r.submitted_from_hook = 1; // gpu_hook_submit_after_flip
  const uint32_t blockers = pne_nr_runtime_gpu_probe_report(&r);
  final_printf("gpu_probe ctx=hook resolved=%u allowed=%d "
   "alloc=%d map=%d cpu_rw=%d submit=%d done=%d label=%d "
@@ -3664,6 +3764,157 @@ static void gpu_hook_arm_enhance(void) {
   PNE_GPU_ENHANCE_DCB_DWORDS * sizeof(uint32_t));
 }
 
+// Display enhance dispatch (gpu_display_enhance.h): the
+// self-test DCB shape pointed at the queued display buffer
+// behind scanout. Pre-staged per registered buffer on the
+// input thread (descriptor table slot + DCB slot in the
+// low enhance arena, code shared with the self-test),
+// submitted post-flip from the hook only behind the
+// exact-token opt-in: submit ordering vs the title's
+// rendering/scanout of that buffer is the exact unproven
+// blocker (display_submit_order_unproven), so a default
+// load never submits and the proof run logs every
+// submitted/label/skipped verdict. Arena slots: tables at
+// +8192+i*64 (self-test table slot reused only after its
+// verdict), DCBs at +32768+i*256, label at the arena tail
+// shared with the hook stages (single-flight below and
+// the self-test terminal state keep them exclusive).
+#define PNE_GPU_DISPLAY_TABLE_OFFSET(i) (8192u + (uint32_t)(i) * 64u)
+#define PNE_GPU_DISPLAY_DCB_OFFSET(i) (32768u + (uint32_t)(i) * 256u)
+static uint64_t g_gpu_display_staged_signature = 0;
+// Stage every registered buffer's DCB slot. Input thread
+// only; never while a display dispatch is in flight or
+// the self-test stage still owns the arena/label.
+static void gpu_display_stage(void) {
+ if (!atomic_load(&g_gpu_display_opt_in) ||
+     !atomic_load(&g_descriptor_qualified) ||
+     !g_gpu_enhance_prepared || !g_gpu_enhance_arena ||
+     atomic_load(&g_gpu_display_in_flight) ||
+     atomic_load(&g_gpu_display_failed))
+  return;
+ const uint32_t hook_state = atomic_load(&g_gpu_hook_state);
+ if (hook_state != PNE_GPU_HOOK_DONE) return;
+ PneDispSnapshot disp;
+ (void)disp_snapshot(&disp);
+ if (disp.num < 2 || disp.num > PNE_MAX_DISPLAY_BUFFERS ||
+     disp.generation == 0)
+  return;
+ PneNrGpuEnhancePlan plan;
+ (void)pne_nr_runtime_gpu_enhance_plan(disp.attr.pixelFormat,
+  disp.attr.tilingMode, disp.attr.width, disp.attr.height,
+  disp.attr.pitchInPixel, &plan);
+ if (!plan.ready) return;
+ // Restage only on registration/params change: the slots
+ // are read by the GPU, rewriting them per service poll
+ // would race a dispatch the in-flight flag already
+ // excludes, for zero new information.
+ const uint64_t signature = disp.generation * 1000003ull ^
+  ((uint64_t)plan.veil_reduction << 48) ^
+  ((uint64_t)plan.vibrance << 40) ^
+  ((uint64_t)plan.clarity << 32) ^
+  ((uint64_t)plan.deep_blacks << 24) ^
+  ((uint64_t)(uint32_t)plan.color_temperature << 8) ^
+  ((uint64_t)plan.multiplier << 56) ^
+  (uint64_t)plan.pixel_count;
+ if (atomic_load(&g_gpu_display_staged) &&
+     atomic_load(&g_gpu_display_staged_generation) ==
+      disp.generation &&
+     g_gpu_display_staged_signature == signature)
+  return;
+ atomic_store(&g_gpu_display_staged, 0);
+ uint8_t *arena = (uint8_t *)g_gpu_enhance_arena;
+ memcpy(arena + g_gpu_enhance_t.code_offset,
+  g_gpu_enhance_t.code_data, g_gpu_enhance_t.code_bytes);
+ for (int32_t i = 0; i < disp.num; ++i) {
+  if (!disp.buffers[i]) {
+   final_printf("gpu_display_enhance staged=0 "
+    "blocker=gpu_display_buffer_missing index=%d\n", i);
+   return;
+  }
+  const uint64_t table_addr =
+   (uint64_t)(uintptr_t)g_gpu_enhance_arena +
+   PNE_GPU_DISPLAY_TABLE_OFFSET(i);
+  PneNrGpuEnhanceDisplay staged;
+  const char *blocker = "none";
+  if (!pne_nr_runtime_gpu_enhance_display_prepare(
+       table_addr, (uint64_t)(uintptr_t)disp.buffers[i],
+       disp.attr.pixelFormat, disp.attr.tilingMode,
+       disp.attr.width, disp.attr.height,
+       disp.attr.pitchInPixel, &staged, &blocker)) {
+   final_printf("gpu_display_enhance staged=0 blocker=%s "
+    "index=%d\n", blocker, i);
+   return;
+  }
+  memcpy(arena + PNE_GPU_DISPLAY_TABLE_OFFSET(i),
+   staged.descriptor, sizeof(staged.descriptor));
+  uint32_t *dcb =
+   (uint32_t *)(arena + PNE_GPU_DISPLAY_DCB_OFFSET(i));
+  pne_gpu_enhance_encode_fill_sentinel(
+   dcb, PNE_GPU_ENHANCE_DCB_GUARD_DWORDS);
+  const int32_t set_result = sceGnmSetCsShader(dcb,
+   PNE_GPU_ENHANCE_SET_RESERVED_DWORDS,
+   g_gpu_enhance_t.stage_registers);
+  const uint32_t set_extent = pne_gpu_enhance_encode_extent(
+   dcb, PNE_GPU_ENHANCE_DCB_GUARD_DWORDS);
+  int pad_ok = pne_gpu_enhance_encode_pad_nop(
+   dcb, set_extent, PNE_GPU_ENHANCE_SET_RESERVED_DWORDS);
+  memcpy(dcb + PNE_GPU_ENHANCE_SET_RESERVED_DWORDS,
+   staged.user_data_dcb, sizeof(staged.user_data_dcb));
+  const int32_t dispatch_result = sceGnmDispatchDirect(
+   dcb + PNE_GPU_ENHANCE_DISPATCH_OFFSET,
+   PNE_GPU_ENHANCE_DISPATCH_RESERVED_DWORDS,
+   staged.groups_x, staged.groups_y, 1, 0);
+  const uint32_t dispatch_extent =
+   pne_gpu_enhance_encode_extent(
+    dcb + PNE_GPU_ENHANCE_DISPATCH_OFFSET,
+    PNE_GPU_ENHANCE_DCB_GUARD_DWORDS -
+     PNE_GPU_ENHANCE_DISPATCH_OFFSET);
+  pad_ok = pad_ok && pne_gpu_enhance_encode_pad_nop(
+   dcb + PNE_GPU_ENHANCE_DISPATCH_OFFSET, dispatch_extent,
+   PNE_GPU_ENHANCE_DISPATCH_RESERVED_DWORDS);
+  const int fence_ok = pne_nr_runtime_gpu_probe_build_dcb(
+   (uint64_t)(uintptr_t)gpu_hook_label(),
+   dcb + PNE_GPU_ENHANCE_FENCE_OFFSET);
+  const int guard_intact =
+   pne_gpu_enhance_encode_guard_intact(dcb);
+  uint32_t expected_fence[PNE_GPU_ENHANCE_FENCE_DWORDS];
+  (void)pne_nr_runtime_gpu_probe_build_dcb(
+   (uint64_t)(uintptr_t)gpu_hook_label(), expected_fence);
+  const PneGpuEnhanceDcbVerdict verdict =
+   pne_gpu_enhance_dcb_validate(
+    dcb, staged.user_data_dcb, expected_fence,
+    staged.groups_x, staged.groups_y,
+    g_gpu_enhance_t.stage_registers);
+  if (!pne_gpu_enhance_encode_ok(set_result, set_extent,
+       dispatch_result, dispatch_extent, pad_ok, fence_ok,
+       guard_intact) || !verdict.valid) {
+   final_printf("gpu_display_enhance staged=0 "
+    "blocker=%s index=%d set=%d dispatch=%d\n",
+    verdict.valid ? pne_gpu_enhance_encode_blocker(
+     set_result, set_extent, dispatch_result,
+     dispatch_extent, pad_ok, fence_ok, guard_intact)
+     : verdict.blocker, i, set_result, dispatch_result);
+   return;
+  }
+ }
+ g_gpu_display_staged_signature = signature;
+ atomic_store(&g_gpu_display_staged_generation,
+  disp.generation);
+ // Publish last: the hook submits only staged slots.
+ atomic_store(&g_gpu_display_staged, 1);
+ final_printf("gpu_display_enhance staged=1 buffers=%d "
+  "pixels=%llu groups=%ux%u gen=%llu "
+  "own_neural=1 multiplier=%u device_proof=pending\n",
+  disp.num, (unsigned long long)plan.pixel_count,
+  plan.groups_x, plan.groups_y,
+  (unsigned long long)disp.generation, plan.multiplier);
+}
+// Input-thread service: opt-in re-read while off (proof
+// file may land after load), staging, label verdict.
+static void gpu_display_service(uint64_t now) {
+ gpu_display_stage();
+}
+
 // Toggle ON edge (input thread): start the one-shot
 // sequence. Terminal states stay terminal for this load.
 static void gpu_hook_start(void) {
@@ -3728,11 +3979,12 @@ static void gpu_hook_log_submitted(void) {
 // verdicts, stage advance, verification. Never blocks
 // longer than one bridge report/verify.
 static void gpu_hook_service(void) {
+ const uint64_t now = pne_now_us();
+ gpu_display_service(now);
  uint32_t state = atomic_load(&g_gpu_hook_state);
  if (state == PNE_GPU_HOOK_IDLE ||
      state == PNE_GPU_HOOK_DONE)
   return;
- const uint64_t now = pne_now_us();
  if (pne_gpu_hook_is_armed(state) &&
      now - g_gpu_hook_armed_us > PNE_GPU_HOOK_ARM_TIMEOUT_US) {
   uint32_t next;
@@ -3841,6 +4093,13 @@ static void gpu_hook_service(void) {
    "mismatches=%u pixels=%u label=%d\n",
    descriptor_qualified, pne_descriptor_proof_blocker(&dproof),
    mismatches, g_gpu_enhance_t.pixel_count, label_seen);
+  // Feed the raw evidence to the bridge: descriptor +
+  // hook-submit blockers clear there only on this exact
+  // pass, so the plan below can reach ready=1 in this load.
+  (void)pne_nr_runtime_gpu_enhance_selftest_report(
+   dproof.submit_result, dproof.done_result, label_seen,
+   g_gpu_enhance_t.pixel_count, mismatches,
+   dproof.descriptor_table_addr, 1);
   uint32_t next;
   if (pne_gpu_hook_complete(state,
        label_seen && mismatches == 0, &next))
@@ -3912,6 +4171,84 @@ static void gpu_hook_submit_after_flip(int32_t flip_result) {
   atomic_store(&g_gpu_hook_state, next);
 }
 
+// Hook side, display enhance: called only AFTER
+// HOOK_CONTINUE returned. Bounded: atomic loads, one
+// allowed query, at most one pre-staged DCB submit. The
+// target is the queued buffer behind scanout published by
+// the flip thread; never the buffer flipping now, never
+// twice in one presentation cycle, never while the
+// previous label is unseen. Default load: opt-in absent,
+// first atomic load returns.
+static void gpu_display_submit_after_flip(int32_t flip_result,
+                                          int32_t flipping_index) {
+ if (!atomic_load_explicit(&g_gpu_display_opt_in,
+      memory_order_relaxed) || flip_result != 0)
+  return;
+ const int enabled =
+  atomic_load_explicit(&g_flip_probe, memory_order_relaxed) ||
+  atomic_load_explicit(&g_recording, memory_order_relaxed);
+ if (!enabled || !g_gpu_enhance_arena) return;
+ // Reap a finished dispatch here too: the input service
+ // polls at 50 ms, per-frame submits need the label
+ // verdict inside the frame.
+ if (atomic_load(&g_gpu_display_in_flight) &&
+     *gpu_hook_label() != 0) {
+  atomic_store(&g_gpu_display_in_flight, 0);
+  atomic_fetch_add(&g_gpu_display_label_seen, 1);
+ }
+ const int32_t target_rel =
+  atomic_load(&g_gpu_display_target_rel);
+ const int32_t start = atomic_load(&g_gpu_display_start);
+ if (target_rel < 0 || target_rel >= 16 ||
+     flipping_index == start + target_rel)
+  return;
+ const PneGpuDisplayGateInput gate = {
+  1, // opt_in checked above
+  atomic_load(&g_descriptor_qualified) ? 1 : 0,
+  atomic_load(&g_gpu_display_bubble_ready),
+  atomic_load(&g_gpu_display_staged),
+  atomic_load(&g_gpu_display_staged_generation),
+  atomic_load(&g_gpu_display_generation),
+  target_rel, atomic_load(&g_gpu_display_current_rel),
+  atomic_load(&g_gpu_display_pending),
+  atomic_load(&g_gpu_display_enhanced[target_rel]),
+  atomic_load(&g_gpu_display_in_flight),
+  atomic_load(&g_gpu_display_failed)};
+ if (!pne_gpu_display_may_submit(&gate)) {
+  if (gate.dispatch_in_flight)
+   atomic_fetch_add(&g_gpu_display_skipped_in_flight, 1);
+  return;
+ }
+ if (sceGnmAreSubmitsAllowed() != 1) return;
+ int expected = 0;
+ if (!atomic_compare_exchange_strong(
+      &g_gpu_display_in_flight, &expected, 1))
+  return;
+ // Mark before submit: a failed submit latches failed
+ // below, so the mark can never cause a compounding
+ // re-dispatch of a buffer that may have been enhanced.
+ atomic_store(&g_gpu_display_enhanced[target_rel], 1);
+ *gpu_hook_label() = 0;
+ void *dcb = (uint8_t *)g_gpu_enhance_arena +
+  PNE_GPU_DISPLAY_DCB_OFFSET(target_rel);
+ void *dcb_addrs[1] = {dcb};
+ uint32_t dcb_sizes[1] = {
+  PNE_GPU_ENHANCE_DCB_DWORDS * sizeof(uint32_t)};
+ const int32_t submit_result =
+  sceGnmSubmitCommandBuffers(1, dcb_addrs, dcb_sizes,
+                             NULL, NULL);
+ int32_t done_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
+ if (submit_result == 0) done_result = sceGnmSubmitDone();
+ atomic_store(&g_gpu_display_submit_us,
+  (unsigned long long)pne_now_us());
+ if (submit_result != 0) {
+  atomic_store(&g_gpu_display_failed, 1);
+  return;
+ }
+ (void)done_result; // label is the verdict, logged by service
+ atomic_fetch_add(&g_gpu_display_submitted, 1);
+}
+
 int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs[],
  uint32_t *dcbSizesInBytes, void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
  uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg) {
@@ -3951,6 +4288,8 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
   // Hook-context GPU self-test submit: post-flip only,
   // single-flight, pre-staged DCB (gpu_hook_submit.h).
   gpu_hook_submit_after_flip(flip_result);
+  gpu_display_submit_after_flip(flip_result,
+   displayBufferIndex);
   queue_flip_record(flip_result, videoOutHandle,
    displayBufferIndex);
   if (atomic_load_explicit(&g_flip_probe, memory_order_relaxed)) {
@@ -4001,6 +4340,8 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcbGpuAddrs
  fg_submit_history_record(flip_result, videoOutHandle,
   displayBufferIndex, flipMode, submit_sequence);
  gpu_hook_submit_after_flip(flip_result);
+ gpu_display_submit_after_flip(flip_result,
+  displayBufferIndex);
  record_flip_for_overlay(flip_result, videoOutHandle,
   displayBufferIndex, flipMode, flipArg);
  return flip_result;

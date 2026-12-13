@@ -45,7 +45,7 @@ int main() {
     assert(ud[0] == ((3u << 30) | (8u << 16) | (0x76u << 8)));
     assert(ud[1] == 0x242u);  // (0xB908-0xB000)>>2: USER_DATA_2
     assert(ud[2] == 0x80002000u);
-    assert(ud[3] == 1u);  // ten_bit
+    assert(ud[3] == (1u | (kEnhanceSelfTestMultiplier << 8)));
     assert(ud[4] == kEnhanceSelfTestPixels);
     assert(ud[5] == kEnhanceSelfTestVeil);
     assert(ud[6] == kEnhanceSelfTestVibrance);

@@ -42,10 +42,21 @@ EnhanceDispatchError build_enhance_buffer_descriptor(
     return EnhanceDispatchError::none;
 }
 
-EnhanceDispatchError build_enhance_user_data_dcb(
-    std::uint64_t table_addr,
+EnhanceDispatchError build_enhance_user_data_dcb_ex(
+    std::uint64_t table_addr, bool ten_bit,
+    std::uint32_t pixel_count, const EnhancePushParams& params,
     std::uint32_t out_dwords[kEnhanceSelfTestUserDataDwords]) noexcept {
     if (!out_dwords) return EnhanceDispatchError::null_input;
+    if (pixel_count == 0) return EnhanceDispatchError::bad_size;
+    if (params.veil_reduction > 100 || params.vibrance > 100 ||
+        params.clarity > 100 || params.deep_blacks > 100 ||
+        params.color_temperature < -50 ||
+        params.color_temperature > 50)
+        return EnhanceDispatchError::bad_size;
+    if (params.multiplier < 1 || params.multiplier > 10)
+        return EnhanceDispatchError::bad_size;
+    // All-zero menu fields still dispatch: own neural at
+    // 1x is a real effect, not identity.
     // 32-bit user SGPR: the whole 16-byte PSBC descriptor
     // table must end below 4 GiB, not merely start there
     // (a table at 0xFFFFFFF8 straddles the bound).
@@ -55,15 +66,28 @@ EnhanceDispatchError build_enhance_user_data_dcb(
     out_dwords[0] = kSetShRegHeader;
     out_dwords[1] = kUserData2Offset;
     out_dwords[2] = static_cast<std::uint32_t>(table_addr);
-    out_dwords[3] = 1;  // ten_bit
-    out_dwords[4] = kEnhanceSelfTestPixels;
-    out_dwords[5] = kEnhanceSelfTestVeil;
-    out_dwords[6] = kEnhanceSelfTestVibrance;
-    out_dwords[7] = kEnhanceSelfTestClarity;
-    out_dwords[8] = kEnhanceSelfTestDeepBlacks;
+    out_dwords[3] = (ten_bit ? 1u : 0u) |
+        (params.multiplier << 8);
+    out_dwords[4] = pixel_count;
+    out_dwords[5] = params.veil_reduction;
+    out_dwords[6] = params.vibrance;
+    out_dwords[7] = params.clarity;
+    out_dwords[8] = params.deep_blacks;
     out_dwords[9] =
-        static_cast<std::uint32_t>(kEnhanceSelfTestTemperature);
+        static_cast<std::uint32_t>(params.color_temperature);
     return EnhanceDispatchError::none;
+}
+
+EnhanceDispatchError build_enhance_user_data_dcb(
+    std::uint64_t table_addr,
+    std::uint32_t out_dwords[kEnhanceSelfTestUserDataDwords]) noexcept {
+    const EnhancePushParams params{kEnhanceSelfTestVeil,
+        kEnhanceSelfTestVibrance, kEnhanceSelfTestClarity,
+        kEnhanceSelfTestDeepBlacks, kEnhanceSelfTestTemperature,
+        kEnhanceSelfTestMultiplier};
+    return build_enhance_user_data_dcb_ex(
+        table_addr, true, kEnhanceSelfTestPixels, params,
+        out_dwords);
 }
 
 std::uint32_t enhance_selftest_pattern_pixel(

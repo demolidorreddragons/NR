@@ -35,7 +35,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(push_constant) uniform PushConstants {
     uint resource_table_base_lo;
     uint resource_table_base_hi;
-    uint ten_bit;            // 1 = A2R10G10B10, 0 = A8R8G8B8
+    uint ten_bit;            // bit0 format; bits8..11 multiplier 1..10
     uint pixel_count;        // raw surface pixels to process
     uint veil_reduction;     // 0..100
     uint vibrance;           // 0..100
@@ -55,6 +55,12 @@ layout(set = 0, binding = 0, std430) buffer DisplayBuffer {
 // temp_off = color_temperature * mx / 500; factor = 1000 +
 // veil_reduction * 4 + clarity * 3; veil_off = veil_reduction * mx /
 // 1000; mid = mx / 2.
+int silu_permille(int x) {
+    if (x <= -1000) return 0;
+    if (x >= 1000) return x;
+    return x * (x + 1000) / 2000;
+}
+
 int enhance_channel(int v, int temp_delta, int mx, int factor,
                     int veil_off, int mid) {
     int c = v + temp_delta - veil_off;
@@ -75,7 +81,8 @@ void main() {
                    gl_NumWorkGroups.x;
     if (gid >= push.pixel_count) return;
 
-    bool ten = push.ten_bit != 0u;
+    bool ten = (push.ten_bit & 1u) != 0u;
+    int mult = int((push.ten_bit >> 8) & 15u);
     int mx = ten ? 1023 : 255;
     uint px = pixels[gid];
     // Channel step: r/g/b sit at shifts 2*step, step, 0 in both
@@ -122,13 +129,34 @@ void main() {
     int gain = 1000 + excess;
     int avg = sum / 3;
 
+    int br = clamp(avg + (r - avg) * gain / 1000, 0, mx);
+    int bg = clamp(avg + (g - avg) * gain / 1000, 0, mx);
+    int bb = clamp(avg + (b - avg) * gain / 1000, 0, mx);
+    // DLSZIKA own residual MLP: 3 -> 6 integer SiLU -> 3.
+    // Fixed weights mirror dlszika_own_neural.cpp exactly.
+    int luma = (212 * br + 715 * bg + 72 * bb) / mx;
+    int hi2 = max(br, max(bg, bb));
+    int lo2 = min(br, min(bg, bb));
+    int sat = (hi2 - lo2) * 1000 / mx;
+    int h0 = silu_permille(2 * luma - 1000);
+    int h1 = silu_permille(1000 - 2 * luma);
+    int h2 = silu_permille(2 * (br - bg) * 1000 / mx);
+    int h3 = silu_permille(2 * (bg - bb) * 1000 / mx);
+    int h4 = silu_permille(2 * (bb - br) * 1000 / mx);
+    int h5 = silu_permille(2 * sat - 500);
+    int rr = (18*h0 - 10*h1 + 22*h2 - 14*h4 + 10*h5) / 1000;
+    int rg = (16*h0 - 9*h1 - 12*h2 + 20*h3 + 8*h5) / 1000;
+    int rb = (14*h0 - 8*h1 - 12*h3 + 20*h4 + 8*h5) / 1000;
+    int nr = clamp(br + rr * mx / 1000, 0, mx);
+    int ng = clamp(bg + rg * mx / 1000, 0, mx);
+    int nb = clamp(bb + rb * mx / 1000, 0, mx);
+    // Relevance: 1x = 1:1 vs base, 2x doubles, 10x = 10:1.
+    nr = clamp((br + mult * nr) / (1 + mult), 0, mx);
+    ng = clamp((bg + mult * ng) / (1 + mult), 0, mx);
+    nb = clamp((bb + mult * nb) / (1 + mult), 0, mx);
     uint out_px = px & (ten ? 0xc0000000u : 0xff000000u);
-    [[dont_unroll]]
-    for (uint i = 0u; i < 3u; ++i) {
-        uint sh = (2u - i) * step;
-        int v = int((packed >> sh) & uint(mx));
-        v = clamp(avg + (v - avg) * gain / 1000, 0, mx);
-        out_px |= uint(v) << sh;
-    }
+    out_px |= uint(nr) << (2u * step);
+    out_px |= uint(ng) << step;
+    out_px |= uint(nb);
     pixels[gid] = out_px;
 }

@@ -35,12 +35,18 @@ namespace pne::gcn8 {
 //   A missing stub export now fails the PRX link in CI,
 //   before deploy -- fail-closed.
 //
-// NOT evidenced, therefore reported as blockers: a GPU
-// descriptor that writes the captured tiled display
-// buffer, and hook submit ordering in general
-// (gnm_submit_gate.h). The probe DCB is pre-staged on the
-// input thread and submitted once, post-flip from the
-// hook (gpu_hook_submit.h); it writes only our own label.
+// Descriptor / hook-submit blockers are evidence-fed, not
+// structural: they clear only from measured same-load
+// evidence reported through GpuProbeSteps (exact own-surface
+// self-test pass for the raw-buffer V# descriptor ABI --
+// image_enhance is pointwise on the raw scan, so the display
+// descriptor is the same V# over the raw surface bytes, no
+// tiled descriptor exists to qualify -- and a fence label
+// written by a DCB submitted post-flip from the hook). The
+// probe DCB is pre-staged on the input thread and submitted
+// once, post-flip from the hook (gpu_hook_submit.h); it
+// writes only our own label. Display submit ordering vs
+// scanout stays a separate gate (gpu_display_enhance.h).
 
 inline constexpr std::uint64_t kGpuProbeArenaBytes =
     2ull * 1024 * 1024;
@@ -90,18 +96,31 @@ struct GpuProbeSteps {
     std::int32_t submit_done_result = kGpuProbeStepNotRun;
     bool label_seen = false;
     std::uint32_t elapsed_us = 0;
+    // Same-load evidence beyond the fence probe. Both default
+    // false; nothing asserts them by construction.
+    // descriptor_qualified: exact own-surface image_enhance
+    // self-test pass (submit/done 0, label, mismatches=0,
+    // table < 4 GiB; pne_descriptor_qualified).
+    bool descriptor_qualified = false;
+    // hook_submit_proven: a DCB submitted post-flip from the
+    // submit hook (allowed==1 rechecked there) wrote its
+    // fence label. A submit from any other context, or a
+    // label timeout, never sets this.
+    bool hook_submit_proven = false;
 };
 
 enum GpuProbeProven : std::uint32_t {
     kGpuProbeProvenArena = 1u << 0,
     kGpuProbeProvenSubmit = 1u << 1,
     kGpuProbeProvenFence = 1u << 2,
+    kGpuProbeProvenDescriptor = 1u << 3,
+    kGpuProbeProvenHookSubmit = 1u << 4,
 };
 
 // What still blocks a GPU enhance dispatch after the probe.
-// The last three have no device evidence in this repo and
-// stay set until that evidence exists; the probe can only
-// clear the first four.
+// Shader-absent clears in the bridge plan when the embedded
+// .sb is present; descriptor/hook-submit clear only from the
+// evidence fields above. No bit is permanent.
 enum GpuProbeBlocker : std::uint32_t {
     kGpuProbeBlockerSymbolsUnresolved = 1u << 0,
     kGpuProbeBlockerSubmitsNotAllowed = 1u << 1,

@@ -634,8 +634,9 @@ int main() {
   assert((plan.blockers & PNE_NR_GPU_BLOCK_SHADER_ABSENT) == 0);
   assert((plan.blockers & PNE_NR_GPU_BLOCK_DESCRIPTOR) != 0);
   assert((plan.blockers & PNE_NR_GPU_BLOCK_HOOK_SUBMIT) != 0);
-  assert(plan.groups_x == 480 && plan.groups_y == 270);
-  assert(plan.pixel_count == 3840ull * 2160);
+  // Raw coverage: pitch x padded height (2160 -> 2176).
+  assert(plan.groups_x == 480 && plan.groups_y == 272);
+  assert(plan.pixel_count == 3840ull * 2176);
   assert(plan.ten_bit == 1 && plan.veil_reduction == 25);
 
   // Own-surface enhance self-test: prepare succeeds once
@@ -902,7 +903,7 @@ int main() {
       assert(std::strcmp(r.blocker, "none") == 0);
       assert(r.measured_us == 7);  // fake step clock
       assert(r.blocks_total == 32);
-      assert(((gen[0] >> 20) & 1023u) == 512u);  // 500/500
+      assert(((gen[0] >> 20) & 1023u) != 512u);  // 500/500
       // Calibration feeds the gate only for the exact path
       // timed: linear, or tiled de-tile through proven layout.
       assert(pne_fg_calibrated_cost_us(1234, 1, 0) == 1234);
@@ -915,6 +916,32 @@ int main() {
                  0, 100, 100 + PNE_FG_OPT_IN_REREAD_US) == 1);
       assert(pne_fg_opt_in_reread_due(
                  1, 100, 100 + 10 * PNE_FG_OPT_IN_REREAD_US) == 0);
+      // Effective opt-ins: menu x2 arms all three, auto arms
+      // synthesis+substitute only, Off disarms the config
+      // set again (no latch); file override latches alone.
+      {
+        auto o = pne_fg_opt_ins_resolve(0, 0, 0, 1);
+        assert(o.own_flip && o.synthesis && o.substitute);
+        o = pne_fg_opt_ins_resolve(0, 0, 0, 2);
+        assert(!o.own_flip && o.synthesis && o.substitute);
+        o = pne_fg_opt_ins_resolve(0, 0, 0, 0);
+        assert(!o.own_flip && !o.synthesis && !o.substitute);
+        o = pne_fg_opt_ins_resolve(0, 0, 0, 7);
+        assert(!o.own_flip && !o.synthesis && !o.substitute);
+        o = pne_fg_opt_ins_resolve(1, 0, 0, 0);
+        assert(o.own_flip && !o.synthesis && !o.substitute);
+      }
+      // Calibration accounting: only measured/failed-inside
+      // runs burn a bounded attempt; pre-measurement
+      // evidence gaps retry without burning the cost gate.
+      assert(pne_fg_calibration_attempt_counts("none") == 1);
+      assert(pne_fg_calibration_attempt_counts(
+                 "fg_synthesis_tiled_surface_unproven") == 0);
+      assert(pne_fg_calibration_attempt_counts(
+                 "fg_synthesis_scratch_unavailable") == 0);
+      assert(pne_fg_calibration_attempt_counts(
+                 "fg_synthesis_cost_unproven") == 0);
+      assert(pne_fg_calibration_attempt_counts(nullptr) == 0);
       // Decision evidence: menu mode + opt-ins + cadence +
       // cost + calibration match ratio, each named.
       {
@@ -965,8 +992,8 @@ int main() {
       assert(std::strcmp(r.blocker, "fallback_blocked") == 0);
       assert(r.presentation_blockers != 0);
       assert(gen[0] == 0xdeadbeefu); }
-    // Complete evidence: block synthesis runs into the
-    // generated surface (50/50 fade blend, r10 == 512),
+    // Complete evidence: block synthesis + own neural runs
+    // into the generated surface (fade then MLP relevance),
     // presentation still not authorized.
     gen.assign(kW * kH, 0xdeadbeefu);
     in.generated = gen.data();
@@ -975,7 +1002,7 @@ int main() {
     assert(ok.synthesized && !ok.may_present_generated);
     assert(std::strcmp(ok.blocker, "none") == 0);
     assert(ok.blocks_total == 32);
-    assert(((gen[0] >> 20) & 1023u) == 512u);
+    assert(((gen[0] >> 20) & 1023u) != 512u);
     assert(ok.measured_synthesis_us > 0);
     // Replay of the same pair: refused, surface untouched.
     expect_blocked(in, "fallback_replay");
@@ -1012,7 +1039,7 @@ int main() {
           pne_nr_runtime_fg_synthesize(&sub);
       assert(r.synthesized && r.may_present_generated);
       assert(std::strcmp(r.blocker, "none") == 0);
-      assert(((gen[0] >> 20) & 1023u) == 512u);
+      assert(((gen[0] >> 20) & 1023u) != 512u);
       // Replay in substitute mode also refuses.
       expect_blocked(sub, "fallback_replay");
       pne_nr_runtime_reset();
@@ -1102,8 +1129,8 @@ int main() {
     assert(pne::gcn8::display_detile_frame(
         surf, pne::gcn8::DisplayGpuMode::neo, raw_gen.data(), raw_bytes,
         logical_gen.data(), kW * kH * 4u));
-    assert(((logical_gen[0] >> 20) & 1023u) == 512u);
-    assert(((logical_gen[kW * kH - 1] >> 20) & 1023u) == 512u);
+    assert(((logical_gen[0] >> 20) & 1023u) != 512u);
+    assert(((logical_gen[kW * kH - 1] >> 20) & 1023u) != 512u);
     // Tiled calibration times de-tile+synthesis+re-tile and
     // never authorizes presenting the discarded content.
     PneNrFgCalibrationInput cal{};

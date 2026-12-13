@@ -9,6 +9,7 @@
 
 #include "display_buffer_probe.h"
 #include "display_overlay.h"
+#include "dlszika_own_neural.h"
 #include "flip_pacing_calibration.h"
 #include "flip_probe.h"
 #include "fg_synthesis_gate.h"
@@ -147,6 +148,12 @@ struct BridgeState {
   // Minimal GPU proof probe (one-shot, input thread).
   GpuProbeGate gpu_probe_gate{};
   bool enhance_selftest_attempted = false;
+  // Same-load device evidence for the two formerly
+  // structural blockers; fed only by the probe/self-test
+  // reports below, reset with the bridge state.
+  GpuProbeSteps gpu_probe_steps{};
+  bool descriptor_qualified = false;
+  bool hook_submit_proven = false;
   GpuProbeVerdict gpu_probe_verdict =
       evaluate_gpu_probe(GpuProbeSteps{});
   // Flip pacing ring (observe-only stage-8 evidence).
@@ -620,7 +627,7 @@ void run_enhance_pass(const DisplaySurface& surf,
     apply_image_enhance_preset(&config);
   const DisplayEnhanceParams params{config.veil_reduction,
       config.vibrance, config.clarity, config.deep_blacks,
-      config.color_temperature};
+      config.color_temperature, config.multiplier};
   const std::uint64_t full_pixels = display_surface_bytes(surf) / 4;
   if (!g_state.enhance_budget)
     g_state.enhance_budget = kEnhanceInitialPx;
@@ -1508,6 +1515,16 @@ uint32_t pne_nr_runtime_gpu_probe_report(
   steps.submit_done_result = result->submit_done_result;
   steps.label_seen = from_c_bool(result->label_seen);
   steps.elapsed_us = result->elapsed_us;
+  // A hook-submitted fence DCB whose label the GPU wrote is
+  // the hook-submit proof; descriptor evidence reported
+  // earlier in this load survives the probe re-evaluation.
+  if (from_c_bool(result->submitted_from_hook) &&
+      steps.label_seen && steps.submit_result == 0 &&
+      steps.submit_done_result == 0)
+    g_state.hook_submit_proven = true;
+  steps.descriptor_qualified = g_state.descriptor_qualified;
+  steps.hook_submit_proven = g_state.hook_submit_proven;
+  g_state.gpu_probe_steps = steps;
   g_state.gpu_probe_verdict = evaluate_gpu_probe(steps);
   // allowed=0 on device (2026-12-09, input thread, one
   // sample) left submit NOT_RUN; do not latch that as a
@@ -1556,10 +1573,16 @@ int pne_nr_runtime_gpu_enhance_plan(int32_t pixel_format,
       !config.color_temperature)
     apply_image_enhance_preset(&config);
   out->blockers = blockers;
-  out->groups_x = (width + 7) / 8;
-  out->groups_y = (height + 7) / 8;
-  out->pixel_count =
-      static_cast<std::uint64_t>(width) * height;
+  // Raw-surface coverage (see header): pitch x padded
+  // height, the same extent display_surface_bytes and the
+  // CPU enhance scan use. Unqualified surfaces report 0.
+  const std::uint64_t raw_pixels =
+      display_surface_bytes(surf) / 4;
+  const std::uint32_t padded_h = pitch
+      ? static_cast<std::uint32_t>(raw_pixels / pitch) : 0;
+  out->groups_x = (pitch + 7) / 8;
+  out->groups_y = (padded_h + 7) / 8;
+  out->pixel_count = raw_pixels;
   out->ten_bit = to_c_bool(
       pixel_format == static_cast<std::int32_t>(0x88000000u));
   out->veil_reduction = config.veil_reduction;
@@ -1567,6 +1590,7 @@ int pne_nr_runtime_gpu_enhance_plan(int32_t pixel_format,
   out->clarity = config.clarity;
   out->deep_blacks = config.deep_blacks;
   out->color_temperature = config.color_temperature;
+  out->multiplier = config.multiplier;
   out->ready = to_c_bool(blockers == 0);
   return out->ready;
 }
@@ -1701,7 +1725,8 @@ uint32_t pne_nr_runtime_gpu_enhance_selftest_verify(
       static_cast<std::uint8_t>(kEnhanceSelfTestVibrance),
       static_cast<std::uint8_t>(kEnhanceSelfTestClarity),
       static_cast<std::uint8_t>(kEnhanceSelfTestDeepBlacks),
-      static_cast<std::int8_t>(kEnhanceSelfTestTemperature)};
+      static_cast<std::int8_t>(kEnhanceSelfTestTemperature),
+      static_cast<std::uint8_t>(kEnhanceSelfTestMultiplier)};
   std::uint32_t mismatches = 0;
   for (std::uint32_t i = 0; i < kEnhanceSelfTestPixels; ++i) {
     const std::uint32_t expected = display_enhance_packed_pixel(
@@ -1717,6 +1742,108 @@ uint32_t pne_nr_runtime_gpu_enhance_selftest_verify(
   if (mismatches == 0)
     write_first(kEnhanceSelfTestPixels, 0, 0);
   return mismatches;
+}
+
+uint32_t pne_nr_runtime_gpu_enhance_selftest_report(
+    int32_t submit_result, int32_t done_result, int label_seen,
+    uint32_t pixels_checked, uint32_t mismatches,
+    uint64_t descriptor_table_addr, int submitted_from_hook) {
+  StateLock lock;
+  // Exact-pass recomputation (mirror of
+  // pne_descriptor_qualified): any deviation leaves the
+  // descriptor bit set, named in the plan.
+  const bool qualified = submit_result == 0 &&
+      done_result == 0 && from_c_bool(label_seen) &&
+      pixels_checked == kEnhanceSelfTestPixels &&
+      mismatches == 0 && descriptor_table_addr != 0 &&
+      descriptor_table_addr + 16u <= 0x100000000ull;
+  if (qualified) g_state.descriptor_qualified = true;
+  if (qualified && from_c_bool(submitted_from_hook))
+    g_state.hook_submit_proven = true;
+  GpuProbeSteps steps = g_state.gpu_probe_steps;
+  steps.descriptor_qualified = g_state.descriptor_qualified;
+  steps.hook_submit_proven = g_state.hook_submit_proven;
+  g_state.gpu_probe_steps = steps;
+  g_state.gpu_probe_verdict = evaluate_gpu_probe(steps);
+  return g_state.gpu_probe_verdict.blockers;
+}
+
+int pne_nr_runtime_gpu_enhance_display_prepare(
+    uint64_t table_addr, uint64_t display_addr,
+    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
+    uint32_t height, uint32_t pitch,
+    PneNrGpuEnhanceDisplay* out, const char** blocker) {
+  StateLock lock;
+  auto fail = [&](const char* reason) {
+    if (blocker) *blocker = reason;
+    return 0;
+  };
+  if (blocker) *blocker = "none";
+  if (!out) return fail("gpu_display_output_missing");
+  // Plan gate first: descriptor/hook-submit/fence/overlay/
+  // surface blockers all named by the plan bits; staging a
+  // display dispatch behind any of them is refused here,
+  // not left to the caller's discipline. The plan call
+  // re-takes the state lock, so evaluate its inputs inline
+  // instead of calling it under this lock.
+  const DisplaySurface surf{pixel_format, tiling_mode, width,
+                            height, pitch};
+  if (!display_surface_qualified(surf))
+    return fail("gpu_display_surface_unqualified");
+  if (!g_state.overlay_on)
+    return fail("gpu_display_overlay_off");
+  std::uint32_t blockers = g_state.gpu_probe_verdict.blockers;
+  if (find_shader_binary("image_enhance") != nullptr)
+    blockers &= ~static_cast<std::uint32_t>(
+        kGpuProbeBlockerEnhanceShaderAbsent);
+  if (blockers & kGpuProbeBlockerDisplayDescriptorUnqualified)
+    return fail("display_descriptor_unqualified");
+  if (blockers & kGpuProbeBlockerHookSubmitUnproven)
+    return fail("hook_submit_unproven");
+  if (blockers != 0) return fail("gpu_display_plan_not_ready");
+  TitleRenderConfig config =
+      render_config_for_title(&g_state.configs,
+                              kUniversalTitleKey);
+  if (!config.effects_enabled)
+    return fail("gpu_display_effects_off");
+  if (!config.veil_reduction && !config.vibrance &&
+      !config.clarity && !config.deep_blacks &&
+      !config.color_temperature)
+    apply_image_enhance_preset(&config);
+  const std::uint64_t surface_bytes =
+      display_surface_bytes(surf);
+  const std::uint64_t raw_pixels = surface_bytes / 4;
+  if (raw_pixels == 0 || raw_pixels > 0xffffffffull ||
+      surface_bytes > 0xffffffffull)
+    return fail("gpu_display_surface_too_large");
+  // Build into a local staging: a failed prepare leaves
+  // *out byte-identical (same discipline as self-test).
+  PneNrGpuEnhanceDisplay staged{};
+  if (build_enhance_buffer_descriptor(
+          display_addr,
+          static_cast<std::uint32_t>(surface_bytes),
+          staged.descriptor) != EnhanceDispatchError::none)
+    return fail("gpu_display_descriptor_build_failed");
+  const EnhancePushParams params{config.veil_reduction,
+      config.vibrance, config.clarity, config.deep_blacks,
+      config.color_temperature, config.multiplier};
+  const bool ten_bit =
+      pixel_format == static_cast<std::int32_t>(0x88000000u);
+  if (build_enhance_user_data_dcb_ex(
+          table_addr, ten_bit,
+          static_cast<std::uint32_t>(raw_pixels), params,
+          staged.user_data_dcb) != EnhanceDispatchError::none)
+    return fail("gpu_display_user_data_build_failed");
+  const std::uint32_t padded_h =
+      static_cast<std::uint32_t>(raw_pixels / pitch);
+  staged.groups_x = (pitch + 7) / 8;
+  staged.groups_y = (padded_h + 7) / 8;
+  staged.pixel_count =
+      static_cast<std::uint32_t>(raw_pixels);
+  staged.surface_bytes = surface_bytes;
+  staged.ten_bit = to_c_bool(ten_bit);
+  *out = staged;
+  return 1;
 }
 
 PneNrPacing pne_nr_runtime_pacing(void) {
@@ -2276,6 +2403,31 @@ PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
     if (!detile_blocker) {
       outcome = frame_generator_executor_execute(
           &g_state.fg_executor, exec);
+      if (outcome.synthesized) {
+        // Generated frame gets the same own DLSZIKA neural
+        // relevance pass as real frames. Logical scratch
+        // when tiled; owned generated surface when linear.
+        TitleRenderConfig config = render_config_for_title(
+            &g_state.configs, kUniversalTitleKey);
+        if (config.effects_enabled) {
+          std::uint32_t* generated_pixels = tiled
+              ? g_state.fg_scratch[2]
+              : static_cast<std::uint32_t*>(input->generated);
+          DlszikaOwnStats neural_stats{};
+          const std::uint64_t neural_pixels =
+              dlszika_own_neural_frame(
+                  input->pixel_format, generated_pixels,
+                  static_cast<std::uint64_t>(input->pitch) *
+                      input->height,
+                  config.multiplier, &neural_stats);
+          if (!neural_pixels ||
+              neural_stats.changed == 0) {
+            outcome.synthesized = false;
+            outcome.may_present_generated = false;
+            detile_blocker = "fg_own_neural_failed";
+          }
+        }
+      }
       if (tiled && outcome.synthesized) {
         const std::uint64_t logical_bytes =
             static_cast<std::uint64_t>(input->pitch) *
@@ -2418,7 +2570,21 @@ PneNrFgCalibrationResult pne_nr_runtime_fg_calibrate_cost(
       }
       if (!detile_blocker) {
         result = a2r10_synthesize_blocks(request);
-        if (tiled && result == A2R10Result::ok) {
+        if (result == A2R10Result::ok) {
+          TitleRenderConfig config = render_config_for_title(
+              &g_state.configs, kUniversalTitleKey);
+          if (config.effects_enabled &&
+              !dlszika_own_neural_frame(
+                  input->pixel_format,
+                  const_cast<std::uint32_t*>(
+                      request.output.pixels),
+                  static_cast<std::uint64_t>(input->pitch) *
+                      input->height,
+                  config.multiplier, nullptr))
+            detile_blocker = "fg_own_neural_failed";
+        }
+        if (tiled && result == A2R10Result::ok &&
+            !detile_blocker) {
           const DisplayGpuMode gpu = input->layout_neo
                                          ? DisplayGpuMode::neo
                                          : DisplayGpuMode::base;

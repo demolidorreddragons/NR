@@ -1,9 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# App-generation gate (Deniz: nothing stuck in a gate passes
+# without being fixed before generating an app): refuse to
+# build if the shader visible path regresses to structural
+# descriptor/hook_submit blockers or loses its display
+# wiring. Exact remaining blocker stays named in the gate.
+python3 "$ROOT/tools/check_shader_visible_gate.py" "$ROOT"
+# App-generation gate (Deniz, 2026-12-13): nothing stuck behind
+# a gate passes without fixing it before generating the app.
+# Own DLSZIKA MLP is the visible path; ceded graph is
+# optional/unproven and not a dependency. Refuse if own
+# executor/shader/FG/menu wiring regresses.
+python3 "$ROOT/tools/check_own_neural_gate.py" "$ROOT"
+# FG gate: no generated frame presented on console yet.
+python3 "$ROOT/tools/check_fg_app_gate.py" "$ROOT"
 : "${OO_PS4_TOOLCHAIN:?OO_PS4_TOOLCHAIN is required}"
 : "${GOLDHEN_SDK:?GOLDHEN_SDK is required}"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 STAGE="$ROOT/build/pkg-stage"
 OUT="$ROOT/dist/pkg"
 TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"

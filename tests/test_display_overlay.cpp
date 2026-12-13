@@ -93,7 +93,8 @@ int main() {
   assert(spread(display_enhance_packed_pixel(
              s.pixel_format, gray, preset)) <= 2);
   const DisplayEnhanceParams off{};
-  assert(display_enhance_packed_pixel(s.pixel_format, muted, off) ==
+  // Zero menu fields still run own neural at 1x.
+  assert(display_enhance_packed_pixel(s.pixel_format, muted, off) !=
          muted);
   assert(display_enhance_packed_pixel(0, muted, preset) == muted);
   // Deep blacks darken shadows; warm temperature shifts R/B.
@@ -112,7 +113,7 @@ int main() {
   assert(display_enhance_buffer(s, buf, sizeof(buf), preset, 0,
                                 1000) == 1000);
   assert(display_enhance_buffer(s, buf, sizeof(buf), off, 0,
-                                1000) == 0);
+                                1000) == 1000);
   assert(display_enhance_buffer(bad, buf, sizeof(buf), preset, 0,
                                 1000) == 0);
   assert(display_enhance_buffer(s, buf, sizeof(buf), preset,

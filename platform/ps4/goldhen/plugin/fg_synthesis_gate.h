@@ -13,14 +13,16 @@ extern "C" {
 // never a generated frame, and nothing in main.c called the
 // synthesis executor at all.
 //
-// Fail-closed by construction, OFF by default:
-// - Synthesis is opt-in via its own exact-token file, absent
-//   by default, separate from the own-flip opt-in: enabling
-//   the raw-copy proof flip must never silently enable
-//   synthesis, and enabling synthesis must never turn a
-//   blocked synthesis into a raw copy presented as generated
-//   (main.c aborts the attempt instead when this opt-in is on
-//   and synthesis does not close).
+// Fail-closed by construction:
+// - Synthesis is opt-in: its own exact-token file (absent by
+//   default, test override) or, since 0.22, the menu Frame
+//   Gen x2/auto mode resolved in main.c
+//   (pne_fg_opt_ins_resolve; Off disarms again). Enabling
+//   synthesis must never turn a blocked synthesis into a
+//   raw copy presented as generated: raw content is only
+//   the labelled stage-1/midpoint proof frame with
+//   may_present_generated=0, and after the stage-1 proof a
+//   blocked synthesis arms nothing.
 // - may_present_generated is decided by the presentation
 //   gate in the executor, not here: midpoint mode never
 //   authorizes it; substitute mode authorizes arming the
@@ -287,6 +289,64 @@ static inline int pne_fg_opt_in_reread_due(int current_opt_in,
   if (!last_read_us) return 1;
   return now_us >= last_read_us &&
          now_us - last_read_us >= PNE_FG_OPT_IN_REREAD_US;
+}
+
+// Effective opt-ins (0.22 menu wiring): the exact-token files
+// latch for the load (test override), but the menu Frame Gen
+// mode is recomputed on every refresh, so switching the menu
+// to Off genuinely disarms the config-derived opt-ins instead
+// of the first x2/auto read latching FG on for the load (the
+// stage-1 substitute arm and the midpoint planner do not
+// re-check the config mode, so a latched opt-in presented
+// after opt-out). x2 arms synthesis+substitute+own-flip
+// midpoint; auto arms synthesis+substitute only (the queue
+// decides substitute vs midpoint by evidence, and auto must
+// not force the midpoint proof flip). Any other mode arms
+// nothing from config. File opt-ins stay latched by design:
+// they are the explicit test override, removed by reload.
+typedef struct PneFgOptInSet {
+  int own_flip;
+  int synthesis;
+  int substitute;
+} PneFgOptInSet;
+static inline PneFgOptInSet pne_fg_opt_ins_resolve(
+    int file_own_flip, int file_synthesis, int file_substitute,
+    int config_mode) {
+  PneFgOptInSet out;
+  out.own_flip = file_own_flip == 1 || config_mode == 1;
+  out.synthesis = file_synthesis == 1 || config_mode == 1 ||
+                  config_mode == 2;
+  out.substitute = file_substitute == 1 || config_mode == 1 ||
+                   config_mode == 2;
+  return out;
+}
+
+// Calibration attempt accounting: only a run that actually
+// measured (or failed inside the timed synthesis) may burn
+// one of the bounded attempts. Pre-measurement blockers --
+// layout not locked yet (scoring is throttled to every 15th
+// flip, so 8 attempts burn in ~8 flips, before the next
+// layout score), scratch/detile/retile/clock/input -- are
+// transient evidence gaps; counting them made the cost gate
+// permanently uncalibrated for the load even after the
+// layout locked. The caller still logs every attempt with
+// its exact blocker and retries on a later pair.
+static inline int pne_fg_calibration_attempt_counts(
+    const char* blocker) {
+  if (!blocker) return 0;
+  return strcmp(blocker, "none") == 0 ||
+         (strcmp(blocker, "fg_synthesis_cost_unproven") != 0 &&
+             strcmp(blocker,
+                    "fg_synthesis_tiled_surface_unproven") != 0 &&
+             strcmp(blocker,
+                    "fg_synthesis_scratch_unavailable") != 0 &&
+             strcmp(blocker, "fg_synthesis_detile_failed") != 0 &&
+             strcmp(blocker, "fg_synthesis_retile_failed") != 0 &&
+             strcmp(blocker, "fg_synthesis_input_missing") != 0 &&
+             strcmp(blocker,
+                    "fg_synthesis_previous_frame_missing") != 0 &&
+             strcmp(blocker,
+                    "fg_synthesis_geometry_invalid") != 0);
 }
 
 // FG decision evidence (replaces the honest-but-permanent 0

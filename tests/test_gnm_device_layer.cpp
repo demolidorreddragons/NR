@@ -97,15 +97,17 @@ int main() {
     assert((kGpuProbeLabelOffset & 7) == 0);
     assert(kGpuProbeFenceValue != 0);
 
-    // Probe verdict: nothing proven by default; permanent
-    // enhance-dispatch blockers always reported.
-    const std::uint32_t permanent =
+    // Probe verdict: nothing proven by default; descriptor
+    // and hook-submit blockers are evidence-fed, not
+    // structural (no permanent mask).
+    const std::uint32_t evidence_blockers =
         kGpuProbeBlockerEnhanceShaderAbsent |
         kGpuProbeBlockerDisplayDescriptorUnqualified |
         kGpuProbeBlockerHookSubmitUnproven;
     GpuProbeVerdict verdict = evaluate_gpu_probe(GpuProbeSteps{});
     assert(verdict.proven_mask == 0);
-    assert((verdict.blockers & permanent) == permanent);
+    assert((verdict.blockers & evidence_blockers) ==
+           evidence_blockers);
     assert(verdict.blockers & kGpuProbeBlockerArenaUnproven);
     assert(verdict.blockers & kGpuProbeBlockerFenceUnproven);
     // Full success proves arena/submit/fence only.
@@ -120,7 +122,28 @@ int main() {
     assert(verdict.proven_mask ==
            (kGpuProbeProvenArena | kGpuProbeProvenSubmit |
             kGpuProbeProvenFence));
-    assert(verdict.blockers == permanent);
+    assert(verdict.blockers == evidence_blockers);
+    // Same-load evidence clears descriptor + hook-submit:
+    // only the shader-absent registry bit remains (the
+    // bridge plan clears it; the .sb is embedded).
+    steps.descriptor_qualified = true;
+    steps.hook_submit_proven = true;
+    verdict = evaluate_gpu_probe(steps);
+    assert(verdict.proven_mask ==
+           (kGpuProbeProvenArena | kGpuProbeProvenSubmit |
+            kGpuProbeProvenFence | kGpuProbeProvenDescriptor |
+            kGpuProbeProvenHookSubmit));
+    assert(verdict.blockers ==
+           kGpuProbeBlockerEnhanceShaderAbsent);
+    // Evidence without the fence that ordered it is refused.
+    steps.label_seen = false;
+    verdict = evaluate_gpu_probe(steps);
+    assert(!(verdict.proven_mask & kGpuProbeProvenDescriptor));
+    assert(!(verdict.proven_mask & kGpuProbeProvenHookSubmit));
+    assert(verdict.blockers & kGpuProbeBlockerFenceUnproven);
+    steps.label_seen = true;
+    steps.descriptor_qualified = false;
+    steps.hook_submit_proven = false;
     // Label timeout: arena/submit proven, fence not.
     steps.label_seen = false;
     verdict = evaluate_gpu_probe(steps);
