@@ -1088,27 +1088,37 @@ int pne_nr_runtime_gpu_probe_build_dcb(uint64_t label_gpu_addr,
                        out_dwords) == GpuProbeError::none);
 }
 
-int pne_nr_runtime_gpu_enhance_selftest_prepare(
-    uint64_t arena_base, PneNrGpuEnhanceSelfTest* out) {
+int pne_nr_runtime_gpu_enhance_selftest_prepare_ex(
+    uint64_t arena_base, PneNrGpuEnhanceSelfTest* out,
+    const char** blocker) {
   StateLock lock;
-  if (!out || g_state.enhance_selftest_attempted) return 0;
+  auto fail = [&](const char* reason) {
+    if (blocker) *blocker = reason;
+    return 0;
+  };
+  if (blocker) *blocker = "none";
+  if (!out) return fail("gpu_selftest_output_missing");
+  if (g_state.enhance_selftest_attempted)
+    return fail("gpu_selftest_already_attempted");
   // Only behind a fence the GPU actually wrote in this load.
   if ((g_state.gpu_probe_verdict.proven_mask &
        kGpuProbeProvenFence) == 0)
-    return 0;
-  if (arena_base == 0 || (arena_base & 0xffu) != 0) return 0;
+    return fail("gpu_selftest_fence_unproven");
+  if (arena_base == 0 || (arena_base & 0xffu) != 0)
+    return fail("gpu_selftest_arena_invalid");
   const ShaderBinary* shader = find_shader_binary("image_enhance");
-  if (!shader || !shader->data) return 0;
+  if (!shader || !shader->data)
+    return fail("gpu_selftest_shader_absent");
   SbCsRegisters regs{};
   if (parse_sb_cs_registers(shader->data, shader->size, &regs) !=
       GnmCsError::none)
-    return 0;
+    return fail("gpu_selftest_shader_parse_failed");
   // Evidenced shape only: 8x8x1, indirect table at SGPR2,
   // no scratch (scratch programming is unqualified).
   if (regs.num_thread_x != 8 || regs.num_thread_y != 8 ||
       regs.num_thread_z != 1 || !regs.needs_indirect_table ||
       regs.table_start_register != 2 || regs.scratch_bytes != 0)
-    return 0;
+    return fail("gpu_selftest_shader_shape_unqualified");
   // Build into a LOCAL staged struct: every failure path
   // below used to return 0 after *out had already been
   // half-filled (code_data/code_bytes/offsets/groups/
@@ -1132,19 +1142,25 @@ int pne_nr_runtime_gpu_enhance_selftest_prepare(
   if (build_cs_stage_registers(
           regs, arena_base + kEnhanceSelfTestCodeOffset,
           staged.stage_registers) != GnmCsError::none)
-    return 0;
+    return fail("gpu_selftest_stage_registers_failed");
   if (build_enhance_buffer_descriptor(
           arena_base + kEnhanceSelfTestSurfaceOffset,
           kEnhanceSelfTestPixels * 4u, staged.descriptor) !=
       EnhanceDispatchError::none)
-    return 0;
+    return fail("gpu_selftest_descriptor_build_failed");
   if (build_enhance_user_data_dcb(
           arena_base + kEnhanceSelfTestTableOffset,
           staged.user_data_dcb) != EnhanceDispatchError::none)
-    return 0;
+    return fail("gpu_selftest_user_data_build_failed");
   *out = staged;
   g_state.enhance_selftest_attempted = true;
   return 1;
+}
+
+int pne_nr_runtime_gpu_enhance_selftest_prepare(
+    uint64_t arena_base, PneNrGpuEnhanceSelfTest* out) {
+  return pne_nr_runtime_gpu_enhance_selftest_prepare_ex(
+      arena_base, out, nullptr);
 }
 
 void pne_nr_runtime_gpu_enhance_selftest_fill(uint32_t* surface) {
