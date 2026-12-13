@@ -67,6 +67,16 @@ assert menu.index("vo.unregister_buffers(handle, 0);\n    (void)rt.delete_equeue
 for token in ("scePadClose", "sceKernelReleaseDirectMemory",
               "menu theme=%u"):
     assert token in menu, token
+
+# Plugin +x repair (0.20 VOP_ACCESS/Loaded 0): chmod/fchmod
+# must stay runtime-resolved, never direct eboot imports.
+for token in ('resolve_libkernel_symbol("fchmod")',
+              'resolve_libkernel_symbol("chmod")',
+              'make_executable_fd(out)',
+              'make_executable_path(DEST_PRX)'):
+    assert token in installer, token
+assert "(void)fchmod(" not in installer
+assert "(void)chmod(" not in installer
 print("menu install path contract PASS")
 
 # One shared FNV-1a fingerprint: installer marker, menu save

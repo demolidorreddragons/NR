@@ -219,7 +219,8 @@ fixes, host-tested only, not transferred:
 
 - Plugin PRX was copied `0644` (no +x); GoldHEN module load
   fails `VOP_ACCESS` EACCES. Installer now copies `0755`
-  (`fchmod`, umask-proof) and repairs an already-installed
+  (runtime-resolved `fchmod`, umask-proof;
+  no new direct eboot import) and repairs an already-installed
   PRX lacking +x on app open.
 - Menu app registered the VideoOut full size instead of
   `paneWidth/paneHeight`, so the shell stretched the pane
