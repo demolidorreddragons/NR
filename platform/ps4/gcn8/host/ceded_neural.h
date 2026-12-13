@@ -186,4 +186,103 @@ bool ceded_wiring_plan(const CededModel& model, CededWiring* out) noexcept;
 // dlszika_wiring blocks=106 resolved=310 unresolved=1
 // weight_refs=153 dispatch=0
 std::string ceded_wiring_log_line(const CededWiring& wiring);
+
+// ---- Derivacao de layout de registro (2026-12-13) ----
+// Evidencia encadeada, sem semantica inventada:
+//  * o manifesto cedido declara source_commit 9d08f41, o mesmo
+//    grafo de referencia pinado cujas formulas de layout casam
+//    nome+tamanho dos 153 registros packed
+//    (docs/DLSSNR_310_8_3_LAYOUT_AUDIT.md, 153/153);
+//  * aritmetica dos totais evidenciados: total_weights_size
+//    147689898 - payload packed 147683778 = 6120 = 153*40, e
+//    weights.bin 147695410 - total = 5512;
+//  * as formulas de tamanho ja no repo (packed_model_loader)
+//    nomeiam os offsets internos (ffn_skip, qkv, relative,
+//    scale, projection, attention_skip, transition_scale).
+// Logo cada registro se particiona em segmentos nomeados em
+// coordenadas de REFERENCIA (packed), com soma exata do tamanho
+// de referencia. O que isso NAO prova: onde ficam os 40 bytes
+// por registro no container cedido (prefixo/sufixo/intercalado),
+// a ordem interna dentro de cada segmento, nem o dtype por
+// segmento -- embora os tamanhos fatorem exatos como contagens
+// de elementos de matriz a 1 byte/elemento (qkv=3c*c,
+// projection=c*c, transition=2c*c) e vetores a 2 bytes/elemento
+// (ffn_skip/attention_skip/transition_scale = c*2), o que a
+// leitura f16 uniforme nao fatora (qkv daria 1.5c*c elementos).
+// Dispatch segue gated; blockers refinados abaixo.
+struct CededSegment {
+  std::string name;
+  std::uint64_t offset = 0;  // coordenadas de referencia
+  std::uint64_t size = 0;
+};
+struct CededRecordLayout {
+  std::string tensor_name;
+  std::int64_t owner = -1;   // N em block<N>.layer<L>.<param>
+  std::int64_t layer = -1;   // L
+  std::string param;         // "layer" ou "blend_scale"
+  std::uint64_t reference_size = 0;
+  std::uint32_t channels = 0;  // grupo c do dono, 0 se nao se aplica
+  bool transition = false;     // donos 48/56/62/66
+  bool downsample = false;     // donos 4/8/14/22
+  // Particao contigua e exata de [0, reference_size).
+  std::vector<CededSegment> segments;
+};
+// false para nome fora dos 153 registros de referencia.
+bool ceded_record_layout(const std::string& tensor_name,
+                         CededRecordLayout* out);
+// Segmento nomeado do layout, ou nullptr.
+const CededSegment* ceded_find_segment(const CededRecordLayout& layout,
+                                       const char* name) noexcept;
+enum class CededDerivedBlocker : std::uint32_t {
+  none = 0,
+  // Posicao dos 40 B/registro no container cedido nao provada.
+  record_header_position = 1,
+  // Ordem/dtype dentro de cada segmento nao provados por payload.
+  segment_internal_order = 2,
+  // Fonte de ativacao entre nos nao declarada (so topo + nomes).
+  activation_wiring = 4,
+  // Funcao de ativacao/attrs nao declarados (attrs vazios).
+  activation_function = 8,
+  // Pre/pos-processamento nao declarado (blend_scale existe:
+  // block70.layer0.blend_scale, 2 B = 1 f16; uso nao provado).
+  pre_post_process = 16,
+  // Dims espaciais por bloco nao declaradas (so entrada/saida).
+  spatial_dims = 32
+};
+struct CededDerivation {
+  std::uint64_t weight_tensors = 0;
+  std::uint64_t reference_matched = 0;  // nome nos 153 de referencia
+  std::uint64_t delta_zero = 0;         // size == referencia
+  std::uint64_t delta_plus40 = 0;       // size == referencia + 40
+  std::uint64_t delta_other = 0;
+  std::uint64_t owner_mismatch = 0;  // block_id != N do nome
+  std::uint64_t transition_records = 0;
+  std::uint64_t blend_scale_records = 0;
+  // Analise dos slices declarados (offsets do manifesto):
+  std::uint64_t first_offset = 0;
+  std::uint64_t slice_gaps = 0;   // gaps > 0 entre slices ordenados
+  std::uint64_t max_gap = 0;
+  bool slices_contiguous = false;  // sem gaps (ordem por offset)
+  // Referencias inputs/outputs que nao sao tensor mas casam nome
+  // de bloco declarado (ex.: "block70" do output_block, se o no
+  // tiver esse nome): aresta de ativacao derivada, nao chute.
+  std::uint64_t block_refs_resolved = 0;
+  std::uint64_t unresolved_refs = 0;
+  std::uint32_t blockers = 0;
+  bool dispatch_allowed = false;
+};
+bool ceded_derive(const CededModel& model, CededDerivation* out) noexcept;
+// Linha de log estavel, ex.:
+// dlszika_derive weights=153 ref=153 plus40=153 other=0
+// contiguous=1 block_refs=1 unresolved=0 dispatch=0
+std::string ceded_derivation_log_line(const CededDerivation& d);
+// Transicao com scale POR CANAL: o segmento transition_scale tem
+// c*2 bytes = c elementos f16, nao um escalar. Mesma matematica
+// de ceded_transition_reference com scale[oc] no lugar do escalar;
+// com todos os scales iguais, resultado identico (teste).
+bool ceded_transition_reference_per_channel(
+    const std::uint16_t* in, const std::uint16_t* weight,
+    const std::uint16_t* skip, const std::uint16_t* scale_c,
+    std::uint32_t h, std::uint32_t w, std::uint32_t c,
+    std::uint8_t* out_e4m3) noexcept;
 }  // namespace pne::gcn8::host
