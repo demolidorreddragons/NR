@@ -465,53 +465,53 @@ struct MenuPalette {
 MenuPalette menu_palette(MenuTheme theme) noexcept {
     switch (theme) {
         case MenuTheme::apple_glass:  // frosted light glass
-            return {{222, 230, 240, 255}, {222, 230, 240, 255},
-                    {190, 214, 242, 255}, {0, 122, 255, 255},
+            return {{222, 230, 240, 210}, {222, 230, 240, 210},
+                    {190, 214, 242, 235}, {0, 122, 255, 255},
                     {28, 28, 30, 255}, {92, 102, 116, 255},
                     false};
         case MenuTheme::ps5_clean:  // clean white, PS blue
-            return {{245, 247, 250, 255}, {245, 247, 250, 255},
-                    {214, 229, 250, 255}, {0, 112, 204, 255},
+            return {{245, 247, 250, 210}, {245, 247, 250, 210},
+                    {214, 229, 250, 235}, {0, 112, 204, 255},
                     {17, 24, 39, 255}, {100, 116, 139, 255},
                     false};
         case MenuTheme::neon_jelly:  // purple jelly, pink neon
-            return {{28, 8, 42, 255}, {28, 8, 42, 255},
-                    {92, 30, 140, 255}, {255, 45, 149, 255},
+            return {{28, 8, 42, 210}, {28, 8, 42, 210},
+                    {92, 30, 140, 235}, {255, 45, 149, 255},
                     {253, 244, 255, 255}, {216, 180, 254, 255},
                     false};
         case MenuTheme::carbon_pro:  // default, carbon weave
-            return {{13, 15, 19, 255}, {19, 22, 28, 255},
-                    {34, 42, 54, 255}, {45, 212, 191, 255},
+            return {{13, 15, 19, 210}, {19, 22, 28, 210},
+                    {34, 42, 54, 235}, {45, 212, 191, 255},
                     {245, 247, 250, 255}, {148, 163, 184, 255},
                     true};
         case MenuTheme::aurora:  // northern-lights green
-            return {{4, 34, 34, 255}, {4, 34, 34, 255},
-                    {16, 86, 66, 255}, {110, 231, 160, 255},
+            return {{4, 34, 34, 210}, {4, 34, 34, 210},
+                    {16, 86, 66, 235}, {110, 231, 160, 255},
                     {240, 253, 244, 255}, {150, 220, 190, 255},
                     false};
         case MenuTheme::minimal_white:  // plain white/black
-            return {{255, 255, 255, 255}, {255, 255, 255, 255},
-                    {229, 231, 235, 255}, {17, 24, 39, 255},
+            return {{255, 255, 255, 210}, {255, 255, 255, 210},
+                    {229, 231, 235, 235}, {17, 24, 39, 255},
                     {17, 24, 39, 255}, {107, 114, 128, 255},
                     false};
         case MenuTheme::cyber_hud:  // black HUD, cyan lines
-            return {{2, 14, 18, 255}, {2, 14, 18, 255},
-                    {8, 52, 64, 255}, {0, 255, 255, 255},
+            return {{2, 14, 18, 210}, {2, 14, 18, 210},
+                    {8, 52, 64, 235}, {0, 255, 255, 255},
                     {207, 250, 254, 255}, {103, 232, 249, 255},
                     false};
         case MenuTheme::sunset:  // warm dusk orange
-            return {{42, 18, 16, 255}, {42, 18, 16, 255},
-                    {124, 45, 18, 255}, {251, 146, 60, 255},
+            return {{42, 18, 16, 210}, {42, 18, 16, 210},
+                    {124, 45, 18, 235}, {251, 146, 60, 255},
                     {255, 247, 237, 255}, {253, 186, 116, 255},
                     false};
         case MenuTheme::deep_lens:  // deep blue glass lens
-            return {{8, 22, 52, 255}, {8, 22, 52, 255},
-                    {30, 62, 126, 255}, {125, 211, 252, 255},
+            return {{8, 22, 52, 210}, {8, 22, 52, 210},
+                    {30, 62, 126, 235}, {125, 211, 252, 255},
                     {240, 249, 255, 255}, {147, 197, 253, 255},
                     false};
         case MenuTheme::goldhen_dark:  // black and gold
-            return {{18, 15, 8, 255}, {18, 15, 8, 255},
-                    {74, 58, 18, 255}, {251, 191, 36, 255},
+            return {{18, 15, 8, 210}, {18, 15, 8, 210},
+                    {74, 58, 18, 235}, {251, 191, 36, 255},
                     {255, 251, 235, 255}, {217, 199, 160, 255},
                     false};
         case MenuTheme::count:
@@ -697,11 +697,30 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
     auto put_at = [&](std::uint32_t x, std::uint32_t y, Rgba c) {
         const std::int32_t px = ox + static_cast<std::int32_t>(x);
         const std::int32_t py = oy + static_cast<std::int32_t>(y);
-        if (px >= 0 && py >= 0 &&
-            px < static_cast<std::int32_t>(s->width) &&
-            py < static_cast<std::int32_t>(s->height))
-            put(s, static_cast<std::uint32_t>(px),
-                static_cast<std::uint32_t>(py), c.r, c.g, c.b);
+        if (px < 0 || py < 0 ||
+            px >= static_cast<std::int32_t>(s->width) ||
+            py >= static_cast<std::int32_t>(s->height))
+            return;
+        // Transparency faithful to the Carbon Pro proposal:
+        // app VideoOut staging already holds the opaque
+        // backdrop, so blend here and stay opaque; in-game
+        // staging starts transparent, so keep RGB+alpha and
+        // the span draw blends over the game frame.
+        std::uint8_t* p = s->pixels +
+            static_cast<std::uint32_t>(py) * s->stride_bytes +
+            static_cast<std::uint32_t>(px) * 4;
+        if (c.a != 255 && p[3] == 255) {
+            const std::uint32_t a = c.a, ia = 255 - a;
+            p[0] = static_cast<std::uint8_t>(
+                (c.r * a + p[0] * ia) / 255);
+            p[1] = static_cast<std::uint8_t>(
+                (c.g * a + p[1] * ia) / 255);
+            p[2] = static_cast<std::uint8_t>(
+                (c.b * a + p[2] * ia) / 255);
+            p[3] = 255;
+        } else {
+            p[0] = c.r; p[1] = c.g; p[2] = c.b; p[3] = c.a;
+        }
     };
     static const char* const kLabels[] = {
         "EFFECTS", "MULTIPLIER", "MODE", "FPS TARGET", "DYN RES",

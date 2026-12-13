@@ -207,6 +207,10 @@ struct DisplayOverlaySpan {
   std::uint32_t offset = 0;
   std::uint32_t count = 0;  // pixels
   std::uint32_t packed = 0;
+  // Panel transparency (Deniz proposal): alpha<255 blends
+  // over the game frame at draw; format selects unpacking.
+  std::uint8_t alpha = 255;
+  std::int32_t format = 0;
 };
 bool display_overlay_build_sorted_spans(
     const DisplaySurface& s, DisplayGpuMode gpu,

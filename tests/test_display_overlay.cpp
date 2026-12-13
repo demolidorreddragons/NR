@@ -299,11 +299,16 @@ int main() {
                  span_count) == span_pixels);
       assert(std::memcmp(buf_spans, buf_sorted,
                          sizeof(buf_spans)) == 0);
-      // Partial alpha rejects, tiny capacity rejects.
+      // Partial alpha builds a blended span (panel glass);
+      // tiny capacity still rejects.
       opaque[(17 * 512 + 17) * 4 + 3] = 128;
-      assert(!display_overlay_build_sorted_spans(
+      assert(display_overlay_build_sorted_spans(
           s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
           17, 17, spans, 77 * 77, &span_count, &span_pixels));
+      bool blended = false;
+      for (std::uint32_t i = 0; i < span_count; ++i)
+        blended = blended || spans[i].alpha == 128;
+      assert(blended);
       opaque[(17 * 512 + 17) * 4 + 3] = 255;
       assert(!display_overlay_build_sorted_spans(
           s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,

@@ -47,19 +47,19 @@ int main() {
     const std::uint32_t m = render_menu_rasterize(menu, &s);
     assert(m > panel.w * panel.h * 9 / 10);
     assert(m <= panel.w * panel.h);
-    // Opaque everywhere inside the card (no alpha washout),
-    // untouched outside it.
+    // Carbon Pro glass: panel alpha 210 inside the card
+    // (proposal transparency), untouched outside it.
     for (std::uint32_t y = panel.y + 20;
          y < panel.y + panel.h - 20; ++y)
         for (std::uint32_t x = panel.x + 20;
              x < panel.x + panel.w - 20; ++x)
-            assert(px[(y * 640 + x) * 4 + 3] == 255);
+            assert(px[(y * 640 + x) * 4 + 3] >= 210);
     assert(px[(panel.y * 640 + 639) * 4 + 3] == 0);
     const std::uint32_t rows_top = panel.y + panel.header_h;
     const std::uint8_t* sel =
         &px[((rows_top + panel.row_h / 2) * 640 + panel.x +
              panel.w / 2) * 4];
-    assert(sel[3] == 255);
+    assert(sel[3] >= 210);
     const std::uint8_t* strip =
         &px[((rows_top + panel.row_h / 2) * 640 + panel.x + 4) *
             4];

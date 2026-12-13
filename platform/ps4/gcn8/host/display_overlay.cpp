@@ -722,13 +722,12 @@ bool display_overlay_build_sorted_spans(
       const std::uint8_t* px =
           staging.pixels + y * staging.stride_bytes + x * 4;
       if (px[3] == 0) { open = false; continue; }
-      if (px[3] != 255) return false;
       const std::uint64_t off = pixel_offset_unchecked(
           s, gpu, display_x0 + col, display_y0 + row);
       if (off == kInvalidOffset || off > 0xffffffffull)
         return false;
       const std::uint32_t rgba = px[0] | px[1] << 8 |
-                                 px[2] << 16 | 255u << 24;
+                                 px[2] << 16 | static_cast<std::uint32_t>(px[3]) << 24;
       if (rgba != last_rgba) {
         last_rgba = rgba;
         last_packed = display_pack_pixel(s.pixel_format, rgba);
@@ -738,7 +737,7 @@ bool display_overlay_build_sorted_spans(
       ++pixels;
       if (open && count > 0) {
         DisplayOverlaySpan& last = out_spans[count - 1];
-        if (last.packed == packed &&
+        if (last.packed == packed && last.alpha == px[3] &&
             static_cast<std::uint64_t>(last.offset) +
                     static_cast<std::uint64_t>(last.count) *
                         kBytesPerPixel ==
@@ -749,7 +748,8 @@ bool display_overlay_build_sorted_spans(
       }
       if (count >= capacity) return false;
       out_spans[count++] = DisplayOverlaySpan{
-          static_cast<std::uint32_t>(off), 1, packed};
+          static_cast<std::uint32_t>(off), 1, packed, px[3],
+          s.pixel_format};
       open = true;
     }
   }
@@ -766,7 +766,8 @@ bool display_overlay_build_sorted_spans(
               kBytesPerPixel;
       if (out_spans[i].offset < last_end) return false;
       if (out_spans[i].offset == last_end &&
-          out_spans[i].packed == last.packed) {
+          out_spans[i].packed == last.packed &&
+          out_spans[i].alpha == last.alpha) {
         last.count += out_spans[i].count;
         continue;
       }
@@ -821,6 +822,32 @@ std::uint32_t display_overlay_draw_sorted_spans_unchecked(
     std::uint32_t idx = spans[i].offset / kBytesPerPixel;
     std::uint32_t left = spans[i].count;
     pixels += left;
+    if (spans[i].alpha != 255) {
+      // Blend source over game frame (panel transparency).
+      const std::uint32_t a = spans[i].alpha, ia = 255 - a;
+      const bool ten = spans[i].format == kFmtA2R10G10B10;
+      const std::uint32_t sr = ten ? (spans[i].packed >> 22) & 0xff
+                                   : (spans[i].packed >> 16) & 0xff;
+      const std::uint32_t sg = ten ? (spans[i].packed >> 12) & 0xff
+                                   : (spans[i].packed >> 8) & 0xff;
+      const std::uint32_t sb = ten ? (spans[i].packed >> 2) & 0xff
+                                   : spans[i].packed & 0xff;
+      for (std::uint32_t k = 0; k < left; ++k) {
+        const std::uint32_t dst = base[idx + k];
+        const std::uint32_t dr = ten ? (dst >> 22) & 0xff
+                                     : (dst >> 16) & 0xff;
+        const std::uint32_t dg = ten ? (dst >> 12) & 0xff
+                                     : (dst >> 8) & 0xff;
+        const std::uint32_t db = ten ? (dst >> 2) & 0xff
+                                     : dst & 0xff;
+        const std::uint32_t r = (sr * a + dr * ia) / 255;
+        const std::uint32_t g = (sg * a + dg * ia) / 255;
+        const std::uint32_t b = (sb * a + db * ia) / 255;
+        base[idx + k] = display_pack_pixel(
+            spans[i].format, r | g << 8 | b << 16 | 255u << 24);
+      }
+      continue;
+    }
     if (base_aligned && left >= 2) {
       if (idx & 1u) {
         base[idx++] = spans[i].packed;
