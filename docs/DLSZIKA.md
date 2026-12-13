@@ -140,3 +140,50 @@ ativação + ordem interna; Input/Output = pré/pós (+ fonte/
 shape de ativação e referência não resolvida no Output).
 Log: `dlszika_wiring blocks=106 resolved=310 unresolved=1
 weight_refs=153 dispatch=0`. Dispatch segue gated.
+
+## Layout de registro derivado (2026-12-13)
+
+Encadeando só evidência já no repo: o manifesto declara
+`source_commit 9d08f41`, o grafo de referência pinado cujas
+fórmulas casam nome+tamanho dos 153 registros packed
+(`DLSSNR_310_8_3_LAYOUT_AUDIT.md`); os totais evidenciados dão
+`147689898 − 147683778 = 6120 = 153×40` e
+`147695410 − 147689898 = 5512`. As fórmulas de tamanho já
+portadas (`packed_reference_layout_sizes`) nomeiam os offsets
+internos, então `ceded_record_layout()` particiona cada
+registro em segmentos nomeados em coordenadas de referência
+(ffn_weights/pad/ffn_skip/qkv/relative/attn_scale/projection/
+attention_skip/cauda; transições 48/56/62/66 ganham
+`transition_projection` e `transition_scale`), com partição
+contígua e soma exata provadas em teste para os 153 registros.
+Os tamanhos fatoram exatos como matrizes a 1 byte/elemento
+(qkv=3c², projection=c², transição=2c²) e vetores a
+2 bytes/elemento (ffn_skip/attention_skip/transition_scale
+=c×2, ou seja `transitionScale` é vetor por canal de c f16,
+não escalar — `ceded_transition_reference_per_channel()`
+prova equivalência com a forma escalar quando os scales são
+iguais); a leitura f16 uniforme não fatora (qkv daria 1,5c²
+elementos). `block70.layer0.blend_scale` (2 B = 1 f16) é o
+escalar de blend do pós-processamento, localizado por
+nome+tamanho; o uso dele segue não provado.
+
+`ceded_derive()` roda sobre o manifesto carregado e reporta,
+sem chutar: delta por registro vs referência (esperado +40 em
+153/153 se a leitura de header por registro estiver certa),
+dono do nome vs `block_id`, contiguidade/gaps dos slices
+declarados (extent evidenciado − total = 5536: se os slices
+forem contíguos, o primeiro offset é 5536) e referências que
+casam nome de bloco em vez de tensor (a entrada `block70` do
+`output_block` vira aresta de ativação derivada se o nó tiver
+esse nome). Log: `dlszika_derive weights=… ref=… plus40=…
+other=… contiguous=… block_refs=… unresolved=… dispatch=0`.
+
+Blockers refinados (dispatch segue gated, nada deployado):
+posição dos 40 B por registro no container cedido
+(prefixo/sufixo/intercalado), ordem/dtype dentro de cada
+segmento, fonte de ativação entre nós além de topo/nomes,
+função de ativação/attrs (vazios), pré/pós-processamento e
+dims espaciais por bloco. Fechar o primeiro exige ler o
+manifesto real com `ceded_derive()` (delta/gaps/primeiro
+offset) e, para a ordem interna, payload ou vetores de
+fronteira — nenhum peso foi copiado para o repo.
