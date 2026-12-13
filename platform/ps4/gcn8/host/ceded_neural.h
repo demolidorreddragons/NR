@@ -154,4 +154,36 @@ struct CededGraphPlan {
 // This is the PS4 dispatch plan shape; dispatch_allowed stays
 // false while ceded_semantics_blockers() != 0.
 bool ceded_graph_plan(const CededModel& model, CededGraphPlan* out) noexcept;
+// Wiring derivado SO do provado (discovery 2026-12-12): ordem
+// topo, op por bloco e nomes inputs/outputs resolvem para os
+// tensores declarados (153 pesos + 3 entradas + 1 saida; a
+// unica referencia nao-tensor e a entrada "block70" do
+// output_block). Wiring de ATIVACAO entre blocos nao e
+// declarado: cada bloco lista os proprios pesos, nao a
+// ativacao anterior. Por isso cada no carrega blockers
+// exatos por op e dispatch segue gated.
+enum class CededWiringBlocker : std::uint32_t {
+  none = 0, attrs_empty = 1, activation_shape = 2,
+  activation_source = 4, kernel_geometry = 8,
+  weight_internal_order = 16, pre_post_process = 32,
+  unresolved_reference = 64
+};
+struct CededWiringNode {
+  std::uint64_t block_id = 0;
+  std::string op;
+  std::vector<std::size_t> weight_tensors;  // indices em tensors
+  std::uint64_t weight_bytes = 0;
+  std::uint32_t blockers = 0;
+};
+struct CededWiring {
+  std::vector<CededWiringNode> nodes;  // em topo_order
+  std::uint64_t resolved_refs = 0, unresolved_refs = 0;
+  std::uint64_t weight_refs = 0, input_refs = 0, output_refs = 0;
+  bool dispatch_allowed = false;
+};
+bool ceded_wiring_plan(const CededModel& model, CededWiring* out) noexcept;
+// Linha de log estavel pro klog/teste, ex.:
+// dlszika_wiring blocks=106 resolved=310 unresolved=1
+// weight_refs=153 dispatch=0
+std::string ceded_wiring_log_line(const CededWiring& wiring);
 }  // namespace pne::gcn8::host

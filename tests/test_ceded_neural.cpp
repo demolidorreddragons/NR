@@ -233,6 +233,37 @@ int main() {
     CHECK(cout[0] == 1 && cout[3] == 4);
     CHECK(!ceded_linear_reference(nullptr, w2, b2, 1, 2, 2, o2));
   }
+
+  {  // Wiring: resolve only declared names, blockers per op.
+    CededModel wm;
+    wm.tensors = {
+        {"input_color", -1, "float16", "nchw", {1,3,2,2}, 0, 0, true, false, false, false},
+        {"block0.layer0.layer", 0, "float16", "nchw", {8}, 0, 16, false, false, false, true},
+        {"output_color", 71, "float16", "nchw", {1,3,4,4}, 0, 0, false, false, true, false}};
+    wm.blocks = {
+        {0, "input_block", "Input", 0, {}, {"input_color"}, {}},
+        {1, "block0", "Conv", 0, {"block0.layer0.layer"}, {"block0.layer0.layer"}, {}},
+        {2, "output_block", "Output", 0, {"block0"}, {"output_color"}, {}}};
+    wm.topo_order = {0, 1, 2};
+    CededWiring wiring;
+    CHECK(ceded_wiring_plan(wm, &wiring));
+    CHECK(wiring.nodes.size() == 3 && !wiring.dispatch_allowed);
+    CHECK(wiring.weight_refs == 1 && wiring.input_refs == 1 &&
+          wiring.output_refs == 1);
+    CHECK(wiring.resolved_refs == 4 && wiring.unresolved_refs == 1);
+    CHECK(wiring.nodes[1].weight_bytes == 16 &&
+          wiring.nodes[1].weight_tensors.size() == 1);
+    using B = CededWiringBlocker;
+    CHECK(wiring.nodes[1].blockers & (std::uint32_t)B::attrs_empty);
+    CHECK(wiring.nodes[1].blockers & (std::uint32_t)B::kernel_geometry);
+    CHECK(wiring.nodes[1].blockers & (std::uint32_t)B::activation_source);
+    CHECK(wiring.nodes[2].blockers & (std::uint32_t)B::unresolved_reference);
+    CHECK(ceded_wiring_log_line(wiring) ==
+          "dlszika_wiring blocks=3 resolved=4 unresolved=1 "
+          "weight_refs=1 dispatch=0");
+    wm.blocks[1].op = "Bogus";
+    CHECK(!ceded_wiring_plan(wm, &wiring));  // unknown op fails
+  }
   printf("ceded_neural: %d checks PASSED transition48_cpu_us=%lld "
          "macs=%llu\n",
          checks, (long long)us, (unsigned long long)cost.macs);
