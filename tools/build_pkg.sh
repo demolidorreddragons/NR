@@ -84,10 +84,17 @@ done
 # Match the OpenOrbis sample linker flags: let link.x/crt1.o define startup.
 ld.lld -m elf_x86_64 -pie --script "$OO_PS4_TOOLCHAIN/link.x" \
   --eh-frame-hdr -L"$OO_PS4_TOOLCHAIN/lib" "$STAGE/installer.o" $MENU_OBJS \
-  -lc -lkernel -lSceSystemService -lScePad -lSceUserService -lc++ \
+  -lc -lkernel -lSceSystemService -lc++ \
   "$OO_PS4_TOOLCHAIN/lib/crt1.o" \
   -o "$STAGE/installer.elf"
 test -s "$STAGE/installer.elf"
+# PKG 018 crashed before main (CE-34878-0, klog 0xa0020101
+# PRX_NOT_RESOLVED_FUNCTION): its eboot direct-imported
+# Pad/UserService/direct-memory/equeue symbols the launching
+# pre-menu eboot did not. Those resolve at runtime now; this
+# gate fails the build if a non-allowlisted direct import or
+# DT_NEEDED module ever re-enters the eboot.
+python3 "$ROOT/tools/check_eboot_imports.py" "$STAGE/installer.elf"
 readelf -h "$STAGE/installer.elf" | grep -Eq 'Class:[[:space:]]+ELF64'
 readelf -h "$STAGE/installer.elf" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64'
 readelf -h "$STAGE/installer.elf" | grep -Eq 'Entry point address:[[:space:]]+0x[1-9a-fA-F]'
@@ -114,7 +121,9 @@ sfo FORMAT Utf8 4 obs
 sfo CONTENT_ID Utf8 48 "$CONTENT_ID"
 sfo DOWNLOAD_DATA_SIZE Integer 4 0
 sfo SYSTEM_VER Integer 4 1020
-sfo TITLE Utf8 128 "PS4 Neural Engine Installer"
+# User-facing name: DLSZIKA experimental 0.18 is PKG 018;
+# APP_VER/VERSION above stay the internal 01.13.
+sfo TITLE Utf8 128 "DLSZIKA experimental 0.18"
 sfo TITLE_ID Utf8 12 "$TITLE_ID"
 sfo VERSION Utf8 8 "$APP_VERSION"
 
@@ -141,7 +150,7 @@ test -n "$pkg" && test -s "$pkg"
 numbered_pkg="$OUT/PS4-Neural-Engine-${PKG_NUMBER}.pkg"
 cp "$pkg" "$numbered_pkg"
 pkg="$numbered_pkg"
-echo "PKG_NUMBER: $PKG_NUMBER"
+echo "PKG_NUMBER: $PKG_NUMBER (DLSZIKA experimental 0.18, APP_VER $APP_VERSION)"
 echo "VALIDATION_STAGE: checking PKG hashes and signatures"
 "$PKGTOOL" pkg_validate --verbose "$pkg"
 echo "VALIDATION_STAGE: PKG hash/signature check passed"
