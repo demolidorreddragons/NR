@@ -747,7 +747,16 @@ void pne_nr_runtime_reset(void) {
   g_bubble_expected_written = 0;
   g_bubble_raster_generation = 0;
   g_bubble_raster_key = BubbleRasterKey{};
-  g_bubble_blit_cache = BubbleBlitCache{};
+  // Never assign BubbleBlitCache{} here: the writes array
+  // is ~778 KiB, so the value-initialized temporary lives
+  // on the caller's stack and overflowed plugin_load
+  // (device crash 3347cc0, after flicker_guard). Clearing
+  // the validity fields is exact: rebuild is key-driven
+  // and overwrites count/writes before any use.
+  g_bubble_blit_cache.valid = false;
+  g_bubble_blit_cache.count = 0;
+  g_bubble_blit_cache.raster_generation = 0;
+  g_bubble_blit_cache.side = 0;
 }
 
 // Explicit off for quit/unload: clears BOTH
