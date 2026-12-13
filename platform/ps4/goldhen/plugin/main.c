@@ -296,6 +296,7 @@ static void remove_display_probe_hook(void) {
 // guard: no load-time work beyond registration capture).
 int32_t scePadRead(int32_t handle, OrbisPadData *data,
  int32_t count);
+int32_t scePadReadState(int32_t handle, OrbisPadData *data);
 HOOK_INIT(scePadRead);
 HOOK_INIT(scePadReadState);
 // OrbisPadData is 120 bytes (OpenOrbis _types/pad.h): buttons
