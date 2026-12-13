@@ -520,11 +520,18 @@ def _ceded_fixture(root: Path, weights: bytes = b"W" * 64,
     (d / "weights.bin").write_bytes(weights)
     sha = hashlib.sha256(weights).hexdigest()
     manifest = {
-        "blocks": [{"id": 0}, {"id": 1}],
+        "blocks": [
+            {"attrs": [], "block_id": 0, "inputs": [],
+             "name": "input_block", "op_type": "Input",
+             "outputs": ["in"]},
+            {"attrs": [], "block_id": 1, "inputs": ["w0"],
+             "name": "output_block", "op_type": "Output",
+             "outputs": ["out"]},
+        ],
         "max_dispatch_threads": 1, "max_intermediate_size": 1,
         "model_name": "nr", "source_commit": "synthetic",
         "tensors": [
-            {"block_id": 0, "dtype": "float16", "is_input": True,
+            {"block_id": -1, "dtype": "float16", "is_input": True,
              "is_intermediate": False, "is_output": False,
              "is_weight": False, "layout": "nchw", "name": "in",
              "offset": 0, "shape": [1, 3, 4, 4], "size": 96},
@@ -532,12 +539,12 @@ def _ceded_fixture(root: Path, weights: bytes = b"W" * 64,
              "is_intermediate": False, "is_output": False,
              "is_weight": True, "layout": "nchw", "name": "w0",
              "offset": 0, "shape": [16], "size": 32},
-            {"block_id": 1, "dtype": "float16", "is_input": False,
+            {"block_id": 71, "dtype": "float16", "is_input": False,
              "is_intermediate": False, "is_output": True,
              "is_weight": False, "layout": "nchw", "name": "out",
              "offset": 0, "shape": [1, 3, 8, 8], "size": 384},
         ],
-        "topo_order": [0, 1], "total_weights_size": len(weights),
+        "topo_order": [0, 1], "total_weights_size": 32,
         "version_major": 1, "version_minor": 0, "version_patch": 0,
         "weights_sha256": [int(sha[i:i+16], 16) for i in range(0, 64, 16)],
     }
@@ -581,6 +588,23 @@ class CededPairTests(unittest.TestCase):
                     [0, 0, 0, -1], [0, 0, 0, 1 << 64],
                     [0, 0, 0, True], [0, 0, 0, 1.5], None):
             self.assertIsNone(stage.decode_weights_sha256(bad), bad)
+
+    def test_real_profile_is_106_blocks(self):
+        # Discovery proved 106 blocks; staging run 49048535140
+        # failed expecting the stale 67.
+        self.assertEqual(stage.CEDED_BLOCK_COUNT, 106)
+        self.assertEqual(stage.CEDED_TENSOR_COUNT, 157)
+
+    def test_old_block_schema_and_signed_block_id_fail_closed(self):
+        for mutate in (
+                lambda m: m.update(blocks=[{"id": 0}, {"id": 1}]),
+                lambda m: m["tensors"][0].update(block_id=-2),
+                lambda m: m["tensors"][0].update(block_id=True)):
+            d, self.n, self.h = _ceded_fixture(self.root, mutate=mutate)
+            with self.assertRaises(stage.StageError):
+                self._locate([self.root / "models"])
+            import shutil
+            shutil.rmtree(self.root / "models")
 
     def test_absent_pair_returns_none(self):
         self.assertIsNone(stage.locate_ceded_pair([self.root]))
