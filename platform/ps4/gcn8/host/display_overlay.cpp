@@ -647,4 +647,74 @@ std::uint32_t display_overlay_draw_sorted_writes(
     base[writes[i].offset / kBytesPerPixel] = writes[i].packed;
   return count;
 }
+
+namespace {
+// Validate every logical pixel offset fits both buffers
+// before detile/retile stores anything.
+bool frame_offsets_valid(const DisplaySurface& s,
+                         DisplayGpuMode gpu,
+                         std::uint64_t buffer_bytes,
+                         std::uint64_t logical_bytes) noexcept {
+  if (!display_surface_qualified(s)) return false;
+  if (buffer_bytes < display_surface_bytes(s)) return false;
+  const std::uint64_t need =
+      static_cast<std::uint64_t>(s.pitch) * s.height * 4u;
+  if (logical_bytes < need) return false;
+  if (s.tiling_mode == 1) return true;
+  for (std::uint32_t y = 0; y < s.height; ++y)
+    for (std::uint32_t x = 0; x < s.width; ++x) {
+      const std::uint64_t off = display_pixel_offset(s, gpu, x, y);
+      if (off == kInvalidOffset || off + 4 > buffer_bytes)
+        return false;
+    }
+  return true;
+}
+}  // namespace
+bool display_detile_frame(const DisplaySurface& s,
+                          DisplayGpuMode gpu,
+                          const std::uint8_t* buffer,
+                          std::uint64_t buffer_bytes,
+                          std::uint32_t* logical,
+                          std::uint64_t logical_bytes) noexcept {
+  if (!buffer || !logical ||
+      !frame_offsets_valid(s, gpu, buffer_bytes, logical_bytes))
+    return false;
+  for (std::uint32_t y = 0; y < s.height; ++y)
+    for (std::uint32_t x = 0; x < s.pitch; ++x) {
+      std::uint32_t px = 0;
+      if (x < s.width) {
+        const std::uint64_t off =
+            s.tiling_mode == 1
+                ? (static_cast<std::uint64_t>(y) * s.pitch + x) * 4u
+                : display_pixel_offset(s, gpu, x, y);
+        px = load_u32(buffer, off);
+      }
+      logical[static_cast<std::uint64_t>(y) * s.pitch + x] = px;
+    }
+  return true;
+}
+bool display_retile_frame(const DisplaySurface& s,
+                          DisplayGpuMode gpu,
+                          const std::uint32_t* logical,
+                          std::uint64_t logical_bytes,
+                          std::uint8_t* buffer,
+                          std::uint64_t buffer_bytes) noexcept {
+  if (!buffer || !logical ||
+      !frame_offsets_valid(s, gpu, buffer_bytes, logical_bytes))
+    return false;
+  for (std::uint32_t y = 0; y < s.height; ++y)
+    for (std::uint32_t x = 0; x < s.width; ++x) {
+      const std::uint64_t off =
+          s.tiling_mode == 1
+              ? (static_cast<std::uint64_t>(y) * s.pitch + x) * 4u
+              : display_pixel_offset(s, gpu, x, y);
+      const std::uint32_t px =
+          logical[static_cast<std::uint64_t>(y) * s.pitch + x];
+      buffer[off] = static_cast<std::uint8_t>(px);
+      buffer[off + 1] = static_cast<std::uint8_t>(px >> 8);
+      buffer[off + 2] = static_cast<std::uint8_t>(px >> 16);
+      buffer[off + 3] = static_cast<std::uint8_t>(px >> 24);
+    }
+  return true;
+}
 }  // namespace pne::gcn8

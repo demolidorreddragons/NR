@@ -620,14 +620,58 @@ calibration now runs the real 500/500 block synthesis into the
 owned surface, discards the content (`presented=0`,
 `may_present_generated=0`, never armed) and logs
 `fg_cost_calibration ... measured_us=... budget_us=...
-cost_blocker=...`. A tiled-storage calibration is log evidence
-only and does not feed the gate; only a linear surface's
-calibration does. Stage 2 on the tiled device surface still
-blocks by name (`fg_synthesis_tiled_surface_unproven`, then
-coherent queued-pair capture, layout and FG decision), and
-CPU cost at 3840x2160 is expected over the half-interval
-budget -- calibration measures it on console instead of
-assuming either way.
+cost_blocker=...`.
+
+Deep FG presentation fixes after that root cause (same PR
+front, host-proven, no device claim):
+
+- **Pair identity**: the synthesis/arm pair is the last two
+  *submitted* real frames from hook submit history
+  (`fg_submit_history.h`), not `currentBuffer`/`rel+1` ring
+  arithmetic labelled with submit sequences -- with pending
+  depth that mislabelled the pair by exactly the queue depth.
+  Gap/failed submit/handle/generation/stale pair blocks by
+  name (`fg_submit_history_*`, logged as `pair=` in
+  `fg_stage`). Presentation indices are judged against the
+  absolute registration range `[game_start, +count)`, not an
+  assumed start 0.
+- **Opt-ins**: exact-token files are re-read while off (at
+  most 1/s, latched once on), so creating them after plugin
+  load takes effect; `fg_stage` logs once per generation
+  even with no opt-in and an unready bubble, naming
+  `fg_substitute_opt_in_missing` instead of silence.
+- **Queue**: an arm that misses its exact submit (submit
+  phase races present phase, game flip untouched) re-arms a
+  bounded number of times instead of latching the stage
+  proof away; identity mismatches still latch. The generated
+  present timeout scales with pending depth at arm time.
+  Gate-blocked synthesis/calibration attempts retry on a
+  later pair (bounded) instead of burning stage 2 per load.
+- **Layout + synthesis**: base/Neo layout evidence is scored
+  behind identity+scanout proof without the bubble gate
+  (`pne_nr_runtime_fg_layout_probe`, streak-locked for the
+  exact surface). With layout proven, tiled synthesis runs
+  de-tile -> 500/500 block synthesis -> re-tile through the
+  same layout offsets the bubble draws through
+  (`display_detile_frame`/`display_retile_frame`, roundtrip
+  host-tested); calibration times that exact path, so its
+  cost feeds the gate on tiled storage too. Without layout
+  proof tiled still blocks
+  `fg_synthesis_tiled_surface_unproven` before any pixel read.
+- **Decision**: `decision_authorized` is no longer a permanent
+  0. It is computed from held evidence only -- menu FG mode
+  not Off, both opt-ins, stable cadence, calibrated cost in
+  budget, calibration block-match ratio at/above the x2/auto
+  confidence floor (`pne_fg_decision_blocker`, logged as
+  `decision=` in `fg_stage`).
+- **Still gated, honestly**: `pixels_coherent=0` in
+  `fg_stage` -- submitted-pair identity is proven, GPU
+  completion of the queued N-1 frame is not, so synthesis
+  blocks `fg_synthesis_pixels_unproven` until a coherent
+  queued-pair capture proof exists. CPU cost at 3840x2160
+  (de-tile + synthesis + re-tile) is expected over the
+  half-interval budget; calibration measures it on console
+  instead of assuming either way.
 
 Exact device run for stage 1 (no deploy is part of this
 front; Deniz approves transfer first): create
@@ -648,12 +692,17 @@ stage1=proven_raw_copy_only stage2=<exact blocker>`.
 
 Host tests: `test_fg_substitute_flip` (opt-in parsing, every
 arm blocker including phase/depth/vsync/sequence/freshness,
-hook passthrough+latch, real-flip retry, stage-2 re-arm,
-proof/pacing/queue-order/timeouts, midpoint `pending==0`
-regression), `test_fg_pipeline` (temporal order, stale/gap/
-generation reset), substitute-mode and pacing-tolerance cases
-in `test_frame_generator_presentation`,
-`test_frame_generator_executor` and `test_nr_runtime_bridge`.
+hook passthrough, bounded arm-race re-arm vs identity latch,
+depth-scaled present timeout, real-flip retry, stage-2
+re-arm, proof/pacing/queue-order/timeouts, midpoint
+`pending==0` regression), `test_fg_submit_history` (pair
+identity, nonzero start, gap/failed/stale), `test_fg_pipeline`
+(temporal order, stale/gap/generation reset), substitute-mode,
+pacing-tolerance and nonzero-start cases in
+`test_frame_generator_presentation`, de-tile/re-tile roundtrip
+in `test_display_overlay`, and tiled complete-evidence
+synthesis/calibration, layout evidence, decision and opt-in
+re-read cases in `test_nr_runtime_bridge`.
 `main.c` itself is PS4-only; it needs the PRX build + a device
 run, and no deploy is part of this front. Opt-ins remain OFF by
 default: no default-on without device proof.

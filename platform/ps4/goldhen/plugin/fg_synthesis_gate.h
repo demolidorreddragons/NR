@@ -40,12 +40,14 @@ extern "C" {
 //   tiled surface (tilingMode 0, 3840x2160 pitch 3840,
 //   fmt 0x88000000), and block matching samples spatial
 //   neighbours, so running it directly on tiled storage would
-//   synthesize from scrambled neighbours. Until a proven
-//   de-tile/re-tile (base vs Neo layout proven on device) or
-//   a GPU dispatch exists, only a linear (tilingMode 1)
-//   A2R10 surface may synthesize; tiled blocks here with
+//   synthesize from scrambled neighbours. A tiled surface may
+//   synthesize only through the bridge de-tile/re-tile path
+//   (display_detile_frame/display_retile_frame, the same
+//   layout offsets the bubble draws through) and only with
+//   the base/Neo layout proven for this surface; tiled
+//   without that proof blocks here with
 //   fg_synthesis_tiled_surface_unproven, before any pixel is
-//   read.
+//   read. The measured cost must include de-tile/re-tile.
 // - Every proof the presentation gate requires must be
 //   supplied as evidence, never assumed: scanout identity,
 //   layout, coherent two-frame capture, an authorized FG
@@ -126,7 +128,9 @@ static inline const char* pne_fg_synthesis_gate_blocker(
   if ((uint32_t)in->pixel_format !=
       PNE_FG_SYNTHESIS_FORMAT_A2R10)
     return "fg_synthesis_format_unqualified";
-  if (in->tiling_mode != 1)
+  if (in->tiling_mode != 1 && in->tiling_mode != 0)
+    return "fg_synthesis_tiled_surface_unproven";
+  if (in->tiling_mode == 0 && !in->layout_proven)
     return "fg_synthesis_tiled_surface_unproven";
   if (!in->width || !in->height || in->pitch < in->width)
     return "fg_synthesis_geometry_invalid";
@@ -232,7 +236,8 @@ static inline int pne_fg_evaluation_allowed(
 static inline const char* pne_fg_calibration_blocker(
     int substitute_opt_in, int synthesis_opt_in,
     int stage1_proven, int already_calibrated, uint32_t width,
-    uint32_t height, uint32_t pitch) {
+    uint32_t height, uint32_t pitch, int32_t tiling_mode,
+    int layout_proven) {
   if (!substitute_opt_in)
     return "fg_substitute_opt_in_missing";
   if (!synthesis_opt_in) return "fg_synthesis_opt_in_missing";
@@ -240,16 +245,114 @@ static inline const char* pne_fg_calibration_blocker(
   if (already_calibrated) return "fg_cost_already_calibrated";
   if (!width || !height || pitch < width)
     return "fg_synthesis_geometry_invalid";
+  // Calibration must time the exact work synthesis will run:
+  // on tiled storage that is de-tile + synthesis + re-tile
+  // through the proven layout. Timing raw tiled block
+  // matching (the old calibration) measured scrambled-
+  // neighbour work the gate never budgets, so its cost could
+  // never feed the gate; without a proven layout there is
+  // nothing honest to calibrate yet.
+  if (tiling_mode != 1 && tiling_mode != 0)
+    return "fg_synthesis_tiled_surface_unproven";
+  if (tiling_mode == 0 && !layout_proven)
+    return "fg_synthesis_tiled_surface_unproven";
   return "none";
 }
-// A calibration measured on raw tiled storage times block
-// matching over scrambled neighbours: real console evidence
-// for the log, but not a proven linear-synthesis cost, so it
-// must not feed the synthesis gate. Only a linear surface's
-// calibration is the same work the gate budgets.
+// A calibration feeds the gate only when it timed the exact
+// synthesis path: linear row-major, or tiled de-tile +
+// synthesis + re-tile through the proven layout. Anything
+// else (raw tiled timing, unproven layout) is log evidence
+// only and must not budget synthesis.
 static inline uint64_t pne_fg_calibrated_cost_us(
-    uint64_t measured_us, int32_t tiling_mode) {
-  return tiling_mode == 1 ? measured_us : 0;
+    uint64_t measured_us, int32_t tiling_mode,
+    int layout_proven) {
+  if (tiling_mode == 1) return measured_us;
+  if (tiling_mode == 0 && layout_proven) return measured_us;
+  return 0;
+}
+
+// Opt-in re-read discipline: the exact-token files used to be
+// read once per load, so creating them after plugin load (the
+// documented device-run order can race the load) left FG off
+// until a reload and klog named no reason. While an opt-in is
+// off it is re-read at most once per second on the flip
+// thread; once on it latches for the load (turning a proof
+// path off mid-attempt by deleting a file is not a supported
+// transition). Pure timing decision, host-tested.
+#define PNE_FG_OPT_IN_REREAD_US 1000000ull
+static inline int pne_fg_opt_in_reread_due(int current_opt_in,
+                                           uint64_t last_read_us,
+                                           uint64_t now_us) {
+  if (current_opt_in == 1) return 0;
+  if (!last_read_us) return 1;
+  return now_us >= last_read_us &&
+         now_us - last_read_us >= PNE_FG_OPT_IN_REREAD_US;
+}
+
+// FG decision evidence (replaces the honest-but-permanent 0
+// main.c used to pass): frame_generator_evaluate needs camera
+// motion metadata this seam never has, so its confidence gate
+// was unreachable by construction. The decision here is built
+// only from evidence actually held: the menu FG mode is not
+// Off (config), both opt-ins, stable cadence, a calibrated
+// cost inside the half-interval budget, and the calibration
+// run's block-match ratio (matched/total) as the motion
+// confidence sample -- blocks that could not match credibly
+// already fall back to the global blend in synthesis, and a
+// pair whose calibration mostly fell back must not generate.
+// Auto is stricter than explicit 2x, mirroring
+// frame_generator.h confidence floors (0.75 / 0.60).
+#define PNE_FG_DECISION_MIN_MATCHED_PERMILLE_X2 600u
+#define PNE_FG_DECISION_MIN_MATCHED_PERMILLE_AUTO 750u
+typedef struct PneFgDecisionInput {
+  int config_mode;  // 0 off, 1 x2, 2 automatic (menu)
+  int substitute_opt_in;
+  int synthesis_opt_in;
+  uint32_t cadence_intervals;
+  uint64_t cadence_jitter_us;
+  uint64_t interval_us;
+  uint64_t synthesis_cost_us;  // calibrated, 0 = unknown
+  uint32_t calibration_blocks_total;
+  uint32_t calibration_blocks_matched;
+} PneFgDecisionInput;
+static inline const char* pne_fg_decision_blocker(
+    const PneFgDecisionInput* in) {
+  if (!in) return "fg_decision_input_missing";
+  if (in->config_mode != 1 && in->config_mode != 2)
+    return "fg_decision_mode_off";
+  if (!in->substitute_opt_in)
+    return "fg_substitute_opt_in_missing";
+  if (!in->synthesis_opt_in)
+    return "fg_synthesis_opt_in_missing";
+  if (!in->interval_us ||
+      in->cadence_intervals <
+          PNE_FG_SYNTHESIS_MIN_CADENCE_INTERVALS ||
+      in->cadence_jitter_us > in->interval_us / 8 ||
+      in->cadence_jitter_us >
+          PNE_FG_SYNTHESIS_MAX_CADENCE_JITTER_US)
+    return "fg_synthesis_cadence_unstable";
+  if (!in->synthesis_cost_us)
+    return "fg_synthesis_cost_unproven";
+  if (in->synthesis_cost_us > in->interval_us / 2)
+    return "fg_synthesis_cost_over_budget";
+  if (!in->calibration_blocks_total)
+    return "fg_decision_motion_unproven";
+  const uint64_t matched_permille =
+      (uint64_t)in->calibration_blocks_matched * 1000u /
+      in->calibration_blocks_total;
+  const uint32_t floor =
+      in->config_mode == 2
+          ? PNE_FG_DECISION_MIN_MATCHED_PERMILLE_AUTO
+          : PNE_FG_DECISION_MIN_MATCHED_PERMILLE_X2;
+  if (matched_permille < floor)
+    return "fg_decision_motion_unproven";
+  return "none";
+}
+static inline int pne_fg_decision_authorized(
+    const PneFgDecisionInput* in) {
+  const char* b = pne_fg_decision_blocker(in);
+  return b[0] == 'n' && b[1] == 'o' && b[2] == 'n' &&
+         b[3] == 'e';
 }
 #ifdef __cplusplus
 }

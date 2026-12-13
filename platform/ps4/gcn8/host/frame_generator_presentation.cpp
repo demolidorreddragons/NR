@@ -15,10 +15,12 @@ bool surface_equal(const DisplaySurface& a,
            a.height == b.height && a.pitch == b.pitch;
 }
 
-bool index_in_range(std::int32_t index,
+bool index_in_range(std::int32_t index, std::int32_t start,
                     std::uint32_t count) noexcept {
-    return index >= 0 &&
-           static_cast<std::uint32_t>(index) < count;
+    return start >= 0 && count != 0 && count <= 32u &&
+           start <= 32 - static_cast<std::int32_t>(count) &&
+           index >= start &&
+           index < start + static_cast<std::int32_t>(count);
 }
 
 // Byte-range overlap without assuming either buffer is valid
@@ -163,6 +165,7 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
         generation == 0 || id.registered_buffer_count == 0 ||
         id.registered_buffer_count > 0x7fffffffu ||
         !index_in_range(id.display_buffer_index,
+                        id.registered_start_index,
                         id.registered_buffer_count))
         add(FrameGenPresentationBlocker::display_identity_unproven);
 
@@ -176,8 +179,10 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
         curr.registration_generation == generation &&
         surface_equal(prev.surface, id.surface) &&
         surface_equal(curr.surface, id.surface) &&
-        index_in_range(prev.buffer_index, id.registered_buffer_count) &&
-        index_in_range(curr.buffer_index, id.registered_buffer_count) &&
+        index_in_range(prev.buffer_index, id.registered_start_index,
+                       id.registered_buffer_count) &&
+        index_in_range(curr.buffer_index, id.registered_start_index,
+                       id.registered_buffer_count) &&
         prev.buffer_index != curr.buffer_index &&
         curr.sequence == prev.sequence + 1 && prev.sequence != 0 &&
         curr.timestamp_us > prev.timestamp_us;
@@ -207,8 +212,11 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
         !surface_equal(gen.surface, id.surface) ||
         id.registered_buffer_count == 0 ||
         id.registered_buffer_count > 0x7fffffffu ||
+        id.registered_start_index < 0 ||
         gen.buffer_index <
-            static_cast<std::int32_t>(id.registered_buffer_count) ||
+            id.registered_start_index +
+                static_cast<std::int32_t>(
+                    id.registered_buffer_count) ||
         gen.buffer_index == id.display_buffer_index ||
         gen.buffer_index == prev.buffer_index ||
         gen.buffer_index == curr.buffer_index)
@@ -237,6 +245,7 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
             generation != 0 &&
             sub.proof_generation == generation &&
             index_in_range(sub.substituted_real_index,
+                           id.registered_start_index,
                            id.registered_buffer_count) &&
             sub.substituted_real_index != gen.buffer_index;
         if (!sub_ok)

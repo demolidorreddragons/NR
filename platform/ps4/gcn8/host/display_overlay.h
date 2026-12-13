@@ -107,6 +107,28 @@ std::uint32_t display_overlay_draw(const DisplaySurface& s,
                                    std::uint8_t* buffer,
                                    std::uint64_t buffer_bytes,
                                    const Rgba8Staging& staging) noexcept;
+// Full-frame de-tile / re-tile through the proven layout
+// offsets: logical row-major A2R10 pixels (pitch = surface
+// pitch) <-> raw display storage. This is the FG synthesis
+// seam for tilingMode 0: block matching must sample logical
+// neighbours, never scrambled tiled storage. Fail-closed:
+// unqualified surface, short buffers or any out-of-range
+// offset writes nothing and returns false (offsets are
+// validated in a first pass before any store). Linear
+// surfaces are an exact row copy. buffer_bytes must cover
+// display_surface_bytes(s); logical_bytes pitch*height*4.
+bool display_detile_frame(const DisplaySurface& s,
+                          DisplayGpuMode gpu,
+                          const std::uint8_t* buffer,
+                          std::uint64_t buffer_bytes,
+                          std::uint32_t* logical,
+                          std::uint64_t logical_bytes) noexcept;
+bool display_retile_frame(const DisplaySurface& s,
+                          DisplayGpuMode gpu,
+                          const std::uint32_t* logical,
+                          std::uint64_t logical_bytes,
+                          std::uint8_t* buffer,
+                          std::uint64_t buffer_bytes) noexcept;
 // Precomputed display offsets for a rectangular region of
 // the surface (x0,y0,w,h), row-major, one u32 per pixel.
 // True when every offset was filled; false (fail-closed)

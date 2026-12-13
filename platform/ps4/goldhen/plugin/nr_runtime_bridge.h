@@ -99,6 +99,33 @@ int pne_nr_runtime_load_config_text(const char* text,
 // corrupt, so a stale earlier profile never survives it).
 void pne_nr_runtime_reset_config(void);
 uint32_t pne_nr_runtime_config_entries(void);
+// Menu Frame Generator mode for the universal profile:
+// 0 off, 1 x2, 2 automatic. FG decision evidence input
+// (fg_synthesis_gate.h pne_fg_decision_blocker); the mode
+// alone never arms anything -- opt-ins and every proof gate
+// still apply.
+int pne_nr_runtime_fg_config_mode(void);
+// Layout evidence for one exact surface: proven only when
+// the base/Neo winner is locked for this surface signature
+// (or the surface is linear, where layout is identity).
+// layout_neo: 1 = Neo, 0 = base/linear.
+typedef struct PneNrFgLayoutEvidence {
+  int proven;
+  int layout_neo;
+  int locked;
+  int winner;  // PNE_NR_LAYOUT_* diag values
+} PneNrFgLayoutEvidence;
+PneNrFgLayoutEvidence pne_nr_runtime_fg_layout_evidence(
+    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
+    uint32_t height, uint32_t pitch);
+// Score the layout from a displayed buffer (throttled,
+// streak-locked like the bubble path) and return the
+// evidence. identity_proven must be the caller's scanout
+// identity proof for this buffer; without it nothing is read.
+PneNrFgLayoutEvidence pne_nr_runtime_fg_layout_probe(
+    const void* buffer, uint64_t buffer_bytes,
+    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
+    uint32_t height, uint32_t pitch, int identity_proven);
 int pne_nr_runtime_set_fps_counter(uint64_t title_key, int enabled);
 
 // One flip observation from the evidenced hook metadata only
@@ -552,6 +579,7 @@ typedef struct PneNrFgSynthesisInput {
   int32_t previous_index;
   int32_t current_index;
   int32_t generated_index;  // outside the game range
+  int32_t game_start;  // absolute first game index
   uint32_t registered_count;  // game buffers in the range
   uint64_t generation;    // registration generation
   uint64_t previous_sequence;
@@ -608,6 +636,10 @@ typedef struct PneNrFgCalibrationInput {
   const void* previous;
   const void* current;
   void* generated;  // owned surface; content discarded
+  int32_t pixel_format;
+  int32_t tiling_mode;  // 0 tiled (de-tile path), 1 linear
+  int layout_proven;    // required for tiled calibration
+  int layout_neo;
   uint32_t width;
   uint32_t height;
   uint32_t pitch;  // pixels, >= width

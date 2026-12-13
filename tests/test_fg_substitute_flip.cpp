@@ -261,8 +261,20 @@ int main() {
       PneFgSubstituteExec x = armed();
       assert(eq(pne_fg_substitute_hook_decide(&x, &c.hook),
                 c.blocker));
-      assert(x.state == PNE_FG_SUB_LATCHED);
-      assert(eq(pne_fg_substitute_proof_blocker(&x), c.blocker));
+      // Submit-phase races (expiry / wrong slot) pass through
+      // and re-arm bounded times; identity mismatches latch.
+      const bool race =
+          eq(c.blocker, "fg_substitute_arm_expired") ||
+          eq(c.blocker,
+             "fg_substitute_submit_sequence_mismatch");
+      if (race) {
+        assert(x.state == PNE_FG_SUB_IDLE);
+        assert(x.arm_misses == 1);
+      } else {
+        assert(x.state == PNE_FG_SUB_LATCHED);
+        assert(eq(pne_fg_substitute_proof_blocker(&x),
+                  c.blocker));
+      }
     }
   }
 
@@ -439,6 +451,38 @@ int main() {
     assert(pne_fg_substitute_may_present_generated(&x));
     assert(eq(pne_fg_substitute_arm(&x, &in),
               "fg_substitute_already_attempted"));
+  }
+
+  // Submit-phase race: arm misses its exact submit, game
+  // flip passes through, exec returns to IDLE for a bounded
+  // re-arm instead of latching the stage proof away.
+  {
+    PneFgSubstituteExec x = armed();
+    const PneFgSubstituteHookInput late{3, 2, 1, 1010000, 13};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &late),
+              "fg_substitute_submit_sequence_mismatch"));
+    assert(x.state == PNE_FG_SUB_IDLE && x.arm_misses == 1);
+    auto in = arm_input();
+    in.previous_sequence = 12;
+    in.current_sequence = 13;
+    in.submit_sequence = 14;
+    assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
+    assert(x.arm_misses == 1);
+    // Identity mismatch still latches.
+    const PneFgSubstituteHookInput wrong{9, 2, 1, 1010000, 14};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &wrong),
+              "fg_substitute_handle_mismatch"));
+    assert(x.state == PNE_FG_SUB_LATCHED);
+  }
+  // Present timeout scales with queue depth at arm time.
+  {
+    auto in = arm_input();
+    in.pending_now = 8;
+    in.max_pending = 8;
+    PneFgSubstituteExec x;
+    pne_fg_substitute_init(&x);
+    assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
+    assert(x.present_timeout_us > 4 * in.interval_us);
   }
 
   // Midpoint path untouched: its pending==0 requirement is

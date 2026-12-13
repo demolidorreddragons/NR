@@ -3,6 +3,7 @@
 // device calls. See nr_runtime_bridge.h for the contract.
 #include "nr_runtime_bridge.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <pthread.h>
 
@@ -212,6 +213,13 @@ struct BridgeState {
   // within a load so the same pair cannot synthesize twice;
   // reset (plugin_load) starts it empty with the rest.
   FrameGenExecutorState fg_executor{};
+  // FG de-tile scratch (logical prev/current/generated),
+  // allocated once at calibration/synthesis and reused:
+  // steady-state cost is de-tile+synthesis+re-tile, not the
+  // one-time allocation. Freed on reset; a failed allocation
+  // blocks by name, never synthesizes on tiled storage.
+  std::uint32_t* fg_scratch[3] = {nullptr, nullptr, nullptr};
+  std::uint64_t fg_scratch_bytes = 0;
 };
 
 BridgeState g_state{};
@@ -467,6 +475,66 @@ LayoutDecision decide_layout(const DisplaySurface& surf,
   }
   g_state.diag_reason = PNE_NR_REASON_LAYOUT_STREAK;
   return LayoutDecision{true, gpu_for_winner(winner)};
+}
+
+// Layout evidence for FG: locked winner for this exact
+// surface, or linear identity. Caller holds the state lock
+// (or is inside a locked entry below).
+PneNrFgLayoutEvidence fg_layout_evidence_locked(
+    const DisplaySurface& surf) {
+  PneNrFgLayoutEvidence out{};
+  out.winner = g_state.layout_winner;
+  out.locked = g_state.layout_locked ? 1 : 0;
+  if (!display_surface_qualified(surf)) return out;
+  if (surf.tiling_mode == 1) {
+    out.proven = 1;
+    out.layout_neo = 0;
+    return out;
+  }
+  if (g_state.layout_locked &&
+      same_surface(g_state.locked_surface, surf) &&
+      g_state.layout_winner != PNE_NR_LAYOUT_NONE) {
+    out.proven = 1;
+    out.layout_neo =
+        g_state.layout_winner == PNE_NR_LAYOUT_NEO ? 1 : 0;
+  }
+  return out;
+}
+
+// Ensure de-tile scratch for pitch*height logical pixels.
+// Caller holds the state lock. False = allocation failure
+// (named blocker at the call site, surface untouched).
+bool fg_scratch_ensure(std::uint64_t bytes) {
+  if (!bytes) return false;
+  if (g_state.fg_scratch_bytes >= bytes &&
+      g_state.fg_scratch[0] && g_state.fg_scratch[1] &&
+      g_state.fg_scratch[2])
+    return true;
+  for (int i = 0; i < 3; ++i) {
+    std::free(g_state.fg_scratch[i]);
+    g_state.fg_scratch[i] = nullptr;
+  }
+  g_state.fg_scratch_bytes = 0;
+  for (int i = 0; i < 3; ++i) {
+    g_state.fg_scratch[i] = static_cast<std::uint32_t*>(
+        std::malloc(static_cast<std::size_t>(bytes)));
+    if (!g_state.fg_scratch[i]) {
+      for (int j = 0; j < 3; ++j) {
+        std::free(g_state.fg_scratch[j]);
+        g_state.fg_scratch[j] = nullptr;
+      }
+      return false;
+    }
+  }
+  g_state.fg_scratch_bytes = bytes;
+  return true;
+}
+void fg_scratch_free() {
+  for (int i = 0; i < 3; ++i) {
+    std::free(g_state.fg_scratch[i]);
+    g_state.fg_scratch[i] = nullptr;
+  }
+  g_state.fg_scratch_bytes = 0;
 }
 
 // Real image alteration (bubble drawn after, so it is not
@@ -742,6 +810,7 @@ extern "C" {
 
 void pne_nr_runtime_reset(void) {
   StateLock lock;
+  fg_scratch_free();
   g_state = BridgeState{};
   // The bubble caches live outside BridgeState (globals); a
   // reset that left them would keep drawing a stale raster
@@ -891,6 +960,38 @@ void pne_nr_runtime_reset_config(void) {
 uint32_t pne_nr_runtime_config_entries(void) {
   StateLock lock;
   return static_cast<uint32_t>(g_state.configs.count);
+}
+int pne_nr_runtime_fg_config_mode(void) {
+  StateLock lock;
+  return static_cast<int>(
+      title_config(kUniversalTitleKey).frame_generator);
+}
+PneNrFgLayoutEvidence pne_nr_runtime_fg_layout_evidence(
+    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
+    uint32_t height, uint32_t pitch) {
+  StateLock lock;
+  const DisplaySurface surf{pixel_format, tiling_mode, width,
+                            height, pitch};
+  return fg_layout_evidence_locked(surf);
+}
+PneNrFgLayoutEvidence pne_nr_runtime_fg_layout_probe(
+    const void* buffer, uint64_t buffer_bytes,
+    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
+    uint32_t height, uint32_t pitch, int identity_proven) {
+  StateLock lock;
+  const DisplaySurface surf{pixel_format, tiling_mode, width,
+                            height, pitch};
+  PneNrFgLayoutEvidence out = fg_layout_evidence_locked(surf);
+  if (out.proven || !identity_proven || !buffer ||
+      !display_surface_qualified(surf) || tiling_mode != 0)
+    return out;
+  // Same throttled streak scoring as the bubble path, but
+  // reachable without the bubble gate: FG layout evidence
+  // must not depend on bubble draw authorization.
+  (void)decide_layout(
+      surf, static_cast<const std::uint8_t*>(buffer),
+      buffer_bytes);
+  return fg_layout_evidence_locked(surf);
 }
 
 int pne_nr_runtime_set_fps_counter(uint64_t title_key, int enabled) {
@@ -1626,8 +1727,19 @@ PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
   // trusts this assembly. Offset stays 0: no motion estimate
   // crosses this seam yet, so block matching searches around
   // the zero predictor and poor blocks take the global blend.
+  const DisplaySurface raw_surface{input->pixel_format,
+                                   input->tiling_mode,
+                                   input->width,
+                                   input->height,
+                                   input->pitch};
+  // Tiled storage synthesizes in logical space: de-tile the
+  // pair, run the executor on row-major scratch, re-tile the
+  // result into the owned surface. Presentation evidence
+  // describes the logical surface the executor actually
+  // judged; indices/generation are unchanged.
+  const bool tiled = input->tiling_mode == 0;
   const DisplaySurface surface{input->pixel_format,
-                               input->tiling_mode,
+                               tiled ? 1 : input->tiling_mode,
                                input->width,
                                input->height,
                                input->pitch};
@@ -1660,6 +1772,7 @@ PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
   pres.identity.layout = input->layout_neo ? DisplayGpuMode::neo
                                            : DisplayGpuMode::base;
   pres.identity.registration_generation = input->generation;
+  pres.identity.registered_start_index = input->game_start;
   pres.identity.registered_buffer_count = input->registered_count;
   pres.identity.display_buffer_index = input->current_index;
   pres.identity.surface = surface;
@@ -1716,10 +1829,67 @@ PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
   const std::uint64_t begin_us =
       input->clock_us ? input->clock_us() : 0;
   FrameGenExecutorOutcome outcome;
+  const char* detile_blocker = nullptr;
   {
     StateLock lock;
-    outcome = frame_generator_executor_execute(
-        &g_state.fg_executor, exec);
+    if (tiled) {
+      const std::uint64_t logical_bytes =
+          static_cast<std::uint64_t>(input->pitch) *
+          input->height * 4u;
+      const std::uint64_t raw_bytes =
+          display_surface_bytes(raw_surface);
+      const DisplayGpuMode gpu = input->layout_neo
+                                     ? DisplayGpuMode::neo
+                                     : DisplayGpuMode::base;
+      if (!fg_scratch_ensure(logical_bytes)) {
+        detile_blocker = "fg_synthesis_scratch_unavailable";
+      } else if (!display_detile_frame(
+                     raw_surface, gpu,
+                     static_cast<const std::uint8_t*>(
+                         input->previous),
+                     raw_bytes, g_state.fg_scratch[0],
+                     logical_bytes) ||
+                 !display_detile_frame(
+                     raw_surface, gpu,
+                     static_cast<const std::uint8_t*>(
+                         input->current),
+                     raw_bytes, g_state.fg_scratch[1],
+                     logical_bytes)) {
+        detile_blocker = "fg_synthesis_detile_failed";
+      } else {
+        exec.previous.pixels = g_state.fg_scratch[0];
+        exec.current.pixels = g_state.fg_scratch[1];
+        exec.generated.pixels = g_state.fg_scratch[2];
+      }
+    }
+    if (!detile_blocker) {
+      outcome = frame_generator_executor_execute(
+          &g_state.fg_executor, exec);
+      if (tiled && outcome.synthesized) {
+        const std::uint64_t logical_bytes =
+            static_cast<std::uint64_t>(input->pitch) *
+            input->height * 4u;
+        const DisplayGpuMode gpu = input->layout_neo
+                                       ? DisplayGpuMode::neo
+                                       : DisplayGpuMode::base;
+        if (!display_retile_frame(
+                raw_surface, gpu, g_state.fg_scratch[2],
+                logical_bytes,
+                static_cast<std::uint8_t*>(input->generated),
+                display_surface_bytes(raw_surface))) {
+          // Generated surface untouched (retile validates
+          // before storing); synthesized content must not be
+          // claimed presentable from scratch.
+          outcome.synthesized = false;
+          outcome.may_present_generated = false;
+          detile_blocker = "fg_synthesis_retile_failed";
+        }
+      }
+    }
+  }
+  if (detile_blocker) {
+    out.blocker = detile_blocker;
+    return out;
   }
   const std::uint64_t end_us =
       input->clock_us ? input->clock_us() : 0;
@@ -1749,7 +1919,8 @@ PneNrFgCalibrationResult pne_nr_runtime_fg_calibrate_cost(
   const char* gate = pne_fg_calibration_blocker(
       input->substitute_opt_in, input->synthesis_opt_in,
       input->stage1_proven, input->already_calibrated,
-      input->width, input->height, input->pitch);
+      input->width, input->height, input->pitch,
+      input->tiling_mode, input->layout_proven);
   if (gate[0] != 'n' || gate[1] != 'o' || gate[2] != 'n' ||
       gate[3] != 'e') {
     out.blocker = gate;
@@ -1766,10 +1937,23 @@ PneNrFgCalibrationResult pne_nr_runtime_fg_calibrate_cost(
     out.blocker = "fg_synthesis_cost_unproven";
     return out;
   }
-  // The exact synthesis the gate budgets: block matching,
-  // 500/500 weights, zero predictor (the bridge synthesis
-  // path's own configuration). Content is discarded by the
-  // caller; nothing here authorizes presenting it.
+  // The exact work the gate budgets: block matching, 500/500
+  // weights, zero predictor, plus de-tile/re-tile on tiled
+  // storage through the proven layout (the bridge synthesis
+  // path's own configuration). Scratch allocation is outside
+  // the timed region and reused by synthesis. Content is
+  // discarded by the caller; nothing here authorizes
+  // presenting it.
+  const bool tiled = input->tiling_mode == 0;
+  const DisplaySurface raw_surface{input->pixel_format,
+                                   input->tiling_mode,
+                                   input->width,
+                                   input->height,
+                                   input->pitch};
+  if (tiled && !display_surface_qualified(raw_surface)) {
+    out.blocker = "fg_synthesis_tiled_surface_unproven";
+    return out;
+  }
   A2R10BlockStats stats{};
   A2R10BlockSynthesisRequest request{};
   request.previous = {
@@ -1784,13 +1968,64 @@ PneNrFgCalibrationResult pne_nr_runtime_fg_calibrate_cost(
   request.previous_weight_permille = 500;
   request.current_weight_permille = 500;
   request.stats = &stats;
-  const std::uint64_t begin_us = input->clock_us();
-  A2R10Result result;
+  const char* detile_blocker = nullptr;
+  std::uint64_t begin_us = 0;
+  std::uint64_t end_us = 0;
+  A2R10Result result = A2R10Result::ok;
   {
     StateLock lock;
-    result = a2r10_synthesize_blocks(request);
+    const std::uint64_t logical_bytes =
+        static_cast<std::uint64_t>(input->pitch) *
+        input->height * 4u;
+    if (tiled && !fg_scratch_ensure(logical_bytes))
+      detile_blocker = "fg_synthesis_scratch_unavailable";
+    if (!detile_blocker) {
+      begin_us = input->clock_us();
+      if (tiled) {
+        const DisplayGpuMode gpu = input->layout_neo
+                                       ? DisplayGpuMode::neo
+                                       : DisplayGpuMode::base;
+        const std::uint64_t raw_bytes =
+            display_surface_bytes(raw_surface);
+        if (!display_detile_frame(
+                raw_surface, gpu,
+                static_cast<const std::uint8_t*>(
+                    input->previous),
+                raw_bytes, g_state.fg_scratch[0],
+                logical_bytes) ||
+            !display_detile_frame(
+                raw_surface, gpu,
+                static_cast<const std::uint8_t*>(input->current),
+                raw_bytes, g_state.fg_scratch[1],
+                logical_bytes)) {
+          detile_blocker = "fg_synthesis_detile_failed";
+        } else {
+          request.previous.pixels = g_state.fg_scratch[0];
+          request.current.pixels = g_state.fg_scratch[1];
+          request.output.pixels = g_state.fg_scratch[2];
+        }
+      }
+      if (!detile_blocker) {
+        result = a2r10_synthesize_blocks(request);
+        if (tiled && result == A2R10Result::ok) {
+          const DisplayGpuMode gpu = input->layout_neo
+                                         ? DisplayGpuMode::neo
+                                         : DisplayGpuMode::base;
+          if (!display_retile_frame(
+                  raw_surface, gpu, g_state.fg_scratch[2],
+                  logical_bytes,
+                  static_cast<std::uint8_t*>(input->generated),
+                  display_surface_bytes(raw_surface)))
+            detile_blocker = "fg_synthesis_retile_failed";
+        }
+      }
+      end_us = input->clock_us();
+    }
   }
-  const std::uint64_t end_us = input->clock_us();
+  if (detile_blocker) {
+    out.blocker = detile_blocker;
+    return out;
+  }
   if (result != A2R10Result::ok || !begin_us ||
       end_us <= begin_us) {
     out.blocker = result != A2R10Result::ok
