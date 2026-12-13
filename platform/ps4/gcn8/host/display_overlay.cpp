@@ -529,4 +529,101 @@ std::uint32_t display_overlay_draw_offsets(
     }
   return written;
 }
+bool display_overlay_build_sorted_writes(
+    const DisplaySurface& s, DisplayGpuMode gpu,
+    const Rgba8Staging& staging, std::uint32_t x0,
+    std::uint32_t y0, std::uint32_t w, std::uint32_t h,
+    DisplayOverlayWrite* out_writes, std::uint32_t capacity,
+    std::uint32_t* out_count) noexcept {
+  if (out_count) *out_count = 0;
+  if (!staging.pixels || !out_writes || !out_count || w == 0 ||
+      h == 0 || !display_surface_qualified(s) ||
+      x0 + w > s.width || y0 + h > s.height ||
+      x0 + w > staging.width || y0 + h > staging.height)
+    return false;
+  std::uint32_t count = 0;
+  for (std::uint32_t row = 0; row < h; ++row)
+    for (std::uint32_t col = 0; col < w; ++col) {
+      const std::uint32_t x = x0 + col, y = y0 + row;
+      const std::uint8_t* p =
+          staging.pixels + y * staging.stride_bytes + x * 4;
+      if (p[3] == 0) continue;
+      if (p[3] != 255 || count >= capacity) return false;
+      const std::uint64_t off = display_pixel_offset(s, gpu, x, y);
+      if (off == kInvalidOffset || off > 0xffffffffull)
+        return false;
+      const std::uint32_t rgba = p[0] | p[1] << 8 | p[2] << 16 |
+                                 255u << 24;
+      const std::uint32_t packed =
+          display_pack_pixel(s.pixel_format, rgba);
+      if (!packed) return false;
+      out_writes[count++] = DisplayOverlayWrite{
+          static_cast<std::uint32_t>(off), packed};
+    }
+  // Heap sort by offset: allocation-free and no STL sort
+  // (the PRX cannot pull the threading-support headers).
+  // This runs once per raster/layout, never per flip.
+  for (std::uint32_t start = count / 2; start > 0; --start) {
+    std::uint32_t root = start - 1;
+    for (;;) {
+      std::uint32_t child = root * 2 + 1;
+      if (child >= count) break;
+      if (child + 1 < count &&
+          out_writes[child].offset < out_writes[child + 1].offset)
+        ++child;
+      if (!(out_writes[root].offset < out_writes[child].offset))
+        break;
+      const DisplayOverlayWrite tmp = out_writes[root];
+      out_writes[root] = out_writes[child];
+      out_writes[child] = tmp;
+      root = child;
+    }
+  }
+  for (std::uint32_t end = count; end > 1; --end) {
+    const DisplayOverlayWrite tmp = out_writes[0];
+    out_writes[0] = out_writes[end - 1];
+    out_writes[end - 1] = tmp;
+    std::uint32_t root = 0;
+    const std::uint32_t heap = end - 1;
+    for (;;) {
+      std::uint32_t child = root * 2 + 1;
+      if (child >= heap) break;
+      if (child + 1 < heap &&
+          out_writes[child].offset < out_writes[child + 1].offset)
+        ++child;
+      if (!(out_writes[root].offset < out_writes[child].offset))
+        break;
+      const DisplayOverlayWrite swap = out_writes[root];
+      out_writes[root] = out_writes[child];
+      out_writes[child] = swap;
+      root = child;
+    }
+  }
+  for (std::uint32_t i = 1; i < count; ++i)
+    if (out_writes[i].offset <= out_writes[i - 1].offset)
+      return false;
+  *out_count = count;
+  return count != 0;
+}
+std::uint32_t display_overlay_draw_sorted_writes(
+    const DisplaySurface& s, std::uint8_t* buffer,
+    std::uint64_t buffer_bytes,
+    const DisplayOverlayWrite* writes,
+    std::uint32_t count) noexcept {
+  if (!buffer || !writes || count == 0 ||
+      !display_surface_qualified(s))
+    return 0;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    if (static_cast<std::uint64_t>(writes[i].offset) +
+            kBytesPerPixel >
+        buffer_bytes)
+      return 0;
+    if (i && writes[i].offset <= writes[i - 1].offset) return 0;
+  }
+  volatile std::uint32_t* base =
+      reinterpret_cast<volatile std::uint32_t*>(buffer);
+  for (std::uint32_t i = 0; i < count; ++i)
+    base[writes[i].offset / kBytesPerPixel] = writes[i].packed;
+  return count;
+}
 }  // namespace pne::gcn8

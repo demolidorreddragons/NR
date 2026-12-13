@@ -31,6 +31,27 @@ extern "C" {
 #define PNE_AUDITED_STAGE_PATH \
   "/data/GoldHEN/ps4_neural_engine_packed_stage.bin"
 
+// DLSZIKA ceded pair staged by nr-stage-audited-export
+// (separate from the packed stage above: export_verify
+// missing names the packed file, never this pair). Exact
+// size + SHA-256 pins from the evidenced manifest/weights;
+// the pinned manifest is the 106-block / 157-tensor graph,
+// so verifying its digest verifies that identity. This
+// proves staged-file identity only -- dispatch stays gated
+// on attrs/wiring/weight-order evidence.
+#define PNE_DLSZIKA_BLOCKS 106u
+#define PNE_DLSZIKA_TENSORS 157u
+#define PNE_DLSZIKA_MANIFEST_BYTES 82095ull
+#define PNE_DLSZIKA_MANIFEST_SHA256_HEX \
+  "8a6db9b9565b0cd98447837f75bd074b8d428588340fdd2196ae2a6f730a9a64"
+#define PNE_DLSZIKA_MANIFEST_PATH \
+  "/data/GoldHEN/ps4_neural_engine_dlszika_manifest.json"
+#define PNE_DLSZIKA_WEIGHTS_BYTES 147695410ull
+#define PNE_DLSZIKA_WEIGHTS_SHA256_HEX \
+  "836f445d06ecd2e59bb9f17b84b91c143396fd76ccda1c9dc7fe81d5edd548f4"
+#define PNE_DLSZIKA_WEIGHTS_PATH \
+  "/data/GoldHEN/ps4_neural_engine_dlszika_weights.bin"
+
 typedef struct PneSha256 {
   uint32_t state[8];
   uint64_t total;
@@ -179,6 +200,18 @@ static inline int pne_export_verifier_init_audited(
     PneExportVerifier* v) {
   return pne_export_verifier_init(v, PNE_AUDITED_STAGE_BYTES,
                                   PNE_AUDITED_STAGE_SHA256_HEX);
+}
+
+static inline int pne_dlszika_manifest_verifier_init(
+    PneExportVerifier* v) {
+  return pne_export_verifier_init(v, PNE_DLSZIKA_MANIFEST_BYTES,
+                                  PNE_DLSZIKA_MANIFEST_SHA256_HEX);
+}
+
+static inline int pne_dlszika_weights_verifier_init(
+    PneExportVerifier* v) {
+  return pne_export_verifier_init(v, PNE_DLSZIKA_WEIGHTS_BYTES,
+                                  PNE_DLSZIKA_WEIGHTS_SHA256_HEX);
 }
 
 static inline int pne_export_verifier_feed(PneExportVerifier* v,

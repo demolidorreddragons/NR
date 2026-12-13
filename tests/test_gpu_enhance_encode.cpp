@@ -54,6 +54,15 @@ int main() {
                want_candidates[i]);
     // Scratch bounds every candidate footprint.
     assert(PNE_GPU_ENHANCE_PROBE_SCRATCH_DWORDS > 13u);
+    // SetCsShader candidates: observed device extent 15,
+    // budget 25, both in bytes. Arm verdict stays exact-25.
+    assert(PNE_GPU_ENHANCE_SET_SIZE_CANDIDATES == 4u);
+    const uint32_t want_set[] = {15u, 25u, 60u, 100u};
+    for (uint32_t i = 0; i < 4u; ++i)
+        assert(kPneGpuEnhanceSetSizeCandidates[i] == want_set[i]);
+    assert(PNE_GPU_ENHANCE_SET_PROBE_SCRATCH_DWORDS >= 25u);
+    assert(pne_gpu_enhance_encode_ok(0, 15u, 0, 12u, 1, 1) ==
+           0);  // device extent: probe, never arm as-is
 
     // Extent: nothing written (the device disp= zero case,
     // now sentinel) measures 0, not a plausible packet.

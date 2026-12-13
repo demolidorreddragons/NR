@@ -136,4 +136,39 @@ std::uint32_t display_overlay_draw_offsets(
     std::uint64_t buffer_bytes, const Rgba8Staging& staging,
     std::uint32_t x0, std::uint32_t y0, std::uint32_t w,
     std::uint32_t h, const std::uint32_t* offsets) noexcept;
+// Prepacked opaque write for the fast bubble blit. Device
+// 2026-12-12: the row-major cached-offset blit still took
+// 197644 us for 4513 pixels because consecutive staging
+// pixels jump between display macro-tiles; every volatile
+// 4-byte store became an isolated display-memory
+// transaction. Sorting the exact (offset, packed) pairs by
+// offset once per raster/layout makes the hot path a
+// strictly ascending store stream the write-combining
+// buffer can coalesce, with no staging read, alpha branch,
+// destination read or pack per flip.
+struct DisplayOverlayWrite {
+  std::uint32_t offset = 0;
+  std::uint32_t packed = 0;
+};
+// Build sorted opaque writes for a staging rectangle.
+// Transparent pixels are skipped; any partially transparent
+// pixel fails closed (it would need a destination read to
+// blend, which this path deliberately never does). False
+// also on unqualified geometry, insufficient capacity, an
+// unpackable pixel or a duplicate offset.
+bool display_overlay_build_sorted_writes(
+    const DisplaySurface& s, DisplayGpuMode gpu,
+    const Rgba8Staging& staging, std::uint32_t x0,
+    std::uint32_t y0, std::uint32_t w, std::uint32_t h,
+    DisplayOverlayWrite* out_writes, std::uint32_t capacity,
+    std::uint32_t* out_count) noexcept;
+// Execute prebuilt sorted writes. Every offset is range-
+// checked before the first store, so an invalid list
+// writes nothing. Returns the write count, or 0 when the
+// surface/list is invalid.
+std::uint32_t display_overlay_draw_sorted_writes(
+    const DisplaySurface& s, std::uint8_t* buffer,
+    std::uint64_t buffer_bytes,
+    const DisplayOverlayWrite* writes,
+    std::uint32_t count) noexcept;
 }  // namespace pne::gcn8

@@ -484,6 +484,15 @@ static atomic_int g_export_verified = ATOMIC_VAR_INIT(0);
 // invisible on device even when verification ran.
 static _Atomic uint64_t g_export_fed = 0;
 static atomic_int g_export_reason = ATOMIC_VAR_INIT(0);
+// DLSZIKA staged pair (manifest + weights), verified by the
+// same thread after the packed stage. Separate state/log:
+// export_verify missing is the packed stage only and must
+// never read as "DLSZIKA absent" (device 2026-12-12).
+static atomic_int g_dlszika_state = ATOMIC_VAR_INIT(0);
+static atomic_int g_dlszika_verified = ATOMIC_VAR_INIT(0);
+static _Atomic uint64_t g_dlszika_manifest_fed = 0;
+static _Atomic uint64_t g_dlszika_weights_fed = 0;
+static atomic_int g_dlszika_reason = ATOMIC_VAR_INIT(0);
 static OrbisPthread g_export_thread;
 static bool g_export_thread_started = false;
 
@@ -492,6 +501,34 @@ static uint64_t pne_now_us(void) {
  return g_frequency
      ? sceKernelGetProcessTimeCounter() * 1000000ULL / g_frequency
      : 0;
+}
+
+// Component inventory (Deniz: log all components). One
+// definition, re-logged at load, on every toggle change
+// and throttled from the flip thread after the draw: the
+// load-time line predates every klog capture, so a
+// load-only line proved nothing in a gameplay capture
+// (device 2026-12-12: no component_status in 30 s).
+// Honest states only; dlszika_export_verified is the live
+// staged-pair verdict, dispatch stays gated.
+static void log_component_status(const char* source) {
+ final_printf("component_status bubble=simple_sorted_blit_"
+  "unproven_screen pixels=probe_proven_device "
+  "shader_gpu=selftest_gated_blockers_logged "
+  "dlszika=graph106_wiring_gated_dispatch_off "
+  "dlszika_export_verified=%d dlszika_export_state=%d "
+  "fg=stage1_raw_copy_proof_stage2_synthesis_gated_"
+  "cost_unproven "
+  "export=verify_thread_packed_and_dlszika "
+  "menu=separate_pkg_unproven config=read_on_toggle_unproven "
+  "toggle=up_cross flicker=no_load_toast_input_dormant "
+  "own_flip=gated adaptive_sr=host_planning_only "
+  "installer=pkg_newer_than_installed_unproven "
+  "deploy=head_pinned "
+  "pm4=encoder_validator_driver_compare_submit_off "
+  "source=%s\n",
+  atomic_load(&g_dlszika_verified),
+  atomic_load(&g_dlszika_state), source);
 }
 
 // Read-only flip probe: only size-array values and null
@@ -581,6 +618,7 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   (unsigned long long)d.raster_runs,
   (unsigned long long)d.layout_scores,
   d.draw_delay_last_us, d.draw_delay_max_us);
+ log_component_status("flip");
 }
 
 // Record the flipped buffer for the flip-event thread.
@@ -1082,61 +1120,108 @@ static int pne_export_verify_yield(void* arg) {
  return 1;
 }
 
+// Verify one pinned file by streaming it in bounded
+// chunks. Returns verified; *fed_out/*reason_out always
+// name the exact outcome (missing/init/short/overlong/
+// digest/read-error/aborted), never a bare failure.
+static int verify_pinned_file(const char* path,
+ uint64_t expected_bytes, const char* expected_hex,
+ uint8_t* chunk, uint64_t* fed_out, int* reason_out) {
+ *fed_out = 0;
+ FILE* f = fopen(path, "rb");
+ if (!f) {
+  *reason_out = PNE_EXPORT_REASON_MISSING;
+  return 0;
+ }
+ PneExportVerifier verifier;
+ if (!pne_export_verifier_init(&verifier, expected_bytes,
+      expected_hex)) {
+  fclose(f);
+  *reason_out = PNE_EXPORT_REASON_INIT_FAILED;
+  return 0;
+ }
+ PneExportVerifyResult result;
+ pne_export_verify_stream(f, &verifier, chunk,
+  PNE_EXPORT_VERIFY_CHUNK_BYTES, pne_export_verify_yield,
+  NULL, &result);
+ fclose(f);
+ *fed_out = result.fed;
+ if (!atomic_load(&g_running)) {
+  *reason_out = PNE_EXPORT_REASON_ABORTED;
+  return 0;
+ }
+ *reason_out = pne_export_stream_reason(&result,
+  expected_bytes);
+ return result.verified;
+}
+
 static void* export_verify_thread(void* arg) {
  (void)arg;
  static uint8_t export_chunk[PNE_EXPORT_VERIFY_CHUNK_BYTES];
+ uint64_t fed = 0;
+ int reason = PNE_EXPORT_REASON_NONE;
  atomic_store(&g_export_state, 1);
- FILE* f = fopen(PNE_AUDITED_STAGE_PATH, "rb");
- if (!f) {
-  final_printf("export_verify missing path=%s\n",
-   PNE_AUDITED_STAGE_PATH);
-  atomic_store(&g_export_verified, 0);
-  atomic_store(&g_export_fed, 0);
-  atomic_store(&g_export_reason, PNE_EXPORT_REASON_MISSING);
-  atomic_store(&g_export_state, 2);
-  return NULL;
- }
- PneExportVerifier verifier;
- if (!pne_export_verifier_init_audited(&verifier)) {
-  final_printf("export_verify failed reason=init_failed path=%s\n",
-   PNE_AUDITED_STAGE_PATH);
-  fclose(f);
-  atomic_store(&g_export_verified, 0);
-  atomic_store(&g_export_fed, 0);
-  atomic_store(&g_export_reason, PNE_EXPORT_REASON_INIT_FAILED);
-  atomic_store(&g_export_state, 2);
-  return NULL;
- }
- final_printf("export_verify begin bytes=%llu\n",
-  (unsigned long long)PNE_AUDITED_STAGE_BYTES);
- PneExportVerifyResult result;
- pne_export_verify_stream(f, &verifier, export_chunk,
-  sizeof(export_chunk), pne_export_verify_yield, NULL,
-  &result);
- fclose(f);
- atomic_store(&g_export_fed, result.fed);
- if (!atomic_load(&g_running)) {
-  final_printf("export_verify aborted reason=unload fed=%llu\n",
-   (unsigned long long)result.fed);
-  atomic_store(&g_export_verified, 0);
-  atomic_store(&g_export_reason, PNE_EXPORT_REASON_ABORTED);
-  atomic_store(&g_export_state, 2);
-  return NULL;
- }
- atomic_store(&g_export_verified, result.verified);
- const int reason = pne_export_stream_reason(
-     &result, PNE_AUDITED_STAGE_BYTES);
+ final_printf("export_verify begin bytes=%llu path=%s\n",
+  (unsigned long long)PNE_AUDITED_STAGE_BYTES,
+  PNE_AUDITED_STAGE_PATH);
+ const int verified = verify_pinned_file(
+  PNE_AUDITED_STAGE_PATH, PNE_AUDITED_STAGE_BYTES,
+  PNE_AUDITED_STAGE_SHA256_HEX, export_chunk, &fed, &reason);
+ atomic_store(&g_export_fed, fed);
+ atomic_store(&g_export_verified, verified);
  atomic_store(&g_export_reason, reason);
  atomic_store(&g_export_state, 2);
- // One terminal line for every outcome (verified, short,
- // digest mismatch, overlong, read error): "done verified=0"
- // with no reason used to hide which failure happened.
- final_printf("export_verify done verified=%d fed=%llu reason=%s\n",
-  result.verified, (unsigned long long)result.fed,
+ final_printf("export_verify done verified=%d fed=%llu "
+  "reason=%s\n", verified, (unsigned long long)fed,
   pne_export_reason_name(reason));
+ if (!atomic_load(&g_running)) {
+  atomic_store(&g_dlszika_reason, PNE_EXPORT_REASON_ABORTED);
+  atomic_store(&g_dlszika_state, 2);
+  return NULL;
+ }
+ // DLSZIKA staged pair: manifest first (its pinned digest
+ // is the 106-block/157-tensor graph identity), then the
+ // weights. Both must verify; either failure names itself.
+ atomic_store(&g_dlszika_state, 1);
+ final_printf("dlszika_export begin blocks=%u tensors=%u "
+  "manifest_bytes=%llu weights_bytes=%llu\n",
+  PNE_DLSZIKA_BLOCKS, PNE_DLSZIKA_TENSORS,
+  (unsigned long long)PNE_DLSZIKA_MANIFEST_BYTES,
+  (unsigned long long)PNE_DLSZIKA_WEIGHTS_BYTES);
+ uint64_t manifest_fed = 0, weights_fed = 0;
+ int manifest_reason = PNE_EXPORT_REASON_NONE;
+ int weights_reason = PNE_EXPORT_REASON_NONE;
+ const int manifest_ok = verify_pinned_file(
+  PNE_DLSZIKA_MANIFEST_PATH, PNE_DLSZIKA_MANIFEST_BYTES,
+  PNE_DLSZIKA_MANIFEST_SHA256_HEX, export_chunk,
+  &manifest_fed, &manifest_reason);
+ atomic_store(&g_dlszika_manifest_fed, manifest_fed);
+ int weights_ok = 0;
+ if (manifest_ok && atomic_load(&g_running))
+  weights_ok = verify_pinned_file(
+   PNE_DLSZIKA_WEIGHTS_PATH, PNE_DLSZIKA_WEIGHTS_BYTES,
+   PNE_DLSZIKA_WEIGHTS_SHA256_HEX, export_chunk,
+   &weights_fed, &weights_reason);
+ atomic_store(&g_dlszika_weights_fed, weights_fed);
+ const int dlszika_verified = manifest_ok && weights_ok;
+ const int dlszika_reason = !manifest_ok ? manifest_reason
+  : (!atomic_load(&g_running) ? PNE_EXPORT_REASON_ABORTED
+     : weights_reason);
+ atomic_store(&g_dlszika_verified, dlszika_verified);
+ atomic_store(&g_dlszika_reason, dlszika_reason);
+ atomic_store(&g_dlszika_state, 2);
+ final_printf("dlszika_export done verified=%d blocks=%u "
+  "tensors=%u manifest_fed=%llu weights_fed=%llu "
+  "manifest_reason=%s weights_reason=%s reason=%s "
+  "dispatch=0\n", dlszika_verified, PNE_DLSZIKA_BLOCKS,
+  PNE_DLSZIKA_TENSORS,
+  (unsigned long long)manifest_fed,
+  (unsigned long long)weights_fed,
+  pne_export_reason_name(manifest_reason),
+  pne_export_reason_name(weights_reason),
+  pne_export_reason_name(dlszika_reason));
  return NULL;
 }
-
 // v15 pixels probe: decoupled from the bubble gate (v13
 // never logged pixels_probe because the gate never became
 // ready). Runs on every flip event once its own inputs
@@ -1224,6 +1309,7 @@ static void run_pixels_probe(PnePixelsProbe *pixels_probe,
 // line must not consume scanout window ahead of the write.
 static void log_export_status_once(void) {
  static int export_status_logged = 0;
+ static int dlszika_status_logged = 0;
  if (atomic_load(&g_export_state) == 2 && !export_status_logged) {
   export_status_logged = 1;
   final_printf("export_verify status state=2 verified=%d "
@@ -1231,6 +1317,18 @@ static void log_export_status_once(void) {
    atomic_load(&g_export_verified),
    (unsigned long long)atomic_load(&g_export_fed),
    pne_export_reason_name(atomic_load(&g_export_reason)));
+ }
+ if (atomic_load(&g_dlszika_state) == 2 &&
+     !dlszika_status_logged) {
+  dlszika_status_logged = 1;
+  final_printf("dlszika_export status state=2 verified=%d "
+   "blocks=%u tensors=%u manifest_fed=%llu "
+   "weights_fed=%llu reason=%s dispatch=0\n",
+   atomic_load(&g_dlszika_verified), PNE_DLSZIKA_BLOCKS,
+   PNE_DLSZIKA_TENSORS,
+   (unsigned long long)atomic_load(&g_dlszika_manifest_fed),
+   (unsigned long long)atomic_load(&g_dlszika_weights_fed),
+   pne_export_reason_name(atomic_load(&g_dlszika_reason)));
  }
 }
 
@@ -2587,6 +2685,30 @@ static void gpu_enhance_encode_probe(void) {
  }
 }
 
+// Diagnostic only, never submitted: re-encode SetCsShader
+// into sentinel scratch at each candidate size and log
+// result + written extent + head. Device size=25 wrote
+// extent=15; this closes footprint/size-unit in one run.
+static void gpu_enhance_set_encode_probe(void) {
+ for (uint32_t i = 0;
+      i < PNE_GPU_ENHANCE_SET_SIZE_CANDIDATES; ++i) {
+  uint32_t scratch[PNE_GPU_ENHANCE_SET_PROBE_SCRATCH_DWORDS];
+  pne_gpu_enhance_encode_fill_sentinel(
+   scratch, PNE_GPU_ENHANCE_SET_PROBE_SCRATCH_DWORDS);
+  const uint32_t size = kPneGpuEnhanceSetSizeCandidates[i];
+  const int32_t result = sceGnmSetCsShader(
+   scratch, size, g_gpu_enhance_t.stage_registers);
+  final_printf("gpu_enhance_set_encode_probe size=%u "
+   "result=%d extent=%u head=%08x %08x %08x %08x "
+   "tail14=%08x tail15=%08x tail24=%08x\n",
+   size, result,
+   pne_gpu_enhance_encode_extent(
+    scratch, PNE_GPU_ENHANCE_SET_PROBE_SCRATCH_DWORDS),
+   scratch[0], scratch[1], scratch[2], scratch[3],
+   scratch[14], scratch[15], scratch[24]);
+ }
+}
+
 // Pre-stage + arm the enhance dispatch DCB (input thread).
 // DCB layout: driver SetCsShader (25) + user-data
 // SET_SH_REG (10) + driver DispatchDirect (12) + proven
@@ -2679,6 +2801,7 @@ static void gpu_hook_arm_enhance(void) {
  if (!pne_gpu_enhance_encode_ok(set_result, set_extent,
       dispatch_result, dispatch_extent, fence_ok,
       guard_intact)) {
+  gpu_enhance_set_encode_probe();
   gpu_enhance_encode_probe();
   final_printf("gpu_hook_submit arm_failed stage=enhance "
    "blocker=%s set=%d dispatch=%d fence_ok=%d\n",
@@ -3282,6 +3405,8 @@ static void *input_thread(void *arg) {
         nr_combo_down ? 1 : 0, flags,
         pne_nr_runtime_build_id());
     if (flags & PNE_NR_FLAG_CHANGED)
+     log_component_status("toggle");
+    if (flags & PNE_NR_FLAG_CHANGED)
      // Honest label: display write is gated until buffer
      // identity is proven, so ON means probe/diag only --
      // no bubble will appear and the image stays untouched.
@@ -3358,18 +3483,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // device proofs exist (content today is at most the
  // raw-copy proof frame, never a generated frame); menu is
  // a separate package.
- final_printf("component_status bubble=simple_code_unproven_screen "
-  "pixels=probe_proven_device shader_gpu=selftest_gated_blockers_logged "
-  "dlszika=graph106_wiring_gated_dispatch_off "
-  "fg=stage1_raw_copy_proof_stage2_synthesis_gated_"
-  "cost_unproven "
-  "export=verify_thread_staging_fixed_unproven_console "
-  "menu=separate_pkg_unproven config=read_on_toggle_unproven "
-  "toggle=up_cross flicker=no_load_toast_input_dormant "
-  "own_flip=gated adaptive_sr=host_planning_only "
-  "installer=pkg_newer_than_installed_unproven "
-  "deploy=head_pinned "
-  "pm4=encoder_validator_driver_compare_submit_off\n");
+ log_component_status("load");
  final_printf("dlszika_wiring blocks=106 resolved=310 "
   "unresolved=1 weight_refs=153 dispatch=0 "
   "blockers=attrs_empty,activation_shape,activation_source,"
@@ -3436,6 +3550,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  atomic_store(&g_export_verified, 0);
  atomic_store(&g_export_fed, 0);
  atomic_store(&g_export_reason, PNE_EXPORT_REASON_NONE);
+ atomic_store(&g_dlszika_state, 0);
+ atomic_store(&g_dlszika_verified, 0);
+ atomic_store(&g_dlszika_manifest_fed, 0);
+ atomic_store(&g_dlszika_weights_fed, 0);
+ atomic_store(&g_dlszika_reason, PNE_EXPORT_REASON_NONE);
  g_export_thread_started = false;
  if (scePthreadCreate(&g_export_thread, NULL,
       export_verify_thread, NULL, "pne_export") == 0)
@@ -3445,6 +3564,9 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
    "unverified\n");
   atomic_store(&g_export_reason, PNE_EXPORT_REASON_THREAD_FAILED);
   atomic_store(&g_export_state, 2);
+  atomic_store(&g_dlszika_reason,
+   PNE_EXPORT_REASON_THREAD_FAILED);
+  atomic_store(&g_dlszika_state, 2);
  }
  // No flip-event thread at load: it starts on toggle ON to
  // collect scanout evidence, then draws only if the bubble

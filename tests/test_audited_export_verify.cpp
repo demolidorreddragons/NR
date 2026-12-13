@@ -142,6 +142,18 @@ int main() {
     }
     CHECK(pne_export_verifier_finish(&v));
   }
+  // DLSZIKA staged pair pins: 106-block manifest + weights,
+  // separate from the packed stage.
+  CHECK(PNE_DLSZIKA_BLOCKS == 106u);
+  CHECK(PNE_DLSZIKA_TENSORS == 157u);
+  CHECK(pne_dlszika_manifest_verifier_init(&v));
+  CHECK(v.expected_bytes == 82095ull);
+  CHECK(pne_dlszika_weights_verifier_init(&v));
+  CHECK(v.expected_bytes == 147695410ull);
+  CHECK(std::strcmp(PNE_DLSZIKA_MANIFEST_PATH,
+      "/data/GoldHEN/ps4_neural_engine_dlszika_manifest.json") == 0);
+  CHECK(std::strcmp(PNE_DLSZIKA_WEIGHTS_PATH,
+      "/data/GoldHEN/ps4_neural_engine_dlszika_weights.bin") == 0);
   // Short, overlong and wrong-digest all fail closed.
   CHECK(pne_export_verifier_init_audited(&v));
   CHECK(v.expected_bytes == 147683778ull);

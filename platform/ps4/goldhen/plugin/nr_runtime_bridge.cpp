@@ -555,20 +555,25 @@ void run_enhance_pass(const DisplaySurface& surf,
   g_state.enhance_budget = next_budget;
 }
 
-// Cached bubble blit offsets (see display_overlay.h): the
-// per-flip draw used to recompute display_pixel_offset for
-// every pixel and lost the race against scanout, tearing the
-// bubble on device. Offsets depend only on surface+layout+
-// geometry, so they are built once per key and the blit
-// becomes plain indexed stores. Max bubble side: 2160px
-// height * 144 permille (largest size) = 311px.
+// Cached sorted bubble writes (see display_overlay.h).
+// Row-major cached offsets still took 197644 us on device
+// for 4513 pixels: staging order jumps between display
+// macro-tiles, so each volatile store was isolated. The
+// exact opaque (offset, packed) pairs are sorted ascending
+// once per raster/layout; the per-flip blit is then one
+// coalescible ascending store stream, no staging/destination
+// read and no blend/pack. Max bubble side: 2160px height *
+// 144 permille (largest size) = 311px.
 constexpr std::uint32_t kBubbleBlitMaxSide = 312;
 struct BubbleBlitCache {
   bool valid = false;
   DisplaySurface surf{};
   DisplayGpuMode gpu = DisplayGpuMode::neo;
   std::uint32_t x0 = 0, y0 = 0, side = 0;
-  std::uint32_t offsets[kBubbleBlitMaxSide * kBubbleBlitMaxSide]{};
+  std::uint64_t raster_generation = 0;
+  std::uint32_t count = 0;
+  DisplayOverlayWrite writes[kBubbleBlitMaxSide *
+                             kBubbleBlitMaxSide]{};
 };
 BubbleBlitCache g_bubble_blit_cache;  // single flip thread, under StateLock
 
@@ -603,6 +608,7 @@ bool g_bubble_raster_valid = false;
 // blit that stops mid-bubble is detected as partial instead
 // of counting as a drawn frame.
 std::uint32_t g_bubble_expected_written = 0;
+std::uint64_t g_bubble_raster_generation = 0;
 
 // Rasterize the bubble into staging and composite it into
 // the displayed buffer. Only the bubble's bounding rows are
@@ -674,6 +680,7 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
                         margin + col) * 4 + 3] != 0)
           ++expected;
     g_bubble_expected_written = expected;
+    ++g_bubble_raster_generation;
     g_bubble_raster_key = rkey;
     g_bubble_raster_valid = true;
   }
@@ -682,10 +689,15 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
   BubbleBlitCache& cache = g_bubble_blit_cache;
   if (!cache.valid || !same_surface(cache.surf, surf) ||
       cache.gpu != gpu || cache.x0 != margin || cache.y0 != margin ||
-      cache.side != d) {
+      cache.side != d ||
+      cache.raster_generation != g_bubble_raster_generation) {
     cache.valid = false;
-    if (!display_overlay_build_offsets(surf, gpu, margin, margin, d,
-                                       d, cache.offsets)) {
+    cache.count = 0;
+    if (!display_overlay_build_sorted_writes(
+            surf, gpu, staging, margin, margin, d, d,
+            cache.writes, kBubbleBlitMaxSide * kBubbleBlitMaxSide,
+            &cache.count) ||
+        cache.count != g_bubble_expected_written) {
       g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
       return 0;
     }
@@ -694,19 +706,21 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
     cache.x0 = margin;
     cache.y0 = margin;
     cache.side = d;
+    cache.raster_generation = g_bubble_raster_generation;
     cache.valid = true;
   }
-  const std::uint32_t written = display_overlay_draw_offsets(
-      surf, buffer, buffer_bytes, staging, margin, margin, d, d,
-      cache.offsets);
+  const std::uint32_t written =
+      display_overlay_draw_sorted_writes(surf, buffer,
+                                         buffer_bytes,
+                                         cache.writes,
+                                         cache.count);
   g_state.diag_blit_cached = 1;
   g_state.diag_written_last = written;
-  // Partial write is a failure, not a drawn frame: the blit
-  // stops at the first out-of-bounds/unpackable pixel, so
-  // written>0 used to count a truncated bubble as success
-  // (drawn_frames++, bubble_drawn logged) with no diag
-  // naming the truncation. written_last keeps the partial
-  // count as evidence; the return is 0.
+  // Incomplete write is a failure, not a drawn frame. The
+  // sorted blit range-checks every offset before the first
+  // store, so a truncated buffer writes nothing at all
+  // (written=0, DRAW_WROTE_NOTHING) instead of landing a
+  // partial bubble; any short count still fails here.
   if (!written || written != g_bubble_expected_written) {
     g_state.diag_reason = written
         ? PNE_NR_REASON_DRAW_PARTIAL
@@ -731,6 +745,7 @@ void pne_nr_runtime_reset(void) {
   // demand from their keys, so clearing them is exact.
   g_bubble_raster_valid = false;
   g_bubble_expected_written = 0;
+  g_bubble_raster_generation = 0;
   g_bubble_raster_key = BubbleRasterKey{};
   g_bubble_blit_cache = BubbleBlitCache{};
 }
