@@ -13,6 +13,31 @@ int main() {
   d.descriptor_table_addr = 0x40002000ull; d.fence_label_seen = 0;
   assert(!pne_descriptor_qualified(&d));
 
+  // Exact descriptor blocker per failure, proof order.
+  d = {0, 0, 1, 4096, 0, 0x40002000ull};
+  assert(std::strcmp(pne_descriptor_proof_blocker(&d),
+                     "none") == 0);
+  assert(std::strcmp(pne_descriptor_proof_blocker(nullptr),
+                     "descriptor_proof_input_missing") == 0);
+  d.submit_result = -1;
+  assert(std::strcmp(pne_descriptor_proof_blocker(&d),
+                     "descriptor_submit_failed") == 0);
+  d.submit_result = 0; d.done_result = -1;
+  assert(std::strcmp(pne_descriptor_proof_blocker(&d),
+                     "descriptor_submit_done_failed") == 0);
+  d.done_result = 0; d.fence_label_seen = 0;
+  assert(std::strcmp(pne_descriptor_proof_blocker(&d),
+                     "descriptor_fence_label_missing") == 0);
+  d.fence_label_seen = 1; d.pixels_checked = 4095;
+  assert(std::strcmp(pne_descriptor_proof_blocker(&d),
+                     "descriptor_pixels_incomplete") == 0);
+  d.pixels_checked = 4096; d.mismatches = 3;
+  assert(std::strcmp(pne_descriptor_proof_blocker(&d),
+                     "descriptor_pixel_mismatches") == 0);
+  d.mismatches = 0; d.descriptor_table_addr = 0x100000000ull;
+  assert(std::strcmp(pne_descriptor_proof_blocker(&d),
+                     "descriptor_table_not_low") == 0);
+
   PneSemanticsProofInput s{0, 0, 0, 1, 1};
   assert(!pne_semantics_complete(&s));
   assert(std::strcmp(pne_semantics_proof_blocker(&s),

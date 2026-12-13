@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include "pm4_direct.h"
 
 int main() {
@@ -82,6 +83,96 @@ int main() {
   gate.driver_encode_compared = 1;
   assert(!pne_pm4_may_submit(&gate));
   assert(!pne_pm4_may_submit(nullptr));
+
+  // Driver-vs-candidate comparison: synthetic driver DCB in
+  // the device layout (SetCsShader 25 + user-data 10 +
+  // DispatchDirect 12 + fence 6 = 53) whose set packets split
+  // registers differently from the candidate. Register-level
+  // compare must still agree everywhere.
+  {
+    uint32_t drv[53] = {};
+    uint32_t m = 0;
+    drv[m++] = pne_pm4_pkt3_header(PNE_PM4_OP_SET_SH_REG, 6u);
+    drv[m++] = 0x207u;  // NUM_THREAD_X.. + padding regs
+    drv[m++] = 8u; drv[m++] = 8u; drv[m++] = 1u;
+    drv[m++] = 0u; drv[m++] = 0u;
+    drv[m++] = pne_pm4_pkt3_header(PNE_PM4_OP_SET_SH_REG, 9u);
+    drv[m++] = 0x20cu;  // PGM_LO..RSRC2 in one packet
+    drv[m++] = 0x2000000u; drv[m++] = 0u;
+    drv[m++] = 0u; drv[m++] = 0u; drv[m++] = 0u; drv[m++] = 0u;
+    drv[m++] = 0x1234u; drv[m++] = 0x5678u;
+    drv[m++] = pne_pm4_pkt3_header(PNE_PM4_OP_SET_SH_REG, 7u);
+    drv[m++] = 0x214u;
+    for (int i = 0; i < 6; ++i) drv[m++] = 0u;
+    assert(m == 25u);
+    for (int i = 0; i < 10; ++i) drv[m++] = ud[i];
+    drv[m++] = pne_pm4_pkt3_header(PNE_PM4_OP_DISPATCH_DIRECT, 11u);
+    drv[m++] = 8u; drv[m++] = 8u; drv[m++] = 1u; drv[m++] = 2u;
+    for (int i = 0; i < 7; ++i) drv[m++] = 0u;
+    for (uint32_t i = n - 6u; i < n; ++i) drv[m++] = dcb[i];
+    assert(m == 53u);
+    PnePm4Compare cmp;
+    pne_pm4_compare_driver(drv, 53, dcb, n, &cmp);
+    assert(std::strcmp(cmp.blocker, "none") == 0);
+    assert(cmp.driver_packets == 6u && cmp.candidate_packets == 6u);
+    assert(cmp.regs_matched == 15u && cmp.regs_mismatched == 0u &&
+           cmp.regs_missing == 0u);
+    assert(cmp.user_data_exact && cmp.fence_exact &&
+           cmp.dispatch_groups_match &&
+           cmp.dispatch_initiator_match == 1);
+    assert(cmp.first_mismatch_index == -1);
+    // One register value differs: named, first index exact.
+    uint32_t bad[53];
+    for (int i = 0; i < 53; ++i) bad[i] = drv[i];
+    bad[15] ^= 1u;  // driver RSRC1 value dword
+    pne_pm4_compare_driver(bad, 53, dcb, n, &cmp);
+    assert(std::strcmp(cmp.blocker,
+                       "pm4_compare_regs_mismatch") == 0);
+    assert(cmp.regs_mismatched == 1u &&
+           cmp.first_mismatch_index == 6);
+    // User-data packet absent from driver: missing, not exact.
+    for (int i = 0; i < 53; ++i) bad[i] = drv[i];
+    bad[25] = pne_pm4_pkt3_header(PNE_PM4_OP_NOP, 9u);
+    pne_pm4_compare_driver(bad, 53, dcb, n, &cmp);
+    assert(std::strcmp(cmp.blocker,
+                       "pm4_compare_regs_missing") == 0);
+    assert(cmp.regs_missing == 8u && !cmp.user_data_exact);
+    // Dispatch groups differ.
+    for (int i = 0; i < 53; ++i) bad[i] = drv[i];
+    bad[36] = 9u;
+    pne_pm4_compare_driver(bad, 53, dcb, n, &cmp);
+    assert(std::strcmp(cmp.blocker,
+            "pm4_compare_dispatch_groups_mismatch") == 0);
+    assert(!cmp.dispatch_groups_match);
+    // Fence differs.
+    for (int i = 0; i < 53; ++i) bad[i] = drv[i];
+    bad[52] ^= 1u;
+    pne_pm4_compare_driver(bad, 53, dcb, n, &cmp);
+    assert(std::strcmp(cmp.blocker,
+                       "pm4_compare_fence_mismatch") == 0);
+    assert(!cmp.fence_exact);
+    // Unknown driver opcode: counted and blocks equivalence.
+    for (int i = 0; i < 53; ++i) bad[i] = drv[i];
+    bad[17] = pne_pm4_pkt3_header(0x2du, 7u);
+    pne_pm4_compare_driver(bad, 53, dcb, n, &cmp);
+    assert(cmp.driver_unknown_opcodes == 1u);
+    assert(std::strcmp(cmp.blocker,
+            "pm4_compare_driver_unknown_opcode") == 0);
+    // Sentinel-filled (never encoded) driver DCB: malformed.
+    for (int i = 0; i < 53; ++i) bad[i] = 0xA5A5A5A5u;
+    pne_pm4_compare_driver(bad, 53, dcb, n, &cmp);
+    assert(std::strcmp(cmp.blocker,
+                       "pm4_compare_driver_malformed") == 0);
+    // Invalid candidate / missing input fail closed.
+    pne_pm4_compare_driver(drv, 53, bad, 53, &cmp);
+    assert(std::strcmp(cmp.blocker,
+                       "pm4_compare_candidate_invalid") == 0);
+    pne_pm4_compare_driver(nullptr, 0, dcb, n, &cmp);
+    assert(std::strcmp(cmp.blocker,
+                       "pm4_compare_input_missing") == 0);
+    // Comparison never authorizes submit.
+    assert(!pne_pm4_may_submit(&gate));
+  }
 
   std::printf("pm4_direct ok dwords=%u packets=%u submit=0\n", n,
               packets);
