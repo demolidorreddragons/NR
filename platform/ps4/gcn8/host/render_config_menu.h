@@ -272,6 +272,17 @@ struct RenderMenuVerdict {
     TitleRenderConfig saved_config;
 };
 
+// Human-readable value of one menu row for the pending
+// config ("4X", "BALANCED", "UNLOCKED", "ON", "50%", "+10",
+// "85C", "DEEP LENS", "100%", "APPLY", "DEFAULT", "EXIT").
+// The raster draws this next to the label: a bare percent bar
+// cannot tell Desempenho from Equilibrado or Off from Auto.
+// Invalid enum values read "INVALID", never a guessed name.
+// Returns false (empty out) on a null/too-small buffer.
+bool render_menu_row_value_text(const TitleRenderConfig& config,
+                                RenderMenuRow row, char* out,
+                                std::size_t capacity) noexcept;
+
 bool render_menu_open(RenderMenuState* state,
                       const RenderConfigStore* store,
                       std::uint64_t title_key) noexcept;

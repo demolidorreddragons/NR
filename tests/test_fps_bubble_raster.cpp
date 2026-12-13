@@ -314,5 +314,41 @@ int main() {
             assert(a != b);
         }
     }
+    // Menu values are drawn as text on the right side of
+    // each row: changing only the multiplier changes pixels
+    // in the value area, and the font scale grows with the
+    // panel (2160p glyphs are not the 360p glyphs).
+    {
+        std::vector<std::uint8_t> a(1920 * 1080 * 4, 0);
+        std::vector<std::uint8_t> b(1920 * 1080 * 4, 0);
+        Rgba8Staging sa{a.data(), 1920, 1080, 1920 * 4};
+        Rgba8Staging sb{b.data(), 1920, 1080, 1920 * 4};
+        RenderMenuState menu;
+        menu.open = true;
+        menu.row = RenderMenuRow::multiplier;
+        menu.pending = universal_default_render_config(1);
+        assert(render_menu_rasterize(menu, &sa) > 0);
+        menu.pending.multiplier = 10;
+        assert(render_menu_rasterize(menu, &sb) > 0);
+        // Value area of row 0: right half of the panel.
+        const std::uint32_t panel_w = 1920 / 3;
+        const std::uint32_t x0 = 1920 / 32;
+        const std::uint32_t y0 = 1080 / 16;
+        const std::uint32_t row_h = 1080 / 24;
+        bool value_differs = false;
+        bool value_white = false;
+        for (std::uint32_t y = y0; y < y0 + row_h; ++y)
+            for (std::uint32_t x = x0 + panel_w / 2;
+                 x < x0 + panel_w; ++x) {
+                const std::size_t at = (y * 1920 + x) * 4;
+                if (a[at] != b[at] || a[at + 1] != b[at + 1] ||
+                    a[at + 2] != b[at + 2])
+                    value_differs = true;
+                if (a[at] == 255 && a[at + 1] == 255 &&
+                    a[at + 2] == 255)
+                    value_white = true;
+            }
+        assert(value_white && value_differs);
+    }
     return 0;
 }

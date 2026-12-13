@@ -552,6 +552,87 @@ CededError load_ceded_model(const char* mp, const char* wp, bool profile,
        m.weights_sha256 != kCededWeightsSha256))
     return fail(CededError::profile_mismatch,
                 "106 blocks / 157 tensors / DLSS-NR 310.8.3 profile");
+  if (profile) {
+    // The profile is the exact graph measured in discovery
+    // (docs/DLSZIKA.md), not just its counts: a manifest with
+    // 106 arbitrary blocks and 157 arbitrary tensors summing
+    // to the same total must not read as profile-verified.
+    // Every fact below was emitted by that discovery: op
+    // counts, empty attrs, topo_order 0..105, node 104 named
+    // "block70" feeding output_block, the 3 input / 1 output
+    // tensors with their shapes, and the container framing
+    // (lexicographic slices, first offset 67, gaps of
+    // 16 + len(next name), every record reference+40, extent
+    // 147695434, the single blend_scale owner mismatch).
+    bool graph_ok = true;
+    for (std::uint64_t i = 0; i < m.topo_order.size(); i++)
+      if (m.topo_order[i] != i) graph_ok = false;
+    std::uint64_t conv = 0, attention = 0, linear = 0,
+                  layernorm = 0, input = 0, output = 0;
+    bool block70_named = false, output_edge = false;
+    for (auto& b : m.blocks) {
+      if (b.attrs_count != 0) graph_ok = false;
+      if (b.op == "Conv") conv++;
+      else if (b.op == "Attention") attention++;
+      else if (b.op == "Linear") linear++;
+      else if (b.op == "LayerNorm") layernorm++;
+      else if (b.op == "Input") input++;
+      else if (b.op == "Output") output++;
+      else graph_ok = false;
+      if (b.id == 104 && b.name == "block70")
+        block70_named = true;
+      if (b.name == "output_block")
+        for (auto& ref : b.inputs)
+          if (ref == "block70") output_edge = true;
+    }
+    graph_ok = graph_ok && conv == 64 && attention == 16 &&
+               linear == 16 && layernorm == 8 && input == 1 &&
+               output == 1 && block70_named && output_edge;
+    std::uint64_t weights = 0, inputs = 0, outputs = 0;
+    auto io_ok = [&](const char* name, std::int64_t block_id,
+                     bool is_input,
+                     std::vector<std::uint64_t> shape) {
+      for (auto& t : m.tensors)
+        if (t.name == name)
+          return t.block_id == block_id &&
+                 t.is_input == is_input &&
+                 t.is_output == !is_input && !t.is_weight &&
+                 t.shape == shape;
+      return false;
+    };
+    for (auto& t : m.tensors) {
+      weights += t.is_weight ? 1 : 0;
+      inputs += t.is_input ? 1 : 0;
+      outputs += t.is_output ? 1 : 0;
+    }
+    graph_ok = graph_ok && weights == 153 && inputs == 3 &&
+               outputs == 1 &&
+               io_ok("input_color", -1, true, {1, 3, 1080, 1920}) &&
+               io_ok("input_depth", -1, true, {1, 1, 1080, 1920}) &&
+               io_ok("input_motion_vectors", -1, true,
+                     {1, 2, 1080, 1920}) &&
+               io_ok("output_color", 71, false,
+                     {1, 3, 2160, 3840});
+    CededDerivation derivation;
+    graph_ok = graph_ok && ceded_derive(m, &derivation) &&
+               derivation.weight_tensors == 153 &&
+               derivation.reference_matched == 153 &&
+               derivation.delta_plus40 == 153 &&
+               derivation.delta_zero == 0 &&
+               derivation.delta_other == 0 &&
+               derivation.owner_mismatch == 1 &&
+               derivation.transition_records == 4 &&
+               derivation.blend_scale_records == 1 &&
+               derivation.first_offset == 67 &&
+               derivation.lexicographic_order &&
+               derivation.framing_gap_matches == 152 &&
+               derivation.framing_gaps_total == 152 &&
+               derivation.stream_extent == 147695434ull;
+    if (!graph_ok)
+      return fail(CededError::profile_mismatch,
+                  "graph/framing differs from the evidenced "
+                  "106-block DLSZIKA profile");
+  }
 
   if (wp) {
     auto w = readfile(wp, ok);
@@ -1044,13 +1125,15 @@ bool ceded_derive(const CededModel& model, CededDerivation* out) noexcept {
   struct Slice { std::uint64_t begin, end; std::string name; };
   std::vector<Slice> slices;
   std::string prev_name;
+  bool have_prev = false;
   d.lexicographic_order = true;
   for (auto& t : model.tensors) {
     if (!t.is_weight) continue;
     d.weight_tensors++;
-    if (!prev_name.empty() && !(prev_name < t.name))
+    if (have_prev && !(prev_name < t.name))
       d.lexicographic_order = false;
     prev_name = t.name;
+    have_prev = true;
     slices.push_back({t.offset, t.offset + t.size, t.name});
     CededRecordLayout l;
     if (!ceded_record_layout(t.name, &l)) {
@@ -1071,7 +1154,14 @@ bool ceded_derive(const CededModel& model, CededDerivation* out) noexcept {
             });
   if (!slices.empty()) {
     d.first_offset = slices.front().begin;
-    d.stream_extent = slices.back().end;
+    // Extent is the maximum slice end, not the end of the
+    // slice with the largest begin: a nested/overlapping
+    // slice (which the loader refuses, but derive also runs
+    // on hand-built models) must not shrink the extent.
+    d.stream_extent = 0;
+    for (auto& slice : slices)
+      if (slice.end > d.stream_extent)
+        d.stream_extent = slice.end;
     d.slices_contiguous = true;
     for (std::size_t i = 1; i < slices.size(); i++) {
       d.framing_gaps_total++;
@@ -1090,7 +1180,11 @@ bool ceded_derive(const CededModel& model, CededDerivation* out) noexcept {
       }
     }
   }
-  if (model.weights_bytes) {
+  if (model.weights_bytes &&
+      d.stream_extent <=
+          (std::uint64_t)std::numeric_limits<std::int64_t>::max() &&
+      model.weights_bytes <=
+          (std::uint64_t)std::numeric_limits<std::int64_t>::max()) {
     d.extent_minus_file =
         (std::int64_t)d.stream_extent - (std::int64_t)model.weights_bytes;
     d.extent_minus_file_valid = true;

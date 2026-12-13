@@ -377,7 +377,13 @@ static int read_config(char* input, size_t capacity, size_t* length,
     }
     *existed = 1;
     size_t n = fread(input, 1, capacity - 1, in);
-    int bad = ferror(in) || !feof(in);
+    /* Exact-fit is not oversize: a file of exactly
+       capacity-1 bytes fills the buffer without setting
+       feof, so peek one byte before refusing it. Only a
+       real extra byte (or a read error) is too large. */
+    int bad = ferror(in);
+    if (!bad && !feof(in) && fgetc(in) != EOF) bad = 1;
+    if (!bad && ferror(in)) bad = 1;
     int saved_errno = errno;
     fclose(in);
     if (bad) {
@@ -416,7 +422,10 @@ static int marker_matches(unsigned long long hash, long long bytes) {
     if (!in) return 0;
     char text[64];
     size_t n = fread(text, 1, sizeof(text) - 1, in);
-    int bad = ferror(in) || !feof(in);
+    /* Same exact-fit peek as read_config. */
+    int bad = ferror(in);
+    if (!bad && !feof(in) && fgetc(in) != EOF) bad = 1;
+    if (!bad && ferror(in)) bad = 1;
     fclose(in);
     if (bad) return 0;
     text[n] = 0;

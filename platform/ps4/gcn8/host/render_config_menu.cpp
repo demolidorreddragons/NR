@@ -492,6 +492,143 @@ bool render_config_store_deserialize(RenderConfigStore* store,
     return true;
 }
 
+bool render_menu_row_value_text(const TitleRenderConfig& config,
+                                RenderMenuRow row, char* out,
+                                std::size_t capacity) noexcept {
+    if (out == nullptr || capacity == 0) return false;
+    out[0] = '\0';
+    const char* text = nullptr;
+    char scratch[24];
+    auto percent = [&](std::uint8_t value) {
+        std::snprintf(scratch, sizeof(scratch), "%u%%",
+                      static_cast<unsigned>(value));
+        text = scratch;
+    };
+    auto on_off = [&](bool value) { text = value ? "ON" : "OFF"; };
+    switch (row) {
+        case RenderMenuRow::multiplier:
+            std::snprintf(scratch, sizeof(scratch), "%uX",
+                          static_cast<unsigned>(config.multiplier));
+            text = scratch;
+            break;
+        case RenderMenuRow::mode:
+            text = config.mode == RenderMode::performance ? "PERF"
+                   : config.mode == RenderMode::balanced ? "BALANCED"
+                   : config.mode == RenderMode::quality ? "QUALITY"
+                                                         : "INVALID";
+            break;
+        case RenderMenuRow::fps_target:
+            text = config.fps_target == FpsTarget::fps30 ? "30"
+                   : config.fps_target == FpsTarget::fps60 ? "60"
+                   : config.fps_target == FpsTarget::unlocked
+                       ? "UNLOCKED"
+                       : "INVALID";
+            break;
+        case RenderMenuRow::dynamic_resolution:
+            on_off(config.dynamic_resolution);
+            break;
+        case RenderMenuRow::temporal_strength:
+            percent(config.temporal_strength);
+            break;
+        case RenderMenuRow::tile_budget:
+            percent(config.tile_budget_percent);
+            break;
+        case RenderMenuRow::sharpness:
+            percent(config.sharpness);
+            break;
+        case RenderMenuRow::veil_reduction:
+            percent(config.veil_reduction);
+            break;
+        case RenderMenuRow::vibrance:
+            percent(config.vibrance);
+            break;
+        case RenderMenuRow::clarity:
+            percent(config.clarity);
+            break;
+        case RenderMenuRow::deep_blacks:
+            percent(config.deep_blacks);
+            break;
+        case RenderMenuRow::color_temperature:
+            std::snprintf(scratch, sizeof(scratch), "%+d",
+                          static_cast<int>(config.color_temperature));
+            text = scratch;
+            break;
+        case RenderMenuRow::image_enhance_preset:
+            text = "APPLY";
+            break;
+        case RenderMenuRow::fps_counter:
+            on_off(config.fps_counter);
+            break;
+        case RenderMenuRow::frame_prediction:
+            on_off(config.frame_prediction);
+            break;
+        case RenderMenuRow::frame_generator:
+            text = config.frame_generator ==
+                           FrameGeneratorMode::off
+                       ? "OFF"
+                   : config.frame_generator ==
+                           FrameGeneratorMode::x2
+                       ? "2X"
+                   : config.frame_generator ==
+                           FrameGeneratorMode::automatic
+                       ? "AUTO"
+                       : "INVALID";
+            break;
+        case RenderMenuRow::temperature_display:
+            on_off(config.temperature_display);
+            break;
+        case RenderMenuRow::temperature_alert:
+            std::snprintf(scratch, sizeof(scratch), "%uC",
+                          static_cast<unsigned>(
+                              config.temperature_alert_c));
+            text = scratch;
+            break;
+        case RenderMenuRow::bubble_style: {
+            static const char* const kStyleNames[] = {
+                "DEEP LENS", "INCLINED", "NEON CYAN", "SUNSET",
+                "FROSTED",   "DOUBLE RING", "GREEN DASH",
+                "PURPLE PINK", "LIGHT AMBER", "STRONG FRAME",
+                "SIMPLE"};
+            static_assert(sizeof(kStyleNames) /
+                                  sizeof(kStyleNames[0]) ==
+                              static_cast<std::size_t>(
+                                  BubbleStyle::count),
+                          "one name per bubble style");
+            const auto style =
+                static_cast<std::size_t>(config.bubble_style);
+            text = style < sizeof(kStyleNames) /
+                               sizeof(kStyleNames[0])
+                       ? kStyleNames[style]
+                       : "INVALID";
+            break;
+        }
+        case RenderMenuRow::bubble_size: {
+            const std::uint8_t percent_value =
+                bubble_size_percent(config.bubble_size_index);
+            if (percent_value == 0) {
+                text = "INVALID";
+            } else {
+                percent(percent_value);
+            }
+            break;
+        }
+        case RenderMenuRow::reset_default:
+            text = "DEFAULT";
+            break;
+        case RenderMenuRow::close:
+            text = "EXIT";
+            break;
+        case RenderMenuRow::count:
+            text = "INVALID";
+            break;
+    }
+    if (text == nullptr) return false;
+    const std::size_t length = std::strlen(text);
+    if (length + 1 > capacity) return false;
+    std::memcpy(out, text, length + 1);
+    return true;
+}
+
 bool render_menu_open(RenderMenuState* state,
                       const RenderConfigStore* store,
                       std::uint64_t title_key) noexcept {

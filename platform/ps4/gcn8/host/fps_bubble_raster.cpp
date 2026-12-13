@@ -416,7 +416,7 @@ std::uint32_t row_value_percent(const TitleRenderConfig& c,
         case RenderMenuRow::deep_blacks: return c.deep_blacks;
         case RenderMenuRow::color_temperature:
             return static_cast<std::uint32_t>(c.color_temperature + 100) / 2;
-        case RenderMenuRow::image_enhance_preset: return 100;
+        case RenderMenuRow::image_enhance_preset: return 0;  // action row
         case RenderMenuRow::fps_counter: return c.fps_counter ? 100 : 0;
         case RenderMenuRow::frame_prediction:
             return c.frame_prediction ? 100 : 0;
@@ -440,6 +440,11 @@ std::uint32_t row_value_percent(const TitleRenderConfig& c,
         case RenderMenuRow::count: return 0;
     }
     return 0;
+}
+std::uint32_t row_value_percent_clamped(
+    const TitleRenderConfig& c, RenderMenuRow row) noexcept {
+    const std::uint32_t pct = row_value_percent(c, row);
+    return pct > 100 ? 100 : pct;
 }
 }  // namespace
 
@@ -469,22 +474,40 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
                       static_cast<std::size_t>(
                           RenderMenuRow::count),
                   "one label per menu row");
-    const std::uint32_t label_w = panel_w * 55 / 100;
-    const std::uint32_t bar_area = panel_w - label_w - 8;
+    // Label left, value text right, percent bar as a thin
+    // strip along the row bottom. The value is the point:
+    // a bar alone cannot tell PERF from BALANCED, OFF from
+    // AUTO, or 30 from UNLOCKED. Font scale follows the row
+    // height (the old fixed scale 2 was 6x10 px glyphs on a
+    // 2160p panel), shrunk until the longest label and the
+    // longest value ("STRONG FRAME") both fit their areas.
+    const std::uint32_t label_w = panel_w * 52 / 100;
+    const std::uint32_t value_w = panel_w - label_w - 8;
+    std::uint32_t scale = row_h / 14;
+    if (scale < 1) scale = 1;
+    if (scale > 8) scale = 8;
+    while (scale > 1 &&
+           (overlay_text_width("BUBBLE STYLE", scale) > label_w ||
+            overlay_text_width("STRONG FRAME", scale) > value_w ||
+            5 * scale > row_h))
+        --scale;
+    const std::uint32_t bar_h = row_h >= 12 ? 3 : 1;
     std::uint32_t written = 0;
     for (std::uint32_t r = 0; r < rows; ++r) {
         const bool selected =
             r == static_cast<std::uint32_t>(menu.row);
-        const std::uint32_t pct = row_value_percent(
-            menu.pending, static_cast<RenderMenuRow>(r));
-        const std::uint32_t bar_w = bar_area * pct / 100;
-        for (std::uint32_t y = y0 + r * row_h;
-             y < y0 + (r + 1) * row_h; ++y)
+        const auto row = static_cast<RenderMenuRow>(r);
+        const std::uint32_t pct =
+            row_value_percent_clamped(menu.pending, row);
+        const std::uint32_t bar_w = value_w * pct / 100;
+        const std::uint32_t row_y = y0 + r * row_h;
+        for (std::uint32_t y = row_y; y < row_y + row_h; ++y)
             for (std::uint32_t x = x0; x < x0 + panel_w; ++x) {
-                const bool in_bar = x >= x0 + label_w + 4 &&
-                                    x < x0 + label_w + 4 + bar_w &&
-                                    y >= y0 + r * row_h + 1 &&
-                                    y < y0 + (r + 1) * row_h - 1;
+                const bool in_bar =
+                    x >= x0 + label_w + 4 &&
+                    x < x0 + label_w + 4 + bar_w &&
+                    y >= row_y + row_h - bar_h - 1 &&
+                    y < row_y + row_h - 1;
                 if (in_bar)
                     put(s, x, y, 240, 240, 245);
                 else if (selected)
@@ -493,14 +516,22 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
                     put(s, x, y, 16, 16, 20);
                 ++written;
             }
-        // Row label, vertically centered, clipped to label area.
-        const std::uint32_t scale = row_h >= 14 ? 2 : 1;
-        if (overlay_text_width(kLabels[r], scale) <= label_w &&
-            5 * scale <= row_h)
-            overlay_text_rasterize(
-                s, x0 + 4,
-                y0 + r * row_h + (row_h - 5 * scale) / 2, scale,
-                kLabels[r], 255, 255, 255);
+        if (5 * scale > row_h) continue;
+        const std::uint32_t text_y =
+            row_y + (row_h - 5 * scale) / 2;
+        if (overlay_text_width(kLabels[r], scale) <= label_w)
+            overlay_text_rasterize(s, x0 + 4, text_y, scale,
+                                   kLabels[r], 255, 255, 255);
+        char value[24];
+        if (render_menu_row_value_text(menu.pending, row, value,
+                                       sizeof(value))) {
+            const std::uint32_t text_w =
+                overlay_text_width(value, scale);
+            if (text_w <= value_w)
+                overlay_text_rasterize(
+                    s, x0 + panel_w - 4 - text_w, text_y, scale,
+                    value, 255, 255, 255);
+        }
     }
     return written;
 }
