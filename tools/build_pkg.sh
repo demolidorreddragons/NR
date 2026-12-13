@@ -9,7 +9,7 @@ OUT="$ROOT/dist/pkg"
 TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
 PKGTOOL="${PKGTOOL_CORE:-$TOOLS/PkgTool.Core}"
 TITLE_ID="PNEU00001"
-APP_VERSION="${APP_VERSION:-01.13}"
+APP_VERSION="${APP_VERSION:-01.14}"
 if [[ ! "$APP_VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
   echo "APP_VERSION must use Sony XX.YY format (for example 01.01)." >&2
   exit 1
@@ -20,11 +20,11 @@ fi
 # docs/PKG_INSTALLER.md). A menu PKG must be strictly newer
 # than both, so a rebuilt PKG never reuses a claimed version.
 APP_VERSION_NUM=$((10#${APP_VERSION%.*} * 100 + 10#${APP_VERSION#*.}))
-if [[ "$APP_VERSION_NUM" -le 112 ]]; then
-  echo "APP_VERSION $APP_VERSION is not newer than installed 01.10 / PKG 017 01.12; refusing to build a downgrade/same-version full-base PKG." >&2
+if [[ "$APP_VERSION_NUM" -le 113 ]]; then
+  echo "APP_VERSION $APP_VERSION is not newer than installed PKG 018 01.13; refusing to build a downgrade/same-version full-base PKG." >&2
   exit 1
 fi
-echo "APP_VERSION: $APP_VERSION (installed audited: 01.10, PKG 017 claimed 01.12)"
+echo "APP_VERSION: $APP_VERSION (installed PKG 018 claimed 01.13)"
 CONTENT_ID="IV0000-PNEU00001_00-PS4NEURALENG0000"
 # Release number is embedded in the user-facing PKG filename and preserved by the PS4 bridge.
 # The bridge clears its persistent workspace before downloading this build's artifact.
@@ -121,9 +121,9 @@ sfo FORMAT Utf8 4 obs
 sfo CONTENT_ID Utf8 48 "$CONTENT_ID"
 sfo DOWNLOAD_DATA_SIZE Integer 4 0
 sfo SYSTEM_VER Integer 4 1020
-# User-facing name: DLSZIKA experimental 0.18 is PKG 018;
-# APP_VER/VERSION above stay the internal 01.13.
-sfo TITLE Utf8 128 "DLSZIKA experimental 0.18"
+# User-facing name: DLSZIKA experimental 0.19 is PKG 019;
+# APP_VER/VERSION above stay the internal 01.14.
+sfo TITLE Utf8 128 "DLSZIKA experimental 0.19"
 sfo TITLE_ID Utf8 12 "$TITLE_ID"
 sfo VERSION Utf8 8 "$APP_VERSION"
 
@@ -150,7 +150,7 @@ test -n "$pkg" && test -s "$pkg"
 numbered_pkg="$OUT/PS4-Neural-Engine-${PKG_NUMBER}.pkg"
 cp "$pkg" "$numbered_pkg"
 pkg="$numbered_pkg"
-echo "PKG_NUMBER: $PKG_NUMBER (DLSZIKA experimental 0.18, APP_VER $APP_VERSION)"
+echo "PKG_NUMBER: $PKG_NUMBER (DLSZIKA experimental 0.19, APP_VER $APP_VERSION)"
 echo "VALIDATION_STAGE: checking PKG hashes and signatures"
 "$PKGTOOL" pkg_validate --verbose "$pkg"
 echo "VALIDATION_STAGE: PKG hash/signature check passed"
