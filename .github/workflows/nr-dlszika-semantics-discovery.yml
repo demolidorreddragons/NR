@@ -1,0 +1,44 @@
+name: NR DLSZIKA semantics discovery (read-only)
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type DISCOVER-DLSZIKA-SEMANTICS
+        required: true
+permissions:
+  contents: read
+jobs:
+  discover:
+    if: inputs.confirm == 'DISCOVER-DLSZIKA-SEMANTICS'
+    runs-on: [self-hosted, Windows, X64, ps4-lan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Discover semantics from manifest weights DLL strings (read-only)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = $null
+          foreach ($candidate in @('py', 'python', 'python3')) {
+            $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+            if ($cmd) { $python = $cmd.Source; break }
+          }
+          if (-not $python) { throw 'python_not_found on ps4-lan runner' }
+          $base = "$env:USERPROFILE\Desktop\NR\models"
+          $manifest = "$base\test\manifest.json"
+          $weights = "$base\test\weights.bin"
+          $dll = "$base\original\nvngx_dlssnr.dll"
+          foreach ($path in @($manifest, $weights)) {
+            if (-not (Test-Path -LiteralPath $path)) { throw "missing: $path" }
+          }
+          $args = @('tools/dlszika_semantics_discovery.py',
+                    '--manifest', $manifest, '--weights', $weights,
+                    '--out', 'dlszika-semantics-discovery.json')
+          if (Test-Path -LiteralPath $dll) { $args += @('--dll', $dll) }
+          & $python @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload verdict JSON only (no weights, no DLLs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: nr-dlszika-semantics-discovery
+          path: dlszika-semantics-discovery.json
+          if-no-files-found: error
