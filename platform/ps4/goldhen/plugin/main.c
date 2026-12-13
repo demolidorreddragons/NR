@@ -33,6 +33,7 @@
 #include "fg_substitute_flip.h"
 #include "fg_pipeline.h"
 #include "fg_submit_history.h"
+#include "fg_pair_coherence.h"
 #include "nr_runtime_bridge.h"
 #include "../../../../installer/fnv1a64.h"
 #include "plugin_common.h"
@@ -524,12 +525,12 @@ static void log_component_status(const char* source) {
  final_printf("component_status bubble=round_proven_77532b8_"
   "small_readable_default_size_unproven_screen "
   "pixels=probe_proven_device "
-  "shader_gpu=dcb_stream_crc_pm4_compare_gated_"
-  "mismatches_qualified_unproven_device "
+  "shader_gpu=dcb_stream_final_regs_crc_pm4_compare_"
+  "gated_mismatches_qualified_unproven_device "
   "dlszika=graph106_wiring_gated_dispatch_off "
   "dlszika_export_verified=%d dlszika_export_state=%d "
   "fg=stage1_substitute_submit_history_pair_stage2_"
-  "detile_layout_decision_cost_pixels_coherent0_"
+  "detile_layout_decision_cost_queued_pair_coherence_"
   "no_present_unproven "
   "export=verify_thread_packed_and_dlszika "
   "menu=install_once_configure_only_menu_only_unproven "
@@ -1406,6 +1407,31 @@ static void run_pixels_probe(PnePixelsProbe *pixels_probe,
  }
 }
 
+// Sampled tile checksums of both FG pair buffers
+// (fg_pair_coherence.h): five 64x64 tiles per buffer,
+// read before synthesis and re-read after; any change
+// discards the synthesized content unarmed.
+static int fg_pair_checksums(const void *previous,
+ const void *current, uint32_t pitch, uint32_t width,
+ uint32_t height,
+ uint64_t sums[PNE_FG_PAIR_TILES_PER_BUFFER * 2u]) {
+ const void *buffers[2] = {previous, current};
+ for (uint32_t b = 0; b < 2u; ++b) {
+  if (!buffers[b]) return 0;
+  for (uint32_t t = 0; t < PNE_FG_PAIR_TILES_PER_BUFFER; ++t) {
+   uint32_t tile_x = 0, tile_y = 0;
+   if (!pne_fg_pair_tile_origin(width, height, t,
+        &tile_x, &tile_y) ||
+       !pne_pixels_tile_checksum(
+        (const uint8_t*)buffers[b], pitch, width, height,
+        tile_x, tile_y, PNE_FG_PAIR_TILE, PNE_FG_PAIR_TILE,
+        &sums[b * PNE_FG_PAIR_TILES_PER_BUFFER + t]))
+    return 0;
+  }
+ }
+ return 1;
+}
+
 // Re-log the terminal export verdict once, in the flip
 // thread, on the first processed flip after the export
 // thread finishes (state==2). The export thread's own line
@@ -1513,6 +1539,9 @@ static void *flip_event_thread(void *arg) {
  int fg_layout_neo = 0;
  const char *fg_decision_blocker = "fg_decision_mode_off";
  const char *fg_pair_blocker = "fg_submit_history_missing";
+ int fg_pixels_coherent = 0;
+ const char *fg_coherence_blocker =
+  "fg_pair_coherence_not_evaluated";
  pthread_mutex_lock(&g_fg_substitute_lock);
  pne_fg_substitute_init(&g_fg_substitute);
  pthread_mutex_unlock(&g_fg_substitute_lock);
@@ -1979,6 +2008,7 @@ static void *flip_event_thread(void *arg) {
       "cost_us=%llu cost_blocker=%s interval_us=%llu "
       "budget_us=%llu pixels=%ux%u tiling=%d layout=%d "
       "decision=%s pair=%s pixels_coherent=0 "
+      "coherence=fg_pair_coherence_not_evaluated "
       "may_present_generated=0 gen=%llu\n",
       fg_substitute_opt_in, fg_synthesis_opt_in,
       (unsigned long long)fg_measured_cost_us,
@@ -2142,6 +2172,11 @@ static void *flip_event_thread(void *arg) {
    own_flip_opt_in = fg_opt_ins.own_flip;
    fg_synthesis_opt_in = fg_opt_ins.synthesis;
    fg_substitute_opt_in = fg_opt_ins.substitute;
+   // Coherence verdict is per-flip evidence; never let a
+   // stale coherent=1 from an earlier flip/generation
+   // reach the fg_stage log or the synthesis gate.
+   fg_pixels_coherent = 0;
+   fg_coherence_blocker = "fg_pair_coherence_not_evaluated";
    if (own_surface.prepared &&
        own_surface.generation != disp.generation &&
        own_flip_exec.state == PNE_OWN_FLIP_IDLE) {
@@ -2323,6 +2358,32 @@ static void *flip_event_thread(void *arg) {
     }
     const int decision_authorized =
         !strcmp(fg_decision_blocker, "none");
+    // Queued-pair coherence (fg_pair_coherence.h): the
+    // evidence path pixels_coherent never had. Evaluated
+    // only on the synthesis path (both opt-ins, stage-1
+    // proven, pair identity ok); every other flip keeps
+    // the not-evaluated verdict and pixels_coherent=0.
+    uint64_t fg_pair_sums_before[
+        PNE_FG_PAIR_TILES_PER_BUFFER * 2u] = {0};
+    fg_pixels_coherent = 0;
+    fg_coherence_blocker = "fg_pair_coherence_not_evaluated";
+    if (fg_synthesis_opt_in == 1 && prior_proven && pair_ok) {
+     const int sums_ok = fg_pair_checksums(
+      disp.buffers[prev_rel], disp.buffers[curr_rel],
+      disp.attr.pitchInPixel, disp.attr.width,
+      disp.attr.height, fg_pair_sums_before);
+     const PneFgPairCoherenceInput coherence_in = {
+      pair_ok,
+      pixels_probe.coherent &&
+       pixels_probe.probe_generation == disp.generation,
+      disp.start, disp.num, pair.previous.index,
+      pair.current.index, st.currentBuffer,
+      st.numFlipPending, st.numGpuFlipPending, sums_ok};
+     fg_coherence_blocker =
+         pne_fg_pair_coherence_blocker(&coherence_in);
+     fg_pixels_coherent =
+         !strcmp(fg_coherence_blocker, "none");
+    }
     // Synthesis starts next flip after calibration (it just
     // consumed this interval). A gate-blocked attempt retries
     // on a later pair instead of burning stage 2 for the
@@ -2361,20 +2422,41 @@ static void *flip_event_thread(void *arg) {
       pne_fg_calibrated_cost_us(fg_measured_cost_us,
        disp.attr.tilingMode, fg_layout_proven),
       fg_synthesis_opt_in, 1,
-      // pixels_coherent stays 0: submitted pair identity is
-      // proven above, but GPU completion of the queued N-1
-      // frame has no coherent-capture proof yet (the pixels
-      // probe proves presented pairs only). Identity and
-      // layout are real evidence held here; the decision is
-      // the evidence verdict computed above.
-      0,
+      // pixels_coherent is the queued-pair proof above
+      // (fg_pair_coherence.h), never assumed: pair still
+      // queued, GPU flip queue drained, presented probe
+      // coherent, checksums readable. Identity and layout
+      // are real evidence held here; the decision is the
+      // evidence verdict computed above.
+      fg_pixels_coherent,
       gate.identity_proven && gate.scanout_proven,
       fg_layout_proven, fg_layout_neo, decision_authorized,
       0, prior_proven, prior_proven,
       1, fg_substitute_opt_in, prior_proven, prior_proven,
       prior_real_index, pne_now_us};
-     const PneNrFgSynthesisResult fg =
+     PneNrFgSynthesisResult fg =
          pne_nr_runtime_fg_synthesize(&fg_in);
+     // Stability across the synthesis window: a pair buffer
+     // that changed while synthesis read it (writer the
+     // queue evidence missed) discards the content unarmed
+     // and does not burn a synthesis attempt.
+     if (fg.synthesized) {
+      uint64_t fg_pair_sums_after[
+          PNE_FG_PAIR_TILES_PER_BUFFER * 2u] = {0};
+      if (!fg_pair_checksums(disp.buffers[prev_rel],
+           disp.buffers[curr_rel], disp.attr.pitchInPixel,
+           disp.attr.width, disp.attr.height,
+           fg_pair_sums_after) ||
+          !pne_fg_pair_checksums_stable(fg_pair_sums_before,
+           fg_pair_sums_after)) {
+       fg.synthesized = 0;
+       fg.may_present_generated = 0;
+       fg.blocker =
+           "fg_synthesis_pair_changed_during_synthesis";
+       fg_pixels_coherent = 0;
+       fg_coherence_blocker = fg.blocker;
+      }
+     }
      if (fg.synthesized ||
          !strncmp(fg.blocker, "fallback_", 9))
       ++fg_synthesis_attempts;
@@ -2385,7 +2467,8 @@ static void *flip_event_thread(void *arg) {
        "synthesized=%d may_present_generated=%d "
        "blocks=%u/%u/%u measured_us=%llu pair=%llu/%llu "
        "indices=%d/%d submit=%llu layout=%d decision=%s "
-       "gen=%llu\n",
+       "pixels_coherent=%d coherence=%s pending=%d "
+       "gpu_pending=%d gen=%llu\n",
        fg.blocker, fg.synthesized, fg.may_present_generated,
        fg.blocks_total, fg.blocks_matched, fg.blocks_fallback,
        (unsigned long long)fg.measured_synthesis_us,
@@ -2393,7 +2476,9 @@ static void *flip_event_thread(void *arg) {
        (unsigned long long)pair.current.sequence,
        pair.previous.index, pair.current.index,
        (unsigned long long)next_submit, fg_layout_proven,
-       fg_decision_blocker,
+       fg_decision_blocker, fg_pixels_coherent,
+       fg_coherence_blocker, st.numFlipPending,
+       st.numGpuFlipPending,
        (unsigned long long)disp.generation);
      }
      last_fg_synthesis_blocker = fg.blocker;
@@ -2552,6 +2637,10 @@ static void *flip_event_thread(void *arg) {
      else if (disp.attr.tilingMode == 0 && !fg_layout_proven)
       effective_synthesis_blocker =
           "fg_synthesis_tiled_surface_unproven";
+     else if (!fg_pixels_coherent &&
+              strcmp(fg_coherence_blocker,
+                     "fg_pair_coherence_not_evaluated"))
+      effective_synthesis_blocker = fg_coherence_blocker;
      else if (!fg_measured_cost_us)
       effective_synthesis_blocker =
           "fg_synthesis_cost_unproven";
@@ -2581,7 +2670,8 @@ static void *flip_event_thread(void *arg) {
      "substitute_opt_in=%d synthesis_opt_in=%d "
      "cost_us=%llu cost_blocker=%s interval_us=%llu "
      "budget_us=%llu pixels=%ux%u tiling=%d layout=%d "
-     "decision=%s pair=%s pixels_coherent=0 "
+     "decision=%s pair=%s pixels_coherent=%d "
+     "coherence=%s pending=%d gpu_pending=%d "
      "may_present_generated=%d gen=%llu\n",
      (stage1_proven || stage2_done)
                    ? "proven_raw_copy_only"
@@ -2596,6 +2686,8 @@ static void *flip_event_thread(void *arg) {
      disp.attr.width, disp.attr.height,
      disp.attr.tilingMode, fg_layout_proven,
      fg_decision_blocker, fg_pair_blocker,
+     fg_pixels_coherent, fg_coherence_blocker,
+     st.numFlipPending, st.numGpuFlipPending,
      stage2_done ? 1 : 0,
      (unsigned long long)disp.generation);
     }
@@ -3182,7 +3274,8 @@ static void gpu_hook_arm_enhance(void) {
  // Packet-stream verdict: extents prove length, not PM4.
  // The DCB arms only if it also tiles exactly, carries our
  // user-data/fence byte-identical, one dispatch with the
- // self-test grid, and PGM_LO == the stage register.
+ // self-test grid, and the final NUM_THREAD/PGM/RSRC/
+ // USER_DATA register state == the staged values.
  uint32_t expected_fence[PNE_GPU_ENHANCE_FENCE_DWORDS];
  (void)pne_nr_runtime_gpu_probe_build_dcb(
   (uint64_t)(uintptr_t)gpu_hook_label(), expected_fence);
@@ -3190,7 +3283,7 @@ static void gpu_hook_arm_enhance(void) {
   pne_gpu_enhance_dcb_validate(
    dcb, g_gpu_enhance_t.user_data_dcb, expected_fence,
    g_gpu_enhance_t.groups_x, g_gpu_enhance_t.groups_y,
-   g_gpu_enhance_t.stage_registers[0]);
+   g_gpu_enhance_t.stage_registers);
  final_printf("gpu_enhance_encode set=%d set_extent=%u "
   "set0=%08x set_pad=%08x dispatch=%d dispatch_extent=%u "
   "pad_ok=%d fence_ok=%d guard=%d dcb_valid=%d "

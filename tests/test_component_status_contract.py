@@ -105,9 +105,13 @@ class ComponentStatus(unittest.TestCase):
         # (#169/#172) is host proof; mismatches=0 and
         # descriptor qualified still need the console.
         self.assertIn("mismatches_qualified_unproven_device", s)
-        # FG: the named remaining blocker is pixels
-        # coherence, and no generated frame has presented.
-        self.assertIn("pixels_coherent0_", s)
+        # FG: queued-pair coherence is the evidence path
+        # (not a hardcoded pixels_coherent=0), and no
+        # generated frame has presented.
+        self.assertIn("queued_pair_coherence_", s)
+        self.assertIn("pne_fg_pair_coherence_blocker(", s)
+        self.assertIn("fg_synthesis_pair_changed_during_synthesis", s)
+        self.assertNotIn("pixels_coherent stays 0", s)
         self.assertIn("no_present_unproven", s)
         # DLSZIKA dispatch stays off in the status line.
         self.assertIn("dlszika=graph106_wiring_gated_dispatch_off", s)
@@ -125,7 +129,7 @@ class ComponentStatus(unittest.TestCase):
         self.assertNotIn("simple_pending_buffer_unproven_screen", d)
         for token in ["diameter_px=155", "mismatches=0",
                       "qualified=1", "dcb_valid=1",
-                      "pixels_coherent=0",
+                      "pixels_coherent=", "coherence=",
                       "fg_synthesis_pixels_unproven",
                       "may_present_generated",
                       "verified=1", "dispatch",
