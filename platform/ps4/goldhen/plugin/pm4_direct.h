@@ -8,8 +8,8 @@ extern "C" {
 // PM4-direct candidate encoder/validator, shared by plugin
 // main.c (C) and host tests. Inspired by direct-PM4 GPU work
 // on PS4 (Garlic LLM class): build command packets ourselves
-// instead of depending only on sceGnmDispatchDirect, whose
-// footprint is still unproven on device (9/12/13 dwords).
+// instead of depending only on sceGnmDispatchDirect
+// (device 2026-12-13: reserved 9, written 7).
 //
 // Honesty boundary: SET_SH_REG (0x76) and EVENT_WRITE_EOP
 // (0x47) encodings and the COMPUTE_USER_DATA_2 offset are
@@ -30,6 +30,7 @@ extern "C" {
 #define PNE_PM4_OP_NOP 0x10u
 #define PNE_PM4_OP_DISPATCH_DIRECT 0x15u
 #define PNE_PM4_OP_EVENT_WRITE_EOP 0x47u
+#define PNE_PM4_OP_EVENT_WRITE 0x46u
 #define PNE_PM4_OP_SET_SH_REG 0x76u
 
 // GFX8 SH register byte addresses (see header note).
@@ -308,6 +309,7 @@ static inline void pne_pm4_compare_driver(
     else if (opcode != PNE_PM4_OP_SET_SH_REG &&
              opcode != PNE_PM4_OP_NOP &&
              opcode != PNE_PM4_OP_DISPATCH_DIRECT &&
+             opcode != PNE_PM4_OP_EVENT_WRITE &&
              opcode != PNE_PM4_OP_EVENT_WRITE_EOP)
       ++out->driver_unknown_opcodes;
     i += total;

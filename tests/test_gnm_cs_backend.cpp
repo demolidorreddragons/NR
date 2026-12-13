@@ -53,7 +53,7 @@ int main() {
     assert(plan.user_data_register == 0x00B908u);   // USER_DATA_2
     assert(plan.user_data_value == 0x80000000u);
     assert(plan.threads_x == 32 && plan.threads_y == 16);
-    assert(plan.cmdbuf_dwords == 41);
+    assert(plan.cmdbuf_dwords == 38);  // 25 + 9 reserved + 4 user-data
 
     // Fail-closed mutations.
     auto bad = sb; bad[0x24 + 11] = 1;  // BASE, not NEO
