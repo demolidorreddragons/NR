@@ -213,3 +213,26 @@ vereditos. A geometria das quatro transições
 `9d08f41`) fixa dims espaciais/skips só de 48/56/62/66; attrs
 seguem vazios, ativação/wiring/pré-pós/ordem interna seguem
 não declarados e o dispatch segue gated.
+
+## Gate de perfil exato e log honesto (2026-12-13)
+
+`load_ceded_model(..., require_ceded_profile=true)` não aceita
+mais só as contagens: exige o grafo medido na discovery —
+ops Input/Conv×64/Attention×16/Linear×16/LayerNorm×8/Output,
+`attrs` vazios em 106/106, `topo_order` 0..105, nó 104
+`block70` alimentando `output_block`, as 3 entradas e a saída
+com nomes/shapes/`block_id` evidenciados e o framing do
+container (lexicográfico, primeiro offset 67, gaps
+`16 + len(nome)`, 153/153 registros em referência+40, extent
+147695434, único `owner_mismatch` do `blend_scale`). Um
+manifesto com 106 blocos/157 tensores arbitrários somando o
+mesmo total agora é `profile_mismatch`, não "verificado".
+Isso continua sem provar wiring de ativação, attrs,
+pré/pós nem ordem interna: dispatch segue gated.
+
+No plugin, a linha `dlszika_wiring ...` é derivada no host do
+manifesto pinado, não medida no console: ela agora sai junto
+do `component_status` (load/toggle/flip, então aparece na
+captura de gameplay) rotulada `host_pinned_manifest=1
+source=...`, em vez de uma linha só no load que predatava
+toda captura de klog e parecia medição do aparelho.

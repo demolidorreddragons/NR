@@ -7,6 +7,7 @@
 #include "render_config_menu.h"
 
 #include <cassert>
+#include <string>
 #include <cstring>
 
 using namespace pne::gcn8;
@@ -564,6 +565,62 @@ int main() {
         to = fps_counter_update(&ts, tc, 16667,
                                 TemperatureSample{true, 720});
         assert(!to.temperature_display && !to.temperature_known);
+    }
+    // Menu row values are readable text, not just a bar:
+    // mode/FG/FPS names, percents, signed temperature.
+    {
+        TitleRenderConfig vc = universal_default_render_config(42);
+        char buf[24];
+        auto value = [&](RenderMenuRow row) {
+            assert(render_menu_row_value_text(vc, row, buf,
+                                              sizeof(buf)));
+            return std::string(buf);
+        };
+        assert(value(RenderMenuRow::multiplier) == "4X");
+        assert(value(RenderMenuRow::mode) == "BALANCED");
+        vc.mode = RenderMode::performance;
+        assert(value(RenderMenuRow::mode) == "PERF");
+        vc.mode = RenderMode::quality;
+        assert(value(RenderMenuRow::mode) == "QUALITY");
+        assert(value(RenderMenuRow::fps_target) == "60");
+        vc.fps_target = FpsTarget::unlocked;
+        assert(value(RenderMenuRow::fps_target) == "UNLOCKED");
+        assert(value(RenderMenuRow::dynamic_resolution) == "ON");
+        vc.dynamic_resolution = false;
+        assert(value(RenderMenuRow::dynamic_resolution) == "OFF");
+        assert(value(RenderMenuRow::temporal_strength) == "50%");
+        assert(value(RenderMenuRow::tile_budget) == "100%");
+        vc.color_temperature = -30;
+        assert(value(RenderMenuRow::color_temperature) == "-30");
+        vc.color_temperature = 20;
+        assert(value(RenderMenuRow::color_temperature) == "+20");
+        assert(value(RenderMenuRow::image_enhance_preset) ==
+               "APPLY");
+        assert(value(RenderMenuRow::frame_generator) == "AUTO");
+        vc.frame_generator = FrameGeneratorMode::x2;
+        assert(value(RenderMenuRow::frame_generator) == "2X");
+        vc.frame_generator = FrameGeneratorMode::off;
+        assert(value(RenderMenuRow::frame_generator) == "OFF");
+        assert(value(RenderMenuRow::temperature_alert) == "85C");
+        assert(value(RenderMenuRow::bubble_style) == "DEEP LENS");
+        vc.bubble_style = BubbleStyle::simple;
+        assert(value(RenderMenuRow::bubble_style) == "SIMPLE");
+        assert(value(RenderMenuRow::bubble_size) == "100%");
+        vc.bubble_size_index = 9;
+        assert(value(RenderMenuRow::bubble_size) == "200%");
+        assert(value(RenderMenuRow::reset_default) == "DEFAULT");
+        assert(value(RenderMenuRow::close) == "EXIT");
+        // Invalid values never get a guessed name.
+        vc.mode = static_cast<RenderMode>(9);
+        assert(value(RenderMenuRow::mode) == "INVALID");
+        vc.bubble_size_index = 42;
+        assert(value(RenderMenuRow::bubble_size) == "INVALID");
+        char tiny[3];
+        vc.mode = RenderMode::balanced;
+        assert(!render_menu_row_value_text(
+            vc, RenderMenuRow::mode, tiny, sizeof(tiny)));
+        assert(!render_menu_row_value_text(
+            vc, RenderMenuRow::multiplier, nullptr, 24));
     }
     return 0;
 }

@@ -543,6 +543,19 @@ static void log_component_status(const char* source) {
   "source=%s\n",
   atomic_load(&g_dlszika_verified),
   atomic_load(&g_dlszika_state), source);
+ // DLSZIKA wiring numbers are derived on host from the
+ // pinned manifest (discovery 2026-12-12), not measured on
+ // this console: label them host_pinned_manifest=1 so the
+ // line never reads as a device measurement. Re-logged with
+ // component_status (load/toggle/flip): the old load-only
+ // line predated every klog capture, same as the original
+ // component_status failure. Dispatch stays gated.
+ final_printf("dlszika_wiring blocks=106 resolved=311 "
+  "unresolved=0 weight_refs=153 block_refs=1 dispatch=0 "
+  "host_pinned_manifest=1 "
+  "blockers=attrs_empty,activation_shape,activation_source,"
+  "kernel_geometry,weight_internal_order,pre_post_process "
+  "source=%s\n", source);
 }
 
 // Read-only flip probe: only size-array values and null
@@ -3993,10 +4006,6 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // raw-copy proof frame, never a generated frame); menu is
  // a separate package.
  log_component_status("load");
- final_printf("dlszika_wiring blocks=106 resolved=311 "
-  "unresolved=0 weight_refs=153 block_refs=1 dispatch=0 "
-  "blockers=attrs_empty,activation_shape,activation_source,"
-  "kernel_geometry,weight_internal_order,pre_post_process\n");
  // Flicker guard proof line: load does no visual work. Any
  // future load-time toast/hook/thread must update this line
  // and the contract test, or the klog claim becomes false.

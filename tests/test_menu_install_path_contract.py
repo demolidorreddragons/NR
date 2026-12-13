@@ -46,6 +46,11 @@ for token in ("ps4_neural_engine_pkg_installed.txt",
               "menu aberto mesmo assim"):
     assert token in installer, token
 assert installer.rindex("run_menu()") > installer.index("install_code = 2")
+# Exact-fit files are not oversize: read_config and the
+# marker reader peek one byte instead of trusting feof
+# after a full-buffer fread (capacity-1 bytes exactly).
+assert installer.count("fgetc(in) != EOF") >= 2
+assert "Exact-fit is not oversize" in installer
 print("menu install path contract PASS")
 
 # One shared FNV-1a fingerprint: installer marker, menu save

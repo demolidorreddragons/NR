@@ -476,6 +476,137 @@ int main() {
           ceded_find_segment(l48b, "transition_projection")->offset ==
               fa->size + fb->size);
   }
+  {  // Profile gate: exact evidenced graph, not just counts.
+     // Synthetic manifest shaped like the discovery graph
+     // (op counts, attrs empty, topo 0..105, node 104 named
+     // block70 -> output_block, IO shapes, lex framing with
+     // first offset 67 and reference+40 records). It is not
+     // the ceded manifest; it proves the gate mechanics.
+    auto profile_manifest = [&](const std::string& mutate) {
+      std::string ops[106];
+      ops[0] = "Input";
+      ops[104] = "Conv";
+      ops[105] = "Output";
+      int conv = 63, attention = 16, linear = 16, layernorm = 8;
+      for (int i = 1; i < 104; i++) {
+        if (conv) { ops[i] = "Conv"; conv--; }
+        else if (attention) { ops[i] = "Attention"; attention--; }
+        else if (linear) { ops[i] = "Linear"; linear--; }
+        else { ops[i] = "LayerNorm"; layernorm--; }
+      }
+      if (mutate == "op") ops[90] = "Conv";  // was Linear
+      std::string text = "{\"blocks\":[";
+      for (int i = 0; i < 106; i++) {
+        if (i) text += ",";
+        std::string name = i == 0    ? "input_block"
+                           : i == 104 ? "block70"
+                           : i == 105 ? "output_block"
+                                      : "node" + std::to_string(i);
+        std::string inputs = i == 105 ? "[\"block70\"]" : "[]";
+        std::string outputs =
+            i == 0 ? "[\"input_color\"]"
+                   : i == 105 ? "[\"output_color\"]" : "[]";
+        std::string attrs =
+            mutate == "attrs" && i == 3 ? "[1]" : "[]";
+        text += "{\"name\":\"" + name + "\",\"op_type\":\"" +
+                ops[i] + "\",\"block_id\":" + std::to_string(i) +
+                ",\"inputs\":" + inputs +
+                ",\"outputs\":" + outputs +
+                ",\"attrs\":" + attrs + "}";
+      }
+      text += "],\"max_dispatch_threads\":1024"
+              ",\"max_intermediate_size\":67108864"
+              ",\"model_name\":\"DLSS-NR\""
+              ",\"source_commit\":\"9d08f41\",\"tensors\":[";
+      const auto ref_sizes =
+          pne::gcn8::packed_reference_layout_sizes();
+      std::vector<std::pair<std::string, std::uint64_t>> recs(
+          ref_sizes.begin(), ref_sizes.end());
+      std::sort(recs.begin(), recs.end());
+      std::uint64_t off = mutate == "framing" ? 68 : 67;
+      bool first = true;
+      for (auto& kv : recs) {
+        CededRecordLayout l;
+        CHECK(ceded_record_layout(kv.first, &l));
+        if (!first) off += 16 + kv.first.size();
+        first = false;
+        const std::uint64_t size = kv.second + 40;
+        text += "{\"block_id\":" +
+                std::to_string(l.param == "blend_scale" ? 0
+                                                        : l.owner) +
+                ",\"dtype\":\"float16\",\"is_input\":false"
+                ",\"is_intermediate\":false,\"is_output\":false"
+                ",\"is_weight\":true,\"layout\":\"nchw\",\"name\":\"" +
+                kv.first + "\",\"offset\":" + std::to_string(off) +
+                ",\"shape\":[" + std::to_string(size / 2) +
+                "],\"size\":" + std::to_string(size) + "},";
+        off += size;
+      }
+      auto io = [&](const char* name, int block_id, bool is_input,
+                    const char* shape, std::uint64_t size) {
+        text += "{\"block_id\":" + std::to_string(block_id) +
+                ",\"dtype\":\"float16\",\"is_input\":" +
+                (is_input ? "true" : "false") +
+                ",\"is_intermediate\":false,\"is_output\":" +
+                (is_input ? "false" : "true") +
+                ",\"is_weight\":false,\"layout\":\"nchw\",\"name\":\"" +
+                name + "\",\"offset\":0,\"shape\":" + shape +
+                ",\"size\":" + std::to_string(size) + "},";
+      };
+      io("input_color", -1, true, "[1,3,1080,1920]",
+         3ull * 1080 * 1920 * 2);
+      io("input_depth", -1, true,
+         mutate == "io" ? "[1,2,1080,1920]" : "[1,1,1080,1920]",
+         1080ull * 1920 * 2);
+      io("input_motion_vectors", -1, true, "[1,2,1080,1920]",
+         2ull * 1080 * 1920 * 2);
+      io("output_color", 71, false, "[1,3,2160,3840]",
+         3ull * 2160 * 3840 * 2);
+      text.pop_back();  // trailing comma
+      text += "],\"topo_order\":[";
+      for (int i = 0; i < 106; i++) {
+        if (i) text += ",";
+        int v = i;
+        if (mutate == "topo" && i == 1) v = 2;
+        if (mutate == "topo" && i == 2) v = 1;
+        text += std::to_string(v);
+      }
+      text += "],\"total_weights_size\":147689898"
+              ",\"version_major\":310,\"version_minor\":8"
+              ",\"version_patch\":3,\"weights_sha256\":\"" +
+              std::string(kCededWeightsSha256) + "\"}";
+      return text;
+    };
+    write_manifest(profile_manifest(""));
+    CHECK(load_ceded_model(mp.string().c_str(), nullptr, true,
+                           &m, &d) == CededError::none);
+    CHECK(m.ceded_profile_verified);
+    // Same counts/totals, one evidenced fact changed: the
+    // profile must refuse every mutant.
+    for (const char* mutate : {"op", "attrs", "io", "framing",
+                               "topo"}) {
+      write_manifest(profile_manifest(mutate));
+      CHECK(load_ceded_model(mp.string().c_str(), nullptr, true,
+                             &m, &d) ==
+            CededError::profile_mismatch);
+      CHECK(!m.ceded_profile_verified);
+    }
+  }
+  {  // Derive extent is the maximum slice end, even when a
+     // nested slice has the largest begin (hand-built model;
+     // the loader itself refuses overlapping slices).
+    CededModel nm;
+    nm.weights_bytes = 1000;
+    nm.tensors.push_back({"block0.layer0.layer", 0, "float16",
+                          "nchw", {1}, 0, 1000, false, false,
+                          false, true});
+    nm.tensors.push_back({"block1.layer0.layer", 1, "float16",
+                          "nchw", {1}, 900, 10, false, false,
+                          false, true});
+    CededDerivation nd;
+    CHECK(ceded_derive(nm, &nd));
+    CHECK(nd.stream_extent == 1000 && nd.extent_minus_file == 0);
+  }
   printf("ceded_neural: %d checks PASSED transition48_cpu_us=%lld "
          "macs=%llu\n",
          checks, (long long)us, (unsigned long long)cost.macs);
