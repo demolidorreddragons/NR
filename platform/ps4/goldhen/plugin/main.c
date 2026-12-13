@@ -3515,6 +3515,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  g_flip_thread_started = false;
  g_export_thread_started = false;
  pne_nr_runtime_reset();
+ final_printf("plugin_load step=runtime_reset_done\n");
  pne_nr_runtime_set_preflight(1, 0, 0, 0, 0, 0, 0, 0);
  // Load while gated: no submit/flip detour, no config file
  // IO, no .sb prepare, no telemetry/GitHub thread, and the
@@ -3538,6 +3539,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   return -1;
  }
  g_input_thread_started = true;
+ final_printf("plugin_load step=input_thread_started\n");
  // Export verification starts here, at load, in its own
  // thread -- never gated on the toggle, flip registration or
  // bubble gate (see g_export_state). A thread-creation
@@ -3557,8 +3559,10 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  atomic_store(&g_dlszika_reason, PNE_EXPORT_REASON_NONE);
  g_export_thread_started = false;
  if (scePthreadCreate(&g_export_thread, NULL,
-      export_verify_thread, NULL, "pne_export") == 0)
+      export_verify_thread, NULL, "pne_export") == 0) {
   g_export_thread_started = true;
+  final_printf("plugin_load step=export_thread_started\n");
+ }
  else {
   final_printf("export_verify thread failed; export stays "
    "unverified\n");
@@ -3574,6 +3578,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  g_flip_thread_started = false;
  pne_nr_runtime_set_bubble_write_authorized(0);
  final_printf("flip_event thread deferred until toggle\n");
+ final_printf("plugin_load done\n");
  return 0;
 }
 

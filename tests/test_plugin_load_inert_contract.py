@@ -47,4 +47,11 @@ assert "flip_event_thread, NULL" not in load
 unload = src[src.index("plugin_unload("):]
 assert "remove_hooks();" in unload
 assert "scePthreadJoin(g_input_thread" in unload
+# Load crash 3347cc0: BubbleBlitCache writes array is
+# ~778 KiB; assigning a value-initialized temporary in
+# pne_nr_runtime_reset put it on plugin_load's stack.
+bridge_cpp = (root / "nr_runtime_bridge.cpp").read_text()
+assert "= BubbleBlitCache{}" not in bridge_cpp
+assert "plugin_load done" in load
+assert "plugin_load step=runtime_reset_done" in load
 print("plugin load registration contract PASS")
