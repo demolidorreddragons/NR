@@ -12,16 +12,20 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 build = (ROOT/"tools/build_pkg.sh").read_text()
 m = re.search(r'APP_VERSION="\$\{APP_VERSION:-(\d+)\.(\d+)\}"', build)
 assert m, "APP_VERSION default not found"
-assert (int(m.group(1)), int(m.group(2))) > (1, 11), \
-    "menu PKG must be newer than installed 01.10 and PKG 016 01.11"
+assert (int(m.group(1)), int(m.group(2))) > (1, 12), \
+    "menu PKG must be newer than installed 01.10 and PKG 017 01.12"
 assert "not newer than installed 01.10" in build
-assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) > 16
+assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) > 17
 menu = (ROOT/"installer/menu_app.cpp").read_text()
 for token in ("ps4_neural_engine_menu.log", "menu entered",
               "menu config absent", "menu config %s entries=",
               "menu config saved entries=", ".pne-bak",
               "stage=verify_rolled_back",
               "stage=rename_rolled_back",
+              "stage=backup_rename",
+              "stage=existing_unreadable",
+              "close blocked until a save lands",
+              'menu_exit(19, "submit_flip_failed")',
               "menu exit code=%d stage=%s",
               'menu_exit(0, "closed")',
               'menu_exit(18, "no_pad_timeout")',
@@ -34,8 +38,22 @@ assert "ps4_neural_engine_menu.log" in installer
 # failure still opens the menu instead of returning before it.
 for token in ("ps4_neural_engine_pkg_installed.txt",
               "PNE_MENU_ONLY_ALREADY_INSTALLED",
+              "PNE_CONFIGURE_ONLY",
               "menu only; this PKG PRX was already installed",
+              "configure only; plugins.ini repaired",
+              "show_load_notification",
+              "install marker could not be written",
               "menu aberto mesmo assim"):
     assert token in installer, token
 assert installer.rindex("run_menu()") > installer.index("install_code = 2")
 print("menu install path contract PASS")
+
+# One shared FNV-1a fingerprint: installer marker, menu save
+# log and plugin config log must use the same header, and the
+# truncated pre-018 offset must not survive in those paths.
+for rel in ("installer/main.c", "installer/menu_app.cpp",
+            "platform/ps4/goldhen/plugin/main.c"):
+    text = (ROOT/rel).read_text()
+    assert "fnv1a64.h" in text, rel
+    assert "1469598103934665603" not in text, rel
+assert "14695981039346656037" in (ROOT/"installer/fnv1a64.h").read_text()

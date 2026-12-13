@@ -9,22 +9,22 @@ OUT="$ROOT/dist/pkg"
 TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
 PKGTOOL="${PKGTOOL_CORE:-$TOOLS/PkgTool.Core}"
 TITLE_ID="PNEU00001"
-APP_VERSION="${APP_VERSION:-01.12}"
+APP_VERSION="${APP_VERSION:-01.13}"
 if [[ ! "$APP_VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
   echo "APP_VERSION must use Sony XX.YY format (for example 01.01)." >&2
   exit 1
 fi
 # Fail closed on downgrade/same-version full-base overwrite: the
-# audited installed PNEU00001 app is APP_VER 01.10 and PKG 016
+# audited installed PNEU00001 app is APP_VER 01.10, PKG 016
 # already claimed 01.11 with different bytes (see
 # docs/PKG_INSTALLER.md). A menu PKG must be strictly newer
 # than both, so a rebuilt PKG never reuses a claimed version.
 APP_VERSION_NUM=$((10#${APP_VERSION%.*} * 100 + 10#${APP_VERSION#*.}))
-if [[ "$APP_VERSION_NUM" -le 111 ]]; then
-  echo "APP_VERSION $APP_VERSION is not newer than installed 01.10 / PKG 016 01.11; refusing to build a downgrade/same-version full-base PKG." >&2
+if [[ "$APP_VERSION_NUM" -le 112 ]]; then
+  echo "APP_VERSION $APP_VERSION is not newer than installed 01.10 / PKG 017 01.12; refusing to build a downgrade/same-version full-base PKG." >&2
   exit 1
 fi
-echo "APP_VERSION: $APP_VERSION (installed audited: 01.10, PKG 016 claimed 01.11)"
+echo "APP_VERSION: $APP_VERSION (installed audited: 01.10, PKG 017 claimed 01.12)"
 CONTENT_ID="IV0000-PNEU00001_00-PS4NEURALENG0000"
 # Release number is embedded in the user-facing PKG filename and preserved by the PS4 bridge.
 # The bridge clears its persistent workspace before downloading this build's artifact.

@@ -217,6 +217,118 @@ int main() {
                 0, 15u, 0, 7u, 1, 1, 1), "none") == 0) ==
            (pne_gpu_enhance_encode_ok(0, 15u, 0, 7u, 1, 1, 1) != 0));
 
+
+    // DCB packet-stream verdict: extents prove length, not
+    // PM4. Synthetic driver DCB in the device layout (Set
+    // one contiguous SET_SH_REG NUM_THREAD_X..RSRC2 = 15,
+    // user-data ours, EVENT_WRITE + DISPATCH_DIRECT = 7,
+    // NOP pads, fence) must validate; every corruption that
+    // keeps the extents exact must still refuse to arm.
+    {
+        auto pkt3 = [](uint32_t op, uint32_t body) {
+            return (3u << 30) | ((body - 1u) << 16) | (op << 8);
+        };
+        uint32_t ud[PNE_GPU_ENHANCE_USER_DATA_DWORDS];
+        ud[0] = pkt3(0x76u, 9u); ud[1] = 0x242u;
+        for (uint32_t i = 2; i < 10u; ++i) ud[i] = 0x1000u + i;
+        uint32_t fence[PNE_GPU_ENHANCE_FENCE_DWORDS];
+        fence[0] = pkt3(0x47u, 5u);
+        for (uint32_t i = 1; i < 6u; ++i) fence[i] = 0x2000u + i;
+        uint32_t dcb[PNE_GPU_ENHANCE_DCB_DWORDS] = {};
+        uint32_t m = 0;
+        dcb[m++] = pkt3(0x76u, 14u);
+        dcb[m++] = 0x207u;  // NUM_THREAD_X..RSRC2
+        dcb[m++] = 8u; dcb[m++] = 8u; dcb[m++] = 1u;
+        dcb[m++] = 0u; dcb[m++] = 0u;
+        dcb[m++] = 0x2000000u; dcb[m++] = 0u;  // PGM_LO/HI
+        dcb[m++] = 0u; dcb[m++] = 0u; dcb[m++] = 0u; dcb[m++] = 0u;
+        dcb[m++] = 0x1234u; dcb[m++] = 0x5678u;
+        assert(m == 15u);
+        assert(pne_gpu_enhance_encode_pad_nop(dcb, 15u, 25u));
+        for (uint32_t i = 0; i < 10u; ++i) dcb[25u + i] = ud[i];
+        m = 35u;
+        dcb[m++] = pkt3(0x46u, 1u); dcb[m++] = 0x407u;
+        dcb[m++] = pkt3(0x15u, 4u);
+        dcb[m++] = 8u; dcb[m++] = 8u; dcb[m++] = 1u; dcb[m++] = 2u;
+        assert(m == 42u);
+        assert(pne_gpu_enhance_encode_pad_nop(dcb + 35u, 7u, 9u));
+        for (uint32_t i = 0; i < 6u; ++i) dcb[44u + i] = fence[i];
+        auto verdict = [&]() {
+            return pne_gpu_enhance_dcb_validate(
+                dcb, ud, fence, 8u, 8u, 0x2000000u);
+        };
+        PneGpuEnhanceDcbVerdict v = verdict();
+        assert(v.valid && std::strcmp(v.blocker, "none") == 0);
+        assert(v.packets == 7u);
+        uint32_t good[PNE_GPU_ENHANCE_DCB_DWORDS];
+        for (uint32_t i = 0; i < 50u; ++i) good[i] = dcb[i];
+        auto restore = [&]() {
+            for (uint32_t i = 0; i < 50u; ++i) dcb[i] = good[i];
+        };
+        // Zeroed dispatch packet, extent still 7: the
+        // disp=zero shape must never arm.
+        restore();
+        for (uint32_t i = 35u; i < 42u; ++i) dcb[i] = 0u;
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker,
+            "gpu_enhance_dcb_dispatch_stream_invalid") == 0);
+        // Garbage Set header, extent still 15.
+        restore(); dcb[0] = 0xDEADBEEFu;
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker, "gpu_enhance_dcb_set_stream_invalid") == 0);
+        // Packet claiming past its segment into the pad.
+        restore(); dcb[0] = pkt3(0x76u, 20u);
+        assert(!verdict().valid);
+        // Wrong PGM_LO: shader address not the staged code.
+        restore(); dcb[7] ^= 1u;
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker, "gpu_enhance_dcb_pgm_mismatch") == 0);
+        // Wrong dispatch grid.
+        restore(); dcb[38] = 9u;
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker,
+            "gpu_enhance_dcb_dispatch_groups_mismatch") == 0);
+        // Dispatch missing (flush + NOP tiling instead).
+        restore();
+        dcb[37] = pkt3(0x10u, 4u);
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker, "gpu_enhance_dcb_dispatch_missing") == 0);
+        // Second dispatch in the Set segment.
+        restore();
+        dcb[0] = pkt3(0x15u, 4u);
+        assert(!verdict().valid);
+        // Pad body nonzero / pad header wrong.
+        restore(); dcb[20] = 1u;
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker, "gpu_enhance_dcb_pad_invalid") == 0);
+        restore(); dcb[42] = 0u;
+        assert(!verdict().valid);
+        // User-data / fence altered after build.
+        restore(); dcb[27] ^= 1u;
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker,
+            "gpu_enhance_dcb_user_data_mismatch") == 0);
+        restore(); dcb[49] ^= 1u;
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker, "gpu_enhance_dcb_fence_mismatch") == 0);
+        // Null / zero inputs fail closed.
+        v = pne_gpu_enhance_dcb_validate(nullptr, ud, fence, 8u,
+                                         8u, 0x2000000u);
+        assert(!v.valid);
+        restore();
+        v = pne_gpu_enhance_dcb_validate(dcb, ud, fence, 0u, 8u,
+                                         0x2000000u);
+        assert(!v.valid);
+    }
+
     std::printf("gpu_enhance_encode ok\n");
     return 0;
 }

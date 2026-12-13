@@ -41,6 +41,7 @@ struct SbCsRegisters {
     std::uint32_t code_offset = 0;   // GCN code inside the .sb
     std::uint32_t code_bytes = 0;
     std::uint32_t scratch_bytes = 0;
+    std::uint32_t crc32 = 0;  // OrbShdr trailer CRC, verified
     bool needs_indirect_table = false;
     std::uint8_t table_start_register = 0;
 };
@@ -57,15 +58,20 @@ enum class GnmCsError {
     bad_threadgroup,
     bad_slot_table,
     bad_code_range,
+    bad_trailer,
+    bad_crc,
     bad_code_address,
     bad_table_address,
     bad_dispatch_dims,
 };
 
 // Parse the register block out of a PSBC .sb, fail-closed.
-// Mirrors the layout checks of tools/validate_psbc_sb.py that
-// bear on registers/slots; CRC/hash stay with that validator
-// and the embed manifest.
+// Mirrors tools/validate_psbc_sb.py in full, including the
+// OrbShdr trailer and the PSBC crc32_sb over code + padding
+// + trailer: the plugin dispatches this code on the GPU, so
+// a structurally plausible but corrupted blob must fail here,
+// not on the console. The embed manifest hash stays a build
+// -time check on top of this runtime one.
 GnmCsError parse_sb_cs_registers(const std::uint8_t* data,
                                  std::size_t size,
                                  SbCsRegisters* out) noexcept;

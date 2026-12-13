@@ -13,6 +13,8 @@
 #include <unistd.h>
 #include <orbis/libkernel.h>
 #include "install_decision.h"
+#include "fnv1a64.h"
+#include "plugins_ini.h"
 
 /* Retry interrupted reads without advancing only one side of a byte comparison. */
 static ssize_t read_retry(int fd, void* buffer, size_t capacity) {
@@ -43,6 +45,8 @@ static ssize_t read_block(int fd, void* buffer, size_t capacity) {
 #define DEST_BAK_TMP DEST_BAK ".pne-tmp"
 #define CONFIG "/data/GoldHEN/plugins.ini"
 #define CONFIG_TMP CONFIG ".pne-tmp"
+#define CONFIG_BAK CONFIG ".pne-bak"
+#define CONFIG_BAK_TMP CONFIG_BAK ".pne-tmp"
 #define STATUS "/data/GoldHEN/ps4_neural_engine_install.log"
 /* Proof this exact bundled PRX was installed+registered:
    later launches open the menu only (install_decision.h). */
@@ -87,29 +91,30 @@ static void write_status(const char* message) {
     close(fd);
 }
 
-/* FNV-1a 64 integrity fingerprint. Not cryptographic: it detects
-   torn/corrupted copies and identifies the backup; the byte-for-byte
-   read-back comparison in copy_prx remains the strong check. */
-#define FNV_OFFSET 1469598103934665603ULL
-#define FNV_PRIME 1099511628211ULL
+/* FNV-1a 64 integrity fingerprint (installer/fnv1a64.h, shared
+   with the menu and the plugin config proof). Not cryptographic:
+   it detects torn/corrupted copies and identifies the backup;
+   the byte-for-byte read-back comparison in copy_prx remains
+   the strong check. */
 static unsigned long long fnv_update(unsigned long long hash,
                                      const char* data, size_t length) {
-    for (size_t i = 0; i < length; ++i) {
-        hash ^= (unsigned char)data[i];
-        hash *= FNV_PRIME;
-    }
-    return hash;
+    return pne_fnv1a64_update(hash, data, length);
 }
 static int hash_file(const char* path, unsigned long long* hash_out,
                      long long* bytes_out) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
     char buffer[16384];
-    unsigned long long hash = FNV_OFFSET;
+    unsigned long long hash = PNE_FNV1A64_OFFSET;
     long long total = 0;
     for (;;) {
         ssize_t n = read_retry(fd, buffer, sizeof(buffer));
-        if (n < 0) { close(fd); return 0; }
+        if (n < 0) {
+            int saved_errno = errno;
+            close(fd);
+            errno = saved_errno;
+            return 0;
+        }
         if (n == 0) break;
         hash = fnv_update(hash, buffer, (size_t)n);
         total += n;
@@ -185,7 +190,12 @@ static int backup_existing_prx(int* had_backup, char* error,
     return 1;
 }
 
-static int copy_prx(char* error, size_t error_size) {
+/* On success also returns the verified bundled-PRX fingerprint
+   so the install marker records exactly what was copied, even
+   if the pre-copy hash read failed transiently. */
+static int copy_prx(char* error, size_t error_size,
+                    unsigned long long* hash_out,
+                    long long* bytes_out) {
     int in = open(SOURCE_PRX, O_RDONLY);
     if (in < 0) {
         snprintf(error, error_size, "ERROR: cannot open source PRX %s (errno=%d).", SOURCE_PRX, errno);
@@ -204,7 +214,7 @@ static int copy_prx(char* error, size_t error_size) {
     char buffer[16384];
     long long source_bytes = 0;
     long long written_bytes = 0;
-    unsigned long long source_hash = FNV_OFFSET;
+    unsigned long long source_hash = PNE_FNV1A64_OFFSET;
     int ok = 1;
     int saved_errno = 0;
     for (;;) {
@@ -278,7 +288,7 @@ static int copy_prx(char* error, size_t error_size) {
 
     char source_buffer[16384], destination_buffer[16384];
     long long verified_bytes = 0;
-    unsigned long long verified_hash = FNV_OFFSET;
+    unsigned long long verified_hash = PNE_FNV1A64_OFFSET;
     for (;;) {
         ssize_t a = read_block(verify_src, source_buffer, sizeof(source_buffer));
         if (a < 0) { ok = 0; saved_errno = errno; break; }
@@ -320,15 +330,21 @@ static int copy_prx(char* error, size_t error_size) {
     if (!hash_file(DEST_PRX, &installed_hash, &installed_bytes) ||
         installed_hash != source_hash || installed_bytes != source_bytes) {
         saved_errno = errno;
-        if (had_backup) rename(DEST_BAK, DEST_PRX);
-        else remove(DEST_PRX);
+        int rolled_back = had_backup
+                              ? rename(DEST_BAK, DEST_PRX) == 0
+                              : remove(DEST_PRX) == 0;
         snprintf(error, error_size,
                  "ERROR: installed PRX hash mismatch (errno=%d); %s.",
                  saved_errno,
-                 had_backup ? "previous PRX restored from backup"
-                            : "removed, no backup existed");
+                 rolled_back
+                     ? (had_backup
+                            ? "previous PRX restored from backup"
+                            : "removed, no backup existed")
+                     : "ROLLBACK FAILED, check plugins dir via FTP");
         return 0;
     }
+    *hash_out = source_hash;
+    *bytes_out = source_bytes;
     return 1;
 }
 static void trim_line(char* line) {
@@ -340,56 +356,86 @@ static void trim_line(char* line) {
     if (p != line) memmove(line, p, strlen(p) + 1);
 }
 
-/* Read-only: is DEST_PRX already registered under [default]? */
-static int loader_registered(void) {
-    char input[MAX_CONFIG];
+/* Read plugins.ini fully. Returns 1 with the content (empty
+   when absent), 0 fail-closed when unreadable or too large:
+   a truncated read must never be rewritten over the real
+   file, dropping registrations we could not see. */
+static int read_config(char* input, size_t capacity, size_t* length,
+                       int* existed, char* error, size_t error_size) {
+    *length = 0;
+    *existed = 0;
     FILE* in = fopen(CONFIG, "rb");
-    if (!in) return 0;
-    size_t length = fread(input, 1, sizeof(input)-1, in);
-    int bad = ferror(in) || !feof(in);
-    fclose(in);
-    if (bad) return 0;
-    input[length] = 0;
-    int in_default = 0, found = 0;
-    size_t pos = 0;
-    while (pos < length) {
-        size_t start = pos;
-        while (pos < length && input[pos] != '\n') pos++;
-        if (pos < length) pos++;
-        char line[512];
-        size_t line_len = pos - start;
-        size_t copy_len = line_len < sizeof(line)-1 ? line_len : sizeof(line)-1;
-        memcpy(line, input + start, copy_len);
-        line[copy_len] = 0;
-        trim_line(line);
-        if (line[0] == '[') in_default = strcmp(line, "[default]") == 0;
-        if (in_default && strcmp(line, DEST_PRX) == 0) found = 1;
+    if (!in) {
+        if (errno == ENOENT) {
+            input[0] = 0;
+            return 1;
+        }
+        snprintf(error, error_size,
+                 "ERROR: cannot read existing plugins.ini (errno=%d); preserving it and the installed PRX.",
+                 errno);
+        return 0;
     }
-    return found;
+    *existed = 1;
+    size_t n = fread(input, 1, capacity - 1, in);
+    int bad = ferror(in) || !feof(in);
+    int saved_errno = errno;
+    fclose(in);
+    if (bad) {
+        snprintf(error, error_size,
+                 "ERROR: plugins.ini is too large or unreadable (errno=%d); preserving it and the installed PRX.",
+                 saved_errno);
+        return 0;
+    }
+    input[n] = 0;
+    *length = n;
+    return 1;
+}
+
+/* Read-only loader state: PRX registered under [default] AND
+   show_load_notification=true under [settings]. */
+static int loader_configured(void) {
+    static char input[MAX_CONFIG];
+    size_t length = 0;
+    int existed = 0;
+    char error[128];
+    if (!read_config(input, sizeof(input), &length, &existed,
+                     error, sizeof(error)))
+        return 0;
+    PnePluginsIniState state =
+        pne_plugins_ini_inspect(input, length, DEST_PRX);
+    return state.registered && state.notification;
 }
 
 /* Marker holds "<fnv-hex> <bytes>" of the bundled PRX that was
    installed; it matches only that exact PRX, so a newer PKG
-   reinstalls while a newer FTP-deployed PRX is preserved. */
+   reinstalls while a newer FTP-deployed PRX is preserved.
+   Trailing whitespace/CRLF (FTP edit) still matches; any other
+   extra content does not. */
 static int marker_matches(unsigned long long hash, long long bytes) {
     FILE* in = fopen(MARKER, "rb");
     if (!in) return 0;
     char text[64];
-    size_t n = fread(text, 1, sizeof(text)-1, in);
+    size_t n = fread(text, 1, sizeof(text) - 1, in);
+    int bad = ferror(in) || !feof(in);
     fclose(in);
+    if (bad) return 0;
     text[n] = 0;
+    trim_line(text);
     char want[64];
-    snprintf(want, sizeof(want), "%016llx %lld\n", hash, bytes);
+    snprintf(want, sizeof(want), "%016llx %lld", hash, bytes);
     return strcmp(text, want) == 0;
 }
 
-static void write_marker(unsigned long long hash, long long bytes) {
+/* Returns 1 only when the marker is durably in place. A silent
+   marker failure would make the next launch reinstall over a
+   possibly newer deployed PRX, so the caller must surface it. */
+static int write_marker(unsigned long long hash, long long bytes) {
     char text[64];
     int n = snprintf(text, sizeof(text), "%016llx %lld\n", hash, bytes);
-    if (n <= 0) return;
+    if (n <= 0) return 0;
     remove(MARKER_TMP);
     int fd = open(MARKER_TMP, O_WRONLY | O_CREAT | O_EXCL, 0644);
-    if (fd < 0) return;
+    if (fd < 0) return 0;
     size_t offset = 0;
     int ok = 1;
     while (offset < (size_t)n) {
@@ -400,102 +446,47 @@ static void write_marker(unsigned long long hash, long long bytes) {
     }
     if (ok && fsync(fd) != 0) ok = 0;
     if (close(fd) != 0) ok = 0;
-    if (!ok || rename(MARKER_TMP, MARKER) != 0) remove(MARKER_TMP);
-}
-
-static int configure_loader(char* error, size_t error_size) {
-    char input[MAX_CONFIG];
-    char output[MAX_CONFIG + 256];
-    size_t length = 0, used = 0;
-    FILE* in = fopen(CONFIG, "rb");
-    if (in) {
-        length = fread(input, 1, sizeof(input)-1, in);
-        if (ferror(in) || !feof(in)) {
-            fclose(in);
-            snprintf(error, error_size, "ERROR: plugins.ini is too large or unreadable.");
-            return 0;
-        }
-        fclose(in);
-    } else if (errno != ENOENT) {
-        snprintf(error, error_size, "ERROR: cannot read existing plugins.ini (errno=%d); preserving it.", errno);
+    if (!ok || rename(MARKER_TMP, MARKER) != 0) {
+        remove(MARKER_TMP);
         return 0;
     }
-    input[length] = 0;
+    return marker_matches(hash, bytes);
+}
 
-    int in_default = 0, found_default = 0, found_entry = 0;
-    size_t pos = 0;
-    while (pos < length) {
-        size_t start = pos;
-        while (pos < length && input[pos] != '\n') pos++;
-        if (pos < length) pos++;
-        size_t line_len = pos - start;
-        char line[512];
-        size_t copy_len = line_len < sizeof(line)-1 ? line_len : sizeof(line)-1;
-        memcpy(line, input + start, copy_len);
-        line[copy_len] = 0;
-        trim_line(line);
-        if (line[0] == '[') {
-            in_default = strcmp(line, "[default]") == 0;
-            if (in_default) found_default = 1;
-        }
-        if (in_default && strcmp(line, DEST_PRX) == 0) found_entry = 1;
-    }
-    if (found_entry) return 1;
-
-    in_default = 0;
-    pos = 0;
-    while (pos < length) {
-        size_t start = pos;
-        while (pos < length && input[pos] != '\n') pos++;
-        if (pos < length) pos++;
-        size_t line_len = pos - start;
-        char line[512];
-        size_t copy_len = line_len < sizeof(line)-1 ? line_len : sizeof(line)-1;
-        memcpy(line, input + start, copy_len);
-        line[copy_len] = 0;
-        trim_line(line);
-
-        if (line[0] == '[') in_default = strcmp(line, "[default]") == 0;
-        if (used + line_len + 1 >= sizeof(output)) {
-            snprintf(error, error_size, "ERROR: plugins.ini exceeds safe output size.");
+/* Write planned plugins.ini content: verified backup of the
+   previous file first, tmp+fsync+rename, then read-back byte
+   comparison with rollback to the backup on any mismatch. */
+static int write_config(const char* planned, size_t planned_len,
+                        int existed, char* error, size_t error_size) {
+    int had_backup = 0;
+    if (existed) {
+        unsigned long long hash = 0;
+        long long bytes = 0;
+        if (!hash_file(CONFIG, &hash, &bytes) ||
+            !copy_file_verified(CONFIG, CONFIG_BAK_TMP, hash, bytes) ||
+            rename(CONFIG_BAK_TMP, CONFIG_BAK) != 0) {
+            int saved_errno = errno;
+            remove(CONFIG_BAK_TMP);
+            snprintf(error, error_size,
+                     "ERROR: cannot back up plugins.ini (errno=%d); not replacing it.",
+                     saved_errno);
             return 0;
         }
-        memcpy(output + used, input + start, line_len);
-        used += line_len;
-
-        if (in_default && strcmp(line, "[default]") == 0) {
-            if (used && output[used-1] != '\n') output[used++] = '\n';
-            int n = snprintf(output + used, sizeof(output)-used, "%s\n", DEST_PRX);
-            if (n < 0 || (size_t)n >= sizeof(output)-used) {
-                snprintf(error, error_size, "ERROR: no room to add Neural Engine to plugins.ini.");
-                return 0;
-            }
-            used += (size_t)n;
-        }
+        had_backup = 1;
     }
-
-    if (!found_default) {
-        if (used && output[used-1] != '\n') output[used++] = '\n';
-        const char* suffix = "\n[default]\n" DEST_PRX "\n";
-        size_t n = strlen(suffix);
-        if (used + n >= sizeof(output)) {
-            snprintf(error, error_size, "ERROR: no room to create [default] in plugins.ini.");
-            return 0;
-        }
-        memcpy(output + used, suffix, n);
-        used += n;
-    }
-
     remove(CONFIG_TMP);
     int out = open(CONFIG_TMP, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (out < 0) {
-        snprintf(error, error_size, "ERROR: cannot create temporary plugins.ini (errno=%d).", errno);
+        snprintf(error, error_size,
+                 "ERROR: cannot create temporary plugins.ini (errno=%d).",
+                 errno);
         return 0;
     }
     int ok = 1;
     size_t offset = 0;
-    while (offset < used) {
-        ssize_t written = write(out, output + offset, used - offset);
+    while (offset < planned_len) {
+        ssize_t written =
+            write(out, planned + offset, planned_len - offset);
         if (written < 0 && errno == EINTR) continue;
         if (written <= 0) { ok = 0; break; }
         offset += (size_t)written;
@@ -505,10 +496,65 @@ static int configure_loader(char* error, size_t error_size) {
     if (!ok || rename(CONFIG_TMP, CONFIG) != 0) {
         int saved_errno = errno;
         remove(CONFIG_TMP);
-        snprintf(error, error_size, "ERROR: cannot save updated plugins.ini (errno=%d).", saved_errno);
+        snprintf(error, error_size,
+                 "ERROR: cannot save updated plugins.ini (errno=%d).",
+                 saved_errno);
+        return 0;
+    }
+    static char readback[MAX_CONFIG + 512];
+    size_t length = 0;
+    int now_existed = 0;
+    char read_error[128];
+    if (!read_config(readback, sizeof(readback), &length,
+                     &now_existed, read_error, sizeof(read_error)) ||
+        length != planned_len ||
+        memcmp(readback, planned, planned_len) != 0) {
+        int rolled_back = had_backup
+                              ? rename(CONFIG_BAK, CONFIG) == 0
+                              : remove(CONFIG) == 0;
+        snprintf(error, error_size,
+                 "ERROR: plugins.ini read-back mismatch; %s.",
+                 rolled_back ? "previous plugins.ini restored"
+                             : "ROLLBACK FAILED, check via FTP");
         return 0;
     }
     return 1;
+}
+
+/* Plan + write the plugins.ini guaranteeing the [default] PRX
+   entry and [settings] show_load_notification=true. Planning
+   is separate so the install path can preflight it BEFORE
+   copying the PRX: an unreadable/oversize ini must not leave
+   a downgraded PRX behind a failed registration. */
+static int plan_config(char* planned, size_t capacity,
+                       size_t* planned_len, int* existed,
+                       int* changed, char* error, size_t error_size) {
+    static char input[MAX_CONFIG];
+    size_t length = 0;
+    if (!read_config(input, sizeof(input), &length, existed,
+                     error, error_size))
+        return 0;
+    size_t used = pne_plugins_ini_ensure(input, length, DEST_PRX,
+                                         planned, capacity, changed);
+    if (used == 0) {
+        snprintf(error, error_size,
+                 "ERROR: plugins.ini exceeds safe output size; preserving it and the installed PRX.");
+        return 0;
+    }
+    *planned_len = used;
+    return 1;
+}
+
+static int configure_loader(char* error, size_t error_size) {
+    static char planned[MAX_CONFIG + 512];
+    size_t planned_len = 0;
+    int existed = 0, changed = 0;
+    if (!plan_config(planned, sizeof(planned), &planned_len,
+                     &existed, &changed, error, error_size))
+        return 0;
+    if (!changed) return 1;
+    return write_config(planned, planned_len, existed, error,
+                        error_size);
 }
 
 /* Config menu screen (installer/menu_app.cpp). */
@@ -523,7 +569,7 @@ static int run_menu(void) {
              "menu exit code=%d (detail: "
              "/data/GoldHEN/ps4_neural_engine_menu.log)",
              menu_code);
-    int fd = open(STATUS, O_WRONLY | O_APPEND);
+    int fd = open(STATUS, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         size_t length = strlen(menu_line);
         size_t offset = 0;
@@ -561,34 +607,79 @@ int main(void) {
     /* Menu first: after this PKG installed once, opening the
        app is only the configuration menu -- it must not copy
        the bundled PRX over a newer deployed one, nor block the
-       menu on an install step. */
-    unsigned long long source_hash = 0, dest_hash = 0;
-    long long source_bytes = 0, dest_bytes = 0;
+       menu on an install step. Presence of the installed PRX
+       is an existence check, not a hash: an unreadable-but-
+       present PRX must never be treated as missing and
+       overwritten. */
+    unsigned long long source_hash = 0;
+    long long source_bytes = 0;
     int source_ok = hash_file(SOURCE_PRX, &source_hash, &source_bytes) &&
                     source_bytes > 0;
-    int dest_present = hash_file(DEST_PRX, &dest_hash, &dest_bytes) &&
-                       dest_bytes > 0;
-    if (source_ok &&
-        pne_install_decision(marker_matches(source_hash, source_bytes),
-                             dest_present, loader_registered()) ==
-            PNE_MENU_ONLY_ALREADY_INSTALLED) {
+    struct stat dest_stat;
+    int dest_present = stat(DEST_PRX, &dest_stat) == 0 &&
+                       S_ISREG(dest_stat.st_mode);
+    PneInstallDecision decision = PNE_INSTALL_THEN_MENU;
+    if (source_ok)
+        decision = pne_install_decision(
+            marker_matches(source_hash, source_bytes), dest_present,
+            loader_configured());
+    if (decision == PNE_MENU_ONLY_ALREADY_INSTALLED) {
         write_status("OK: menu only; this PKG PRX was already installed "
                      "and registered, installed PRX left untouched.");
         return run_menu() == 0 ? 0 : 4;
     }
+    if (decision == PNE_CONFIGURE_ONLY) {
+        /* Only plugins.ini is incomplete: repair it without
+           touching the installed (possibly newer) PRX. */
+        int install_code = 0;
+        if (!configure_loader(error, sizeof(error))) {
+            write_status(error);
+            notify("PNE: plugins.ini nao atualizado; menu aberto. Veja install.log.");
+            install_code = 3;
+        } else {
+            write_status("OK: configure only; plugins.ini repaired "
+                         "([default] entry + show_load_notification), "
+                         "installed PRX left untouched.");
+        }
+        int menu_code = run_menu();
+        if (menu_code != 0 && install_code == 0) return 4;
+        return install_code;
+    }
 
+    /* Preflight plugins.ini before copying: an unreadable or
+       oversize ini fails here, with the installed PRX intact,
+       instead of after a downgrade copy. */
+    static char planned[MAX_CONFIG + 512];
+    size_t planned_len = 0;
+    int ini_existed = 0, ini_changed = 0;
     int install_code = 0;
-    if (!copy_prx(error, sizeof(error))) {
+    unsigned long long copied_hash = 0;
+    long long copied_bytes = 0;
+    if (!plan_config(planned, sizeof(planned), &planned_len,
+                     &ini_existed, &ini_changed, error, sizeof(error))) {
+        write_status(error);
+        notify("PNE: plugins.ini ilegivel; PRX nao tocado, menu aberto. Veja install.log.");
+        install_code = 3;
+    } else if (!copy_prx(error, sizeof(error), &copied_hash,
+                         &copied_bytes)) {
         write_status(error);
         notify("PNE: falha ao copiar PRX; menu aberto mesmo assim. Veja install.log.");
         install_code = 2;
-    } else if (!configure_loader(error, sizeof(error))) {
+    } else if (ini_changed &&
+               !write_config(planned, planned_len, ini_existed,
+                             error, sizeof(error))) {
         write_status(error);
         notify("PNE: PRX copiado, plugins.ini nao atualizado; menu aberto. Veja install.log.");
         install_code = 3;
+    } else if (!write_marker(copied_hash, copied_bytes)) {
+        write_status("ERROR: PRX installed and registered but the "
+                     "install marker could not be written; next "
+                     "launch will reinstall. Check /data/GoldHEN "
+                     "via FTP.");
+        notify("PNE instalado, marcador falhou; menu aberto. Veja install.log.");
+        install_code = 5;
     } else {
-        if (source_ok) write_marker(source_hash, source_bytes);
-        write_status("OK: PRX copied, byte/hash-verified and previous PRX kept as .pne-bak; plugins.ini was updated without replacing existing entries. Restart GoldHEN or reboot to load.");
+        write_status("OK: PRX copied, byte/hash-verified and previous PRX kept as .pne-bak; plugins.ini guarantees [default] entry and show_load_notification=true (previous ini kept as .pne-bak). Restart GoldHEN or reboot to load.");
     }
     /* The config menu is independent of the install outcome:
        it opens even when the copy/registration failed, and the

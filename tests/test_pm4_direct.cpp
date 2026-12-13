@@ -117,10 +117,19 @@ int main() {
     assert(m == 50u);
     PnePm4Compare cmp;
     pne_pm4_compare_driver(drv, 50, dcb, n, &cmp);
-    assert(std::strcmp(cmp.blocker, "none") == 0);
+    // Every compared field agrees, but the driver dispatch
+    // slot carries an EVENT_WRITE flush the candidate does
+    // not reproduce: not equivalence, named exactly. (The
+    // old compare said "none" here.)
+    assert(std::strcmp(cmp.blocker,
+            "pm4_compare_driver_extra_packet") == 0);
+    assert(cmp.driver_extra_packets == 1u);
     assert(cmp.driver_packets == 7u && cmp.candidate_packets == 6u);
     assert(cmp.driver_unknown_opcodes == 0u);
-    assert(cmp.regs_matched == 15u && cmp.regs_mismatched == 0u &&
+    // regs_matched counts driver-encoded registers only:
+    // the 8 user-data values are copied by us into both
+    // DCBs and must not inflate driver agreement.
+    assert(cmp.regs_matched == 7u && cmp.regs_mismatched == 0u &&
            cmp.regs_missing == 0u);
     assert(cmp.user_data_exact && cmp.fence_exact &&
            cmp.dispatch_groups_match &&
@@ -135,13 +144,37 @@ int main() {
                        "pm4_compare_regs_mismatch") == 0);
     assert(cmp.regs_mismatched == 1u &&
            cmp.first_mismatch_index == 6);
-    // User-data packet absent from driver: missing, not exact.
+    // User-data packet absent from driver DCB: named as
+    // user-data, not as driver register agreement loss.
     for (int i = 0; i < 50; ++i) bad[i] = drv[i];
     bad[25] = pne_pm4_pkt3_header(PNE_PM4_OP_NOP, 9u);
     pne_pm4_compare_driver(bad, 50, dcb, n, &cmp);
     assert(std::strcmp(cmp.blocker,
-                       "pm4_compare_regs_missing") == 0);
-    assert(cmp.regs_missing == 8u && !cmp.user_data_exact);
+                       "pm4_compare_user_data_mismatch") == 0);
+    assert(cmp.regs_missing == 0u && !cmp.user_data_exact);
+    // Dispatch initiator differs: blocks equivalence.
+    for (int i = 0; i < 50; ++i) bad[i] = drv[i];
+    bad[41] = 0x42u;
+    pne_pm4_compare_driver(bad, 50, dcb, n, &cmp);
+    assert(cmp.dispatch_initiator_match == 0);
+    assert(std::strcmp(cmp.blocker,
+            "pm4_compare_dispatch_initiator_mismatch") == 0);
+    // Last write wins: driver writes RSRC1 wrong early and
+    // right later (inside the Set packet range) -- the GPU
+    // sees the later value, so compare must too. Build a
+    // driver stream with a second SET_SH_REG for RSRC1 in
+    // place of the NOP pad head.
+    for (int i = 0; i < 50; ++i) bad[i] = drv[i];
+    bad[13] ^= 1u;  // early RSRC1 wrong
+    bad[15] = pne_pm4_pkt3_header(PNE_PM4_OP_SET_SH_REG, 2u);
+    bad[16] = 0x212u;  // COMPUTE_PGM_RSRC1
+    bad[17] = 0x1234u;  // corrected value, last write
+    bad[18] = pne_pm4_pkt3_header(PNE_PM4_OP_NOP, 6u);
+    for (int i = 19; i < 25; ++i) bad[i] = 0u;
+    pne_pm4_compare_driver(bad, 50, dcb, n, &cmp);
+    assert(cmp.regs_mismatched == 0u && cmp.regs_matched == 7u);
+    assert(std::strcmp(cmp.blocker,
+            "pm4_compare_driver_extra_packet") == 0);
     // Dispatch groups differ.
     for (int i = 0; i < 50; ++i) bad[i] = drv[i];
     bad[38] = 9u;
