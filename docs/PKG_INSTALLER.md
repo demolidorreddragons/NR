@@ -165,3 +165,19 @@ the eboot unresolved-import fix from PR #186. Not transferred
 or installed; proof expected after owner authorization:
 app opens the menu without CE-34878-0 and logs
 `menu entered DLSZIKA experimental 0.19 (PKG 019, APP_VER 01.14)`.
+
+## DLSZIKA experimental 0.20 (PKG 020) — host only
+
+PKG 019 / APP_VER 01.14 is claimed by its bytes, so the
+package-file rename ships as a fresh bump: PKG 020 defaults
+to APP_VER/VERSION 01.15, user-facing **DLSZIKA experimental
+0.20**, and the build refuses APP_VERSION <= 01.14. The
+package file is exactly `DLSZIKA-experimental-0.20.pkg`,
+derived from PKG_BUILD_NUMBER in `tools/build_pkg.sh`; the
+independent QA and staging workflows derive the same name
+(QA report `PKG_FILE=`) and staging uses it verbatim in
+`/data/pkg/`, failing closed if a different file already
+holds that name. Not transferred or installed; proof
+expected after owner authorization: app opens the menu
+without CE-34878-0 and logs
+`menu entered DLSZIKA experimental 0.20 (PKG 020, APP_VER 01.15)`.

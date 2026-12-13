@@ -537,7 +537,7 @@ static void log_component_status(const char* source) {
   "config=read_on_toggle_fnv1a64_reset_default_unproven "
   "toggle=up_cross flicker=no_load_toast_input_dormant "
   "own_flip=gated adaptive_sr=host_planning_only "
-  "installer=pkg019_appver0114_newer_unproven "
+  "installer=pkg020_appver0115_newer_unproven "
   "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off "
   "source=%s\n",

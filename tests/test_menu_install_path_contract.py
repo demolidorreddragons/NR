@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Menu install path qualification (host contract, no deploy).
 
-Installed PNEU00001 is PKG 018 APP_VER 01.13 (docs/PKG_INSTALLER.md): the built menu PKG must be strictly newer, the menu
+PKG 019 claimed APP_VER 01.14 (docs/PKG_INSTALLER.md): the built menu PKG must be strictly newer, the menu
 must log entered/config/save/exit, config save must keep a
 backup and roll back on verify failure, and the installer
 must record the menu exit code instead of hiding it behind OK.
@@ -11,10 +11,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 build = (ROOT/"tools/build_pkg.sh").read_text()
 m = re.search(r'APP_VERSION="\$\{APP_VERSION:-(\d+)\.(\d+)\}"', build)
 assert m, "APP_VERSION default not found"
-assert (int(m.group(1)), int(m.group(2))) > (1, 13), \
-    "menu PKG must be newer than installed PKG 018 01.13"
-assert "not newer than installed PKG 018 01.13" in build
-assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) > 18
+assert (int(m.group(1)), int(m.group(2))) > (1, 14), \
+    "menu PKG must be newer than PKG 019 01.14"
+assert "not newer than PKG 019 01.14" in build
+assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) > 19
 menu = (ROOT/"installer/menu_app.cpp").read_text()
 for token in ("ps4_neural_engine_menu.log", "menu entered",
               "menu config absent", "menu config %s entries=",

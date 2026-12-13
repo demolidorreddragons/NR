@@ -9,7 +9,7 @@ OUT="$ROOT/dist/pkg"
 TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
 PKGTOOL="${PKGTOOL_CORE:-$TOOLS/PkgTool.Core}"
 TITLE_ID="PNEU00001"
-APP_VERSION="${APP_VERSION:-01.14}"
+APP_VERSION="${APP_VERSION:-01.15}"
 if [[ ! "$APP_VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
   echo "APP_VERSION must use Sony XX.YY format (for example 01.01)." >&2
   exit 1
@@ -20,11 +20,11 @@ fi
 # docs/PKG_INSTALLER.md). A menu PKG must be strictly newer
 # than both, so a rebuilt PKG never reuses a claimed version.
 APP_VERSION_NUM=$((10#${APP_VERSION%.*} * 100 + 10#${APP_VERSION#*.}))
-if [[ "$APP_VERSION_NUM" -le 113 ]]; then
-  echo "APP_VERSION $APP_VERSION is not newer than installed PKG 018 01.13; refusing to build a downgrade/same-version full-base PKG." >&2
+if [[ "$APP_VERSION_NUM" -le 114 ]]; then
+  echo "APP_VERSION $APP_VERSION is not newer than PKG 019 01.14; refusing to build a downgrade/same-version full-base PKG." >&2
   exit 1
 fi
-echo "APP_VERSION: $APP_VERSION (installed PKG 018 claimed 01.13)"
+echo "APP_VERSION: $APP_VERSION (PKG 019 claimed 01.14)"
 CONTENT_ID="IV0000-PNEU00001_00-PS4NEURALENG0000"
 # Release number is embedded in the user-facing PKG filename and preserved by the PS4 bridge.
 # The bridge clears its persistent workspace before downloading this build's artifact.
@@ -33,6 +33,12 @@ if [[ ! "$PKG_NUMBER" =~ ^[0-9]{3,}$ ]]; then
   echo "PKG_BUILD_NUMBER must contain at least three digits." >&2
   exit 1
 fi
+# Single source for the user-facing identity: PKG 020 is
+# DLSZIKA experimental 0.20, file DLSZIKA-experimental-0.20.pkg.
+# QA and staging derive the same name from PKG_BUILD_NUMBER.
+PKG_NUMBER_INT=$((10#$PKG_NUMBER))
+EXPERIMENTAL_VERSION="$(printf '%d.%02d' $((PKG_NUMBER_INT / 100)) $((PKG_NUMBER_INT % 100)))"
+PKG_FILENAME="DLSZIKA-experimental-${EXPERIMENTAL_VERSION}.pkg"
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/sce_sys/about" "$STAGE/sce_module" "$OUT"
@@ -121,9 +127,9 @@ sfo FORMAT Utf8 4 obs
 sfo CONTENT_ID Utf8 48 "$CONTENT_ID"
 sfo DOWNLOAD_DATA_SIZE Integer 4 0
 sfo SYSTEM_VER Integer 4 1020
-# User-facing name: DLSZIKA experimental 0.19 is PKG 019;
-# APP_VER/VERSION above stay the internal 01.14.
-sfo TITLE Utf8 128 "DLSZIKA experimental 0.19"
+# User-facing name derived above (PKG 020 -> 0.20);
+# APP_VER/VERSION above stay the internal 01.15.
+sfo TITLE Utf8 128 "DLSZIKA experimental $EXPERIMENTAL_VERSION"
 sfo TITLE_ID Utf8 12 "$TITLE_ID"
 sfo VERSION Utf8 8 "$APP_VERSION"
 
@@ -141,16 +147,18 @@ for required in "$STAGE/ps4_neural_engine.prx" "$STAGE/eboot.bin" \
   test -s "$required" || { echo "PKG_STAGE: missing or empty: $required" >&2; exit 1; }
 done
 
+rm -f "$OUT"/*.pkg
 cd "$STAGE"
 "$TOOLS/create-gp4" -out package.gp4 --content-id="$CONTENT_ID" \
   --files "eboot.bin ps4_neural_engine.prx sce_sys/param.sfo sce_sys/icon0.png sce_sys/about/right.sprx sce_module/libc.prx sce_module/libSceFios2.prx"
 "$PKGTOOL" pkg_build package.gp4 "$OUT"
 pkg="$(find "$OUT" -maxdepth 1 -type f -name '*.pkg' -print -quit)"
 test -n "$pkg" && test -s "$pkg"
-numbered_pkg="$OUT/PS4-Neural-Engine-${PKG_NUMBER}.pkg"
-cp "$pkg" "$numbered_pkg"
+numbered_pkg="$OUT/$PKG_FILENAME"
+mv "$pkg" "$numbered_pkg"
 pkg="$numbered_pkg"
-echo "PKG_NUMBER: $PKG_NUMBER (DLSZIKA experimental 0.19, APP_VER $APP_VERSION)"
+echo "PKG_NUMBER: $PKG_NUMBER (DLSZIKA experimental $EXPERIMENTAL_VERSION, APP_VER $APP_VERSION)"
+echo "PKG_FILE: $PKG_FILENAME"
 echo "VALIDATION_STAGE: checking PKG hashes and signatures"
 "$PKGTOOL" pkg_validate --verbose "$pkg"
 echo "VALIDATION_STAGE: PKG hash/signature check passed"
