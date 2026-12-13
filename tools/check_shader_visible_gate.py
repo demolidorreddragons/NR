@@ -17,12 +17,13 @@ import sys
 DEFAULT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
-def read(rel):
-    return (ROOT / rel).read_text()
 
 
 def main(root=None):
     ROOT = pathlib.Path(root) if root else DEFAULT_ROOT
+
+    def read(rel):
+        return (ROOT / rel).read_text()
     failures = []
 
     def require(cond, msg):

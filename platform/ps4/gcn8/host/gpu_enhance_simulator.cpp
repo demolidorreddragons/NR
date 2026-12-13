@@ -164,7 +164,7 @@ std::uint32_t simulate_enhance_pixel(
         base[i] = clamp_chan(avg + (v - avg) * gain / 1000, mx);
     }
     // DLSZIKA own residual MLP transliteration (.comp):
-    // 3 -> 6 integer leaky-ReLU -> 3, relevance blend vs base.
+    // 3 -> 4 integer leaky-ReLU -> 3, relevance blend vs base.
     auto relu = [](std::int32_t x) {
         return x > 0 ? x : x / 8;
     };
@@ -176,26 +176,24 @@ std::uint32_t simulate_enhance_pixel(
         if (base[i] < lo2) lo2 = base[i];
     }
     const std::int32_t sat = (hi2 - lo2) * 1000 / mx;
-    const std::int32_t h[6] = {
+    const std::int32_t h[4] = {
         relu(2 * luma - 1000), relu(1000 - 2 * luma),
-        relu(2 * (base[0] - base[1]) * 1000 / mx),
-        relu(2 * (base[1] - base[2]) * 1000 / mx),
-        relu(2 * (base[2] - base[0]) * 1000 / mx),
-        relu(2 * sat - 500)};
-    const std::int32_t w[18] = {
-        18, -10, 22, 0, -14, 10,
-        16, -9, -12, 20, 0, 8,
-        14, -8, 0, -12, 20, 8};
+        relu(2 * sat - 500),
+        relu(2 * (base[0] - base[2]) * 1000 / mx)};
+    const std::int32_t w[12] = {
+        72, -40, 40, 88,
+        64, -36, 32, 0,
+        56, -32, 32, -88};
     const std::int32_t m =
         static_cast<std::int32_t>(params.multiplier);
     std::uint32_t out_px =
         px & (ten ? 0xc0000000u : 0xff000000u);
     for (std::uint32_t i = 0; i < 3; ++i) {
         std::int32_t residual = 0;
-        for (std::uint32_t j = 0; j < 6; ++j)
-            residual += w[i * 6 + j] * h[j];
+        for (std::uint32_t j = 0; j < 4; ++j)
+            residual += w[i * 4 + j] * h[j];
         const std::int32_t neural = clamp_chan(
-            base[i] + (residual / 1000) * mx / 1000, mx);
+            base[i] + residual * mx / 1000000, mx);
         const std::int32_t v = clamp_chan(
             (base[i] + m * neural) / (1 + m), mx);
         out_px |= static_cast<std::uint32_t>(v)

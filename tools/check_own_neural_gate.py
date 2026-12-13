@@ -32,7 +32,7 @@ def main(root=None):
             failures.append(msg)
 
     own = read("platform/ps4/gcn8/host/dlszika_own_neural.cpp")
-    for token in ["silu_permille", "kWeights",
+    for token in ["leaky_relu_permille", "kWeights",
                   "dlszika_own_neural_frame",
                   "dlszika_own_relevance_permille"]:
         require(token in own, f"own executor missing {token}")
@@ -42,7 +42,7 @@ def main(root=None):
             "own executor dependency unclear")
 
     shader = read("platform/ps4/gcn8/shaders/image_enhance.comp")
-    for token in ["silu_permille", "18*h0", "mult * nr",
+    for token in ["leaky_relu_permille", "72*h0", "mult * nr",
                   "(push.ten_bit >> 8)"]:
         require(token in shader, f"shader missing {token}")
 
