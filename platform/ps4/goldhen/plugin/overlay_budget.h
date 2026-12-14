@@ -1,0 +1,215 @@
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+// Overlay draw budget/freshness decisions (0.25). Pure logic
+// shared by main.c (C), the bridge (C++) and host tests.
+//
+// Device root cause (0.24, klog 49315662666): the gate DID
+// prove (flip_identity 30/30, bubble_gate ready), then ONE
+// coupled menu+bubble draw took draw_us=906329 -- menu
+// raster + span build + 1.38Mpx alpha-175 volatile RMW blend
+// on the flip thread under the state lock, redrawn into a
+// target that recycled ~9x during the draw. The flip thread
+// then starved (<600 events in ~3900 flips), the bubble was
+// overwritten/partial and the game slowed. Fixes judged here:
+// bubble first and decoupled, raster/spans prebuilt off the
+// flip thread, a whole-draw deadline/budget refusal (never a
+// partial menu), stale-event skipping, and a fail-closed
+// session disable of the CPU menu draw when a measured blit
+// blows its budget. No GPU-completion proof per target exists
+// yet (gpu_pending=1 on device), so pending depth is the
+// mitigation and is labeled as such: bubble needs pending>=1
+// (queued behind scanout) plus freshness+budget; the menu
+// needs pending>=2 so its whole blit is refused unless it can
+// finish before that target reaches scanout.
+
+// Bubble blit budget: cached opaque paired writes only.
+#define PNE_OVERLAY_BUBBLE_BUDGET_US 500ull
+// Whole overlay (bubble+menu) draw target on the flip thread.
+#define PNE_OVERLAY_DRAW_BUDGET_US 8000ull
+// Guard kept between estimated finish and target scanout.
+#define PNE_OVERLAY_DEADLINE_GUARD_US 1000ull
+// Initial cost model, calibrated from the first measured blit
+// on device (never from host numbers): alpha-blend pixels are
+// volatile read-modify-write, opaque pixels paired 64-bit
+// stores, spans carry per-span loop overhead.
+#define PNE_OVERLAY_INIT_ALPHA_NS_PER_PX 8ull
+#define PNE_OVERLAY_INIT_OPAQUE_NS_PER_PX 2ull
+#define PNE_OVERLAY_INIT_SPAN_NS 20ull
+
+typedef struct PneOverlayCostModel {
+  uint64_t alpha_ns_per_px;
+  uint64_t opaque_ns_per_px;
+  uint64_t span_ns;
+  int calibrated;  // a device blit measured this model
+} PneOverlayCostModel;
+
+static inline PneOverlayCostModel pne_overlay_cost_init(void) {
+  PneOverlayCostModel m;
+  m.alpha_ns_per_px = PNE_OVERLAY_INIT_ALPHA_NS_PER_PX;
+  m.opaque_ns_per_px = PNE_OVERLAY_INIT_OPAQUE_NS_PER_PX;
+  m.span_ns = PNE_OVERLAY_INIT_SPAN_NS;
+  m.calibrated = 0;
+  return m;
+}
+
+static inline uint64_t pne_overlay_estimate_us(
+    const PneOverlayCostModel* m, uint64_t alpha_px,
+    uint64_t opaque_px, uint64_t spans) {
+  if (!m) return UINT64_MAX;
+  const uint64_t ns = alpha_px * m->alpha_ns_per_px +
+                      opaque_px * m->opaque_ns_per_px +
+                      spans * m->span_ns;
+  return (ns + 999ull) / 1000ull;
+}
+
+// Calibrate from one measured blit: scale the dominant term
+// so the next estimate is the measured cost for the same
+// shape, with a 25% safety margin. A zero-pixel or zero-time
+// sample calibrates nothing.
+static inline void pne_overlay_cost_calibrate(
+    PneOverlayCostModel* m, uint64_t alpha_px,
+    uint64_t opaque_px, uint64_t spans, uint64_t measured_us) {
+  if (!m || !measured_us) return;
+  const uint64_t px = alpha_px + opaque_px;
+  if (!px) return;
+  const uint64_t measured_ns = measured_us * 1000ull;
+  const uint64_t span_ns_total = spans * m->span_ns;
+  const uint64_t px_ns =
+      measured_ns > span_ns_total ? measured_ns - span_ns_total
+                                  : measured_ns / 2;
+  uint64_t per_px = (px_ns * 5ull / 4ull) / px;  // +25%
+  if (per_px == 0) per_px = 1;
+  if (alpha_px >= opaque_px)
+    m->alpha_ns_per_px = per_px;
+  else
+    m->opaque_ns_per_px = per_px;
+  m->calibrated = 1;
+}
+
+// Freshness: an event older than half the cadence interval at
+// draw start is stale -- drawing for it targets a buffer whose
+// scanout slot has already moved on. Unknown interval/age is
+// not stale (the gate evidence still applies), it is unjudged.
+static inline int pne_overlay_event_stale(uint64_t event_age_us,
+                                          uint64_t interval_us) {
+  return interval_us != 0 && event_age_us > interval_us / 2;
+}
+
+typedef struct PneOverlayDrawDecision {
+  int draw_bubble;
+  int draw_menu;
+  const char* bubble_blocker;  // "none" when draw_bubble
+  const char* menu_blocker;    // "none" when draw_menu
+  uint64_t bubble_est_us;
+  uint64_t menu_est_us;
+} PneOverlayDrawDecision;
+
+typedef struct PneOverlayDrawInput {
+  int menu_open;
+  int bubble_cache_ready;  // prebuilt raster+writes, exact shape
+  int menu_cache_ready;    // prebuilt raster+spans, exact state
+  int menu_cpu_disabled;   // session latch after a blown budget
+  int32_t pending;         // numFlipPending at the event
+  uint64_t now_us;
+  uint64_t deadline_us;    // target scanout estimate, 0 unknown
+  uint64_t bubble_alpha_px;
+  uint64_t bubble_opaque_px;
+  uint64_t bubble_spans;
+  uint64_t menu_alpha_px;
+  uint64_t menu_opaque_px;
+  uint64_t menu_spans;
+  const PneOverlayCostModel* bubble_cost;
+  const PneOverlayCostModel* menu_cost;
+} PneOverlayDrawInput;
+
+// Bubble first, decoupled: a menu refusal (cache, pending,
+// budget, deadline, session latch) never blocks the bubble,
+// and a bubble refusal never blocks the menu. The menu is
+// refused whole -- never drawn partially -- when its estimate
+// cannot finish inside the draw budget and before the target
+// scanout deadline. The one exception is the first, still
+// uncalibrated menu blit: it may exceed the 8ms target only
+// when the deadline (pending>=2) provably contains it, so the
+// device can calibrate; if that measured blit then blows the
+// budget, pne_overlay_menu_budget_blown latches the session
+// disable. An unknown deadline refuses the menu (fail-closed)
+// but not the bubble, whose pending>=1 queue slot plus the
+// 0.5ms budget is the labeled mitigation.
+static inline PneOverlayDrawDecision pne_overlay_decide(
+    const PneOverlayDrawInput* in) {
+  PneOverlayDrawDecision d;
+  d.draw_bubble = 0;
+  d.draw_menu = 0;
+  d.bubble_blocker = "overlay_input_missing";
+  d.menu_blocker = "overlay_input_missing";
+  d.bubble_est_us = 0;
+  d.menu_est_us = 0;
+  if (!in) return d;
+  d.bubble_est_us = pne_overlay_estimate_us(
+      in->bubble_cost, in->bubble_alpha_px, in->bubble_opaque_px,
+      in->bubble_spans);
+  d.menu_est_us = pne_overlay_estimate_us(
+      in->menu_cost, in->menu_alpha_px, in->menu_opaque_px,
+      in->menu_spans);
+  if (!in->bubble_cache_ready)
+    d.bubble_blocker = "bubble_cache_unbuilt";
+  else if (in->pending < 1)
+    d.bubble_blocker = "bubble_pending_zero";
+  else if (d.bubble_est_us > PNE_OVERLAY_BUBBLE_BUDGET_US &&
+           in->bubble_cost && in->bubble_cost->calibrated)
+    d.bubble_blocker = "bubble_budget_exceeded";
+  else if (in->deadline_us && in->now_us &&
+           in->now_us + d.bubble_est_us +
+                   PNE_OVERLAY_DEADLINE_GUARD_US >
+               in->deadline_us)
+    d.bubble_blocker = "bubble_deadline_missed";
+  else {
+    d.draw_bubble = 1;
+    d.bubble_blocker = "none";
+  }
+  if (!in->menu_open)
+    d.menu_blocker = "menu_closed";
+  else if (in->menu_cpu_disabled)
+    d.menu_blocker = "menu_cpu_disabled_session";
+  else if (!in->menu_cache_ready)
+    d.menu_blocker = "menu_cache_unbuilt";
+  else if (in->pending < 2)
+    // Mitigation, not GPU proof: with only one queued buffer
+    // the menu target reaches scanout next interval and a
+    // whole-panel blend cannot be proven to finish first.
+    d.menu_blocker = "menu_pending_below_2_mitigation";
+  else if (!in->deadline_us || !in->now_us)
+    d.menu_blocker = "menu_deadline_unknown";
+  else if (in->now_us + d.menu_est_us +
+               PNE_OVERLAY_DEADLINE_GUARD_US >
+           in->deadline_us)
+    d.menu_blocker = "menu_deadline_missed";
+  else if (d.menu_est_us + PNE_OVERLAY_BUBBLE_BUDGET_US >
+               PNE_OVERLAY_DRAW_BUDGET_US &&
+           in->menu_cost && in->menu_cost->calibrated)
+    d.menu_blocker = "menu_budget_exceeded";
+  else {
+    d.draw_menu = 1;
+    d.menu_blocker = "none";
+  }
+  return d;
+}
+
+// A measured menu blit that blew the whole-draw budget or ran
+// past its target scanout deadline disables the CPU menu draw
+// for the session (bubble unaffected): repeating it is the
+// 0.24 starvation failure, and no partial menu is acceptable.
+static inline int pne_overlay_menu_budget_blown(
+    uint64_t measured_menu_us, uint64_t finish_us,
+    uint64_t deadline_us) {
+  if (measured_menu_us + PNE_OVERLAY_BUBBLE_BUDGET_US >
+      PNE_OVERLAY_DRAW_BUDGET_US)
+    return 1;
+  return deadline_us != 0 && finish_us > deadline_us;
+}
+#ifdef __cplusplus
+}
+#endif

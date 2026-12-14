@@ -159,6 +159,56 @@ static inline int pne_gpu_enhance_encode_pad_nop(
   return 1;
 }
 
+// Complete a reserved slot tail without overwriting a
+// driver NOP (device 2026-12-14, klog 49315662666): the
+// driver itself fills the reserved slot with a NOP packet
+// crossing the measured written extent -- Set packets
+// 4+4+5 then NOP header at 13 landing exactly at 25,
+// Dispatch 5 then NOP header at 40 landing exactly at 44 --
+// writing only the NOP header and first body dword (extent
+// 15/7) and leaving the rest of the NOP body untouched
+// (sentinel). The old pad overwrote that NOP body with a
+// second NOP header, and the validator tiling only the
+// written extent rejected the crossing NOP as
+// set_stream_invalid. This completes the driver NOP body
+// with zeros (sentinel or zero body only; a nonzero body
+// fails closed) and never touches its header. With no
+// driver NOP (packets tile exactly to written), it pads as
+// before. Any other crossing packet fails closed.
+static inline int pne_gpu_enhance_encode_complete_tail(
+    uint32_t* slot, uint32_t written, uint32_t reserved) {
+  if (!slot || written > reserved) return 0;
+  uint32_t i = 0;
+  while (i < written) {
+    const uint32_t h = slot[i];
+    if (h == 0x80000000u) {  // type-2 filler
+      ++i;
+      continue;
+    }
+    if ((h & 0xc0000000u) != (3u << 30)) return 0;
+    const uint32_t total = ((h >> 16) & 0x3fffu) + 2u;
+    const uint32_t opcode = (h >> 8) & 0xffu;
+    if (opcode == PNE_GPU_ENHANCE_PM4_NOP_OPCODE) {
+      // Driver NOP: low byte 0, lands exactly at the
+      // reserved end, body sentinel/zero only.
+      if ((h & 0xffu) != 0u || i + total != reserved)
+        return 0;
+      for (uint32_t k = i + 1u; k < reserved; ++k) {
+        if (slot[k] != 0u &&
+            slot[k] != PNE_GPU_ENHANCE_ENCODE_SENTINEL)
+          return 0;
+        slot[k] = 0u;
+      }
+      return 1;
+    }
+    if (total < 2u || i + total > written) return 0;
+    i += total;
+  }
+  if (i != written) return 0;
+  return pne_gpu_enhance_encode_pad_nop(slot, written,
+                                        reserved);
+}
+
 // Arm verdict for the enhance DCB. Exact written extents
 // only (Set 15 of 25 reserved, Dispatch 7 of 9 reserved,
 // device 2026-12-13) and both reserved tails NOP-padded:
@@ -220,7 +270,8 @@ static inline int pne_gpu_enhance_arena_low_enough(
 // disp=zero failure shape, had the return codes been 0)
 // would have armed and submitted garbage to the GPU. Before
 // arming, the whole 50-dword DCB must tile exactly as PM4:
-// - Set segment [0,15) and Dispatch segment [35,42) tile
+// - Set segment [0,25) and Dispatch segment [35,44) tile
+//   (full reserved slots; driver NOP tails included)
 //   packet-by-packet (type-3, or single type-2 fillers),
 //   no packet crossing its segment. Header low byte: bit0
 //   is the predicate (must be 0, a predicated packet may
@@ -253,6 +304,7 @@ static inline int pne_gpu_enhance_arena_low_enough(
 // EVENT_WRITE flush before dispatch; pm4_direct compare
 // names them) -- malformed tiling is not.
 #define PNE_GPU_ENHANCE_OP_DISPATCH_DIRECT 0x15u
+#define PNE_GPU_ENHANCE_OP_NOP 0x10u
 #define PNE_GPU_ENHANCE_OP_SET_SH_REG 0x76u
 #define PNE_GPU_ENHANCE_PGM_LO_OFFSET 0x20cu
 
@@ -327,7 +379,13 @@ static inline void pne_gpu_enhance_reg_track_write(
 
 // Tile [begin,end) as PM4 packets; count packets, find the
 // dispatch packet index (or -1) and track SET_SH_REG
-// last writes. Returns 0 on malformed tiling.
+// last writes. Returns 1 on exact tiling, 0 on malformed
+// tiling, 2 on an inexact NOP tail (pad). The caller tiles
+// the FULL reserved slot: a driver NOP crossing the written
+// extent is accepted only with opcode 0x10, low byte 0,
+// landing exactly at the reserved end with an all-zero
+// body; any other NOP (mid-stream, predicated, nonzero
+// body, landing short/past) fails closed.
 static inline int pne_gpu_enhance_dcb_tile(
     const uint32_t* dcb, uint32_t begin, uint32_t end,
     uint32_t* packets, int32_t* dispatch_at,
@@ -354,6 +412,14 @@ static inline int pne_gpu_enhance_dcb_tile(
       if ((h & 0xffu) != 2u) return 0;
     } else if ((h & 0xffu) != 0u && (h & 0xffu) != 2u) {
       return 0;
+    }
+    if (opcode == PNE_GPU_ENHANCE_OP_NOP) {
+      if ((h & 0xffu) != 0u || i + total != end) return 2;
+      for (uint32_t k = i + 1u; k < end; ++k)
+        if (dcb[k] != 0u) return 2;
+      ++*packets;
+      i += total;
+      continue;
     }
     if (opcode == PNE_GPU_ENHANCE_OP_DISPATCH_DIRECT) {
       if (*dispatch_at >= 0) return 0;  // exactly one
@@ -393,31 +459,21 @@ pne_gpu_enhance_dcb_validate(
   pne_gpu_enhance_reg_track_init(&track, stage_registers,
                                  user_data);
   int32_t dispatch_at = -1;
-  if (!pne_gpu_enhance_dcb_tile(
-          dcb, 0, PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS, &v.packets,
-          &dispatch_at, &track)) {
-    v.blocker = "gpu_enhance_dcb_set_stream_invalid";
+  // Tile the full reserved slot (driver NOP crosses the
+  // written extent; see complete_tail above).
+  const int set_tile = pne_gpu_enhance_dcb_tile(
+      dcb, 0, PNE_GPU_ENHANCE_SET_RESERVED_DWORDS, &v.packets,
+      &dispatch_at, &track);
+  if (set_tile != 1) {
+    v.blocker = set_tile == 2
+                    ? "gpu_enhance_dcb_pad_invalid"
+                    : "gpu_enhance_dcb_set_stream_invalid";
     return v;
   }
   if (dispatch_at >= 0) {
     v.blocker = "gpu_enhance_dcb_dispatch_in_set_segment";
     return v;
   }
-  // NOP pads exact: header + zero body, both reserved tails.
-  const uint32_t set_pad = PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS;
-  const uint32_t set_tail = PNE_GPU_ENHANCE_SET_RESERVED_DWORDS -
-                            PNE_GPU_ENHANCE_SET_WRITTEN_DWORDS;
-  if (dcb[set_pad] != ((3u << 30) | ((set_tail - 2u) << 16) |
-                       (PNE_GPU_ENHANCE_PM4_NOP_OPCODE << 8))) {
-    v.blocker = "gpu_enhance_dcb_pad_invalid";
-    return v;
-  }
-  for (uint32_t i = set_pad + 1u;
-       i < PNE_GPU_ENHANCE_SET_RESERVED_DWORDS; ++i)
-    if (dcb[i] != 0u) {
-      v.blocker = "gpu_enhance_dcb_pad_invalid";
-      return v;
-    }
   for (uint32_t i = 0; i < PNE_GPU_ENHANCE_USER_DATA_DWORDS; ++i)
     if (dcb[PNE_GPU_ENHANCE_SET_RESERVED_DWORDS + i] !=
         user_data[i]) {
@@ -431,12 +487,14 @@ pne_gpu_enhance_dcb_validate(
       &track, PNE_GPU_ENHANCE_REG_USER_DATA_2, user_data + 2,
       PNE_GPU_ENHANCE_USER_DATA_DWORDS - 2u);
   ++v.packets;  // user-data packet
-  if (!pne_gpu_enhance_dcb_tile(
-          dcb, PNE_GPU_ENHANCE_DISPATCH_OFFSET,
-          PNE_GPU_ENHANCE_DISPATCH_OFFSET +
-              PNE_GPU_ENHANCE_DISPATCH_WRITTEN_DWORDS,
-          &v.packets, &dispatch_at, &track)) {
-    v.blocker = "gpu_enhance_dcb_dispatch_stream_invalid";
+  const int dispatch_tile = pne_gpu_enhance_dcb_tile(
+      dcb, PNE_GPU_ENHANCE_DISPATCH_OFFSET,
+      PNE_GPU_ENHANCE_FENCE_OFFSET, &v.packets, &dispatch_at,
+      &track);
+  if (dispatch_tile != 1) {
+    v.blocker = dispatch_tile == 2
+                    ? "gpu_enhance_dcb_pad_invalid"
+                    : "gpu_enhance_dcb_dispatch_stream_invalid";
     return v;
   }
   if (dispatch_at < 0) {
@@ -468,15 +526,6 @@ pne_gpu_enhance_dcb_validate(
       return v;
     }
   }
-  const uint32_t disp_pad = PNE_GPU_ENHANCE_DISPATCH_OFFSET +
-                            PNE_GPU_ENHANCE_DISPATCH_WRITTEN_DWORDS;
-  if (dcb[disp_pad] !=
-          ((3u << 30) | (PNE_GPU_ENHANCE_PM4_NOP_OPCODE << 8)) ||
-      dcb[disp_pad + 1u] != 0u) {
-    v.blocker = "gpu_enhance_dcb_pad_invalid";
-    return v;
-  }
-  v.packets += 2u;  // both NOP pads
   for (uint32_t i = 0; i < PNE_GPU_ENHANCE_FENCE_DWORDS; ++i)
     if (dcb[PNE_GPU_ENHANCE_FENCE_OFFSET + i] != fence[i]) {
       v.blocker = "gpu_enhance_dcb_fence_mismatch";

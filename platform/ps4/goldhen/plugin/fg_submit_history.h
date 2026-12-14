@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "own_flip_probe.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -32,7 +33,10 @@ extern "C" {
 // proves identity/order only; pixels_coherent still needs
 // its own proof and stays 0 until then.
 
-#define PNE_FG_SUBMIT_HISTORY_CAP 8u
+// 64 records: pair identity needs the newest two, FG
+// cadence (below) needs 30+ intervals from submit-hook
+// timestamps; 8 records could never prove cadence.
+#define PNE_FG_SUBMIT_HISTORY_CAP 64u
 
 typedef struct PneFgSubmitRecord {
   uint64_t sequence;    // submit sequence (hook counter)
@@ -153,6 +157,34 @@ static inline const char* pne_fg_submit_history_pair(
   out->current = *cur;
   out->submit_sequence = cur->sequence + 1;
   return "none";
+}
+
+// FG cadence from submit-hook timestamps (0.25): the flip
+// thread's wake times are not frame cadence -- a heavy
+// overlay draw starved it and reset the streak, so FG never
+// reached 30 intervals on device. Submit timestamps are
+// recorded in the hook for every real frame regardless of
+// flip-thread load. Same thresholds/window as flip cadence
+// (pne_flip_cadence_add); only exact-generation records
+// feed it. Returns intervals in the rebuilt cadence.
+static inline uint32_t pne_fg_submit_cadence(
+    const PneFgSubmitHistory* h, uint64_t generation,
+    PneFlipCadence* out) {
+  if (!out) return 0;
+  pne_flip_cadence_reset(out, generation);
+  if (!h || !generation) return 0;
+  for (uint32_t i = 0; i < h->count; ++i) {
+    const PneFgSubmitRecord* r =
+        &h->records[(h->head + PNE_FG_SUBMIT_HISTORY_CAP -
+                     h->count + i) %
+                    PNE_FG_SUBMIT_HISTORY_CAP];
+    if (r->generation != generation) {
+      pne_flip_cadence_reset(out, generation);
+      continue;
+    }
+    pne_flip_cadence_add(out, generation, r->submit_us);
+  }
+  return out->intervals;
 }
 #ifdef __cplusplus
 }

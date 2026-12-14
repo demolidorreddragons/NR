@@ -302,7 +302,9 @@ int main() {
             "gpu_enhance_dcb_dispatch_groups_mismatch") == 0);
         // Dispatch missing (flush + NOP tiling instead).
         restore();
-        dcb[37] = pkt3(0x10u, 4u);
+        dcb[37] = pkt3(0x10u, 6u);  // NOP lands at 44
+        dcb[38] = dcb[39] = dcb[40] = dcb[41] = 0u;
+        dcb[42] = dcb[43] = 0u;
         v = verdict();
         assert(!v.valid && std::strcmp(
             v.blocker, "gpu_enhance_dcb_dispatch_missing") == 0);
@@ -390,6 +392,110 @@ int main() {
         v = pne_gpu_enhance_dcb_validate(dcb, ud, fence, 0u, 8u,
                                          stage);
         assert(!v.valid);
+    }
+
+    // Real driver shape (device 2026-12-14, klog
+    // 49315662666): Set packets 4+4+5 then a driver NOP
+    // header at 13 landing exactly at 25 (extent 15: header
+    // + first body dword, rest sentinel), Dispatch 5 then
+    // NOP header at 40 landing exactly at 44 (extent 7).
+    // complete_tail must zero the NOP bodies without
+    // overwriting their headers, and the validator must
+    // tile the full reserved slots and accept.
+    {
+        auto pkt3 = [](uint32_t op, uint32_t body) {
+            const uint32_t low =
+                (op == 0x76u || op == 0x15u) ? 2u : 0u;
+            return (3u << 30) | ((body - 1u) << 16) |
+                   (op << 8) | low;
+        };
+        uint32_t ud[PNE_GPU_ENHANCE_USER_DATA_DWORDS];
+        ud[0] = pkt3(0x76u, 9u); ud[1] = 0x242u;
+        for (uint32_t i = 2; i < 10u; ++i) ud[i] = 0x1000u + i;
+        uint32_t fence[PNE_GPU_ENHANCE_FENCE_DWORDS];
+        fence[0] = pkt3(0x47u, 5u);
+        for (uint32_t i = 1; i < 6u; ++i) fence[i] = 0x2000u + i;
+        const uint32_t stage[7] = {0x2000000u, 0u, 0x1234u,
+                                   0x5678u, 8u, 8u, 1u};
+        uint32_t dcb[PNE_GPU_ENHANCE_DCB_GUARD_DWORDS];
+        auto build_driver = [&]() {
+            pne_gpu_enhance_encode_fill_sentinel(
+                dcb, PNE_GPU_ENHANCE_DCB_GUARD_DWORDS);
+            uint32_t m = 0;
+            dcb[m++] = pkt3(0x76u, 3u); dcb[m++] = 0x20cu;
+            dcb[m++] = stage[0]; dcb[m++] = stage[1];
+            dcb[m++] = pkt3(0x76u, 3u); dcb[m++] = 0x212u;
+            dcb[m++] = stage[2]; dcb[m++] = stage[3];
+            dcb[m++] = pkt3(0x76u, 4u); dcb[m++] = 0x207u;
+            dcb[m++] = stage[4]; dcb[m++] = stage[5];
+            dcb[m++] = stage[6];
+            assert(m == 13u);
+            dcb[m++] = (3u << 30) | (10u << 16) | (0x10u << 8);
+            dcb[m++] = 0u;  // first NOP body dword written
+            assert(m == 15u);
+            assert(pne_gpu_enhance_encode_extent(dcb, 25u) ==
+                   15u);
+            for (uint32_t i = 0; i < 10u; ++i)
+                dcb[25u + i] = ud[i];
+            m = 35u;
+            dcb[m++] = pkt3(0x15u, 4u);
+            dcb[m++] = 8u; dcb[m++] = 8u; dcb[m++] = 1u;
+            dcb[m++] = 1u;  // driver initiator
+            assert(m == 40u);
+            dcb[m++] = (3u << 30) | (2u << 16) | (0x10u << 8);
+            dcb[m++] = 0u;
+            assert(m == 42u);
+            assert(pne_gpu_enhance_encode_extent(dcb + 35u, 9u) ==
+                   7u);
+            for (uint32_t i = 0; i < 6u; ++i)
+                dcb[44u + i] = fence[i];
+        };
+        build_driver();
+        const uint32_t set_nop_header = dcb[13];
+        const uint32_t disp_nop_header = dcb[40];
+        assert(pne_gpu_enhance_encode_complete_tail(dcb, 15u,
+                                                    25u));
+        assert(pne_gpu_enhance_encode_complete_tail(dcb + 35u,
+                                                    7u, 9u));
+        assert(dcb[13] == set_nop_header);
+        assert(dcb[40] == disp_nop_header);
+        for (uint32_t i = 14; i < 25u; ++i) assert(dcb[i] == 0u);
+        for (uint32_t i = 41; i < 44u; ++i) assert(dcb[i] == 0u);
+        PneGpuEnhanceDcbVerdict v =
+            pne_gpu_enhance_dcb_validate(dcb, ud, fence, 8u, 8u,
+                                         stage);
+        assert(v.valid && v.packets == 8u);
+        // Refusals: NOP landing short of the reserved end.
+        build_driver();
+        dcb[13] = (3u << 30) | (9u << 16) | (0x10u << 8);
+        assert(!pne_gpu_enhance_encode_complete_tail(dcb, 15u,
+                                                     25u));
+        // NOP with shader-type low byte set.
+        build_driver();
+        dcb[13] |= 2u;
+        assert(!pne_gpu_enhance_encode_complete_tail(dcb, 15u,
+                                                     25u));
+        // NOP body nonzero (not sentinel/zero): never zero
+        // over driver data, never validate.
+        build_driver();
+        dcb[20] = 0xDEADu;
+        assert(!pne_gpu_enhance_encode_complete_tail(dcb, 15u,
+                                                     25u));
+        build_driver();
+        assert(pne_gpu_enhance_encode_complete_tail(dcb, 15u,
+                                                    25u));
+        assert(pne_gpu_enhance_encode_complete_tail(dcb + 35u,
+                                                    7u, 9u));
+        dcb[20] = 1u;
+        v = pne_gpu_enhance_dcb_validate(dcb, ud, fence, 8u, 8u,
+                                         stage);
+        assert(!v.valid && std::strcmp(
+            v.blocker, "gpu_enhance_dcb_pad_invalid") == 0);
+        // Crossing non-NOP packet past the written extent.
+        build_driver();
+        dcb[8] = pkt3(0x76u, 20u);
+        assert(!pne_gpu_enhance_encode_complete_tail(dcb, 15u,
+                                                     25u));
     }
 
     std::printf("gpu_enhance_encode ok\n");

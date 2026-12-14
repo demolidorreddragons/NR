@@ -22,6 +22,7 @@
 #include "gnm_gpu_probe.h"
 #include "gnm_submit_gate.h"
 #include "neural_toggle.h"
+#include "overlay_budget.h"
 #include "plugin_runtime_contract.h"
 #include "render_config_menu.h"
 #include "shader_binaries.h"
@@ -238,6 +239,29 @@ struct BridgeState {
   std::uint64_t diag_menu_redraws = 0;
   std::uint64_t diag_bubble_redraws = 0;
   std::uint64_t diag_redraw_skips = 0;
+  // 0.25 split timing/accounting (overlay_budget.h): bubble
+  // vs menu blit, prebuild raster/build off the flip thread,
+  // refusals by class, calibrated cost models and the
+  // session latch that disables the CPU menu draw after a
+  // measured blown budget (bubble unaffected).
+  std::uint32_t diag_bubble_us = 0;
+  std::uint32_t diag_menu_us = 0;
+  std::uint32_t diag_raster_us = 0;
+  std::uint32_t diag_build_us = 0;
+  std::uint32_t diag_blit_us = 0;
+  std::uint32_t diag_bubble_written_last = 0;
+  std::uint32_t diag_menu_written_last = 0;
+  std::uint32_t diag_menu_est_us = 0;
+  std::uint64_t diag_menu_skips_budget = 0;
+  std::uint64_t diag_menu_skips_pending = 0;
+  std::uint64_t diag_menu_skips_cache = 0;
+  std::uint64_t diag_bubble_skips = 0;
+  std::uint64_t diag_prebuild_runs = 0;
+  bool menu_cpu_disabled = false;
+  const char* diag_menu_blocker = "menu_closed";
+  const char* diag_bubble_blocker = "none";
+  PneOverlayCostModel bubble_cost = pne_overlay_cost_init();
+  PneOverlayCostModel menu_cost = pne_overlay_cost_init();
   // FG synthesis executor replay/metrics state
   // (frame_generator_executor.h): persists across attempts
   // within a load so the same pair cannot synthesize twice;
@@ -300,6 +324,22 @@ struct StateLock {
 };
 
 // C ABI booleans cross as int; convert in exactly one place.
+// Cache mutex (0.25): guards the bubble/menu raster+span
+// caches only. The flip thread blits under this lock WITHOUT
+// the state lock (snapshot, unlock, blit, relock for diag),
+// and the input thread prebuilds under it without the state
+// lock, so neither raster/span building nor the panel blend
+// can stall menu navigation or the combo sampler. Lock order
+// is state -> cache only in reset (plugin_load, single
+// thread); no path takes cache -> state.
+pthread_mutex_t g_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+struct CacheLock {
+  CacheLock() { pthread_mutex_lock(&g_cache_mutex); }
+  ~CacheLock() { pthread_mutex_unlock(&g_cache_mutex); }
+  CacheLock(const CacheLock&) = delete;
+  CacheLock& operator=(const CacheLock&) = delete;
+};
+
 bool from_c_bool(int value) { return value != 0; }
 int to_c_bool(bool value) { return value ? 1 : 0; }
 std::uint32_t flag_if(bool condition, std::uint32_t flag) {
@@ -329,6 +369,9 @@ void begin_overlay_session() {
   g_state.layout_fast_scores = 0;
   g_state.enhance_budget = kEnhanceInitialPx;
   g_state.enhance_cursor = 0;
+  // A fresh overlay session retries the CPU menu draw; the
+  // blown-budget latch is per session, not per load.
+  g_state.menu_cpu_disabled = false;
 }
 
 // Observe-only pacing evidence, recorded regardless of gates.
@@ -705,10 +748,12 @@ struct BubbleBlitCache {
   std::uint32_t x0 = 0, y0 = 0, side = 0;
   std::uint64_t raster_generation = 0;
   std::uint32_t count = 0;
+  BubbleDisplayedValues shown{};
+  std::uint32_t height = 0;
   DisplayOverlayWrite writes[kBubbleBlitMaxSide *
                              kBubbleBlitMaxSide]{};
 };
-BubbleBlitCache g_bubble_blit_cache;  // single flip thread, under StateLock
+BubbleBlitCache g_bubble_blit_cache;  // g_cache_mutex
 
 // Raster cache: fps_bubble_rasterize is a pure function of
 // the overlay + staging size, and its inputs (FPS digits,
@@ -733,7 +778,7 @@ struct BubbleRasterKey {
   }
 };
 BubbleRasterKey g_bubble_raster_key{};
-bool g_bubble_raster_valid = false;
+bool g_bubble_raster_valid = false;  // g_cache_mutex
 // Non-transparent staging pixels in the cached raster's box:
 // the exact count a complete blit must write. Computed once
 // at raster time (scanning the box per flip would add the
@@ -782,13 +827,15 @@ struct MenuBlitCache {
   std::uint64_t state_key = 0;
   std::uint32_t span_count = 0;
   std::uint32_t pixel_count = 0;
+  std::uint32_t alpha_pixels = 0;
+  std::uint32_t opaque_pixels = 0;
   std::uint64_t max_end = 0;  // validated span end, O(1) check
   DisplayOverlaySpan spans[kMenuSpanCapacity];
   DisplayOverlaySpan spans_temp[kMenuSpanCapacity];
   std::uint8_t staging_px[kMenuPanelMaxW * kMenuPanelMaxH * 4];
 };
-MenuBlitCache g_menu_blit_cache;  // flip thread, under StateLock
-std::uint64_t menu_state_key() noexcept {
+MenuBlitCache g_menu_blit_cache;  // g_cache_mutex
+std::uint64_t menu_state_key(const RenderMenuState& menu) noexcept {
   // FNV-1a over everything the raster shows: cursor row,
   // themes submenu state, and every row's value text (which
   // covers pending config + theme). Equal key = identical
@@ -798,29 +845,28 @@ std::uint64_t menu_state_key() noexcept {
     h ^= v;
     h *= 1099511628211ull;
   };
-  mix(static_cast<std::uint8_t>(g_state.menu.row));
-  mix(g_state.menu.tabs_enabled ? 1 : 0);
-  mix(static_cast<std::uint8_t>(g_state.menu.tab));
-  mix(g_state.menu.per_game_list_open ? 1 : 0);
-  mix(g_state.menu.per_game_cursor);
-  mix(g_state.menu.per_game_count);
-  for (std::uint32_t i = 0; i < g_state.menu.per_game_count; ++i)
-    mix(g_state.menu.per_game_keys[i]);
-  mix(g_state.menu.title_editor_open ? 1 : 0);
-  mix(g_state.menu.title_editor_cursor);
+  mix(static_cast<std::uint8_t>(menu.row));
+  mix(menu.tabs_enabled ? 1 : 0);
+  mix(static_cast<std::uint8_t>(menu.tab));
+  mix(menu.per_game_list_open ? 1 : 0);
+  mix(menu.per_game_cursor);
+  mix(menu.per_game_count);
+  for (std::uint32_t i = 0; i < menu.per_game_count; ++i)
+    mix(menu.per_game_keys[i]);
+  mix(menu.title_editor_open ? 1 : 0);
+  mix(menu.title_editor_cursor);
   for (std::uint32_t i = 0; i < 9; ++i)
-    mix(static_cast<std::uint8_t>(g_state.menu.title_editor[i]));
-  mix(g_state.menu.title_key);
-  mix(g_state.menu.themes_open ? 1 : 0);
-  mix(g_state.menu.theme_cursor);
-  mix(static_cast<std::uint8_t>(g_state.menu.saved.menu_theme));
+    mix(static_cast<std::uint8_t>(menu.title_editor[i]));
+  mix(menu.title_key);
+  mix(menu.themes_open ? 1 : 0);
+  mix(menu.theme_cursor);
+  mix(static_cast<std::uint8_t>(menu.saved.menu_theme));
   for (std::uint32_t r = 0;
        r < static_cast<std::uint32_t>(RenderMenuRow::count);
        ++r) {
     char value[24];
     if (render_menu_row_value_text(
-            g_state.menu.pending,
-            static_cast<RenderMenuRow>(r), value,
+            menu.pending, static_cast<RenderMenuRow>(r), value,
             sizeof(value)))
       for (std::uint32_t i = 0; value[i]; ++i)
         mix(static_cast<std::uint8_t>(value[i]));
@@ -828,85 +874,107 @@ std::uint64_t menu_state_key() noexcept {
   }
   return h;
 }
-std::uint32_t draw_menu_staging(const DisplaySurface& surf,
-                                DisplayGpuMode gpu,
-                                std::uint8_t* buffer,
-                                std::uint64_t buffer_bytes) {
-  RenderMenuPanel panel{};
-  if (!render_menu_panel_geometry(surf.width, surf.height,
-                                  &panel)) {
-    g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
-    return 0;
-  }
-  const std::uint64_t key = menu_state_key();
-  MenuBlitCache& cache = g_menu_blit_cache;
-  if (!cache.valid || !same_surface(cache.surf, surf) ||
-      cache.gpu != gpu || cache.state_key != key) {
-    const std::uint32_t panel_px = panel.w * panel.h;
-    cache.valid = false;
-    cache.span_count = 0;
-    cache.pixel_count = 0;
-    cache.max_end = 0;
-    if (panel.w > kMenuPanelMaxW || panel.h > kMenuPanelMaxH) {
-      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
-      return 0;
-    }
-    std::memset(cache.staging_px, 0, panel_px * 4);
-    Rgba8Staging staging{cache.staging_px, panel.w, panel.h,
-                         panel.w * 4};
-    ++g_state.diag_raster_runs;
-    const std::uint32_t written = render_menu_rasterize_panel(
-        g_state.menu, &staging, surf.width, surf.height);
-    if (!written ||
-        !display_overlay_build_spans_banded(
-            surf, gpu, staging, 0, 0, panel.w, panel.h,
-            panel.x, panel.y, kMenuSpanBandRows,
-            cache.spans_temp, kMenuSpanCapacity, cache.spans,
-            kMenuSpanCapacity, &cache.span_count,
-            &cache.pixel_count) ||
-        cache.pixel_count != written || cache.span_count == 0) {
-      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
-      return 0;
-    }
-    // Banded spans are not globally ascending in tiled
-    // layout; max end is a build-time scan, still O(1)
-    // per draw afterwards.
-    cache.max_end = 0;
-    for (std::uint32_t i = 0; i < cache.span_count; ++i) {
-      const std::uint64_t end =
-          static_cast<std::uint64_t>(cache.spans[i].offset) +
-          static_cast<std::uint64_t>(cache.spans[i].count) * 4;
-      if (end > cache.max_end) cache.max_end = end;
-    }
-    cache.surf = surf;
-    cache.gpu = gpu;
-    cache.state_key = key;
-    cache.valid = true;
-  }
-  if (cache.max_end > buffer_bytes) {
-    g_state.diag_reason = PNE_NR_REASON_DRAW_WROTE_NOTHING;
-    return 0;
-  }
-  const std::uint32_t written =
-      display_overlay_draw_sorted_spans_unchecked(
-          buffer, cache.spans, cache.span_count);
-  g_state.diag_blit_cached = 1;
-  if (!written || written != cache.pixel_count) {
-    g_state.diag_reason = written
-        ? PNE_NR_REASON_DRAW_PARTIAL
-        : PNE_NR_REASON_DRAW_WROTE_NOTHING;
-    return 0;
-  }
-  return written;
+
+// --- 0.25 prebuild/blit split ---
+// Raster + span/write building runs ONLY in prebuild (input
+// thread, or the legacy inline entry used by host tests);
+// the flip-thread draw only blits prebuilt caches. Device
+// 0.24 proved building on the flip thread is the failure:
+// one menu raster+span build+blend took 906ms, starved the
+// flip thread and recycled the target ~9x mid-draw.
+// Callers hold g_cache_mutex for every function below; none
+// touches g_state (diag is reported through the out struct
+// and applied by the caller under the state lock).
+struct OverlayBuildTiming {
+  std::uint32_t raster_us = 0;
+  std::uint32_t build_us = 0;
+  std::uint64_t raster_runs = 0;
+};
+std::uint32_t elapsed_us(PneNrClockUsFn now_us,
+                         std::uint64_t begin) {
+  if (!now_us || !begin) return 0;
+  const std::uint64_t end = now_us();
+  const std::uint64_t dt = end >= begin ? end - begin : 0;
+  return dt > 0xffffffffull ? 0xffffffffu
+                            : static_cast<std::uint32_t>(dt);
 }
 
-// Rasterize the bubble into staging and composite it into
-// the displayed buffer. Only the bubble's bounding rows are
-// cleared/scanned: the old full staging clear + draw scan
-// touched ~1.1M px per flip at 4K on top of the enhance
-// pass. Rasterize still sees the full height (permille
-// sizing); the draw is the cached-offset blit over the
-// bubble's d x d bounding box only.
+bool build_menu_cache(const DisplaySurface& surf,
+                      DisplayGpuMode gpu,
+                      const RenderMenuState& menu,
+                      std::uint64_t key, PneNrClockUsFn now_us,
+                      OverlayBuildTiming* timing) {
+  RenderMenuPanel panel{};
+  if (!render_menu_panel_geometry(surf.width, surf.height,
+                                  &panel))
+    return false;
+  MenuBlitCache& cache = g_menu_blit_cache;
+  if (cache.valid && same_surface(cache.surf, surf) &&
+      cache.gpu == gpu && cache.state_key == key)
+    return true;
+  const std::uint32_t panel_px = panel.w * panel.h;
+  cache.valid = false;
+  cache.span_count = 0;
+  cache.pixel_count = 0;
+  cache.max_end = 0;
+  if (panel.w > kMenuPanelMaxW || panel.h > kMenuPanelMaxH)
+    return false;
+  const std::uint64_t raster_t0 = now_us ? now_us() : 0;
+  std::memset(cache.staging_px, 0, panel_px * 4);
+  Rgba8Staging staging{cache.staging_px, panel.w, panel.h,
+                       panel.w * 4};
+  ++timing->raster_runs;
+  const std::uint32_t written =
+      render_menu_rasterize_panel(menu, &staging, surf.width,
+                                  surf.height);
+  timing->raster_us += elapsed_us(now_us, raster_t0);
+  if (!written) return false;
+  const std::uint64_t build_t0 = now_us ? now_us() : 0;
+  const bool built = display_overlay_build_spans_banded(
+      surf, gpu, staging, 0, 0, panel.w, panel.h, panel.x,
+      panel.y, kMenuSpanBandRows, cache.spans_temp,
+      kMenuSpanCapacity, cache.spans, kMenuSpanCapacity,
+      &cache.span_count, &cache.pixel_count);
+  timing->build_us += elapsed_us(now_us, build_t0);
+  if (!built || cache.pixel_count != written ||
+      cache.span_count == 0)
+    return false;
+  // Banded spans are not globally ascending in tiled
+  // layout; max end is a build-time scan, still O(1)
+  // per draw afterwards. Alpha/opaque split feeds the
+  // calibrated budget estimate (overlay_budget.h).
+  cache.max_end = 0;
+  cache.alpha_pixels = 0;
+  cache.opaque_pixels = 0;
+  for (std::uint32_t i = 0; i < cache.span_count; ++i) {
+    const std::uint64_t end =
+        static_cast<std::uint64_t>(cache.spans[i].offset) +
+        static_cast<std::uint64_t>(cache.spans[i].count) * 4;
+    if (end > cache.max_end) cache.max_end = end;
+    if (cache.spans[i].alpha == 255)
+      cache.opaque_pixels += cache.spans[i].count;
+    else
+      cache.alpha_pixels += cache.spans[i].count;
+  }
+  cache.surf = surf;
+  cache.gpu = gpu;
+  cache.state_key = key;
+  cache.valid = true;
+  return true;
+}
+
+bool menu_cache_ready(const DisplaySurface& surf,
+                      DisplayGpuMode gpu, std::uint64_t key) {
+  const MenuBlitCache& cache = g_menu_blit_cache;
+  return cache.valid && same_surface(cache.surf, surf) &&
+         cache.gpu == gpu && cache.state_key == key &&
+         cache.span_count != 0;
+}
+
+// Rasterize the bubble into staging and build its sorted
+// opaque writes. Only the bubble's bounding rows are
+// cleared/scanned. See BubbleRasterKey/BubbleBlitCache notes
+// above for why the caches are exact.
 FpsOverlay bubble_overlay_for_draw(std::uint32_t frame_time_us) {
   TitleRenderConfig config =
       render_config_for_title(&g_state.configs, kUniversalTitleKey);
@@ -919,60 +987,47 @@ FpsOverlay bubble_overlay_for_draw(std::uint32_t frame_time_us) {
   // device (2026-12-13, build 77532b8: d=77 at 2160p, font
   // scale 3). The default diameter (d=155 at 2160p,
   // ~18.6k px) is affordable now that the blit is sorted
-  // and lands in queued pending buffers, not the scanout
-  // buffer. Toggle/gates are unchanged.
+  // paired writes into queued pending buffers, not the
+  // scanout buffer. Toggle/gates are unchanged. Temperature
+  // stays unknown (no qualified sensor path in this repo):
+  // temperature_known=false, the raster draws "--".
   config.bubble_style = BubbleStyle::simple;
   config.bubble_size_index = kBubbleSizeDefaultIndex;
   return fps_counter_update(&g_state.fps, config, frame_time_us);
 }
-std::uint32_t draw_bubble_part(const DisplaySurface& surf,
-                               DisplayGpuMode gpu,
-                               std::uint8_t* buffer,
-                               std::uint64_t buffer_bytes,
-                               std::uint32_t height,
-                               const FpsOverlay& overlay) {
-  // Bubble bounding box in staging/display pixels (same
-  // formulas as fps_bubble_rasterize, so the box matches
-  // the rasterized circle exactly). Validated BEFORE any
-  // clear/raster work: an unusable geometry must not burn
-  // scanout-window time clearing staging it will not draw.
-  const std::uint32_t margin = height * overlay.margin_permille / 1000;
+
+bool build_bubble_cache(const DisplaySurface& surf,
+                        DisplayGpuMode gpu,
+                        std::uint32_t height,
+                        const FpsOverlay& overlay,
+                        PneNrClockUsFn now_us,
+                        OverlayBuildTiming* timing) {
+  const std::uint32_t margin =
+      height * overlay.margin_permille / 1000;
   std::uint32_t d = height * overlay.diameter_permille / 1000;
   if (d < 8) d = 8;
-  if (d > kBubbleBlitMaxSide || margin + d > kBubbleStagingWidth ||
-      margin + d > height) {
-    g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
-    return 0;
-  }
-  // Record the validated geometry for the bubble_drawn
-  // proof line: diameter+height distinguish the readable
-  // default size from the illegible smallest size in klog
-  // alone, without trusting the build label.
-  g_state.diag_bubble_diameter_px = d;
-  g_state.diag_bubble_frame_height_px = height;
+  if (d > kBubbleBlitMaxSide ||
+      margin + d > kBubbleStagingWidth || margin + d > height)
+    return false;
   static std::uint8_t staging_px[kBubbleStagingWidth *
                                  kBubbleStagingHeight * 4];
   const BubbleRasterKey rkey{fps_bubble_displayed_values(overlay),
                              height};
   if (!g_bubble_raster_valid || !(g_bubble_raster_key == rkey)) {
-    // Clear only the bubble box, not the full staging width
-    // down to margin+d: the raster writes nothing outside
-    // the box and the blit reads nothing outside it, so the
-    // old 512-wide clear touched ~3x the pixels it needed
-    // to (512x189 vs 155x155 at 2160p simple) inside the
-    // scanout window.
+    const std::uint64_t raster_t0 = now_us ? now_us() : 0;
     for (std::uint32_t row = 0; row < d; ++row)
       std::memset(staging_px +
-                      ((margin + row) * kBubbleStagingWidth + margin) * 4,
+                      ((margin + row) * kBubbleStagingWidth +
+                       margin) * 4,
                   0, d * 4);
     Rgba8Staging fresh{staging_px, kBubbleStagingWidth, height,
                        kBubbleStagingWidth * 4};
-    ++g_state.diag_raster_runs;
+    ++timing->raster_runs;
     if (!fps_bubble_rasterize(overlay, &fresh)) {
-      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
       g_bubble_raster_valid = false;
       g_bubble_expected_written = 0;
-      return 0;
+      timing->raster_us += elapsed_us(now_us, raster_t0);
+      return false;
     }
     std::uint32_t expected = 0;
     for (std::uint32_t row = 0; row < d; ++row)
@@ -984,6 +1039,7 @@ std::uint32_t draw_bubble_part(const DisplaySurface& surf,
     ++g_bubble_raster_generation;
     g_bubble_raster_key = rkey;
     g_bubble_raster_valid = true;
+    timing->raster_us += elapsed_us(now_us, raster_t0);
   }
   Rgba8Staging staging{staging_px, kBubbleStagingWidth, height,
                        kBubbleStagingWidth * 4};
@@ -995,61 +1051,67 @@ std::uint32_t draw_bubble_part(const DisplaySurface& surf,
   BubbleBlitCache& cache = g_bubble_blit_cache;
   if (!cache.valid || !same_surface(cache.surf, surf) ||
       cache.gpu != gpu || cache.x0 != bubble_display_x ||
-      cache.y0 != margin ||
-      cache.side != d ||
+      cache.y0 != margin || cache.side != d ||
       cache.raster_generation != g_bubble_raster_generation) {
+    const std::uint64_t build_t0 = now_us ? now_us() : 0;
     cache.valid = false;
     cache.count = 0;
-    if (!display_overlay_build_sorted_writes(
-            surf, gpu, staging, margin, margin, d, d,
-            bubble_display_x, margin, cache.writes, kBubbleBlitMaxSide * kBubbleBlitMaxSide,
-            &cache.count) ||
-        cache.count != g_bubble_expected_written) {
-      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
-      return 0;
-    }
+    const bool built = display_overlay_build_sorted_writes(
+        surf, gpu, staging, margin, margin, d, d,
+        bubble_display_x, margin, cache.writes,
+        kBubbleBlitMaxSide * kBubbleBlitMaxSide, &cache.count);
+    timing->build_us += elapsed_us(now_us, build_t0);
+    if (!built || cache.count != g_bubble_expected_written)
+      return false;
     cache.surf = surf;
     cache.gpu = gpu;
     cache.x0 = bubble_display_x;
     cache.y0 = margin;
     cache.side = d;
     cache.raster_generation = g_bubble_raster_generation;
+    cache.shown = rkey.shown;
+    cache.height = height;
     cache.valid = true;
   }
-  const std::uint32_t written =
-      display_overlay_draw_sorted_writes(surf, buffer,
-                                         buffer_bytes,
-                                         cache.writes,
-                                         cache.count);
-  g_state.diag_blit_cached = 1;
-  // Incomplete write is a failure, not a drawn frame. The
-  // sorted blit range-checks every offset before the first
-  // store, so a truncated buffer writes nothing at all
-  // (written=0, DRAW_WROTE_NOTHING) instead of landing a
-  // partial bubble; any short count still fails here.
-  if (!written || written != g_bubble_expected_written) {
-    g_state.diag_reason = written
-        ? PNE_NR_REASON_DRAW_PARTIAL
-        : PNE_NR_REASON_DRAW_WROTE_NOTHING;
-    return 0;
-  }
-  return written;
+  return true;
+}
+
+// Bubble cache usable for this surface/geometry. Exact shown
+// values are preferred, but a same-geometry cache with the
+// previous FPS digits still draws (digits lag one prebuild
+// cycle) instead of flickering the bubble out for a frame
+// whenever the shown FPS changes between prebuilds.
+bool bubble_cache_ready(const DisplaySurface& surf,
+                        DisplayGpuMode gpu, std::uint32_t height,
+                        const BubbleDisplayedValues& shown) {
+  const BubbleBlitCache& cache = g_bubble_blit_cache;
+  if (!cache.valid || !same_surface(cache.surf, surf) ||
+      cache.gpu != gpu || cache.height != height ||
+      cache.count == 0)
+    return false;
+  const std::uint32_t margin =
+      height * shown.margin_permille / 1000;
+  std::uint32_t d = height * shown.diameter_permille / 1000;
+  if (d < 8) d = 8;
+  const std::uint32_t bubble_display_x =
+      surf.width > margin + d ? surf.width - margin - d : 0;
+  return cache.x0 == bubble_display_x && cache.y0 == margin &&
+         cache.side == d;
 }
 
 // Per-buffer redraw marks: what shown state each display
 // buffer already carries. Device 0.21 redrew the whole
-// 941124-pixel menu (draw_us=6.8ms) into every pending
-// buffer on every flip, although a queued buffer cannot be
-// re-rendered by the title until it has been displayed --
-// so the same menu state in the same buffer never needs a
-// second blit, and an FPS-digit change needs only the
-// ~18k-pixel bubble, not the menu. A mark is cleared when
-// main.c reports the buffer reached scanout
+// menu into every pending buffer on every flip, although a
+// queued buffer cannot be re-rendered by the title until it
+// has been displayed -- so the same menu state in the same
+// buffer never needs a second blit, and an FPS-digit change
+// needs only the bubble, not the menu. A mark is cleared
+// when main.c reports the buffer reached scanout
 // (pne_nr_runtime_overlay_buffer_displayed): after display
 // the title re-renders it, so the next queueing redraws.
 // Menu (left) and bubble (top-right, Deniz spec) draw
-// together; the old menu-XOR-bubble path is why the bubble
-// never appeared with the menu open.
+// together, bubble FIRST and decoupled (0.25): a menu
+// refusal/failure never skips the bubble.
 struct OverlayBufferMark {
   void* buffer = nullptr;
   DisplaySurface surf{};
@@ -1062,7 +1124,7 @@ struct OverlayBufferMark {
   std::uint32_t bubble_height = 0;
   std::uint32_t bubble_pixels = 0;
 };
-OverlayBufferMark g_overlay_marks[16];  // flip thread, StateLock
+OverlayBufferMark g_overlay_marks[16];  // state lock
 void clear_overlay_marks() {
   for (auto& m : g_overlay_marks) m = OverlayBufferMark{};
 }
@@ -1075,82 +1137,164 @@ OverlayBufferMark* overlay_mark_for(void* buffer) {
   if (free_slot) free_slot->buffer = buffer;
   return free_slot;  // null: table full, redraw every time
 }
-std::uint32_t draw_overlay_staging(const DisplaySurface& surf,
-                                   DisplayGpuMode gpu,
-                                   std::uint8_t* buffer,
-                                   std::uint64_t buffer_bytes,
-                                   std::uint32_t height,
-                                   std::uint32_t frame_time_us) {
-  const FpsOverlay overlay = bubble_overlay_for_draw(frame_time_us);
-  const BubbleDisplayedValues shown =
-      fps_bubble_displayed_values(overlay);
-  const std::uint64_t mkey =
-      g_state.menu.open ? menu_state_key() : 0;
-  OverlayBufferMark* mark = overlay_mark_for(buffer);
-  // The CPU enhance pass rewrites frame pixels under the
-  // overlay; when it ran this flip, no skip is exact.
-  const bool force = !mark || g_state.enhance_last_pixels > 0 ||
-                     !same_surface(mark->surf, surf) ||
-                     mark->gpu != gpu;
-  const bool menu_needed =
-      g_state.menu.open &&
-      (force || !mark->menu_valid || mark->menu_key != mkey);
-  const bool bubble_needed =
-      force || !mark->bubble_valid ||
-      !(mark->bubble_shown == shown) ||
-      mark->bubble_height != height;
-  std::uint32_t total = 0;
-  if (g_state.menu.open) {
-    if (menu_needed) {
-      const std::uint32_t w =
-          draw_menu_staging(surf, gpu, buffer, buffer_bytes);
-      if (!w) return 0;
-      ++g_state.diag_menu_redraws;
-      total += w;
-      if (mark) {
-        mark->menu_valid = true;
-        mark->menu_key = mkey;
-        mark->menu_pixels = w;
-      }
-    } else {
-      ++g_state.diag_redraw_skips;
-      total += mark->menu_pixels;
-    }
-  } else if (mark) {
-    mark->menu_valid = false;
-    mark->menu_pixels = 0;
-  }
-  if (bubble_needed) {
-    const std::uint32_t w = draw_bubble_part(
-        surf, gpu, buffer, buffer_bytes, height, overlay);
-    if (!w) return 0;
-    ++g_state.diag_bubble_redraws;
-    total += w;
-    if (mark) {
-      mark->bubble_valid = true;
-      mark->bubble_shown = shown;
-      mark->bubble_height = height;
-      mark->bubble_pixels = w;
-    }
-  } else {
-    ++g_state.diag_redraw_skips;
-    total += mark->bubble_pixels;
-    // Diag geometry still names the bubble on screen.
-    g_state.diag_bubble_diameter_px =
-        height * shown.diameter_permille / 1000;
-    g_state.diag_bubble_frame_height_px = height;
-  }
-  if (mark) {
-    mark->surf = surf;
-    mark->gpu = gpu;
-  }
-  g_state.diag_reason = PNE_NR_REASON_DRAWN;
-  g_state.diag_blit_cached = 1;  // cached spans/writes or mark
-  g_state.diag_written_last = total;
-  ++g_state.diag_drawn_frames;
-  return total;
-}
 
+// Snapshot taken under the state lock; the blit runs from it
+// without the state lock (cache lock only).
+struct OverlayDrawSnapshot {
+  DisplaySurface surf{};
+  DisplayGpuMode gpu = DisplayGpuMode::neo;
+  std::uint8_t* buffer = nullptr;
+  std::uint64_t buffer_bytes = 0;
+  std::uint32_t height = 0;
+  FpsOverlay overlay{};
+  BubbleDisplayedValues shown{};
+  bool menu_open = false;
+  RenderMenuState menu{};
+  std::uint64_t menu_key = 0;
+  bool mark_found = false;
+  OverlayBufferMark mark{};
+  bool force = false;
+  bool menu_cpu_disabled = false;
+  PneOverlayCostModel bubble_cost = pne_overlay_cost_init();
+  PneOverlayCostModel menu_cost = pne_overlay_cost_init();
+};
+struct OverlayDrawResult {
+  std::uint32_t bubble_written = 0;
+  std::uint32_t menu_written = 0;
+  std::uint32_t bubble_us = 0;
+  std::uint32_t menu_us = 0;
+  std::uint32_t menu_est_us = 0;
+  bool bubble_blitted = false;
+  bool menu_blitted = false;
+  bool bubble_mark_skip = false;
+  bool menu_mark_skip = false;
+  bool bubble_failed = false;
+  bool menu_failed = false;
+  bool menu_budget_blown = false;
+  BubbleDisplayedValues bubble_shown_drawn{};
+  std::uint32_t menu_alpha_px = 0;
+  std::uint32_t menu_opaque_px = 0;
+  std::uint32_t menu_spans = 0;
+  const char* bubble_blocker = "none";
+  const char* menu_blocker = "menu_closed";
+  OverlayBuildTiming build{};
+};
+
+// Blit phase: cache lock held by caller, NO state lock.
+// Bubble first; menu decision after the bubble so its
+// deadline estimate starts from the real post-bubble time.
+OverlayDrawResult blit_overlay_snapshot(
+    const OverlayDrawSnapshot& snap, bool build_inline,
+    const PneNrOverlayDrawBudget& budget, PneNrClockUsFn now_us) {
+  OverlayDrawResult r;
+  const bool menu_needed =
+      snap.menu_open &&
+      (snap.force || !snap.mark_found || !snap.mark.menu_valid ||
+       snap.mark.menu_key != snap.menu_key);
+  const bool bubble_needed =
+      snap.force || !snap.mark_found || !snap.mark.bubble_valid ||
+      !(snap.mark.bubble_shown == snap.shown) ||
+      snap.mark.bubble_height != snap.height;
+  if (build_inline) {
+    // Legacy inline entry (host tests / app): build exact
+    // caches here. The flip-thread entry never does this.
+    if (bubble_needed)
+      (void)build_bubble_cache(snap.surf, snap.gpu, snap.height,
+                               snap.overlay, now_us, &r.build);
+    if (menu_needed && !snap.menu_cpu_disabled)
+      (void)build_menu_cache(snap.surf, snap.gpu, snap.menu,
+                             snap.menu_key, now_us, &r.build);
+  }
+  const bool bubble_ready =
+      bubble_cache_ready(snap.surf, snap.gpu, snap.height,
+                         snap.shown);
+  const bool menu_ready =
+      menu_cache_ready(snap.surf, snap.gpu, snap.menu_key);
+  PneOverlayDrawInput in{};
+  in.menu_open = snap.menu_open ? 1 : 0;
+  in.bubble_cache_ready = bubble_ready ? 1 : 0;
+  in.menu_cache_ready = menu_ready ? 1 : 0;
+  in.menu_cpu_disabled = snap.menu_cpu_disabled ? 1 : 0;
+  in.pending = budget.pending;
+  in.now_us = now_us ? now_us() : 0;
+  in.deadline_us = budget.deadline_us;
+  in.bubble_opaque_px =
+      bubble_ready ? g_bubble_blit_cache.count : 0;
+  in.bubble_spans = bubble_ready ? g_bubble_blit_cache.count : 0;
+  in.menu_alpha_px = menu_ready ? g_menu_blit_cache.alpha_pixels
+                                : 0;
+  in.menu_opaque_px =
+      menu_ready ? g_menu_blit_cache.opaque_pixels : 0;
+  in.menu_spans = menu_ready ? g_menu_blit_cache.span_count : 0;
+  in.bubble_cost = &snap.bubble_cost;
+  in.menu_cost = &snap.menu_cost;
+  const PneOverlayDrawDecision decision = pne_overlay_decide(&in);
+  r.menu_est_us =
+      decision.menu_est_us > 0xffffffffull
+          ? 0xffffffffu
+          : static_cast<std::uint32_t>(decision.menu_est_us);
+  r.bubble_blocker = decision.bubble_blocker;
+  r.menu_blocker = decision.menu_blocker;
+  // Bubble first, own budget: menu state cannot skip it.
+  if (!bubble_needed) {
+    r.bubble_mark_skip = true;
+    r.bubble_written = snap.mark.bubble_pixels;
+    r.bubble_shown_drawn = snap.mark.bubble_shown;
+    r.bubble_blocker = "none";
+  } else if (decision.draw_bubble) {
+    const std::uint64_t t0 = now_us ? now_us() : 0;
+    const std::uint32_t w = display_overlay_draw_sorted_writes(
+        snap.surf, snap.buffer, snap.buffer_bytes,
+        g_bubble_blit_cache.writes, g_bubble_blit_cache.count);
+    r.bubble_us = elapsed_us(now_us, t0);
+    if (!w || w != g_bubble_blit_cache.count) {
+      r.bubble_failed = true;
+      r.bubble_blocker = "bubble_blit_failed";
+    } else {
+      r.bubble_blitted = true;
+      r.bubble_written = w;
+      r.bubble_shown_drawn = g_bubble_blit_cache.shown;
+    }
+  }
+  // Menu second, refused whole by the decision above.
+  if (snap.menu_open && !menu_needed) {
+    r.menu_mark_skip = true;
+    r.menu_written = snap.mark.menu_pixels;
+    r.menu_blocker = "none";
+  } else if (decision.draw_menu) {
+    if (g_menu_blit_cache.max_end > snap.buffer_bytes) {
+      r.menu_failed = true;
+      r.menu_blocker = "menu_buffer_too_small";
+    } else {
+      const std::uint64_t t0 = now_us ? now_us() : 0;
+      const std::uint32_t w =
+          display_overlay_draw_sorted_spans_unchecked(
+              snap.buffer, g_menu_blit_cache.spans,
+              g_menu_blit_cache.span_count);
+      r.menu_us = elapsed_us(now_us, t0);
+      const std::uint64_t finish = now_us ? now_us() : 0;
+      if (!w || w != g_menu_blit_cache.pixel_count) {
+        r.menu_failed = true;
+        r.menu_blocker = "menu_blit_failed";
+      } else {
+        r.menu_blitted = true;
+        r.menu_written = w;
+        r.menu_alpha_px = g_menu_blit_cache.alpha_pixels;
+        r.menu_opaque_px = g_menu_blit_cache.opaque_pixels;
+        r.menu_spans = g_menu_blit_cache.span_count;
+      }
+      // Measured blown budget latches the session disable
+      // even when the blit completed: repeating it is the
+      // 0.24 starvation failure. Only a real clock judges.
+      if (now_us && pne_overlay_menu_budget_blown(
+                        r.menu_us, finish, budget.deadline_us)) {
+        r.menu_budget_blown = true;
+        r.menu_blocker = "menu_budget_blown_session_disabled";
+      }
+    }
+  }
+  return r;
+}
 }  // namespace
 
 extern "C" {
@@ -1174,6 +1318,7 @@ void pne_nr_runtime_reset(void) {
   // (device crash 3347cc0, after flicker_guard). Clearing
   // the validity fields is exact: rebuild is key-driven
   // and overwrites count/writes before any use.
+  CacheLock cache_lock;
   g_bubble_blit_cache.valid = false;
   g_menu_blit_cache.valid = false;
   g_menu_blit_cache.span_count = 0;
@@ -2071,98 +2216,295 @@ int pne_nr_runtime_overlay_on(void) {
   // caller skips this frame instead of stalling or racing.
   return lock.locked && g_state.overlay_on ? 1 : 0;
 }
-uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
+// Shared draw implementation. build_inline=true is the
+// legacy entry (host tests/app): caches build on the calling
+// thread. build_inline=false is the flip-thread entry: it
+// only blits caches prebuilt by the input thread, bubble
+// first and decoupled, under the budget/deadline decision.
+static uint32_t draw_overlay_impl(
+    void* buffer, uint64_t buffer_bytes, int32_t pixel_format,
+    int32_t tiling_mode, uint32_t width, uint32_t height,
+    uint32_t pitch, uint32_t frame_time_us, uint64_t event_us,
+    PneNrClockUsFn now_us, const PneNrOverlayDrawBudget& budget,
+    bool build_inline) {
+  // t0 BEFORE the state lock: lock wait is part of the
+  // scanout race. draw_last/max stamp on EVERY return path.
+  const std::uint64_t draw_t0 = now_us ? now_us() : 0;
+  OverlayDrawSnapshot snap;
+  {
+    StateLock lock;
+    ++g_state.diag_attempts;
+    g_state.diag_written_last = 0;
+    g_state.diag_bubble_written_last = 0;
+    g_state.diag_menu_written_last = 0;
+    g_state.diag_blit_cached = 0;
+    const auto finish_locked = [&](std::uint32_t written) {
+      if (now_us && draw_t0) {
+        const std::uint64_t dt = elapsed_us(now_us, draw_t0);
+        g_state.diag_draw_last_us = dt;
+        if (dt > g_state.diag_draw_max_us)
+          g_state.diag_draw_max_us = dt;
+      }
+      return written;
+    };
+    if (now_us && event_us != 0 && draw_t0 >= event_us) {
+      const std::uint64_t delay = draw_t0 - event_us;
+      g_state.diag_draw_delay_last_us =
+          delay > 0xffffffffull
+              ? 0xffffffffu
+              : static_cast<std::uint32_t>(delay);
+      if (g_state.diag_draw_delay_last_us >
+          g_state.diag_draw_delay_max_us)
+        g_state.diag_draw_delay_max_us =
+            g_state.diag_draw_delay_last_us;
+    }
+    if (!g_state.overlay_on) {
+      g_state.diag_reason = PNE_NR_REASON_OVERLAY_OFF;
+      return finish_locked(0);
+    }
+    if (!buffer || height > kMaxOverlayHeight) {
+      g_state.diag_reason = PNE_NR_REASON_BAD_BUFFER;
+      return finish_locked(0);
+    }
+    if (!g_state.bubble_write_authorized) {
+      // Fail-closed before any display read/write: layout
+      // scoring reads the surface and the composite writes
+      // it; neither may touch a buffer whose displayed
+      // identity is unproven.
+      g_state.diag_reason =
+          PNE_NR_REASON_DISPLAY_IDENTITY_UNPROVEN;
+      return finish_locked(0);
+    }
+    const DisplaySurface surf{pixel_format, tiling_mode, width,
+                              height, pitch};
+    if (!display_surface_qualified(surf)) {
+      g_state.diag_reason = PNE_NR_REASON_SURFACE_UNQUALIFIED;
+      return finish_locked(0);
+    }
+    // A truncated buffer must fail even when the redraw mark
+    // would skip both blits.
+    if (buffer_bytes < display_surface_bytes(surf)) {
+      g_state.diag_reason = PNE_NR_REASON_DRAW_WROTE_NOTHING;
+      return finish_locked(0);
+    }
+    std::uint8_t* pixels = static_cast<std::uint8_t*>(buffer);
+    // Layout first (throttled scoring, locks), then the
+    // disabled CPU enhance pass, then snapshot. No raster,
+    // span build or blit happens under this lock on the
+    // flip path.
+    const LayoutDecision layout =
+        decide_layout(surf, pixels, buffer_bytes);
+    run_enhance_pass(surf, pixels, buffer_bytes, now_us);
+    if (layout.blocked) return finish_locked(0);
+    snap.surf = surf;
+    snap.gpu = layout.gpu;
+    snap.buffer = pixels;
+    snap.buffer_bytes = buffer_bytes;
+    snap.height = height;
+    snap.overlay = bubble_overlay_for_draw(frame_time_us);
+    snap.shown = fps_bubble_displayed_values(snap.overlay);
+    snap.menu_open = g_state.menu.open;
+    snap.menu = g_state.menu;
+    snap.menu_key = snap.menu_open ? menu_state_key(snap.menu) : 0;
+    OverlayBufferMark* mark = overlay_mark_for(buffer);
+    snap.mark_found = mark != nullptr;
+    if (mark) snap.mark = *mark;
+    snap.force = !mark || g_state.enhance_last_pixels > 0 ||
+                 !same_surface(snap.mark.surf, surf) ||
+                 snap.mark.gpu != layout.gpu;
+    snap.menu_cpu_disabled = g_state.menu_cpu_disabled;
+    snap.bubble_cost = g_state.bubble_cost;
+    snap.menu_cost = g_state.menu_cost;
+    // Bubble geometry diag names what will draw.
+    std::uint32_t d =
+        height * snap.shown.diameter_permille / 1000;
+    if (d < 8) d = 8;
+    g_state.diag_bubble_diameter_px = d;
+    g_state.diag_bubble_frame_height_px = height;
+  }
+  // Blit without the state lock (cache lock only): menu
+  // navigation/combo sampling can never stall behind the
+  // panel blend, and the blend cannot stall them.
+  OverlayDrawResult result;
+  {
+    CacheLock cache_lock;
+    result = blit_overlay_snapshot(snap, build_inline, budget,
+                                   now_us);
+  }
+  const std::uint32_t total =
+      result.bubble_written + result.menu_written;
+  {
+    StateLock lock;
+    g_state.diag_raster_runs += result.build.raster_runs;
+    if (result.build.raster_us)
+      g_state.diag_raster_us = result.build.raster_us;
+    if (result.build.build_us)
+      g_state.diag_build_us = result.build.build_us;
+    g_state.diag_bubble_us = result.bubble_us;
+    g_state.diag_menu_us = result.menu_us;
+    g_state.diag_blit_us = result.bubble_us + result.menu_us;
+    g_state.diag_bubble_written_last = result.bubble_written;
+    g_state.diag_menu_written_last = result.menu_written;
+    g_state.diag_menu_est_us = result.menu_est_us;
+    g_state.diag_bubble_blocker = result.bubble_blocker;
+    g_state.diag_menu_blocker = result.menu_blocker;
+    if (result.bubble_blitted) {
+      ++g_state.diag_bubble_redraws;
+      pne_overlay_cost_calibrate(
+          &g_state.bubble_cost, 0, result.bubble_written,
+          result.bubble_written, result.bubble_us);
+    }
+    if (result.menu_blitted) {
+      ++g_state.diag_menu_redraws;
+      pne_overlay_cost_calibrate(
+          &g_state.menu_cost, result.menu_alpha_px,
+          result.menu_opaque_px, result.menu_spans,
+          result.menu_us);
+    }
+    if (result.bubble_mark_skip) ++g_state.diag_redraw_skips;
+    if (result.menu_mark_skip) ++g_state.diag_redraw_skips;
+    if (!result.bubble_written && !result.bubble_mark_skip)
+      ++g_state.diag_bubble_skips;
+    if (snap.menu_open && !result.menu_written &&
+        !result.menu_mark_skip) {
+      if (result.menu_blocker &&
+          (std::strstr(result.menu_blocker, "pending") ||
+           std::strstr(result.menu_blocker, "deadline")))
+        ++g_state.diag_menu_skips_pending;
+      else if (result.menu_blocker &&
+               std::strstr(result.menu_blocker, "cache"))
+        ++g_state.diag_menu_skips_cache;
+      else
+        ++g_state.diag_menu_skips_budget;
+    }
+    if (result.menu_budget_blown)
+      g_state.menu_cpu_disabled = true;
+    // Marks update only for what actually landed (or was
+    // already present): a refused menu keeps its mark clear
+    // so a later eligible flip redraws it whole.
+    if (OverlayBufferMark* mark = overlay_mark_for(buffer)) {
+      if (result.bubble_written) {
+        mark->bubble_valid = true;
+        mark->bubble_shown = result.bubble_shown_drawn;
+        mark->bubble_height = snap.height;
+        mark->bubble_pixels = result.bubble_written;
+      }
+      if (snap.menu_open && result.menu_written) {
+        mark->menu_valid = true;
+        mark->menu_key = snap.menu_key;
+        mark->menu_pixels = result.menu_written;
+      } else if (!snap.menu_open) {
+        mark->menu_valid = false;
+        mark->menu_pixels = 0;
+      }
+      mark->surf = snap.surf;
+      mark->gpu = snap.gpu;
+    }
+    g_state.diag_blit_cached = 1;
+    g_state.diag_written_last = total;
+    if (result.bubble_written) {
+      g_state.diag_reason = PNE_NR_REASON_DRAWN;
+      ++g_state.diag_drawn_frames;
+    } else if (result.bubble_failed || result.menu_failed) {
+      g_state.diag_reason = PNE_NR_REASON_DRAW_PARTIAL;
+    } else {
+      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
+    }
+    if (now_us && draw_t0) {
+      const std::uint64_t dt = elapsed_us(now_us, draw_t0);
+      g_state.diag_draw_last_us = dt;
+      if (dt > g_state.diag_draw_max_us)
+        g_state.diag_draw_max_us = dt;
+    }
+  }
+  return total;
+}
+
+uint32_t pne_nr_runtime_draw_overlay(
+    void* buffer, uint64_t buffer_bytes, int32_t pixel_format,
+    int32_t tiling_mode, uint32_t width, uint32_t height,
+    uint32_t pitch, uint32_t frame_time_us, uint64_t event_us,
+    PneNrClockUsFn now_us,
+    const PneNrOverlayDrawBudget* budget) {
+  const PneNrOverlayDrawBudget empty{0, 0, 0, 0};
+  return draw_overlay_impl(buffer, buffer_bytes, pixel_format,
+                           tiling_mode, width, height, pitch,
+                           frame_time_us, event_us, now_us,
+                           budget ? *budget : empty, false);
+}
+
+uint32_t pne_nr_runtime_draw_bubble(void* buffer,
+    uint64_t buffer_bytes, int32_t pixel_format,
+    int32_t tiling_mode, uint32_t width, uint32_t height,
+    uint32_t pitch, uint32_t frame_time_us, uint64_t event_us,
+    PneNrClockUsFn now_us) {
+  // Legacy inline entry (host tests/app): builds caches on
+  // the calling thread and assumes a queued target two
+  // intervals out. The flip thread uses draw_overlay with
+  // real pending/deadline evidence and prebuilt caches.
+  PneNrOverlayDrawBudget budget{2, 0, 0,
+                                frame_time_us ? frame_time_us
+                                              : 33333};
+  if (now_us)
+    budget.deadline_us = now_us() + 2 * budget.interval_us;
+  return draw_overlay_impl(buffer, buffer_bytes, pixel_format,
+                           tiling_mode, width, height, pitch,
+                           frame_time_us, event_us, now_us,
+                           budget, true);
+}
+
+int pne_nr_runtime_overlay_prebuild(
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
-    uint64_t event_us, PneNrClockUsFn now_us) {
-  // t0 BEFORE the state lock: lock wait is part of the
-  // scanout race (a contended flip thread draws late), and
-  // the old t0-after-lock excluded it. finish() stamps
-  // draw_last/max on EVERY return path -- overlay-off, bad
-  // buffer, unauthorized, unqualified and layout-blocked
-  // flips (the expensive scoring flips among them) used to
-  // return without touching draw_us, leaving the klog
-  // showing the last successful blit's cost as if it were
-  // the current flip's.
-  const std::uint64_t draw_t0 = now_us ? now_us() : 0;
-  StateLock lock;
-  ++g_state.diag_attempts;
-  g_state.diag_written_last = 0;
-  g_state.diag_blit_cached = 0;
-  const auto finish = [&](std::uint32_t written) {
-    if (now_us && draw_t0) {
-      const std::uint64_t end_us = now_us();
-      const std::uint64_t dt =
-          end_us >= draw_t0 ? end_us - draw_t0 : 0;
-      g_state.diag_draw_last_us =
-          dt > 0xffffffffull ? 0xffffffffu
-                             : static_cast<std::uint32_t>(dt);
-      if (g_state.diag_draw_last_us > g_state.diag_draw_max_us)
-        g_state.diag_draw_max_us = g_state.diag_draw_last_us;
-    }
-    return written;
-  };
-  // The flip-event instant (event_us, 0 = unknown) measures
-  // the event-to-draw-start delay: a fast blit that starts
-  // milliseconds after the flip event still tears, because
-  // scanout reaches the bubble's top row ~260us after the
-  // event and its bottom row ~1.5ms after. draw_delay_us is
-  // that delay (last/max); 0 when event_us is unknown or the
-  // clock runs backwards.
-  if (now_us && event_us != 0 && draw_t0 >= event_us) {
-    const std::uint64_t delay = draw_t0 - event_us;
-    g_state.diag_draw_delay_last_us =
-        delay > 0xffffffffull ? 0xffffffffu
-                              : static_cast<std::uint32_t>(delay);
-    if (g_state.diag_draw_delay_last_us >
-        g_state.diag_draw_delay_max_us)
-      g_state.diag_draw_delay_max_us =
-          g_state.diag_draw_delay_last_us;
+    PneNrClockUsFn now_us) {
+  const DisplaySurface surf{pixel_format, tiling_mode, width,
+                            height, pitch};
+  if (!display_surface_qualified(surf) ||
+      height > kMaxOverlayHeight)
+    return 0;
+  OverlayDrawSnapshot snap;
+  {
+    StateLock lock;
+    if (!g_state.overlay_on) return 0;
+    // Layout proof stays with flip-thread scoring: prebuild
+    // only builds through a locked layout (or linear, where
+    // layout is identity). Guessing base/Neo here would
+    // cache spans for the wrong permutation.
+    if (tiling_mode == 0 &&
+        !(g_state.layout_locked &&
+          same_surface(g_state.locked_surface, surf)))
+      return 0;
+    snap.surf = surf;
+    snap.gpu = tiling_mode == 0
+                   ? gpu_for_winner(g_state.layout_winner)
+                   : DisplayGpuMode::neo;
+    snap.height = height;
+    snap.overlay = bubble_overlay_for_draw(frame_time_us);
+    snap.menu_open = g_state.menu.open;
+    snap.menu = g_state.menu;
+    snap.menu_key = snap.menu_open ? menu_state_key(snap.menu) : 0;
+    snap.menu_cpu_disabled = g_state.menu_cpu_disabled;
   }
-  if (!g_state.overlay_on) {
-    g_state.diag_reason = PNE_NR_REASON_OVERLAY_OFF;
-    return finish(0);
+  OverlayBuildTiming timing;
+  bool bubble_ok = false;
+  bool menu_ok = !snap.menu_open || snap.menu_cpu_disabled;
+  {
+    CacheLock cache_lock;
+    bubble_ok = build_bubble_cache(snap.surf, snap.gpu,
+                                   snap.height, snap.overlay,
+                                   now_us, &timing);
+    if (snap.menu_open && !snap.menu_cpu_disabled)
+      menu_ok = build_menu_cache(snap.surf, snap.gpu, snap.menu,
+                                 snap.menu_key, now_us, &timing);
   }
-  if (!buffer || height > kMaxOverlayHeight) {
-    g_state.diag_reason = PNE_NR_REASON_BAD_BUFFER;
-    return finish(0);
+  {
+    StateLock lock;
+    ++g_state.diag_prebuild_runs;
+    g_state.diag_raster_runs += timing.raster_runs;
+    if (timing.raster_us) g_state.diag_raster_us = timing.raster_us;
+    if (timing.build_us) g_state.diag_build_us = timing.build_us;
   }
-  if (!g_state.bubble_write_authorized) {
-    // Fail-closed before any display read/write: layout
-    // scoring reads the surface and the composite writes it;
-    // neither may touch a buffer whose displayed identity is
-    // unproven. Diag/log and the GPU probe stay live.
-    g_state.diag_reason =
-        PNE_NR_REASON_DISPLAY_IDENTITY_UNPROVEN;
-    return finish(0);
-  }
-  const DisplaySurface surf{pixel_format, tiling_mode, width, height,
-                            pitch};
-  if (!display_surface_qualified(surf)) {
-    g_state.diag_reason = PNE_NR_REASON_SURFACE_UNQUALIFIED;
-    return finish(0);
-  }
-  // A truncated buffer must fail even when the redraw mark
-  // would skip both blits: the mark proves state, not that
-  // this call's byte bound covers the surface.
-  if (buffer_bytes < display_surface_bytes(surf)) {
-    g_state.diag_reason = PNE_NR_REASON_DRAW_WROTE_NOTHING;
-    return finish(0);
-  }
-  std::uint8_t* pixels = static_cast<std::uint8_t*>(buffer);
-  // Layout first, then the (currently disabled) CPU enhance
-  // pass, then the bubble. draw_t0 above already covers the
-  // lock wait and the layout/enhance cost: draw_last_us is
-  // the whole bridge-side draw (lock + layout + enhance +
-  // raster + blit), the quantity the scanout race is
-  // actually run against.
-  const LayoutDecision layout =
-      decide_layout(surf, pixels, buffer_bytes);
-  run_enhance_pass(surf, pixels, buffer_bytes, now_us);
-  if (layout.blocked) return finish(0);
-  return finish(draw_overlay_staging(
-      surf, layout.gpu, pixels, buffer_bytes, height,
-      frame_time_us));
+  return bubble_ok && menu_ok ? 1 : 0;
 }
 PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   StateLock lock;
@@ -2196,6 +2538,22 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.bubble_diameter_px = g_state.diag_bubble_diameter_px;
   out.bubble_frame_height_px =
       g_state.diag_bubble_frame_height_px;
+  out.bubble_us = g_state.diag_bubble_us;
+  out.menu_us = g_state.diag_menu_us;
+  out.raster_us = g_state.diag_raster_us;
+  out.build_us = g_state.diag_build_us;
+  out.blit_us = g_state.diag_blit_us;
+  out.bubble_written_last = g_state.diag_bubble_written_last;
+  out.menu_written_last = g_state.diag_menu_written_last;
+  out.menu_est_us = g_state.diag_menu_est_us;
+  out.menu_skips_budget = g_state.diag_menu_skips_budget;
+  out.menu_skips_pending = g_state.diag_menu_skips_pending;
+  out.menu_skips_cache = g_state.diag_menu_skips_cache;
+  out.bubble_skips = g_state.diag_bubble_skips;
+  out.prebuild_runs = g_state.diag_prebuild_runs;
+  out.menu_cpu_disabled = g_state.menu_cpu_disabled ? 1 : 0;
+  out.menu_blocker = g_state.diag_menu_blocker;
+  out.bubble_blocker = g_state.diag_bubble_blocker;
   return out;
 }
 const char* pne_nr_runtime_build_id(void) {

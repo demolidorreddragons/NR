@@ -725,8 +725,28 @@ std::uint32_t display_overlay_draw_sorted_writes(
   }
   volatile std::uint32_t* base =
       reinterpret_cast<volatile std::uint32_t*>(buffer);
-  for (std::uint32_t i = 0; i < count; ++i)
+  const bool base_aligned =
+      (reinterpret_cast<std::uintptr_t>(buffer) & 7u) == 0;
+  for (std::uint32_t i = 0; i < count;) {
+    // Paired 64-bit store when the next write is the
+    // contiguous, 8-byte-aligned neighbour (sorted writes
+    // make this the common case inside the bubble disc):
+    // one display-memory transaction for two pixels.
+    if (base_aligned && i + 1 < count &&
+        writes[i + 1].offset == writes[i].offset + kBytesPerPixel &&
+        (writes[i].offset & 7u) == 0) {
+      volatile std::uint64_t* dst64 =
+          reinterpret_cast<volatile std::uint64_t*>(
+              base + writes[i].offset / kBytesPerPixel);
+      *dst64 = static_cast<std::uint64_t>(writes[i].packed) |
+               static_cast<std::uint64_t>(writes[i + 1].packed)
+                   << 32;
+      i += 2;
+      continue;
+    }
     base[writes[i].offset / kBytesPerPixel] = writes[i].packed;
+    ++i;
+  }
   return count;
 }
 
@@ -952,22 +972,45 @@ std::uint32_t display_overlay_draw_sorted_spans_unchecked(
             (static_cast<std::uint64_t>(v) * 263173ull) >>
             26);
       };
-      for (std::uint32_t k = 0; k < left; ++k) {
-        const std::uint32_t dst = base[idx + k];
-        if (ten) {
-          base[idx + k] =
-              (dst & kAlphaMask10) |
-              blend(sra, (dst >> 20) & 0x3ff) << 20 |
-              blend(sga, (dst >> 10) & 0x3ff) << 10 |
-              blend(sba, dst & 0x3ff);
-        } else {
-          base[idx + k] =
-              (dst & kAlphaMask8) |
-              blend(sra, (dst >> 16) & 0xff) << 16 |
-              blend(sga, (dst >> 8) & 0xff) << 8 |
-              blend(sba, dst & 0xff);
+      auto blend_px = [&](std::uint32_t dst) {
+        return ten
+            ? (dst & kAlphaMask10) |
+                  blend(sra, (dst >> 20) & 0x3ff) << 20 |
+                  blend(sga, (dst >> 10) & 0x3ff) << 10 |
+                  blend(sba, dst & 0x3ff)
+            : (dst & kAlphaMask8) |
+                  blend(sra, (dst >> 16) & 0xff) << 16 |
+                  blend(sga, (dst >> 8) & 0xff) << 8 |
+                  blend(sba, dst & 0xff);
+      };
+      std::uint32_t k = 0;
+      // Paired 64-bit read-modify-write where alignment
+      // allows (0.25): the panel blend is volatile RMW over
+      // display memory, so halving transactions is the
+      // difference between fitting the draw budget and the
+      // 0.24 flip-thread starvation. Same exact blend math.
+      if (base_aligned) {
+        if ((idx & 1u) && left >= 1) {
+          base[idx] = blend_px(base[idx]);
+          ++idx;
+          --left;
         }
+        volatile std::uint64_t* dst64 =
+            reinterpret_cast<volatile std::uint64_t*>(base + idx);
+        const std::uint32_t pairs = left / 2;
+        for (std::uint32_t q = 0; q < pairs; ++q) {
+          const std::uint64_t dst = dst64[q];
+          dst64[q] =
+              static_cast<std::uint64_t>(
+                  blend_px(static_cast<std::uint32_t>(dst))) |
+              static_cast<std::uint64_t>(blend_px(
+                  static_cast<std::uint32_t>(dst >> 32)))
+                  << 32;
+        }
+        idx += pairs * 2;
+        left -= pairs * 2;
       }
+      for (; k < left; ++k) base[idx + k] = blend_px(base[idx + k]);
       continue;
     }
     if (base_aligned && left >= 2) {

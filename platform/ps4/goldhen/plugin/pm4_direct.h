@@ -162,9 +162,12 @@ static inline uint32_t pne_pm4_build_compute_dcb(
   out[n++] = groups_x;
   out[n++] = groups_y;
   out[n++] = groups_z;
-  // DISPATCH_INITIATOR: COMPUTE_SHADER_EN (bit1). Candidate
-  // value, unproven on device; gate keeps submit off.
-  out[n++] = 2u;
+  // DISPATCH_INITIATOR: driver value 1 (device 2026-12-14
+  // disp dword: groups 8/8/1, initiator 1; the candidate's
+  // old 2 compared initiator_mismatch). Diagnostic only:
+  // matching the driver here does not qualify submit --
+  // may_submit stays 0 behind every other gate.
+  out[n++] = 1u;
   out[n++] = pne_pm4_pkt3_header(PNE_PM4_OP_EVENT_WRITE_EOP, 5u);
   out[n++] = 0x14u | (5u << 8);  // CACHE_FLUSH_AND_INV_TS, TS
   out[n++] = (uint32_t)label_addr;
