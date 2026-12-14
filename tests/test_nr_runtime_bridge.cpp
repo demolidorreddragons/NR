@@ -520,7 +520,12 @@ int main() {
   diag = pne_nr_runtime_overlay_diag();
   assert(diag.reason == PNE_NR_REASON_DRAWN);
   assert(diag.written_last == full_written);
-  assert(diag.drawn_frames == 1 && diag.draw_last_us == 7);
+  // Split timing (0.25) reads the clock around bubble/menu
+  // blits too, so a complete draw measures more than the
+  // 7us early-exit stamp; bubble+menu == blit exactly.
+  assert(diag.drawn_frames == 1 && diag.draw_last_us > 7);
+  assert(diag.bubble_written_last > 0);
+  assert(diag.blit_us == diag.bubble_us + diag.menu_us);
   // Truncated buffer: buffer_bytes cuts inside the bubble
   // rows (linear pitch 1920*4; bubble spans roughly rows
   // 17..55 at 1080p). The sorted blit range-checks every
@@ -549,6 +554,44 @@ int main() {
   diag = pne_nr_runtime_overlay_diag();
   assert(diag.reason == PNE_NR_REASON_DRAWN &&
          diag.drawn_frames == 2);
+  // 0.25 flip path: prebuild off the flip thread, then
+  // draw_overlay only blits. Menu refused whole at
+  // pending=1 (mitigation) while the bubble still draws;
+  // pending=2 with a deadline draws both; no cache built on
+  // the flip path (raster_runs unchanged by draw_overlay).
+  pne_nr_runtime_reset();
+  pne_nr_runtime_combo_sample(1, 1000000);
+  pne_nr_runtime_combo_sample(0, 1200000);
+  pne_nr_runtime_set_bubble_write_authorized(1);
+  assert(pne_nr_runtime_overlay_prebuild(
+             (std::int32_t)0x80000000u, 1, 1920, 1080, 1920,
+             16667, fake_now_fast) == 1);
+  diag = pne_nr_runtime_overlay_diag();
+  assert(diag.prebuild_runs == 1 && diag.raster_runs == 2);
+  {
+    PneNrOverlayDrawBudget budget{1, 1, 0, 33333};
+    budget.deadline_us = fake_now_fast() + 33333;
+    const std::uint32_t w = pne_nr_runtime_draw_overlay(
+        frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+        1920, 1080, 1920, 16667, 0, fake_now_fast, &budget);
+    diag = pne_nr_runtime_overlay_diag();
+    assert(w > 0 && diag.bubble_written_last == w);
+    assert(diag.menu_written_last == 0);
+    assert(diag.menu_skips_pending == 1);
+    assert(diag.raster_runs == 2);  // no build on flip path
+  }
+  pne_nr_runtime_overlay_buffer_displayed(frame);
+  {
+    PneNrOverlayDrawBudget budget{2, 1, 0, 33333};
+    budget.deadline_us = fake_now_fast() + 66666;
+    const std::uint32_t w = pne_nr_runtime_draw_overlay(
+        frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+        1920, 1080, 1920, 16667, 0, fake_now_fast, &budget);
+    diag = pne_nr_runtime_overlay_diag();
+    assert(w > diag.bubble_written_last);
+    assert(diag.menu_written_last > 0);
+    assert(diag.raster_runs == 2);
+  }
   pne_nr_runtime_reset();
   assert(pne_nr_runtime_display_write_enabled() == 0);
 
@@ -916,14 +959,15 @@ int main() {
                  0, 100, 100 + PNE_FG_OPT_IN_REREAD_US) == 1);
       assert(pne_fg_opt_in_reread_due(
                  1, 100, 100 + 10 * PNE_FG_OPT_IN_REREAD_US) == 0);
-      // Effective opt-ins: menu x2 arms all three, auto arms
-      // synthesis+substitute only, Off disarms the config
+      // Effective opt-ins: menu x2 and auto arm all three
+      // (0.25: Automatic zero-window may take own-flip),
+      // Off disarms the config
       // set again (no latch); file override latches alone.
       {
         auto o = pne_fg_opt_ins_resolve(0, 0, 0, 1);
         assert(o.own_flip && o.synthesis && o.substitute);
         o = pne_fg_opt_ins_resolve(0, 0, 0, 2);
-        assert(!o.own_flip && o.synthesis && o.substitute);
+        assert(o.own_flip && o.synthesis && o.substitute);
         o = pne_fg_opt_ins_resolve(0, 0, 0, 0);
         assert(!o.own_flip && !o.synthesis && !o.substitute);
         o = pne_fg_opt_ins_resolve(0, 0, 0, 7);

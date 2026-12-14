@@ -492,6 +492,44 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t frame_time_us,
     uint64_t event_us, PneNrClockUsFn now_us);
+// Flip-thread draw (0.25): bubble first, decoupled from the
+// menu; raster/span caches are PREBUILT off the flip thread
+// (pne_nr_runtime_overlay_prebuild from the input thread) and
+// this entry only blits them -- it never rasterizes, never
+// builds spans and never holds the state lock during a blit
+// (snapshot, unlock, blit, relock for diag). The menu is
+// refused whole (never partial) when pending<2 (mitigation:
+// no per-target GPU-completion proof exists yet), the cache
+// is unbuilt, or the calibrated estimate cannot finish
+// inside the draw budget before deadline_us (the target's
+// estimated scanout instant). A measured menu blit that blows
+// the budget disables the CPU menu draw for the session; the
+// bubble is unaffected. pending/deadline_us come from
+// GetFlipStatus + cadence in main.c; deadline 0 refuses menu.
+typedef struct PneNrOverlayDrawBudget {
+  int32_t pending;       // numFlipPending at the flip event
+  int32_t gpu_pending;   // numGpuFlipPending (diag/mitigation)
+  uint64_t deadline_us;  // target scanout estimate, 0 unknown
+  uint64_t interval_us;  // cadence interval, 0 unknown
+} PneNrOverlayDrawBudget;
+uint32_t pne_nr_runtime_draw_overlay(
+    void* buffer, uint64_t buffer_bytes, int32_t pixel_format,
+    int32_t tiling_mode, uint32_t width, uint32_t height,
+    uint32_t pitch, uint32_t frame_time_us, uint64_t event_us,
+    PneNrClockUsFn now_us,
+    const PneNrOverlayDrawBudget* budget);
+// Prebuild bubble raster+writes and (menu open) menu
+// raster+spans for this surface/layout off the flip thread.
+// Call from the input thread at menu open/navigation and
+// periodically while the overlay is on. Returns 1 when the
+// bubble cache is exact for the current shown values and the
+// menu cache is exact or the menu is closed; 0 when layout is
+// not locked yet (flip thread scoring still owns that proof)
+// or a build failed closed. Builds hold no state lock.
+int pne_nr_runtime_overlay_prebuild(
+    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t frame_time_us,
+    PneNrClockUsFn now_us);
 int pne_nr_runtime_overlay_on(void);
 // Compile-time display-write gate shared with main.c so the
 // submit hook and flip thread can be true passthrough /
@@ -608,6 +646,26 @@ typedef struct PneNrOverlayDiag {
   // 0 until a draw validates its geometry.
   uint32_t bubble_diameter_px;
   uint32_t bubble_frame_height_px;
+  // 0.25 split timing/accounting: bubble vs menu, prebuild
+  // raster/build (off flip thread) vs flip-thread blit, and
+  // every refusal counted by name class. menu_cpu_disabled is
+  // the session latch after a blown measured menu budget.
+  uint32_t bubble_us;
+  uint32_t menu_us;
+  uint32_t raster_us;
+  uint32_t build_us;
+  uint32_t blit_us;
+  uint32_t bubble_written_last;
+  uint32_t menu_written_last;
+  uint32_t menu_est_us;
+  uint64_t menu_skips_budget;
+  uint64_t menu_skips_pending;
+  uint64_t menu_skips_cache;
+  uint64_t bubble_skips;
+  uint64_t prebuild_runs;
+  int menu_cpu_disabled;
+  const char* menu_blocker;
+  const char* bubble_blocker;
 } PneNrOverlayDiag;
 PneNrOverlayDiag pne_nr_runtime_overlay_diag(void);
 

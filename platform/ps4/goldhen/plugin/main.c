@@ -6,6 +6,7 @@
 #include <Common.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -34,6 +35,7 @@
 #include "fg_substitute_flip.h"
 #include "fg_pipeline.h"
 #include "fg_submit_history.h"
+#include "overlay_budget.h"
 #include "fg_pair_coherence.h"
 #include "nr_runtime_bridge.h"
 #include "pad_suppress.h"
@@ -49,7 +51,9 @@
 // reported as truncated, not trusted.
 #define PNE_FLIP_SUBMIT_WALK_CAP 1024
 // Overlay diagnosis log cadence while the overlay is on.
-#define PNE_OVERLAY_LOG_INTERVAL_FLIPS 600
+// 60 flips (~1-2 s): 600 hid the 0.24 starvation for
+// ~3900 flips; diag must show attempts/drawn/skips early.
+#define PNE_OVERLAY_LOG_INTERVAL_FLIPS 60
 // Height padding allowance for the captured surface byte
 // size handed to the bridge (it clamps to the exact padded
 // surface size); covers the 128-row tiled height alignment.
@@ -464,6 +468,18 @@ typedef int32_t (*PneMprotectFn)(void *, size_t, int32_t);
 static uintptr_t g_pad_got_slots[PNE_PAD_GOT_MAX_SLOTS];
 static uintptr_t g_pad_got_orig[PNE_PAD_GOT_MAX_SLOTS];
 static uint32_t g_pad_got_count = 0;
+// Slot cache (0.25): first successful scan is cached with
+// hook identity per slot; later menu opens verify each slot
+// still holds orig and swap without rescanning modules.
+static uintptr_t g_pad_cache_slots[PNE_PAD_GOT_MAX_SLOTS];
+static uintptr_t g_pad_cache_orig[PNE_PAD_GOT_MAX_SLOTS];
+static uintptr_t g_pad_cache_hooks[PNE_PAD_GOT_MAX_SLOTS];
+static uint32_t g_pad_cache_count = 0;
+static uint32_t g_pad_cache_read_slots = 0;
+static uint32_t g_pad_cache_state_slots = 0;
+static uintptr_t g_pad_cache_read_addr = 0;
+static uintptr_t g_pad_cache_state_addr = 0;
+static uint64_t pne_now_us(void);
 static bool g_pad_hooks_active = false;
 static bool pad_got_swap(uintptr_t slot, uintptr_t value,
  PneMprotectFn mprotect_fn) {
@@ -511,6 +527,54 @@ static void install_pad_hooks(void) {
    "menu_input=poll_only game_sees_all_input\n");
   return;
  }
+ const uint64_t pad_scan_t0 = pne_now_us();
+ if (g_pad_cache_count > 0 &&
+     g_pad_cache_read_addr == (uintptr_t)read_address &&
+     g_pad_cache_state_addr == (uintptr_t)read_state_address) {
+  bool cache_ok = true;
+  for (uint32_t i = 0; i < g_pad_cache_count; ++i)
+   if (*(uintptr_t *)g_pad_cache_slots[i] !=
+       g_pad_cache_orig[i])
+    cache_ok = false;
+  if (cache_ok) {
+   g_pad_read_orig = (PnePadReadFn)read_address;
+   g_pad_read_state_orig =
+    (PnePadReadStateFn)read_state_address;
+   uint32_t swapped = 0;
+   for (uint32_t i = 0; i < g_pad_cache_count; ++i) {
+    g_pad_got_slots[i] = g_pad_cache_slots[i];
+    g_pad_got_orig[i] = g_pad_cache_orig[i];
+    if (!pad_got_swap(g_pad_cache_slots[i],
+         g_pad_cache_hooks[i], mprotect_fn))
+     break;
+    ++swapped;
+   }
+   if (swapped != g_pad_cache_count) {
+    for (uint32_t i = 0; i < swapped; ++i)
+     (void)pad_got_swap(g_pad_got_slots[i],
+      g_pad_got_orig[i], mprotect_fn);
+    final_printf("pad_hooks active=0 reason=swap_failed "
+     "cache_hit=1 menu_input=poll_only "
+     "game_sees_all_input\n");
+    return;
+   }
+   g_pad_got_count = g_pad_cache_count;
+   g_pad_read_hook_installed = true;
+   g_pad_read_state_hook_installed = true;
+   g_pad_hooks_active = true;
+   final_printf("pad_hooks active=1 slots=%u "
+    "read_slots=%u state_slots=%u scan_us=%llu cache_hit=1 "
+    "suppressed=%llu menu_input=got_suppressed\n",
+    (unsigned)g_pad_cache_count,
+    (unsigned)g_pad_cache_read_slots,
+    (unsigned)g_pad_cache_state_slots,
+    (unsigned long long)(pne_now_us() - pad_scan_t0),
+    (unsigned long long)atomic_load(
+     &g_pad_suppressed_samples));
+   return;
+  }
+  g_pad_cache_count = 0;  // stale: rescan below
+ }
  log_pad_export_diagnosis("scePadRead", read_address);
  log_pad_export_diagnosis("scePadReadState",
   read_state_address);
@@ -527,6 +591,7 @@ static void install_pad_hooks(void) {
  uintptr_t slots[PNE_PAD_GOT_MAX_SLOTS];
  uintptr_t hooks[PNE_PAD_GOT_MAX_SLOTS];
  uint32_t found = 0;
+ uint32_t read_slots = 0, state_slots = 0;
  const size_t module_count = available / sizeof(int32_t);
  for (size_t m = 0; m < module_count; ++m) {
   PneKernelModuleInfo info;
@@ -552,15 +617,19 @@ static void install_pad_hooks(void) {
     (uintptr_t)read_address, slots,
     PNE_PAD_GOT_MAX_SLOTS, found);
    for (uint32_t i = before;
-        i < found && i < PNE_PAD_GOT_MAX_SLOTS; ++i)
+        i < found && i < PNE_PAD_GOT_MAX_SLOTS; ++i) {
     hooks[i] = (uintptr_t)(void *)&scePadRead_hook;
+    ++read_slots;
+   }
    before = found;
    found = pne_got_scan_segment(&segment,
     (uintptr_t)read_state_address, slots,
     PNE_PAD_GOT_MAX_SLOTS, found);
    for (uint32_t i = before;
-        i < found && i < PNE_PAD_GOT_MAX_SLOTS; ++i)
+        i < found && i < PNE_PAD_GOT_MAX_SLOTS; ++i) {
     hooks[i] = (uintptr_t)(void *)&scePadReadState_hook;
+    ++state_slots;
+   }
   }
  }
  if (found == 0 || found > PNE_PAD_GOT_MAX_SLOTS) {
@@ -592,8 +661,24 @@ static void install_pad_hooks(void) {
  g_pad_read_hook_installed = true;
  g_pad_read_state_hook_installed = true;
  g_pad_hooks_active = true;
+ for (uint32_t i = 0; i < found; ++i) {
+  g_pad_cache_slots[i] = slots[i];
+  g_pad_cache_orig[i] = g_pad_got_orig[i];
+  g_pad_cache_hooks[i] = hooks[i];
+ }
+ g_pad_cache_count = found;
+ g_pad_cache_read_slots = read_slots;
+ g_pad_cache_state_slots = state_slots;
+ g_pad_cache_read_addr = (uintptr_t)read_address;
+ g_pad_cache_state_addr = (uintptr_t)read_state_address;
  final_printf("pad_hooks active=1 slots=%u "
-  "menu_input=got_suppressed\n", (unsigned)found);
+  "read_slots=%u state_slots=%u scan_us=%llu cache_hit=0 "
+  "suppressed=%llu menu_input=got_suppressed\n",
+  (unsigned)found, (unsigned)read_slots,
+  (unsigned)state_slots,
+  (unsigned long long)(pne_now_us() - pad_scan_t0),
+  (unsigned long long)atomic_load(
+   &g_pad_suppressed_samples));
 }
 static void remove_pad_hooks(void) {
  if (!g_pad_hooks_active) {
@@ -612,8 +697,11 @@ static void remove_pad_hooks(void) {
    if (pad_got_swap(g_pad_got_slots[i], g_pad_got_orig[i],
         mprotect_fn))
     ++restored;
- final_printf("pad_hooks active=0 restored=%u/%u\n",
-  (unsigned)restored, (unsigned)g_pad_got_count);
+ final_printf("pad_hooks active=0 restored=%u/%u "
+  "suppressed=%llu\n",
+  (unsigned)restored, (unsigned)g_pad_got_count,
+  (unsigned long long)atomic_load(
+   &g_pad_suppressed_samples));
  g_pad_got_count = 0;
  g_pad_read_hook_installed = false;
  g_pad_read_state_hook_installed = false;
@@ -757,6 +845,13 @@ static bool flip_queue_pop(PneFlipRecord *out, uint64_t now_us) {
   final_printf("flip_queue stale; bubble desync fail-closed\n");
  }
  return !stale;
+}
+static uint32_t flip_queue_depth(void) {
+ pthread_mutex_lock(&g_flip_lock);
+ const uint32_t depth = g_flip_count > 0
+  ? (uint32_t)g_flip_count : 0;
+ pthread_mutex_unlock(&g_flip_lock);
+ return depth;
 }
 static uint64_t disp_store(int32_t handle, int32_t start,
  void *const *addresses, int32_t num,
@@ -930,7 +1025,8 @@ static void log_component_status(const char* source) {
   "config=read_on_toggle_fnv1a64_reset_default_unproven "
   "toggle=up_cross flicker=no_load_toast_input_dormant "
   "own_flip=gated adaptive_sr=host_planning_only "
-  "installer=pkg024_appver0119_newer_unproven "
+  "temperature_sensor=unqualified "
+  "installer=pkg025_appver0120_newer_unproven "
   "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off "
   "source=%s\n",
@@ -1020,6 +1116,11 @@ static void probe_flip_submits(uint32_t count, void *dcbGpuAddrs[],
 // flips) and record_flip_for_overlay (recording/full
 // submit path only; the normal passthrough hook never
 // reaches it, which is why the flip thread must call it).
+// Flip-thread freshness evidence for overlay_diag.
+static atomic_ullong g_overlay_skipped_stale = ATOMIC_VAR_INIT(0);
+static atomic_ullong g_overlay_drained_events = ATOMIC_VAR_INIT(0);
+static atomic_ullong g_overlay_event_age_us = ATOMIC_VAR_INIT(0);
+static atomic_uint g_overlay_queue_depth = ATOMIC_VAR_INIT(0);
 static void log_overlay_diag(int32_t flip_result, int handle_ok,
  int index_ok, uint32_t displayBufferIndex,
  int32_t disp_start, int32_t disp_num) {
@@ -1033,6 +1134,13 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   "score_neo=%llu winner=%d streak=%u locked=%d "
   "enhance_px=%u enhance_us=%u budget=%u cursor=%llu "
   "written=%u attempts=%llu drawn=%llu draw_us=%u/%u blit=%u "
+  "bubble_us=%u menu_us=%u raster_us=%u build_us=%u blit_us=%u "
+  "bubble_written=%u menu_written=%u menu_est_us=%u "
+  "menu_skips_budget=%llu menu_skips_pending=%llu "
+  "menu_skips_cache=%llu bubble_skips=%llu prebuild=%llu "
+  "menu_cpu_disabled=%d menu_blocker=%s bubble_blocker=%s "
+  "skipped_stale=%llu drained=%llu event_age_us=%llu "
+  "queue_depth=%u "
   "raster=%llu layout_scores=%llu draw_delay_us=%u/%u\n",
   d.reason, d.overlay_on, flip_result, handle_ok, index_ok,
   displayBufferIndex, disp_start, disp_num,
@@ -1044,6 +1152,19 @@ static void log_overlay_diag(int32_t flip_result, int handle_ok,
   (unsigned long long)d.attempts,
   (unsigned long long)d.drawn_frames, d.draw_last_us,
   d.draw_max_us, d.blit_cached,
+  d.bubble_us, d.menu_us, d.raster_us, d.build_us, d.blit_us,
+  d.bubble_written_last, d.menu_written_last, d.menu_est_us,
+  (unsigned long long)d.menu_skips_budget,
+  (unsigned long long)d.menu_skips_pending,
+  (unsigned long long)d.menu_skips_cache,
+  (unsigned long long)d.bubble_skips,
+  (unsigned long long)d.prebuild_runs, d.menu_cpu_disabled,
+  d.menu_blocker ? d.menu_blocker : "unknown",
+  d.bubble_blocker ? d.bubble_blocker : "unknown",
+  (unsigned long long)atomic_load(&g_overlay_skipped_stale),
+  (unsigned long long)atomic_load(&g_overlay_drained_events),
+  (unsigned long long)atomic_load(&g_overlay_event_age_us),
+  atomic_load(&g_overlay_queue_depth),
   (unsigned long long)d.raster_runs,
   (unsigned long long)d.layout_scores,
   d.draw_delay_last_us, d.draw_delay_max_us);
@@ -1114,6 +1235,13 @@ static void sample_flip_status_probe(int32_t flip_result,
   pne_flip_identity_add(&g_flip_identity, &sample);
   const PneFlipIdentity id = g_flip_identity;
   pthread_mutex_unlock(&g_flip_lock);
+  // Identity proven for this generation: stop the probe
+  // (submit-hook lock/log work) unless recording needs it.
+  // Toggle/registration resets identity and re-arms it.
+  if (pne_flip_identity_index_proven(&id) &&
+      !atomic_load_explicit(&g_recording, memory_order_relaxed))
+   atomic_store_explicit(&g_flip_probe, false,
+                         memory_order_relaxed);
   if (id.total == PNE_FLIP_IDENTITY_MIN_SAMPLES ||
       id.total == PNE_FLIP_STATUS_BURST_FLIPS)
    final_printf("flip_identity total=%u matches=%u failures=%u "
@@ -1335,6 +1463,50 @@ static void fg_refresh_opt_ins(PneFgOptIns *o, uint64_t now_us) {
  atomic_store(&g_fg_synthesis_opt_in, o->synthesis);
  atomic_store(&g_fg_substitute_opt_in, o->substitute);
 }
+// Submit-hook log ring (0.25): no final_printf in the hook
+// path (klog formatting/IO on the game's submit thread).
+// Fixed ring, drop-counted; drained by the input thread.
+#define PNE_HOOK_LOG_RING_LINES 32
+#define PNE_HOOK_LOG_LINE_BYTES 192
+static char g_hook_log_ring[PNE_HOOK_LOG_RING_LINES]
+ [PNE_HOOK_LOG_LINE_BYTES];
+static uint32_t g_hook_log_head = 0, g_hook_log_tail = 0;
+static atomic_ullong g_hook_log_dropped = ATOMIC_VAR_INIT(0);
+static pthread_mutex_t g_hook_log_lock =
+ PTHREAD_MUTEX_INITIALIZER;
+static void hook_log_printf(const char *fmt, ...) {
+ pthread_mutex_lock(&g_hook_log_lock);
+ const uint32_t next =
+  (g_hook_log_head + 1) % PNE_HOOK_LOG_RING_LINES;
+ if (next == g_hook_log_tail) {
+  atomic_fetch_add(&g_hook_log_dropped, 1);
+  pthread_mutex_unlock(&g_hook_log_lock);
+  return;
+ }
+ va_list ap;
+ va_start(ap, fmt);
+ vsnprintf(g_hook_log_ring[g_hook_log_head],
+  PNE_HOOK_LOG_LINE_BYTES, fmt, ap);
+ va_end(ap);
+ g_hook_log_head = next;
+ pthread_mutex_unlock(&g_hook_log_lock);
+}
+static void drain_hook_log_ring(void) {
+ for (;;) {
+  char line[PNE_HOOK_LOG_LINE_BYTES];
+  pthread_mutex_lock(&g_hook_log_lock);
+  if (g_hook_log_tail == g_hook_log_head) {
+   pthread_mutex_unlock(&g_hook_log_lock);
+   break;
+  }
+  memcpy(line, g_hook_log_ring[g_hook_log_tail],
+   sizeof(line));
+  g_hook_log_tail =
+   (g_hook_log_tail + 1) % PNE_HOOK_LOG_RING_LINES;
+  pthread_mutex_unlock(&g_hook_log_lock);
+  final_printf("%s", line);
+ }
+}
 // Hook side, begin: 1 = substitute this flip (pass
 // *effective_index to the game submit, then finish() queues
 // the real index behind it). 0 = passthrough, game flip
@@ -1378,7 +1550,7 @@ static int fg_substitute_begin(uint32_t handle,
   g_fg_substitute.latch_blocker =
       "fg_substitute_opt_in_missing";
   atomic_store(&g_fg_substitute_active, false);
-  final_printf("fg_substitute hook blocker="
+  hook_log_printf("fg_substitute hook blocker="
                "fg_substitute_opt_in_missing passthrough=1\n");
   pthread_mutex_unlock(&g_fg_substitute_lock);
   return 0;
@@ -1394,7 +1566,7 @@ static int fg_substitute_begin(uint32_t handle,
   *effective_index = (uint32_t)g_fg_substitute.generated_index;
   *real_index = g_fg_substitute.real_index;
  } else {
-  final_printf("fg_substitute hook blocker=%s "
+  hook_log_printf("fg_substitute hook blocker=%s "
    "passthrough=1\n", decide);
  }
  pthread_mutex_unlock(&g_fg_substitute_lock);
@@ -1428,7 +1600,7 @@ static int32_t fg_substitute_finish(uint32_t handle,
   pthread_mutex_lock(&g_fg_substitute_lock);
   pne_fg_substitute_record_real_retry(&g_fg_substitute,
    real_result);
-  final_printf("fg_substitute real_retry result=%d "
+  hook_log_printf("fg_substitute real_retry result=%d "
    "retries=%u blocker=%s\n", real_result,
    g_fg_substitute.real_retry_count,
    pne_fg_substitute_proof_blocker(&g_fg_substitute));
@@ -1438,7 +1610,7 @@ static int32_t fg_substitute_finish(uint32_t handle,
  const int may_present =
      pne_fg_substitute_may_present_generated(&g_fg_substitute);
  pthread_mutex_unlock(&g_fg_substitute_lock);
- final_printf("fg_substitute_submit generated_result=%d "
+ hook_log_printf("fg_substitute_submit generated_result=%d "
   "real_result=%d real_index=%d blocker=%s "
   "may_present_generated=%d\n", generated_result,
   real_result, real_index, blocker, may_present);
@@ -2220,6 +2392,26 @@ static void *flip_event_thread(void *arg) {
   }
   // Consume exactly one submitted-flip record per event,
   // even when the overlay is off, so pairing never drifts.
+  // Drain to the newest queued event (0.25 freshness): a
+  // starved flip thread must not draw for stale events one
+  // by one (0.24: <600 events in ~3900 flips). Each drained
+  // event still pops one flip record, preserving pairing.
+  {
+   uint32_t drained = 0;
+   for (int i = 0; i < 8; ++i) {
+    OrbisKernelEvent extra;
+    int extra_out = 0;
+    OrbisKernelUseconds zero_timeout = 0;
+    if (sceKernelWaitEqueue(queue, &extra, 1, &extra_out,
+         &zero_timeout) != 0 || extra_out < 1)
+     break;
+    PneFlipRecord dropped = {0, -1, 0, 0, 0};
+    (void)flip_queue_pop(&dropped, pne_now_us());
+    ++drained;
+   }
+   if (drained)
+    atomic_fetch_add(&g_overlay_drained_events, drained);
+  }
   PneFlipRecord rec = {0, -1, 0, 0, 0};
   const uint64_t event_us = pne_now_us();
   // Drain only: FIFO pairing cannot align at registration
@@ -2360,8 +2552,25 @@ static void *flip_event_thread(void *arg) {
   (void)pne_bubble_scanout_add_current(&scanout,
    disp.generation, st_result, st.currentBuffer,
    st.numFlipPending, disp.start, disp.num);
+  const uint64_t interval_before_us =
+      cadence.generation == disp.generation
+          ? pne_flip_cadence_avg_us(&cadence) : 0;
   if (st_result == 0)
    pne_flip_cadence_add(&cadence, disp.generation, event_us);
+  // Freshness: event age from the paired record's submit
+  // timestamp; older than half the cadence interval skips
+  // the draw (counted), never draws stale.
+  const uint64_t event_age_us =
+      rec.submit_us && event_us > rec.submit_us
+          ? event_us - rec.submit_us : 0;
+  atomic_store(&g_overlay_event_age_us, event_age_us);
+  atomic_store(&g_overlay_queue_depth, flip_queue_depth());
+  const int event_stale = pne_overlay_event_stale(
+      event_age_us, interval_before_us);
+  if (event_stale)
+   atomic_fetch_add(&g_overlay_skipped_stale, 1);
+  const int menu_open_flip =
+      pne_nr_runtime_menu_is_open() != 0;
   // Phase bucket 0 (flip instant) + reset per-interval phase
   // mask; buckets 1-3 are polled between events above.
   fg_event_current = st.currentBuffer;
@@ -2433,7 +2642,8 @@ static void *flip_event_thread(void *arg) {
       pixels_probe.coherent &&
       pixels_probe.probe_generation == disp.generation;
   int pixels_probe_ran = 0;
-  if (!ready || !pixels_proven_this_gen) {
+  if ((!ready || !pixels_proven_this_gen) &&
+      !menu_open_flip) {
    run_pixels_probe(&pixels_probe,
     &pixels_probe_logged_generation,
     &pixels_probe_blocker_logged_generation,
@@ -2472,10 +2682,12 @@ static void *flip_event_thread(void *arg) {
    // does not depend on the bubble ever becoming ready; with
    // no FG opt-in this is the exact previous continue, and
    // with one the bubble draw below is skipped (ready==0).
-   fg_refresh_opt_ins(&fg_opt_ins, pne_now_us());
-   own_flip_opt_in = fg_opt_ins.own_flip;
-   fg_synthesis_opt_in = fg_opt_ins.synthesis;
-   fg_substitute_opt_in = fg_opt_ins.substitute;
+   if (!menu_open_flip) {
+    fg_refresh_opt_ins(&fg_opt_ins, pne_now_us());
+    own_flip_opt_in = fg_opt_ins.own_flip;
+    fg_synthesis_opt_in = fg_opt_ins.synthesis;
+    fg_substitute_opt_in = fg_opt_ins.substitute;
+   }
    if (!pne_fg_evaluation_allowed(fg_substitute_opt_in,
         own_flip_opt_in)) {
     // Name the FG blocker even with no opt-in: a capture
@@ -2496,6 +2708,8 @@ static void *flip_event_thread(void *arg) {
       "budget_us=%llu pixels=%ux%u tiling=%d layout=%d "
       "decision=%s pair=%s pixels_coherent=0 "
       "coherence=fg_pair_coherence_not_evaluated "
+      "plan_blocker=fg_substitute_opt_in_missing "
+      "cadence_intervals=%u surface=%ux%u mode=%d "
       "may_present_generated=0 gen=%llu\n",
       fg_substitute_opt_in, fg_synthesis_opt_in,
       (unsigned long long)fg_measured_cost_us,
@@ -2505,7 +2719,9 @@ static void *flip_event_thread(void *arg) {
       (unsigned long long)(interval / 2),
       disp.attr.width, disp.attr.height,
       disp.attr.tilingMode, fg_layout_proven,
-      fg_decision_blocker, fg_pair_blocker,
+      fg_decision_blocker, fg_pair_blocker, cadence.intervals,
+      disp.attr.width, disp.attr.height,
+      pne_nr_runtime_fg_config_mode(),
       (unsigned long long)disp.generation);
     }
     // Same silence on the neural side: this continue skips
@@ -2553,23 +2769,37 @@ static void *flip_event_thread(void *arg) {
   // displayed. pending==0 -> no target, skip the draw
   // rather than race scanout.
   int32_t target_rel[8];
-  const int32_t target_count = ready
+  const int32_t target_count = ready && !event_stale
    ? pne_bubble_pending_targets(
       disp.start, disp.num, st.currentBuffer,
       st.numFlipPending, target_rel, 8)
    : 0;
   uint32_t written = 0;
   int32_t drawn_index = -1;
+  // Deadline: target scanout estimate = event + pending
+  // intervals (queued targets display that many intervals
+  // out). Menu refused whole past it; bubble first.
+  const uint64_t draw_interval_us = interval_before_us
+      ? interval_before_us
+      : (rec.frame_us ? rec.frame_us : 33333);
+  PneNrOverlayDrawBudget draw_budget;
+  draw_budget.pending = st.numFlipPending;
+  draw_budget.gpu_pending = st.numGpuFlipPending;
+  draw_budget.interval_us = (uint32_t)draw_interval_us;
+  draw_budget.deadline_us = event_us +
+      (uint64_t)(st.numFlipPending > 0
+                     ? st.numFlipPending : 1) *
+          draw_interval_us;
   for (int32_t t = 0; t < target_count; ++t) {
    if (!disp.buffers[target_rel[t]]) continue;
-   const uint32_t w = pne_nr_runtime_draw_bubble(
+   const uint32_t w = pne_nr_runtime_draw_overlay(
     disp.buffers[target_rel[t]],
     (uint64_t)disp.attr.pitchInPixel *
         (disp.attr.height + PNE_DISPLAY_HEIGHT_PAD) * 4,
     disp.attr.pixelFormat, disp.attr.tilingMode,
     disp.attr.width, disp.attr.height,
     disp.attr.pitchInPixel,
-    rec.frame_us, event_us, pne_now_us);
+    rec.frame_us, event_us, pne_now_us, &draw_budget);
    if (w > 0) {
     written = w;
     drawn_index = disp.start + target_rel[t];
@@ -2595,6 +2825,9 @@ static void *flip_event_thread(void *arg) {
     "pending=%d targets=%d gen=%llu "
     "diameter_px=%u frame_height_px=%u "
     "draw_delay_us=%u draw_us=%u/%u drawn=%llu "
+    "bubble_us=%u menu_us=%u raster_us=%u build_us=%u "
+    "blit_us=%u bubble_written=%u menu_written=%u "
+    "menu_est_us=%u menu_blocker=%s bubble_blocker=%s "
     "menu_redraws=%llu bubble_redraws=%llu redraw_skips=%llu\n",
     d.menu_open ? "menu_drawn" : "bubble_drawn",
     written, drawn_index, st.currentBuffer,
@@ -2603,6 +2836,11 @@ static void *flip_event_thread(void *arg) {
     d.bubble_diameter_px, d.bubble_frame_height_px,
     d.draw_delay_last_us, d.draw_last_us, d.draw_max_us,
     (unsigned long long)d.drawn_frames,
+    d.bubble_us, d.menu_us, d.raster_us, d.build_us,
+    d.blit_us, d.bubble_written_last, d.menu_written_last,
+    d.menu_est_us,
+    d.menu_blocker ? d.menu_blocker : "unknown",
+    d.bubble_blocker ? d.bubble_blocker : "unknown",
     (unsigned long long)d.menu_redraws,
     (unsigned long long)d.bubble_redraws,
     (unsigned long long)d.redraw_skips);
@@ -2612,7 +2850,7 @@ static void *flip_event_thread(void *arg) {
   if (ready)
    log_overlay_diag(st_result, 1, 1, (uint32_t)st.currentBuffer,
     disp.start, disp.num);
-  if (!pixels_probe_ran)
+  if (!pixels_probe_ran && !menu_open_flip)
    run_pixels_probe(&pixels_probe,
     &pixels_probe_logged_generation,
     &pixels_probe_blocker_logged_generation,
@@ -2620,6 +2858,23 @@ static void *flip_event_thread(void *arg) {
     &gate, registration_stored, rel, st.currentBuffer,
     event_us);
   log_export_status_once();
+  if (menu_open_flip) {
+   // Menu open: flip thread draws bubble/menu only. FG,
+   // neural, opt-in fopen and pixels work defer until Exit
+   // (0.24 menu draw + heavy work starved the game).
+   static uint64_t menu_defer_logged_generation = 0;
+   if (menu_defer_logged_generation != disp.generation) {
+    menu_defer_logged_generation = disp.generation;
+    final_printf("fg_stage deferred=menu_open "
+     "plan_blocker=fg_deferred_menu_open "
+     "cadence_intervals=%u surface=%ux%u mode=%d "
+     "may_present_generated=0 gen=%llu\n",
+     cadence.intervals, disp.attr.width, disp.attr.height,
+     pne_nr_runtime_fg_config_mode(),
+     (unsigned long long)disp.generation);
+   }
+   continue;
+  }
   // Export verification runs in its own thread started at
   // plugin_load (export_verify_thread above), not here: the
   // old in-flip streaming only started after the bubble gate
@@ -2744,8 +2999,16 @@ static void *flip_event_thread(void *arg) {
     disp.generation, own_surface.generation};
    int surface_qualified = own_surface.prepared &&
     pne_own_flip_surface_qualified(&surface_in);
+   // FG cadence from submit-hook timestamps, not flip-thread
+   // wake times (0.25): heavy overlay work starved the flip
+   // thread and reset the streak before 30 intervals.
+   PneFlipCadence submit_cadence = {0};
+   pthread_mutex_lock(&g_fg_history_lock);
+   (void)pne_fg_submit_cadence(&g_fg_submit_history,
+    disp.generation, &submit_cadence);
+   pthread_mutex_unlock(&g_fg_history_lock);
    PneOwnFlipPlanInput plan_in = {
-    g_submit_flip != NULL, &cadence, disp.generation,
+    g_submit_flip != NULL, &submit_cadence, disp.generation,
     st.numFlipPending, surface_qualified, own_flip_opt_in,
     pne_now_us()};
    PneOwnFlipPlan plan = pne_own_flip_plan(&plan_in);
@@ -2904,7 +3167,7 @@ static void *flip_event_thread(void *arg) {
     {
      const PneFgDecisionInput decision_in = {
       pne_nr_runtime_fg_config_mode(), fg_substitute_opt_in,
-      fg_synthesis_opt_in, cadence.intervals, plan.jitter_us,
+      fg_synthesis_opt_in, submit_cadence.intervals, plan.jitter_us,
       plan.interval_us,
       pne_fg_calibrated_cost_us(fg_measured_cost_us,
        disp.attr.tilingMode, fg_layout_proven),
@@ -2975,7 +3238,7 @@ static void *flip_event_thread(void *arg) {
       // retries; content is never armed stale.
       curr_present_us + plan.interval_us,
       plan.interval_us,
-      cadence.intervals, plan.jitter_us,
+      submit_cadence.intervals, plan.jitter_us,
       pne_fg_calibrated_cost_us(fg_measured_cost_us,
        disp.attr.tilingMode, fg_layout_proven),
       fg_synthesis_opt_in, 1,
@@ -3067,7 +3330,7 @@ static void *flip_event_thread(void *arg) {
      disp.start, disp.num, own_surface.index,
      st.currentBuffer,
      cadence.generation == disp.generation
-         ? cadence.intervals : 0,
+         ? submit_cadence.intervals : 0,
      plan.interval_us, plan.jitter_us,
      pending_evidence.generation == disp.generation
          ? pending_evidence.samples : 0,
@@ -3239,7 +3502,8 @@ static void *flip_event_thread(void *arg) {
      "budget_us=%llu pixels=%ux%u tiling=%d layout=%d "
      "decision=%s pair=%s pixels_coherent=%d "
      "coherence=%s pending=%d gpu_pending=%d "
-     "may_present_generated=%d gen=%llu\n",
+     "plan_blocker=%s cadence_intervals=%u surface=%ux%u "
+     "mode=%d may_present_generated=%d gen=%llu\n",
      (stage1_proven || stage2_done)
                    ? "proven_raw_copy_only"
                    : "unproven",
@@ -3255,6 +3519,9 @@ static void *flip_event_thread(void *arg) {
      fg_decision_blocker, fg_pair_blocker,
      fg_pixels_coherent, fg_coherence_blocker,
      st.numFlipPending, st.numGpuFlipPending,
+     plan.blocker, submit_cadence.intervals,
+     disp.attr.width, disp.attr.height,
+     pne_nr_runtime_fg_config_mode(),
      stage2_done ? 1 : 0,
      (unsigned long long)disp.generation);
     }
@@ -3279,7 +3546,7 @@ static void *flip_event_thread(void *arg) {
      own_flip_attempt_submit(&own_flip_exec, &own_surface,
       &disp, rel, st.currentBuffer, &plan, registered_handle,
       &own_flip_aborts, cadence.last_event_us,
-      fg_synthesis_opt_in == 1, cadence.intervals);
+      fg_synthesis_opt_in == 1, submit_cadence.intervals);
     }
    }
    const PneOwnFlipProofInput fproof =
@@ -3908,7 +4175,7 @@ static void gpu_hook_arm_enhance(void) {
   g_gpu_enhance_t.stage_registers);
  const uint32_t set_extent = pne_gpu_enhance_encode_extent(
   dcb, PNE_GPU_ENHANCE_DCB_GUARD_DWORDS);
- int pad_ok = pne_gpu_enhance_encode_pad_nop(
+ int pad_ok = pne_gpu_enhance_encode_complete_tail(
   dcb, set_extent, PNE_GPU_ENHANCE_SET_RESERVED_DWORDS);
  memcpy(dcb + PNE_GPU_ENHANCE_SET_RESERVED_DWORDS,
   g_gpu_enhance_t.user_data_dcb,
@@ -3923,7 +4190,7 @@ static void gpu_hook_arm_enhance(void) {
    dcb + PNE_GPU_ENHANCE_DISPATCH_OFFSET,
    PNE_GPU_ENHANCE_DCB_GUARD_DWORDS -
     PNE_GPU_ENHANCE_DISPATCH_OFFSET);
- pad_ok = pad_ok && pne_gpu_enhance_encode_pad_nop(
+ pad_ok = pad_ok && pne_gpu_enhance_encode_complete_tail(
   dcb + PNE_GPU_ENHANCE_DISPATCH_OFFSET, dispatch_extent,
   PNE_GPU_ENHANCE_DISPATCH_RESERVED_DWORDS);
  const int fence_ok = pne_nr_runtime_gpu_probe_build_dcb(
@@ -3944,6 +4211,17 @@ static void gpu_hook_arm_enhance(void) {
    dcb, g_gpu_enhance_t.user_data_dcb, expected_fence,
    g_gpu_enhance_t.groups_x, g_gpu_enhance_t.groups_y,
    g_gpu_enhance_t.stage_registers);
+ if (!dcb_verdict.valid) {
+  // Full DCB dump on validation failure (0.25): the next
+  // driver-shape surprise must be diagnosable from klog.
+  for (uint32_t base = 0; base < PNE_GPU_ENHANCE_DCB_DWORDS;
+       base += 10)
+   final_printf("gpu_enhance_dcb_dump base=%u "
+    "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+    base, dcb[base], dcb[base+1], dcb[base+2], dcb[base+3],
+    dcb[base+4], dcb[base+5], dcb[base+6], dcb[base+7],
+    dcb[base+8], dcb[base+9]);
+ }
  final_printf("gpu_enhance_encode set=%d set_extent=%u "
   "set0=%08x set_pad=%08x dispatch=%d dispatch_extent=%u "
   "pad_ok=%d fence_ok=%d guard=%d dcb_valid=%d "
@@ -4073,7 +4351,7 @@ static void gpu_display_stage(void) {
    g_gpu_enhance_t.stage_registers);
   const uint32_t set_extent = pne_gpu_enhance_encode_extent(
    dcb, PNE_GPU_ENHANCE_DCB_GUARD_DWORDS);
-  int pad_ok = pne_gpu_enhance_encode_pad_nop(
+  int pad_ok = pne_gpu_enhance_encode_complete_tail(
    dcb, set_extent, PNE_GPU_ENHANCE_SET_RESERVED_DWORDS);
   memcpy(dcb + PNE_GPU_ENHANCE_SET_RESERVED_DWORDS,
    staged.user_data_dcb, sizeof(staged.user_data_dcb));
@@ -4086,7 +4364,7 @@ static void gpu_display_stage(void) {
     dcb + PNE_GPU_ENHANCE_DISPATCH_OFFSET,
     PNE_GPU_ENHANCE_DCB_GUARD_DWORDS -
      PNE_GPU_ENHANCE_DISPATCH_OFFSET);
-  pad_ok = pad_ok && pne_gpu_enhance_encode_pad_nop(
+  pad_ok = pad_ok && pne_gpu_enhance_encode_complete_tail(
    dcb + PNE_GPU_ENHANCE_DISPATCH_OFFSET, dispatch_extent,
    PNE_GPU_ENHANCE_DISPATCH_RESERVED_DWORDS);
   const int fence_ok = pne_nr_runtime_gpu_probe_build_dcb(
@@ -4105,6 +4383,13 @@ static void gpu_display_stage(void) {
   if (!pne_gpu_enhance_encode_ok(set_result, set_extent,
        dispatch_result, dispatch_extent, pad_ok, fence_ok,
        guard_intact) || !verdict.valid) {
+   for (uint32_t base = 0;
+        base < PNE_GPU_ENHANCE_DCB_DWORDS; base += 10)
+    final_printf("gpu_display_dcb_dump index=%d base=%u "
+     "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+     i, base, dcb[base], dcb[base+1], dcb[base+2],
+     dcb[base+3], dcb[base+4], dcb[base+5], dcb[base+6],
+     dcb[base+7], dcb[base+8], dcb[base+9]);
    final_printf("gpu_display_enhance staged=0 "
     "blocker=%s index=%d set=%d dispatch=%d\n",
     verdict.valid ? pne_gpu_enhance_encode_blocker(
@@ -4964,6 +5249,18 @@ static void *input_thread(void *arg) {
   if (++gpu_service_polls >= 6) {
    gpu_service_polls = 0;
    gpu_hook_service();
+   drain_hook_log_ring();
+   // Prebuild overlay caches off the flip thread (0.25):
+   // bubble digits + menu spans rasterize here; the flip
+   // thread only blits prebuilt caches within budget.
+   if (pne_nr_runtime_overlay_on()) {
+    PneDispSnapshot disp;
+    if (disp_snapshot(&disp) && disp.num > 0)
+     (void)pne_nr_runtime_overlay_prebuild(
+      disp.attr.pixelFormat, disp.attr.tilingMode,
+      disp.attr.width, disp.attr.height,
+      disp.attr.pitchInPixel, 16667, pne_now_us);
+   }
   }
   sceKernelUsleep(8000);
  }

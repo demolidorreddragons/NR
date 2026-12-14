@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Menu install path qualification (host contract, no deploy).
 
-PKG 023 claimed APP_VER 01.18 (docs/PKG_INSTALLER.md): the built menu PKG must be strictly newer, the menu
+PKG 024 claimed APP_VER 01.19 (docs/PKG_INSTALLER.md): the built menu PKG must be strictly newer, the menu
 must log entered/config/save/exit, config save must keep a
 backup and roll back on verify failure, and the installer
 must record the menu exit code instead of hiding it behind OK.
@@ -11,10 +11,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 build = (ROOT/"tools/build_pkg.sh").read_text()
 m = re.search(r'APP_VERSION="\$\{APP_VERSION:-(\d+)\.(\d+)\}"', build)
 assert m, "APP_VERSION default not found"
-assert (int(m.group(1)), int(m.group(2))) > (1, 16), \
-    "menu PKG must be newer than PKG 023 01.18"
-assert "not newer than PKG 023 01.18" in build
-assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) > 21
+assert (int(m.group(1)), int(m.group(2))) == (1, 20), \
+    "menu PKG must be exactly PKG 025 APP_VER 01.20"
+assert "not newer than PKG 024 01.19" in build
+assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) == 25
 menu = (ROOT/"installer/menu_app.cpp").read_text()
 for token in ("ps4_neural_engine_menu.log", "menu entered",
               "menu config absent", "menu config %s entries=",

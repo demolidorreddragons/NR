@@ -24,7 +24,7 @@ flip = flip[:flip.index("static void ensure_flip_thread")]
 
 # overlay_diag from the flip thread, both branches, after draw.
 assert flip.count("log_overlay_diag(st_result") == 2
-draw = flip.index("pne_nr_runtime_draw_bubble(")
+draw = flip.index("pne_nr_runtime_draw_overlay(")
 assert flip.index("log_overlay_diag(st_result", draw) > draw
 
 # bubble_drawn re-logs per generation / throttled, with
@@ -46,7 +46,8 @@ assert "bubble_drawn_logged = 1" not in src
 # draw once proven this generation; before the draw only
 # while unproven (pristine checksum) or gate not ready.
 assert "pixels_proven_this_gen" in flip
-assert "if (!ready || !pixels_proven_this_gen)" in flip
+assert "(!ready || !pixels_proven_this_gen)" in flip
+assert "!menu_open_flip" in flip  # menu open defers pixels
 assert flip.index("run_pixels_probe(", draw) > draw
 # Export re-log and gate-ready line after the draw on ready
 # flips (still logged on !ready flips).
@@ -58,11 +59,13 @@ assert "bubble_gate ready" in flip[draw:]
 assert "kBubbleStagingWidth * extent" not in bridge
 assert "g_bubble_expected_written" in bridge
 assert "PNE_NR_REASON_DRAW_PARTIAL" in bridge
-draw_fn = bridge[bridge.index("uint32_t pne_nr_runtime_draw_bubble("):]
-draw_fn = draw_fn[:draw_fn.index("PneNrOverlayDiag")]
-assert draw_fn.count("return finish(") >= 6
-assert "return 0;" not in draw_fn
-# t0 taken before the state lock (lock wait counted).
-assert draw_fn.index("draw_t0") < draw_fn.index("StateLock lock;")
+draw_fn = bridge[bridge.index("uint32_t draw_overlay_impl("):]
+draw_fn = draw_fn[:draw_fn.index("uint32_t pne_nr_runtime_draw_overlay(")]
+# 0.25: bubble first/decoupled, prebuild off flip thread,
+# split timing in diag, menu refused whole on budget.
+assert "pne_nr_runtime_overlay_prebuild(" in bridge
+assert "bubble_us" in bridge and "menu_blocker" in bridge
+assert "temperature_sensor=unqualified" in src
+assert "skipped_stale" in src and "queue_depth" in src
 
 print("bubble proof contract PASS")

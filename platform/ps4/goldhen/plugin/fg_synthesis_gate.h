@@ -325,9 +325,14 @@ static inline int pne_fg_opt_in_reread_due(int current_opt_in,
 // stage-1 substitute arm and the midpoint planner do not
 // re-check the config mode, so a latched opt-in presented
 // after opt-out). x2 arms synthesis+substitute+own-flip
-// midpoint; auto arms synthesis+substitute only (the queue
-// decides substitute vs midpoint by evidence, and auto must
-// not force the midpoint proof flip). Any other mode arms
+// midpoint; auto arms all three too (0.25 product decision:
+// Automatic with a proven zero-pending window must be able
+// to take the own-flip midpoint path, while a never-zero
+// queue takes substitute -- the evidence gates, not the
+// opt-in, decide which; arming own_flip relaxes no gate:
+// planner/executor still require stable submit cadence,
+// pending==0 at the submit instant and a qualified surface).
+// Any other mode arms
 // nothing from config. File opt-ins stay latched by design:
 // they are the explicit test override, removed by reload.
 typedef struct PneFgOptInSet {
@@ -339,7 +344,8 @@ static inline PneFgOptInSet pne_fg_opt_ins_resolve(
     int file_own_flip, int file_synthesis, int file_substitute,
     int config_mode) {
   PneFgOptInSet out;
-  out.own_flip = file_own_flip == 1 || config_mode == 1;
+  out.own_flip = file_own_flip == 1 || config_mode == 1 ||
+                 config_mode == 2;
   out.synthesis = file_synthesis == 1 || config_mode == 1 ||
                   config_mode == 2;
   out.substitute = file_substitute == 1 || config_mode == 1 ||

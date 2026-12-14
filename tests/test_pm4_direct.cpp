@@ -109,7 +109,7 @@ int main() {
     drv[m++] = pne_pm4_pkt3_header(PNE_PM4_OP_EVENT_WRITE, 1u);
     drv[m++] = 0x407u;  // CS partial flush candidate shape
     drv[m++] = pne_pm4_pkt3_header(PNE_PM4_OP_DISPATCH_DIRECT, 4u);
-    drv[m++] = 8u; drv[m++] = 8u; drv[m++] = 1u; drv[m++] = 2u;
+    drv[m++] = 8u; drv[m++] = 8u; drv[m++] = 1u; drv[m++] = 1u;  // driver initiator (device)
     assert(m == 42u);  // 35 + 7 written
     drv[m++] = pne_pm4_pkt3_header(PNE_PM4_OP_NOP, 1u);
     drv[m++] = 0u;

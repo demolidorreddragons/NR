@@ -80,5 +80,24 @@ int main() {
   assert(eq(pne_fg_submit_history_pair(&h, 7, 3, 0, 3, 33332,
                                        1010000, &pair),
             "fg_submit_history_stale"));
+  // Submit cadence: 40 submits at 33333us prove 30+
+  // intervals from hook timestamps alone; a hitch interval
+  // resets the streak (same thresholds as flip cadence).
+  pne_fg_submit_history_init(&h);
+  for (uint64_t i = 0; i < 40; ++i)
+    add(&h, 100 + i, (int32_t)(i % 3), 1000000 + i * 33333);
+  {
+    PneFlipCadence cadence;
+    assert(pne_fg_submit_cadence(&h, 7, &cadence) >= 30u);
+    assert(pne_flip_cadence_avg_us(&cadence) == 33333u);
+    assert(pne_flip_cadence_jitter_us(&cadence) == 0u);
+    // Wrong generation proves nothing.
+    assert(pne_fg_submit_cadence(&h, 8, &cadence) == 0u);
+  }
+  add(&h, 140, 1, 1000000 + 40 * 33333 + 500000);
+  {
+    PneFlipCadence cadence;
+    assert(pne_fg_submit_cadence(&h, 7, &cadence) == 0u);
+  }
   return 0;
 }
