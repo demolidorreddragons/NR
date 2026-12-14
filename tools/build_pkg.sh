@@ -23,7 +23,7 @@ OUT="$ROOT/dist/pkg"
 TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
 PKGTOOL="${PKGTOOL_CORE:-$TOOLS/PkgTool.Core}"
 TITLE_ID="PNEU00001"
-APP_VERSION="${APP_VERSION:-01.18}"
+APP_VERSION="${APP_VERSION:-01.19}"
 if [[ ! "$APP_VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
   echo "APP_VERSION must use Sony XX.YY format (for example 01.01)." >&2
   exit 1
@@ -34,11 +34,11 @@ fi
 # docs/PKG_INSTALLER.md). A menu PKG must be strictly newer
 # than both, so a rebuilt PKG never reuses a claimed version.
 APP_VERSION_NUM=$((10#${APP_VERSION%.*} * 100 + 10#${APP_VERSION#*.}))
-if [[ "$APP_VERSION_NUM" -le 117 ]]; then
-  echo "APP_VERSION $APP_VERSION is not newer than PKG 022 01.17; refusing to build a downgrade/same-version full-base PKG." >&2
+if [[ "$APP_VERSION_NUM" -le 118 ]]; then
+  echo "APP_VERSION $APP_VERSION is not newer than PKG 023 01.18; refusing to build a downgrade/same-version full-base PKG." >&2
   exit 1
 fi
-echo "APP_VERSION: $APP_VERSION (PKG 022 claimed 01.17)"
+echo "APP_VERSION: $APP_VERSION (PKG 023 claimed 01.18)"
 CONTENT_ID="IV0000-PNEU00001_00-PS4NEURALENG0000"
 # Release number is embedded in the user-facing PKG filename and preserved by the PS4 bridge.
 # The bridge clears its persistent workspace before downloading this build's artifact.
@@ -47,14 +47,14 @@ if [[ ! "$PKG_NUMBER" =~ ^[0-9]{3,}$ ]]; then
   echo "PKG_BUILD_NUMBER must contain at least three digits." >&2
   exit 1
 fi
-# Single source for the user-facing identity: PKG 023 is
-# DLSZIKA experimental 0.23, file DLSZIKA-experimental-0.23.pkg.
+# Single source for the user-facing identity: PKG 024 is
+# DLSZIKA experimental 0.24, file DLSZIKA-experimental-0.24.pkg.
 # QA and staging derive the same name from PKG_BUILD_NUMBER.
 PKG_NUMBER_INT=$((10#$PKG_NUMBER))
 EXPERIMENTAL_VERSION="$(printf '%d.%02d' $((PKG_NUMBER_INT / 100)) $((PKG_NUMBER_INT % 100)))"
 PKG_FILENAME="DLSZIKA-experimental-${EXPERIMENTAL_VERSION}.pkg"
 # APP_VER must move with PKG_BUILD_NUMBER (016/01.11 ...
-# 023/01.18, docs/PKG_INSTALLER.md): bumping only the PKG
+# 024/01.19, docs/PKG_INSTALLER.md): bumping only the PKG
 # number would rebuild the claimed APP_VER with new bytes
 # and the console refuses the same-version overwrite.
 # A claimed APP_VER is skipped by bumping both numbers.
@@ -67,7 +67,7 @@ if [[ "$APP_VERSION_NUM" -ne "$EXPECTED_APP_NUM" ]]; then
 fi
 # The menu log line hardcodes the same identity; refuse to
 # ship a PKG whose on-screen/log version disagrees with
-# the filename/SFO (stale 0.22 log inside a 0.23 PKG).
+# the filename/SFO (stale 0.23 log inside a 0.24 PKG).
 if ! grep -Fq "menu entered DLSZIKA experimental $EXPERIMENTAL_VERSION" \
       "$ROOT/installer/menu_app.cpp" ||
    ! grep -Fq "(PKG $PKG_NUMBER, APP_VER $APP_VERSION)" \
@@ -163,8 +163,8 @@ sfo FORMAT Utf8 4 obs
 sfo CONTENT_ID Utf8 48 "$CONTENT_ID"
 sfo DOWNLOAD_DATA_SIZE Integer 4 0
 sfo SYSTEM_VER Integer 4 1020
-# User-facing name derived above (PKG 023 -> 0.23);
-# APP_VER/VERSION above stay the internal 01.18.
+# User-facing name derived above (PKG 024 -> 0.24);
+# APP_VER/VERSION above stay the internal 01.19.
 sfo TITLE Utf8 128 "DLSZIKA experimental $EXPERIMENTAL_VERSION"
 sfo TITLE_ID Utf8 12 "$TITLE_ID"
 sfo VERSION Utf8 8 "$APP_VERSION"

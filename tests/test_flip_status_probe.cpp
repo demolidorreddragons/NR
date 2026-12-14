@@ -171,6 +171,7 @@ int main() {
       s = sample();
       s.submitted_index = i % 3;
       s.current_buffer = static_cast<std::int32_t>(i % 3);
+      s.num_flip_pending = 3;
       pne_flip_identity_add(&id, &s);
     }
     assert(!pne_flip_identity_index_proven(&id));
@@ -179,14 +180,13 @@ int main() {
       s = sample();
       s.submitted_index = 0;
       s.current_buffer = 0;
+      s.num_flip_pending = 3;
       pne_flip_identity_add(&constant, &s);
     }
     assert(!pne_flip_identity_index_proven(&constant));
-    // One-buffer scanout lag at submit time still proves
-    // the index numbering (device 0.21: window fell to
-    // 27/30 exact matches under menu-blit load, gate closed
-    // after ready, bubble vanished). Lagging current is
-    // the previously submitted buffer, in range.
+    // One-buffer scanout lag (pending=1) satisfies the
+    // exact queue-depth identity current==submitted-pending
+    // and proves the index numbering.
     PneFlipIdentity lagging{};
     for (std::uint32_t i = 0; i < 30; ++i) {
       s = sample();
@@ -195,19 +195,24 @@ int main() {
       pne_flip_identity_add(&lagging, &s);
     }
     assert(pne_flip_identity_index_proven(&lagging));
-    // Device shape: 27 exact + 3 lagging in the window.
+    // Device shape: 27 exact (pending=3) + 3 lagging
+    // (pending=1) in the window: every sample satisfies
+    // the queue-depth identity for its own pending.
     PneFlipIdentity mixed{};
     for (std::uint32_t i = 0; i < 30; ++i) {
       s = sample();
       s.submitted_index = i % 3;
       s.current_buffer = static_cast<std::int32_t>(
           i < 27 ? i % 3 : (i + 2) % 3);
+      s.num_flip_pending = i < 27 ? 3 : 1;
       pne_flip_identity_add(&mixed, &s);
     }
     assert(pne_flip_identity_window_matches(&mixed) == 30);
     assert(pne_flip_identity_index_proven(&mixed));
     // Not relaxed: out-of-range current never matches, and
-    // with 2 buffers lag is ambiguous so only exact counts.
+    // a lag inconsistent with the reported pending never
+    // matches either (2 buffers, pending=2 predicts exact,
+    // current lagging is a shifted numbering).
     PneFlipIdentity out_of_range{};
     for (std::uint32_t i = 0; i < 30; ++i) {
       s = sample();
@@ -222,6 +227,7 @@ int main() {
       s.disp_num = 2;
       s.submitted_index = i % 2;
       s.current_buffer = static_cast<std::int32_t>((i + 1) % 2);
+      s.num_flip_pending = 2;
       pne_flip_identity_add(&two_buffer_lag, &s);
     }
     assert(!pne_flip_identity_index_proven(&two_buffer_lag));
@@ -239,6 +245,7 @@ int main() {
       s.disp_num = 3;
       s.submitted_index = i % 3;
       s.current_buffer = static_cast<std::int32_t>(i % 3);
+      s.num_flip_pending = 3;
       if (i < 11) s.current_buffer = static_cast<std::int32_t>((i + 1) % 3);
       pne_flip_identity_add(&id, &s);
       if (i == 29) assert(!pne_flip_identity_index_proven(&id));
@@ -248,6 +255,63 @@ int main() {
     assert(pne_flip_identity_index_proven(&id));
     assert(std::strcmp(pne_flip_identity_bubble_blocker(&id),
                        "scanout_timing_unproven") == 0);
+  }
+
+  // Device sequence 2026-12-14 (0.23, klog35): submitted
+  // rotating 0/1/2, pending runs [3, 2x12, 3x37, 1, 2x12,
+  // 3x43], current==(submitted-pending) mod 3 in 106/106
+  // samples. The old lag-0-or-1 matcher scored this
+  // 66/90 with window 27/30 (every pending=2 sample a
+  // non-match), so index_proven stayed 0 and the overlay
+  // never drew. The exact identity proves at sample 30
+  // and holds the full window at 90.
+  {
+    const int pending_runs[][2] = {
+        {3, 1}, {2, 12}, {3, 37}, {1, 1}, {2, 12}, {3, 43}};
+    PneFlipIdentity id{};
+    std::uint32_t i = 0;
+    for (const auto& run : pending_runs) {
+      for (int k = 0; k < run[1] && i < 90; ++k, ++i) {
+        s = sample();
+        s.disp_num = 3;
+        s.submitted_index = i % 3;
+        s.num_flip_pending = run[0];
+        s.current_buffer = static_cast<std::int32_t>(
+            (i % 3 + 3 - run[0] % 3) % 3);
+        pne_flip_identity_add(&id, &s);
+        if (i == 29) assert(pne_flip_identity_index_proven(&id));
+      }
+    }
+    assert(id.total == 90 && id.matches == 90 &&
+           id.failures == 0);
+    assert(pne_flip_identity_window_matches(&id) == 30);
+    assert(pne_flip_identity_index_proven(&id));
+    // Same sequence with a shifted status numbering
+    // (current+1): no sample satisfies the identity.
+    PneFlipIdentity shifted{};
+    i = 0;
+    for (const auto& run : pending_runs) {
+      for (int k = 0; k < run[1] && i < 90; ++k, ++i) {
+        s = sample();
+        s.disp_num = 3;
+        s.submitted_index = i % 3;
+        s.num_flip_pending = run[0];
+        s.current_buffer = static_cast<std::int32_t>(
+            (i % 3 + 4 - run[0] % 3) % 3);
+        pne_flip_identity_add(&shifted, &s);
+      }
+    }
+    assert(shifted.matches == 0);
+    assert(!pne_flip_identity_index_proven(&shifted));
+    // Pending outside [0, disp_num] never matches.
+    s = sample();
+    s.disp_num = 3;
+    s.submitted_index = 0;
+    s.current_buffer = 0;
+    s.num_flip_pending = 4;
+    assert(!pne_flip_identity_sample_matches(&s));
+    s.num_flip_pending = -1;
+    assert(!pne_flip_identity_sample_matches(&s));
   }
 
   // Registration capture: evidenced shape (3 buffers,

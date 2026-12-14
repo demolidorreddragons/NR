@@ -529,8 +529,9 @@ int main() {
         const std::uint8_t* track =
             &big[((row_y + mp.row_h / 2) * 1920 + bar_x +
                   bar_w - 5) * 4];
-        assert(track[0] == 148 && track[1] == 163 &&
-               track[2] == 184 && track[3] == 255);
+        // Neutral gray track (160,160,160): zero blue.
+        assert(track[0] == 160 && track[1] == 160 &&
+               track[2] == 160 && track[3] == 255);
         const std::uint8_t* fill =
             &big[((row_y + mp.row_h / 2) * 1920 + bar_x + 5) *
                  4];
@@ -580,6 +581,94 @@ int main() {
         assert(alpha_at(60, 109) == 255);  // bottom
         assert(alpha_at(10, 10) == 0);     // corner
         assert(alpha_at(109, 109) == 0);
+    }
+
+    // Bar gate (Deniz 2026-12-14): slider bars are white
+    // fill over gray track with ZERO blue in every theme.
+    // Scan the drawn track centre line of a bar row in
+    // all 10 themes: every bar pixel must be neutral
+    // (r==g==b). The old slate tracks fail this.
+    {
+        assert(kMenuBarFill.r == kMenuBarFill.g &&
+               kMenuBarFill.g == kMenuBarFill.b);
+        assert(kMenuBarTrackLight.r == kMenuBarTrackLight.g &&
+               kMenuBarTrackLight.g == kMenuBarTrackLight.b);
+        assert(kMenuBarTrackDark.r == kMenuBarTrackDark.g &&
+               kMenuBarTrackDark.g == kMenuBarTrackDark.b);
+        RenderMenuPanel mp{};
+        assert(render_menu_panel_geometry(1920, 1080, &mp));
+        const std::uint32_t bar_x = mp.x + mp.w * 52 / 100;
+        const std::uint32_t bar_w = mp.w * 18 / 100;
+        const std::uint32_t row_y =
+            mp.y + mp.header_h +
+            static_cast<std::uint32_t>(
+                RenderMenuRow::multiplier) * mp.row_h;
+        for (std::uint32_t t = 0;
+             t < static_cast<std::uint32_t>(MenuTheme::count);
+             ++t) {
+            std::vector<std::uint8_t> img(1920 * 1080 * 4, 0);
+            Rgba8Staging st{img.data(), 1920, 1080, 1920 * 4};
+            RenderMenuState menu;
+            menu.open = true;
+            menu.row = RenderMenuRow::multiplier;
+            menu.pending = universal_default_render_config(1);
+            menu.pending.menu_theme =
+                static_cast<MenuTheme>(t);
+            menu.saved = menu.pending;
+            assert(render_app_menu_rasterize(menu, &st) > 0);
+            const std::uint32_t cy = row_y + mp.row_h / 2;
+            for (std::uint32_t x = bar_x + 6;
+                 x < bar_x + bar_w - 6; ++x) {
+                const std::uint8_t* px =
+                    &img[(cy * 1920 + x) * 4];
+                assert(px[0] == px[1] && px[1] == px[2]);
+                assert(px[3] == 255);
+            }
+        }
+    }
+
+    // Dirty redraw (app navigation): patching the changed
+    // row bands is byte-identical to a full redraw and
+    // writes a small fraction of the panel pixels; a
+    // structural change (theme) falls back to full.
+    {
+        RenderConfigStore store{};
+        RenderMenuState menu{};
+        assert(render_menu_open_tabs(&menu, &store));
+        std::vector<std::uint8_t> img(1920 * 1080 * 4, 0);
+        Rgba8Staging st{img.data(), 1920, 1080, 1920 * 4};
+        const std::uint32_t full =
+            render_app_menu_rasterize(menu, &st);
+        assert(full > 0);
+        auto check_dirty = [&](const RenderMenuState& next,
+                               std::uint32_t max_written) {
+            std::vector<std::uint8_t> ref = img;
+            Rgba8Staging rs{ref.data(), 1920, 1080, 1920 * 4};
+            assert(render_app_menu_rasterize(next, &rs) > 0);
+            const std::uint32_t written =
+                render_app_menu_rasterize_dirty(menu, next, &st);
+            assert(written > 0 && written <= max_written);
+            assert(img == ref);
+            menu = next;
+        };
+        RenderMenuState next = menu;
+        next.row = RenderMenuRow::sharpness;  // move: 2 rows
+        check_dirty(next, full / 8);
+        next = menu;
+        next.pending.sharpness = 80;  // adjust: 1 row
+        check_dirty(next, full / 16);
+        next = menu;
+        next.row = RenderMenuRow::effects;  // wrap-ish move
+        next.pending.effects_enabled = false;
+        check_dirty(next, full / 8);
+        next = menu;  // no change: nothing repainted
+        check_dirty(next, 1);
+        next = menu;  // theme change: full fallback
+        next.pending.menu_theme = MenuTheme::carbon_pro;
+        check_dirty(next, full);
+        next = menu;  // submenu open: full fallback
+        next.themes_open = true;
+        check_dirty(next, full);
     }
     return 0;
 }

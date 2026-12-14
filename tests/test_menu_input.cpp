@@ -129,19 +129,19 @@ int main() {
     assert(pne_menu_input_sample(&in, &b, 0) == PNE_MENU_NONE);
     assert(pne_menu_input_sample(&in, &b, b.tab_prev | b.down) ==
            PNE_MENU_TAB_PREV);
-    // Auto-repeat: press acts now, first repeat at 350 ms,
-    // then every 80 ms; release stops it; confirm never
+    // Auto-repeat: press acts now, first repeat at 250 ms,
+    // then every 50 ms; release stops it; confirm never
     // repeats.
     PneMenuInput rep{0};
     assert(pne_menu_input_sample_at(&rep, &b, b.down, 1000) ==
            PNE_MENU_DOWN);
-    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1349) ==
+    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1249) ==
            PNE_MENU_NONE);
-    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1350) ==
+    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1250) ==
            PNE_MENU_DOWN);
-    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1429) ==
+    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1299) ==
            PNE_MENU_NONE);
-    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1430) ==
+    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1300) ==
            PNE_MENU_DOWN);
     assert(pne_menu_input_sample_at(&rep, &b, 0, 1500) ==
            PNE_MENU_NONE);
@@ -166,15 +166,15 @@ int main() {
                                     5200) == PNE_MENU_CONFIRM);
     pne_menu_input_seed(nullptr, b.down);  // no crash
     // Repeat never bursts: a long gap (save/flip stall while
-    // held) yields one repeat, then the normal 80 ms cadence.
+    // held) yields one repeat, then the normal 50 ms cadence.
     PneMenuInput gap{};
     assert(pne_menu_input_sample_at(&gap, &b, b.left, 0) ==
            PNE_MENU_LEFT);
     assert(pne_menu_input_sample_at(&gap, &b, b.left, 10000) ==
            PNE_MENU_LEFT);
-    assert(pne_menu_input_sample_at(&gap, &b, b.left, 10040) ==
+    assert(pne_menu_input_sample_at(&gap, &b, b.left, 10025) ==
            PNE_MENU_NONE);
-    assert(pne_menu_input_sample_at(&gap, &b, b.left, 10080) ==
+    assert(pne_menu_input_sample_at(&gap, &b, b.left, 10050) ==
            PNE_MENU_LEFT);
     // Switching held direction replaces the repeat target;
     // the released direction never repeats afterwards.
@@ -183,9 +183,9 @@ int main() {
            PNE_MENU_DOWN);
     assert(pne_menu_input_sample_at(&sw, &b, b.down | b.up,
                                     100) == PNE_MENU_UP);
-    assert(pne_menu_input_sample_at(&sw, &b, b.up, 449) ==
+    assert(pne_menu_input_sample_at(&sw, &b, b.up, 349) ==
            PNE_MENU_NONE);
-    assert(pne_menu_input_sample_at(&sw, &b, b.up, 450) ==
+    assert(pne_menu_input_sample_at(&sw, &b, b.up, 350) ==
            PNE_MENU_UP);
     // Back/tabs never repeat, however long held.
     PneMenuInput once{};
