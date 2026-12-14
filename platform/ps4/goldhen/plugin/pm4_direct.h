@@ -59,13 +59,25 @@ typedef enum PnePm4Error {
   PNE_PM4_TRAILING,
 } PnePm4Error;
 
+// Header low byte: bit0 predicate, bit1 shader type
+// (1 = compute). Device 2026-12-14: driver SetCsShader /
+// DispatchDirect headers are c0027602 / c0031502; the old
+// low-byte-0 candidate (c0027600) compared
+// driver_malformed and, if ever submitted, its SET_SH_REG
+// packets would have targeted graphics SH registers.
+#define PNE_PM4_SHADER_TYPE_COMPUTE 2u
 static inline uint32_t pne_pm4_pkt3_header(uint32_t opcode,
                                            uint32_t body_dwords) {
   // PM4 count field = total dwords - 2 (header + count-1
   // body convention evidenced by SET_SH_REG count=8 for a
   // 10-dword packet and EOP count=4 for 6 dwords).
+  const uint32_t shader_type =
+      (opcode == PNE_PM4_OP_SET_SH_REG ||
+       opcode == PNE_PM4_OP_DISPATCH_DIRECT)
+          ? PNE_PM4_SHADER_TYPE_COMPUTE
+          : 0u;
   return PNE_PM4_PKT3_TYPE | ((body_dwords - 1u) << 16) |
-         (opcode << 8);
+         (opcode << 8) | shader_type;
 }
 
 static inline uint32_t pne_pm4_sh_offset(uint32_t reg) {
@@ -83,7 +95,7 @@ static inline PnePm4Error pne_pm4_validate_set_sh_reg(
   const uint32_t total = count + 2u;
   if ((pkt[0] & 0xc0000000u) != PNE_PM4_PKT3_TYPE ||
       ((pkt[0] >> 8) & 0xffu) != PNE_PM4_OP_SET_SH_REG ||
-      (pkt[0] & 0xffu) != 0u)
+      (pkt[0] & 0xffu) != PNE_PM4_SHADER_TYPE_COMPUTE)
     return PNE_PM4_BAD_PACKET;
   if (total < 3u || total > dwords) return PNE_PM4_TOO_SMALL;
   // Register offset must land in COMPUTE SH window
@@ -165,8 +177,8 @@ static inline uint32_t pne_pm4_build_compute_dcb(
 
 // Validate a whole candidate DCB packet-by-packet. Only the
 // four opcodes above are accepted; any unknown opcode,
-// truncated packet, nonzero predicate byte or trailing
-// dword fails closed.
+// truncated packet, predicated/graphics-typed compute
+// packet or trailing dword fails closed.
 static inline PnePm4Error pne_pm4_validate_dcb(
     const uint32_t* dcb, uint32_t dwords, uint32_t* packets) {
   if (!dcb || !packets) return PNE_PM4_NULL;
@@ -176,9 +188,15 @@ static inline PnePm4Error pne_pm4_validate_dcb(
   int saw_dispatch = 0, saw_fence = 0;
   while (i < dwords) {
     const uint32_t h = dcb[i];
-    if ((h & 0xc0000000u) != PNE_PM4_PKT3_TYPE || (h & 0xffu) != 0u)
+    if ((h & 0xc0000000u) != PNE_PM4_PKT3_TYPE)
       return PNE_PM4_BAD_PACKET;
     const uint32_t opcode = (h >> 8) & 0xffu;
+    const uint32_t want_low =
+        (opcode == PNE_PM4_OP_SET_SH_REG ||
+         opcode == PNE_PM4_OP_DISPATCH_DIRECT)
+            ? PNE_PM4_SHADER_TYPE_COMPUTE
+            : 0u;
+    if ((h & 0xffu) != want_low) return PNE_PM4_BAD_PACKET;
     const uint32_t total = ((h >> 16) & 0x3fffu) + 2u;
     if (total < 2u || i + total > dwords) return PNE_PM4_TOO_SMALL;
     if (saw_fence) return PNE_PM4_TRAILING;
@@ -251,8 +269,11 @@ typedef struct PnePm4Compare {
 static inline uint32_t pne_pm4_packet_total(const uint32_t* pkt,
                                             uint32_t dwords) {
   if (!pkt || dwords < 2u) return 0;
+  // Driver stream: predicate bit0 / bits 2..7 clear;
+  // shader-type bit1 may be set (device c0027602).
   if ((pkt[0] & 0xc0000000u) != PNE_PM4_PKT3_TYPE ||
-      (pkt[0] & 0xffu) != 0u)
+      ((pkt[0] & 0xffu) != 0u &&
+       (pkt[0] & 0xffu) != PNE_PM4_SHADER_TYPE_COMPUTE))
     return 0;
   const uint32_t total = ((pkt[0] >> 16) & 0x3fffu) + 2u;
   return total <= dwords ? total : 0;

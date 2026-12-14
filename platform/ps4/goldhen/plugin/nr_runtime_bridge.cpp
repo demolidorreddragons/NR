@@ -753,11 +753,28 @@ std::uint64_t g_bubble_raster_generation = 0;
 // the bubble. Raster+span build runs only when the shown
 // menu state changes; per flip is the span store stream.
 // Panel cap matches render_menu_panel_geometry (960x1440).
-// Spans/staging are malloc'd once at the panel size, not
-// BSS: initial span runs are ~panel_px/4 (354k at
-// 960x1440, capacity panel_px/2 with margin), and a failed
-// allocation fails the menu closed instead of bloating the
-// PRX image for every load.
+// Spans/staging are static BSS, never malloc: device
+// 2026-12-14 (0.23, klog35) attempts=867 drawn=0
+// reason=6 (RASTER_FAILED) raster=0 -- every draw died
+// before the rasterizer, and panel geometry at 3840x2160
+// is host-proven, leaving the allocation as the only
+// pre-raster failure: panel_px/2 spans (691200 x 24 B =
+// 16.6 MB) plus 5.5 MB staging malloc'd inside the game
+// process. Measured span runs for the real panel are
+// <=39106 across all themes/submenus at 3840x2160 and
+// 1920x1080, base and Neo (host probe; asserted in
+// test_display_overlay), so 65536 cached spans keep
+// >1.6x margin. The builder's capacity must hold the
+// pre-merge run count (~354k), so spans are built in
+// 128-row bands into a 65536-span temp and only merged
+// spans are cached (display_overlay_build_spans_banded);
+// an over-capacity raster still fails closed. BSS is
+// mapped by the loader with the PRX, so no game-heap
+// allocation can fail the menu.
+constexpr std::uint32_t kMenuPanelMaxW = 960;
+constexpr std::uint32_t kMenuPanelMaxH = 1440;
+constexpr std::uint32_t kMenuSpanCapacity = 65536;
+constexpr std::uint32_t kMenuSpanBandRows = 128;
 struct MenuBlitCache {
   bool valid = false;
   DisplaySurface surf{};
@@ -766,10 +783,9 @@ struct MenuBlitCache {
   std::uint32_t span_count = 0;
   std::uint32_t pixel_count = 0;
   std::uint64_t max_end = 0;  // validated span end, O(1) check
-  DisplayOverlaySpan* spans = nullptr;
-  std::uint32_t span_capacity = 0;
-  std::uint8_t* staging_px = nullptr;
-  std::uint32_t staging_bytes = 0;
+  DisplayOverlaySpan spans[kMenuSpanCapacity];
+  DisplayOverlaySpan spans_temp[kMenuSpanCapacity];
+  std::uint8_t staging_px[kMenuPanelMaxW * kMenuPanelMaxH * 4];
 };
 MenuBlitCache g_menu_blit_cache;  // flip thread, under StateLock
 std::uint64_t menu_state_key() noexcept {
@@ -827,48 +843,41 @@ std::uint32_t draw_menu_staging(const DisplaySurface& surf,
   if (!cache.valid || !same_surface(cache.surf, surf) ||
       cache.gpu != gpu || cache.state_key != key) {
     const std::uint32_t panel_px = panel.w * panel.h;
-    const std::uint32_t need_spans = panel_px / 2;
-    const std::uint32_t need_staging = panel_px * 4;
-    if (cache.span_capacity < need_spans) {
-      std::free(cache.spans);
-      cache.spans = static_cast<DisplayOverlaySpan*>(
-          std::malloc(static_cast<std::size_t>(need_spans) *
-                      sizeof(DisplayOverlaySpan)));
-      cache.span_capacity = cache.spans ? need_spans : 0;
-    }
-    if (cache.staging_bytes < need_staging) {
-      std::free(cache.staging_px);
-      cache.staging_px = static_cast<std::uint8_t*>(
-          std::malloc(need_staging));
-      cache.staging_bytes = cache.staging_px ? need_staging : 0;
-    }
     cache.valid = false;
     cache.span_count = 0;
     cache.pixel_count = 0;
     cache.max_end = 0;
-    if (!cache.spans || !cache.staging_px) {
+    if (panel.w > kMenuPanelMaxW || panel.h > kMenuPanelMaxH) {
       g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
       return 0;
     }
-    std::memset(cache.staging_px, 0, need_staging);
+    std::memset(cache.staging_px, 0, panel_px * 4);
     Rgba8Staging staging{cache.staging_px, panel.w, panel.h,
                          panel.w * 4};
     ++g_state.diag_raster_runs;
     const std::uint32_t written = render_menu_rasterize_panel(
         g_state.menu, &staging, surf.width, surf.height);
     if (!written ||
-        !display_overlay_build_sorted_spans(
+        !display_overlay_build_spans_banded(
             surf, gpu, staging, 0, 0, panel.w, panel.h,
-            panel.x, panel.y, cache.spans, cache.span_capacity,
-            &cache.span_count, &cache.pixel_count) ||
+            panel.x, panel.y, kMenuSpanBandRows,
+            cache.spans_temp, kMenuSpanCapacity, cache.spans,
+            kMenuSpanCapacity, &cache.span_count,
+            &cache.pixel_count) ||
         cache.pixel_count != written || cache.span_count == 0) {
       g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
       return 0;
     }
-    const DisplayOverlaySpan& last =
-        cache.spans[cache.span_count - 1];
-    cache.max_end = static_cast<std::uint64_t>(last.offset) +
-                    static_cast<std::uint64_t>(last.count) * 4;
+    // Banded spans are not globally ascending in tiled
+    // layout; max end is a build-time scan, still O(1)
+    // per draw afterwards.
+    cache.max_end = 0;
+    for (std::uint32_t i = 0; i < cache.span_count; ++i) {
+      const std::uint64_t end =
+          static_cast<std::uint64_t>(cache.spans[i].offset) +
+          static_cast<std::uint64_t>(cache.spans[i].count) * 4;
+      if (end > cache.max_end) cache.max_end = end;
+    }
     cache.surf = surf;
     cache.gpu = gpu;
     cache.state_key = key;

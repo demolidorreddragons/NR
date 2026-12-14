@@ -930,7 +930,7 @@ static void log_component_status(const char* source) {
   "config=read_on_toggle_fnv1a64_reset_default_unproven "
   "toggle=up_cross flicker=no_load_toast_input_dormant "
   "own_flip=gated adaptive_sr=host_planning_only "
-  "installer=pkg023_appver0118_newer_unproven "
+  "installer=pkg024_appver0119_newer_unproven "
   "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off "
   "source=%s\n",
@@ -1976,6 +1976,9 @@ static void *flip_event_thread(void *arg) {
  const char *last_fg_synthesis_blocker = NULL;
  uint64_t fg_stage_logged_generation = 0;
  const char *last_fg_stage_blocker = NULL;
+ const char *last_fg_stage_decision = NULL;
+ const char *last_fg_stage_pair = NULL;
+ uint64_t last_fg_stage_cost_us = 0;
  uint64_t neural_gate_logged_generation = 0;
  const char *last_neural_gate_blocker = NULL;
  int fg_synthesis_attempts = 0;
@@ -3207,12 +3210,22 @@ static void *flip_event_thread(void *arg) {
            fg_substitute_opt_in == 1,
            fg_synthesis_opt_in == 1,
            effective_synthesis_blocker);
+    // Dedup on the whole verdict, not stage2 alone: device
+    // 2026-12-14 logged fg_stage once with the initial
+    // decision=mode_off/pair=missing and never again, so
+    // the real decision/pair/cost progression was invisible.
     if (fg_stage_logged_generation == disp.generation &&
-        stage2_blocker == last_fg_stage_blocker) {
+        stage2_blocker == last_fg_stage_blocker &&
+        fg_decision_blocker == last_fg_stage_decision &&
+        fg_pair_blocker == last_fg_stage_pair &&
+        fg_measured_cost_us == last_fg_stage_cost_us) {
      // Same generation, same verdict: already logged.
     } else {
     fg_stage_logged_generation = disp.generation;
     last_fg_stage_blocker = stage2_blocker;
+    last_fg_stage_decision = fg_decision_blocker;
+    last_fg_stage_pair = fg_pair_blocker;
+    last_fg_stage_cost_us = fg_measured_cost_us;
     // Console-measured synthesis cost from the one-shot
     // no-present calibration below (0 until it runs). Host
     // numbers (1080p in budget, 4K over) are never fed in;

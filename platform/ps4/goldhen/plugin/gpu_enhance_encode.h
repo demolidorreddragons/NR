@@ -222,7 +222,15 @@ static inline int pne_gpu_enhance_arena_low_enough(
 // arming, the whole 50-dword DCB must tile exactly as PM4:
 // - Set segment [0,15) and Dispatch segment [35,42) tile
 //   packet-by-packet (type-3, or single type-2 fillers),
-//   no packet crossing its segment, predicate bit only.
+//   no packet crossing its segment. Header low byte: bit0
+//   is the predicate (must be 0, a predicated packet may
+//   not execute), bit1 is the PM4 shader type and MUST be
+//   1 (compute) on SET_SH_REG/DISPATCH_DIRECT -- device
+//   2026-12-14 driver headers are c0027602/c0031502, and
+//   the old low-byte==0 rule rejected every real driver
+//   DCB as set_stream_invalid while our hand-built packets
+//   (low byte 0) would have written graphics SH registers.
+//   Bits 2..7 must be 0; other opcodes take low byte 0/2.
 // - Reserved tails are exactly the NOP pads written above.
 // - User-data [25,35) and fence [44,50) are byte-identical
 //   to what the caller built (they are ours, not driver's).
@@ -332,13 +340,21 @@ static inline int pne_gpu_enhance_dcb_tile(
       ++i;
       continue;
     }
-    // Predicate/low header byte must be zero: a predicated
-    // packet may not execute, so it proves no write.
-    if ((h & 0xc0000000u) != (3u << 30) || (h & 0xffu) != 0u)
-      return 0;
+    if ((h & 0xc0000000u) != (3u << 30)) return 0;
     const uint32_t total = ((h >> 16) & 0x3fffu) + 2u;
     if (total < 2u || i + total > end) return 0;
     const uint32_t opcode = (h >> 8) & 0xffu;
+    // Low byte: predicate bit0 clear, bits 2..7 clear, and
+    // compute shader-type bit1 set exactly where the packet
+    // writes/dispatches compute state (device c0027602 /
+    // c0031502). A graphics-typed SET_SH_REG proves no
+    // compute register write, so it fails closed here.
+    if (opcode == PNE_GPU_ENHANCE_OP_SET_SH_REG ||
+        opcode == PNE_GPU_ENHANCE_OP_DISPATCH_DIRECT) {
+      if ((h & 0xffu) != 2u) return 0;
+    } else if ((h & 0xffu) != 0u && (h & 0xffu) != 2u) {
+      return 0;
+    }
     if (opcode == PNE_GPU_ENHANCE_OP_DISPATCH_DIRECT) {
       if (*dispatch_at >= 0) return 0;  // exactly one
       *dispatch_at = (int32_t)i;

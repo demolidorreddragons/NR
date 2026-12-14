@@ -135,5 +135,38 @@ int main() {
   plan = pne_own_flip_plan(&in);
   assert(std::strcmp(plan.blocker,
                      "own_flip_cadence_unstable") == 0);
+  // Device 2026-12-14: one in-range hitch (16 ms jitter)
+  // latched cumulative max-min jitter for the generation,
+  // so FG surface prep/substitute never armed at 30 fps.
+  // Recent-window jitter: the hitch blocks while inside
+  // the window and expires after 30 stable intervals --
+  // same thresholds, current pacing only.
+  pne_flip_cadence_reset(&cad, 7);
+  t = 1000000;
+  pne_flip_cadence_add(&cad, 7, t);
+  t += 17000; pne_flip_cadence_add(&cad, 7, t);  // hitch pair
+  t += 49665; pne_flip_cadence_add(&cad, 7, t);
+  for (int i = 0; i < 28; ++i) {
+    t += 33365;
+    pne_flip_cadence_add(&cad, 7, t);
+  }
+  assert(pne_flip_cadence_jitter_us(&cad) > 16000);
+  in.now_us = t + 1000;
+  plan = pne_own_flip_plan(&in);
+  assert(std::strcmp(plan.blocker,
+                     "own_flip_cadence_unstable") == 0);
+  for (int i = 0; i < 30; ++i) {
+    t += 33365;
+    pne_flip_cadence_add(&cad, 7, t);
+  }
+  assert(pne_flip_cadence_jitter_us(&cad) == 0);
+  assert(pne_flip_cadence_avg_us(&cad) == 33365);
+  in.now_us = t + 1000;
+  in.num_flip_pending = 2;
+  plan = pne_own_flip_plan(&in);
+  // Cadence stable again: planner reaches the pending
+  // blocker, which is exactly what FG surface prep allows.
+  assert(std::strcmp(plan.blocker,
+                     "own_flip_pending_flips") == 0);
   std::printf("boundary_own_flip ok\n");
 }
