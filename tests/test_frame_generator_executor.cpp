@@ -240,6 +240,41 @@ int main() {
             bad, FrameGenExecutorResult::fallback_invalid_surface);
     }
     {
+        // Generated view pitch differs from the qualified
+        // surface pitch scanout reads: rows would scramble.
+        std::vector<std::uint32_t> wide(kW * 2 * kH, 0u);
+        auto bad = complete_input(prev, curr, gen);
+        bad.generated.pixels = wide.data();
+        bad.generated.pitch_pixels = kW * 2;
+        FrameGenExecutorState fresh;
+        const auto o =
+            frame_generator_executor_execute(&fresh, bad);
+        assert(o.result ==
+               FrameGenExecutorResult::fallback_invalid_surface);
+        assert(!o.synthesized && !o.may_present_generated);
+    }
+    {
+        // Stale generation after a newer synthesis: replay
+        // guard must not reset for old buffers.
+        FrameGenExecutorState fresh;
+        auto good = complete_input(prev, curr, gen);
+        assert(frame_generator_executor_execute(&fresh, good)
+                   .synthesized);
+        auto stale = complete_input(prev, curr, gen);
+        stale.presentation.identity.registration_generation = 6;
+        stale.presentation.capture.previous.registration_generation = 6;
+        stale.presentation.capture.current.registration_generation = 6;
+        stale.presentation.generated_surface.registration_generation = 6;
+        stale.presentation.own_flip.proof_generation = 6;
+        stale.presentation.fallback.proof_generation = 6;
+        stale.presentation.capture.previous.sequence = 51;
+        stale.presentation.capture.current.sequence = 52;
+        const auto o =
+            frame_generator_executor_execute(&fresh, stale);
+        assert(o.result == FrameGenExecutorResult::fallback_replay);
+        assert(!o.synthesized);
+    }
+    {
         auto bad = complete_input(prev, curr, gen);
         bad.generated.pixels = curr.data();  // aliases input
         FrameGenExecutorState fresh;

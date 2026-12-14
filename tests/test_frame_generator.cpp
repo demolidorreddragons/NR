@@ -318,6 +318,23 @@ int main() {
             good_input());
         assert(!d.generate);  // warming up again
     }
+    // An x2 streak does not satisfy Auto warm-up: x2
+    // eligibility is weaker, so switching the menu mode to
+    // Auto starts the streak over.
+    {
+        FrameGeneratorState state;
+        for (std::uint32_t i = 0; i < kFrameGenAutoWarmupFrames;
+             ++i)
+            assert(frame_generator_evaluate(
+                       &state, config(FrameGeneratorMode::x2),
+                       good_input())
+                       .generate);
+        const auto d = frame_generator_evaluate(
+            &state, config(FrameGeneratorMode::automatic),
+            good_input());
+        assert(!d.generate &&
+               d.blocker == FrameGeneratorBlocker::auto_warming_up);
+    }
     // Mode/toggle/menu gates.
     expect_blocked(FrameGeneratorBlocker::mode_off,
                    config(FrameGeneratorMode::off), good_input());
@@ -363,6 +380,18 @@ int main() {
         in = good_input();
         in.motion_samples = wild;
         in.motion_sample_count = 3;
+        expect_blocked(FrameGeneratorBlocker::low_confidence,
+                       config(FrameGeneratorMode::x2), in);
+        // Non-finite camera coordinate is broken evidence,
+        // not a static camera with passing confidence.
+        SrFlipSample broken[4] = {
+            {1000000, 0.0f, 0.0f},
+            {1033333, 0.5f, 0.0f},
+            {1066666, 1.0f, 0.0f},
+            {1099999, float_from_bits(0x7f800000u), 0.0f}};
+        in = good_input();
+        in.motion_samples = broken;
+        in.motion_sample_count = 4;
         expect_blocked(FrameGeneratorBlocker::low_confidence,
                        config(FrameGeneratorMode::x2), in);
         // Velocity-only history (confidence 0.6) passes 2x

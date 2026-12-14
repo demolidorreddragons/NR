@@ -93,6 +93,14 @@ int main() {
   assert(!pne_own_flip_proven(&f));
   f.current_index = 3; f.game_start = 0;  // range no longer matches
   assert(!pne_own_flip_proven(&f));
+  // Previous == current is one real frame, not a fallback
+  // pair; an unbounded midpoint tolerance is not pacing.
+  f = {1, 0, 3, 1, 1, 4, 7, 7, 1000, 9000, 17000, 500, 1, 0, 3};
+  assert(!pne_own_flip_proven(&f));
+  f = {1, 0, 3, 0, 1, 4, 7, 7, 1000, 2000, 17000, 999999, 1, 0, 3};
+  assert(!pne_own_flip_proven(&f));
+  assert(std::strcmp(pne_own_flip_proof_blocker(&f),
+                     "own_flip_pacing_invalid") == 0);
   f.game_start = 2; f.game_num = 0;  // unrecorded range fails closed
   assert(!pne_own_flip_proven(&f));
   assert(std::strcmp(pne_own_flip_proof_blocker(&f),

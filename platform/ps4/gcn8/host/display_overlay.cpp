@@ -88,6 +88,60 @@ std::int32_t clamp_chan(std::int32_t v, std::int32_t mx) {
   return v < 0 ? 0 : (v > mx ? mx : v);
 }
 
+// Overflow-safe rectangle-in-bounds test: the naive
+// x0 + w > width wraps for x0 near UINT32_MAX and let
+// callers dereference staging at wrapped offsets.
+bool rect_in(std::uint32_t x0, std::uint32_t y0,
+             std::uint32_t w, std::uint32_t h,
+             std::uint32_t width, std::uint32_t height) {
+  return w <= width && h <= height && x0 <= width - w &&
+         y0 <= height - h;
+}
+// Staging contract (stride >= width*4) enforced here, not
+// assumed: a short/huge stride read outside the staging
+// allocation in every draw/build path below.
+bool staging_ok(const Rgba8Staging& s) {
+  return s.pixels && s.width != 0 && s.height != 0 &&
+         static_cast<std::uint64_t>(s.stride_bytes) >=
+             static_cast<std::uint64_t>(s.width) * 4;
+}
+const std::uint8_t* staging_at(const Rgba8Staging& s,
+                               std::uint32_t x,
+                               std::uint32_t y) {
+  return s.pixels + static_cast<std::size_t>(y) *
+                        s.stride_bytes +
+         static_cast<std::size_t>(x) * 4;
+}
+// Alpha-blend an RGBA8 source pixel over a packed display
+// pixel in the surface's native depth. The old path
+// truncated the game pixel to 8 bits first, banding the
+// frame under the translucent panel on A2R10G10B10, and
+// truncated the blend toward black by up to 1 level.
+std::uint32_t blend_rgba8_over(std::int32_t format,
+                               const std::uint8_t* src,
+                               std::uint32_t dst_packed) {
+  std::uint32_t alpha = 0;
+  std::int32_t dr = 0, dg = 0, db = 0, mx = 0;
+  if (!unpack_channels(format, dst_packed, &alpha, &dr, &dg,
+                       &db, &mx))
+    return 0;
+  const std::uint32_t a = src[3], ia = 255 - a;
+  auto chan = [&](std::uint8_t s8, std::int32_t d) {
+    const std::int32_t s =
+        mx == 1023 ? (s8 << 2 | s8 >> 6) : s8;
+    // Exact (v+127)/255 for v <= 255*1023 via magic
+    // multiply (verified over the whole range); the span
+    // blend runs this per panel pixel per redraw.
+    const std::uint32_t v =
+        static_cast<std::uint32_t>(s) * a +
+        static_cast<std::uint32_t>(d) * ia + 127;
+    return static_cast<std::int32_t>(
+        (static_cast<std::uint64_t>(v) * 263173ull) >> 26);
+  };
+  return pack_channels(format, alpha, chan(src[0], dr),
+                       chan(src[1], dg), chan(src[2], db));
+}
+
 // Single source of the enhance formula. Per-channel curve:
 // color temperature (warm raises red, lowers blue), veil +
 // clarity contrast around mid with a light veil cut (keeps
@@ -252,12 +306,24 @@ std::uint64_t display_layout_score(const DisplaySurface& s,
       const std::uint32_t a = load_u32(buffer, o);
       const std::uint32_t b = load_u32(buffer, ox);
       const std::uint32_t c = load_u32(buffer, oy);
-      for (int sh = 0; sh < 30; sh += 10) {
-        int d1 = (int)((a >> sh) & 0x3ff) - (int)((b >> sh) & 0x3ff);
-        int d2 = (int)((a >> sh) & 0x3ff) - (int)((c >> sh) & 0x3ff);
-        score += static_cast<std::uint64_t>(d1 < 0 ? -d1 : d1) +
-                 static_cast<std::uint64_t>(d2 < 0 ? -d2 : d2);
-      }
+      // Per-format native-depth channels: scoring an
+      // A8R8G8B8 surface with 10-bit shifts mixes
+      // alpha/red/green bits across channels and can pick
+      // the wrong layout. (A2R10G10B10 keeps full 10-bit
+      // differences, as before.)
+      std::uint32_t alpha = 0;
+      std::int32_t ar = 0, ag = 0, ab = 0, br = 0, bg = 0,
+                   bb = 0, cr = 0, cg = 0, cb = 0, mx = 0;
+      unpack_channels(s.pixel_format, a, &alpha, &ar, &ag,
+                      &ab, &mx);
+      unpack_channels(s.pixel_format, b, &alpha, &br, &bg,
+                      &bb, &mx);
+      unpack_channels(s.pixel_format, c, &alpha, &cr, &cg,
+                      &cb, &mx);
+      const int d[6] = {ar - br, ag - bg, ab - bb,
+                        ar - cr, ag - cg, ab - cb};
+      for (int v : d)
+        score += static_cast<std::uint64_t>(v < 0 ? -v : v);
       ++samples;
     }
   return samples ? score / samples : kInvalidOffset;
@@ -404,7 +470,7 @@ std::uint32_t display_read_tile_rgba8(const DisplaySurface& s,
   if (!buffer || !out_rgba8 || width == 0 || height == 0 ||
       width > kMaxTileSide || height > kMaxTileSide ||
       out_stride < width * kBytesPerPixel ||
-      x + width > s.width || y + height > s.height ||
+      !rect_in(x, y, width, height, s.width, s.height) ||
       !display_surface_qualified(s))
     return 0;
   for (std::uint32_t row = 0; row < height; ++row)
@@ -415,7 +481,9 @@ std::uint32_t display_read_tile_rgba8(const DisplaySurface& s,
         return 0;
       std::uint32_t r = 0, g = 0, b = 0;
       unpack_rgb8(s.pixel_format, load_u32(buffer, off), &r, &g, &b);
-      std::uint8_t* dst = out_rgba8 + row * out_stride + col * 4;
+      std::uint8_t* dst = out_rgba8 +
+          static_cast<std::size_t>(row) * out_stride +
+          static_cast<std::size_t>(col) * 4;
       dst[0] = static_cast<std::uint8_t>(r);
       dst[1] = static_cast<std::uint8_t>(g);
       dst[2] = static_cast<std::uint8_t>(b);
@@ -428,34 +496,38 @@ std::uint32_t display_overlay_draw(const DisplaySurface& s,
                                    std::uint8_t* buffer,
                                    std::uint64_t buffer_bytes,
                                    const Rgba8Staging& staging) noexcept {
-  if (!buffer || !staging.pixels || !display_surface_qualified(s))
+  if (!buffer || !staging_ok(staging) ||
+      !display_surface_qualified(s))
     return 0;
-  std::uint32_t written = 0;
   const std::uint32_t w = staging.width < s.width ? staging.width : s.width;
   const std::uint32_t h = staging.height < s.height ? staging.height : s.height;
+  // All-or-nothing like the sorted paths: validate every
+  // target offset before the first store, so a short
+  // buffer cannot leave a partial overlay on scanout.
   for (std::uint32_t y = 0; y < h; ++y)
     for (std::uint32_t x = 0; x < w; ++x) {
-      const std::uint8_t* p = staging.pixels + y * staging.stride_bytes + x * 4;
-      if (p[3] == 0) continue;
+      if (staging_at(staging, x, y)[3] == 0) continue;
       const std::uint64_t off = display_pixel_offset(s, gpu, x, y);
-      if (off == kInvalidOffset || off + kBytesPerPixel > buffer_bytes)
-        return written;
-      const std::uint32_t rgba = p[0] | p[1] << 8 | p[2] << 16 |
-                                 (std::uint32_t)p[3] << 24;
+      if (off == kInvalidOffset ||
+          off + kBytesPerPixel > buffer_bytes)
+        return 0;
+    }
+  std::uint32_t written = 0;
+  for (std::uint32_t y = 0; y < h; ++y)
+    for (std::uint32_t x = 0; x < w; ++x) {
+      const std::uint8_t* p = staging_at(staging, x, y);
+      if (p[3] == 0) continue;
+      const std::uint64_t off =
+          pixel_offset_unchecked(s, gpu, x, y);
       volatile std::uint32_t* dst =
           reinterpret_cast<volatile std::uint32_t*>(buffer + off);
-      std::uint32_t out_rgba = rgba;
-      if (p[3] != 255) {  // alpha-blend over displayed pixel
-        std::uint32_t cr = 0, cg = 0, cb = 0;
-        unpack_rgb8(s.pixel_format, *dst, &cr, &cg, &cb);
-        const std::uint32_t a = p[3];
-        out_rgba = (p[0] * a + cr * (255 - a)) / 255 |
-                   ((p[1] * a + cg * (255 - a)) / 255) << 8 |
-                   ((p[2] * a + cb * (255 - a)) / 255) << 16 |
-                   255u << 24;
-      }
       const std::uint32_t packed =
-          display_pack_pixel(s.pixel_format, out_rgba);
+          p[3] == 255
+              ? display_pack_pixel(
+                    s.pixel_format,
+                    p[0] | p[1] << 8 | p[2] << 16 |
+                        255u << 24)
+              : blend_rgba8_over(s.pixel_format, p, *dst);
       if (!packed) return written;
       *dst = packed;
       ++written;
@@ -468,8 +540,8 @@ bool display_overlay_build_offsets(const DisplaySurface& s,
                                    std::uint32_t w, std::uint32_t h,
                                    std::uint32_t* out_offsets) noexcept {
   if (!out_offsets || w == 0 || h == 0 ||
-      !display_surface_qualified(s) || x0 + w > s.width ||
-      y0 + h > s.height)
+      !display_surface_qualified(s) ||
+      !rect_in(x0, y0, w, h, s.width, s.height))
     return false;
   for (std::uint32_t row = 0; row < h; ++row)
     for (std::uint32_t col = 0; col < w; ++col) {
@@ -477,7 +549,8 @@ bool display_overlay_build_offsets(const DisplaySurface& s,
           display_pixel_offset(s, gpu, x0 + col, y0 + row);
       if (off == kInvalidOffset || off > 0xffffffffull)
         return false;
-      out_offsets[row * w + col] = static_cast<std::uint32_t>(off);
+      out_offsets[static_cast<std::size_t>(row) * w + col] =
+          static_cast<std::uint32_t>(off);
     }
   return true;
 }
@@ -486,36 +559,40 @@ std::uint32_t display_overlay_draw_offsets(
     std::uint64_t buffer_bytes, const Rgba8Staging& staging,
     std::uint32_t x0, std::uint32_t y0, std::uint32_t w,
     std::uint32_t h, const std::uint32_t* offsets) noexcept {
-  if (!buffer || !staging.pixels || !offsets ||
-      !display_surface_qualified(s) || x0 + w > s.width ||
-      y0 + h > s.height || x0 + w > staging.width ||
-      y0 + h > staging.height)
+  if (!buffer || !staging_ok(staging) || !offsets ||
+      !display_surface_qualified(s) ||
+      !rect_in(x0, y0, w, h, s.width, s.height) ||
+      !rect_in(x0, y0, w, h, staging.width, staging.height))
     return 0;
+  // All-or-nothing: validate offsets (range + pixel
+  // alignment) before the first store.
+  for (std::uint32_t row = 0; row < h; ++row)
+    for (std::uint32_t col = 0; col < w; ++col) {
+      if (staging_at(staging, x0 + col, y0 + row)[3] == 0)
+        continue;
+      const std::uint64_t off =
+          offsets[static_cast<std::size_t>(row) * w + col];
+      if ((off & 3u) != 0 ||
+          off + kBytesPerPixel > buffer_bytes)
+        return 0;
+    }
   std::uint32_t written = 0;
   for (std::uint32_t row = 0; row < h; ++row)
     for (std::uint32_t col = 0; col < w; ++col) {
-      const std::uint32_t x = x0 + col, y = y0 + row;
       const std::uint8_t* p =
-          staging.pixels + y * staging.stride_bytes + x * 4;
+          staging_at(staging, x0 + col, y0 + row);
       if (p[3] == 0) continue;
-      const std::uint64_t off = offsets[row * w + col];
-      if (off + kBytesPerPixel > buffer_bytes) return written;
-      const std::uint32_t rgba = p[0] | p[1] << 8 | p[2] << 16 |
-                                 (std::uint32_t)p[3] << 24;
+      const std::uint64_t off =
+          offsets[static_cast<std::size_t>(row) * w + col];
       volatile std::uint32_t* dst =
           reinterpret_cast<volatile std::uint32_t*>(buffer + off);
-      std::uint32_t out_rgba = rgba;
-      if (p[3] != 255) {  // alpha-blend over displayed pixel
-        std::uint32_t cr = 0, cg = 0, cb = 0;
-        unpack_rgb8(s.pixel_format, *dst, &cr, &cg, &cb);
-        const std::uint32_t a = p[3];
-        out_rgba = (p[0] * a + cr * (255 - a)) / 255 |
-                   ((p[1] * a + cg * (255 - a)) / 255) << 8 |
-                   ((p[2] * a + cb * (255 - a)) / 255) << 16 |
-                   255u << 24;
-      }
       const std::uint32_t packed =
-          display_pack_pixel(s.pixel_format, out_rgba);
+          p[3] == 255
+              ? display_pack_pixel(
+                    s.pixel_format,
+                    p[0] | p[1] << 8 | p[2] << 16 |
+                        255u << 24)
+              : blend_rgba8_over(s.pixel_format, p, *dst);
       if (!packed) return written;
       *dst = packed;
       ++written;
@@ -589,19 +666,22 @@ bool display_overlay_build_sorted_writes(
     DisplayOverlayWrite* out_writes, std::uint32_t capacity,
     std::uint32_t* out_count) noexcept {
   if (out_count) *out_count = 0;
-  if (!staging.pixels || !out_writes || !out_count || w == 0 ||
-      h == 0 || !display_surface_qualified(s) ||
-      display_x0 + w > s.width || display_y0 + h > s.height ||
-      x0 + w > staging.width || y0 + h > staging.height)
+  if (!staging_ok(staging) || !out_writes || !out_count ||
+      w == 0 || h == 0 || !display_surface_qualified(s) ||
+      !rect_in(display_x0, display_y0, w, h, s.width,
+               s.height) ||
+      !rect_in(x0, y0, w, h, staging.width, staging.height))
     return false;
   std::uint32_t count = 0;
   std::uint32_t last_rgba = 0, last_packed = 0;
   for (std::uint32_t row = 0; row < h; ++row)
     for (std::uint32_t col = 0; col < w; ++col) {
-      const std::uint32_t x = x0 + col, y = y0 + row;
       const std::uint8_t* p =
-          staging.pixels + y * staging.stride_bytes + x * 4;
+          staging_at(staging, x0 + col, y0 + row);
       if (p[3] == 0) continue;
+      // Writes carry no alpha: a translucent pixel (any
+      // bubble style but simple) fails the whole build
+      // closed instead of landing as opaque.
       if (p[3] != 255 || count >= capacity) return false;
       const std::uint64_t off = pixel_offset_unchecked(
           s, gpu, display_x0 + col, display_y0 + row);
@@ -636,9 +716,10 @@ std::uint32_t display_overlay_draw_sorted_writes(
       !display_surface_qualified(s))
     return 0;
   for (std::uint32_t i = 0; i < count; ++i) {
-    if (static_cast<std::uint64_t>(writes[i].offset) +
-            kBytesPerPixel >
-        buffer_bytes)
+    if ((writes[i].offset & 3u) != 0 ||
+        static_cast<std::uint64_t>(writes[i].offset) +
+                kBytesPerPixel >
+            buffer_bytes)
       return 0;
     if (i && writes[i].offset <= writes[i - 1].offset) return 0;
   }
@@ -660,11 +741,12 @@ bool display_overlay_build_sorted_spans(
     std::uint32_t* out_pixels) noexcept {
   if (out_count) *out_count = 0;
   if (out_pixels) *out_pixels = 0;
-  if (!staging.pixels || !out_spans || !out_count ||
+  if (!staging_ok(staging) || !out_spans || !out_count ||
       !out_pixels || w == 0 || h == 0 ||
       !display_surface_qualified(s) ||
-      display_x0 + w > s.width || display_y0 + h > s.height ||
-      x0 + w > staging.width || y0 + h > staging.height)
+      !rect_in(display_x0, display_y0, w, h, s.width,
+               s.height) ||
+      !rect_in(x0, y0, w, h, staging.width, staging.height))
     return false;
   std::uint32_t count = 0;
   std::uint32_t pixels = 0;
@@ -675,9 +757,8 @@ bool display_overlay_build_sorted_spans(
   for (std::uint32_t row = 0; row < h; ++row) {
     bool open = false;
     for (std::uint32_t col = 0; col < w; ++col) {
-      const std::uint32_t x = x0 + col, y = y0 + row;
       const std::uint8_t* px =
-          staging.pixels + y * staging.stride_bytes + x * 4;
+          staging_at(staging, x0 + col, y0 + row);
       if (px[3] == 0) { open = false; continue; }
       const std::uint64_t off = pixel_offset_unchecked(
           s, gpu, display_x0 + col, display_y0 + row);
@@ -744,9 +825,17 @@ std::uint32_t display_overlay_draw_sorted_spans(
       !display_surface_qualified(s))
     return 0;
   std::uint64_t prev_end = 0;
-  std::uint32_t pixels = 0;
+  std::uint64_t pixels = 0;
   for (std::uint32_t i = 0; i < count; ++i) {
-    if (spans[i].count == 0) return 0;
+    // A hand-built list must not smuggle in what the
+    // builder never emits: empty/transparent spans, a
+    // foreign pixel format (packed bits would be read
+    // in the wrong depth), or unaligned offsets (the
+    // store index truncates them onto the wrong pixel).
+    if (spans[i].count == 0 || spans[i].alpha == 0 ||
+        spans[i].format != s.pixel_format ||
+        (spans[i].offset & 3u) != 0)
+      return 0;
     const std::uint64_t end =
         static_cast<std::uint64_t>(spans[i].offset) +
         static_cast<std::uint64_t>(spans[i].count) *
@@ -755,6 +844,7 @@ std::uint32_t display_overlay_draw_sorted_spans(
     if (i && spans[i].offset < prev_end) return 0;
     prev_end = end;
     pixels += spans[i].count;
+    if (pixels > 0xffffffffull) return 0;
   }
   return display_overlay_draw_sorted_spans_unchecked(
       buffer, spans, count);
@@ -778,30 +868,50 @@ std::uint32_t display_overlay_draw_sorted_spans_unchecked(
   for (std::uint32_t i = 0; i < count; ++i) {
     std::uint32_t idx = spans[i].offset / kBytesPerPixel;
     std::uint32_t left = spans[i].count;
+    if (spans[i].alpha == 0) continue;
+    if (spans[i].alpha != 255 &&
+        spans[i].format != kFmtA2R10G10B10 &&
+        spans[i].format != kFmtA8R8G8B8)
+      continue;  // never write packed=0 over the game
     pixels += left;
     if (spans[i].alpha != 255) {
-      // Blend source over game frame (panel transparency).
+      // Blend source over game frame (panel transparency)
+      // in native depth: truncating the game pixel to
+      // 8 bits first banded it under the panel. Source
+      // channels/alpha hoisted per span; per pixel is
+      // unpack + 3 exact magic-multiply blends + pack,
+      // no division and no format branch.
       const std::uint32_t a = spans[i].alpha, ia = 255 - a;
       const bool ten = spans[i].format == kFmtA2R10G10B10;
-      const std::uint32_t sr = ten ? (spans[i].packed >> 22) & 0xff
-                                   : (spans[i].packed >> 16) & 0xff;
-      const std::uint32_t sg = ten ? (spans[i].packed >> 12) & 0xff
-                                   : (spans[i].packed >> 8) & 0xff;
-      const std::uint32_t sb = ten ? (spans[i].packed >> 2) & 0xff
-                                   : spans[i].packed & 0xff;
+      const std::uint32_t sp = spans[i].packed;
+      const std::uint32_t sr =
+          ten ? (sp >> 20) & 0x3ff : (sp >> 16) & 0xff;
+      const std::uint32_t sg =
+          ten ? (sp >> 10) & 0x3ff : (sp >> 8) & 0xff;
+      const std::uint32_t sb = ten ? sp & 0x3ff : sp & 0xff;
+      const std::uint32_t sra = sr * a, sga = sg * a,
+                          sba = sb * a;
+      auto blend = [ia](std::uint32_t sa, std::uint32_t d) {
+        const std::uint32_t v = sa + d * ia + 127;
+        return static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(v) * 263173ull) >>
+            26);
+      };
       for (std::uint32_t k = 0; k < left; ++k) {
         const std::uint32_t dst = base[idx + k];
-        const std::uint32_t dr = ten ? (dst >> 22) & 0xff
-                                     : (dst >> 16) & 0xff;
-        const std::uint32_t dg = ten ? (dst >> 12) & 0xff
-                                     : (dst >> 8) & 0xff;
-        const std::uint32_t db = ten ? (dst >> 2) & 0xff
-                                     : dst & 0xff;
-        const std::uint32_t r = (sr * a + dr * ia) / 255;
-        const std::uint32_t g = (sg * a + dg * ia) / 255;
-        const std::uint32_t b = (sb * a + db * ia) / 255;
-        base[idx + k] = display_pack_pixel(
-            spans[i].format, r | g << 8 | b << 16 | 255u << 24);
+        if (ten) {
+          base[idx + k] =
+              (dst & kAlphaMask10) |
+              blend(sra, (dst >> 20) & 0x3ff) << 20 |
+              blend(sga, (dst >> 10) & 0x3ff) << 10 |
+              blend(sba, dst & 0x3ff);
+        } else {
+          base[idx + k] =
+              (dst & kAlphaMask8) |
+              blend(sra, (dst >> 16) & 0xff) << 16 |
+              blend(sga, (dst >> 8) & 0xff) << 8 |
+              blend(sba, dst & 0xff);
+        }
       }
       continue;
     }

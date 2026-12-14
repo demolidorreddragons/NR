@@ -117,9 +117,14 @@ bool hash_file(const char* path, std::uint64_t* hash_out,
     *bytes_out = total;
     return true;
 }
-// ~30 s at the 60 Hz flip cadence with no connected pad: exit instead
+// ~30 s of 8 ms polls with no connected pad: exit instead
 // of running forever on a screen nobody can dismiss.
-constexpr int kMaxFramesWithoutPad = 1800;
+constexpr int kMaxPollsWithoutPad = 3750;
+// Reopen attempts are throttled to ~256 ms: hammering
+// scePadOpen/get-initial-user every 8 ms poll for 30 s
+// when no pad exists buys nothing and churns the system
+// services the menu is waiting on.
+constexpr int kPadReopenPolls = 32;
 constexpr int kBufferCount = 2;
 
 struct VideoOutFns {
@@ -134,6 +139,12 @@ struct VideoOutFns {
                                 const OrbisVideoOutBufferAttribute*);
     int32_t (*unregister_buffers)(int32_t, int32_t);
     int32_t (*add_flip_event)(OrbisKernelEqueue, int32_t, void*);
+    // Teardown-only, resolved optionally (NULL = skip, the
+    // scePadClose pattern): deleting the equeue while its
+    // flip event is still registered is the unevidenced
+    // order; process exit reclaims anything left behind.
+    int32_t (*delete_flip_event)(OrbisKernelEqueue, int32_t,
+                                 void*);
     int32_t (*set_flip_rate)(int32_t, int32_t);
     int32_t (*submit_flip)(int32_t, int32_t, int32_t, int64_t);
 };
@@ -156,6 +167,8 @@ bool resolve_video_out(VideoOutFns* fns) {
             "/system/common/lib/libSceVideoOut.sprx", 0, nullptr, 0,
             nullptr, nullptr));
     if (module < 0) return false;
+    (void)resolve(module, "sceVideoOutDeleteFlipEvent",
+                  &fns->delete_flip_event);
     return resolve(module, "sceVideoOutOpen", &fns->open) &&
            resolve(module, "sceVideoOutClose", &fns->close) &&
            resolve(module, "sceVideoOutGetResolutionStatus",
@@ -370,11 +383,57 @@ int open_pad(const RuntimeFns& rt) {
     return h > 0 ? h : 0;
 }
 
+// Every acquired resource, so EVERY exit path (not just the
+// clean close) releases the same set in the same order.
+// The early exits used to leak the direct-memory allocation
+// (map/register/flip-event/menu-open failures) and the pad
+// handle (menu-open/no-pad/flip-failure), relying on process
+// exit to reclaim them while main.c still had to run its
+// exit path on a half-torn-down VideoOut.
+struct MenuResources {
+    int32_t handle = -1;  // VideoOut; valid handles are >= 0
+    bool buffers_registered = false;
+    bool flip_event_added = false;
+    OrbisKernelEqueue queue = 0;
+    bool queue_created = false;
+    int pad = 0;
+    off_t direct = -1;
+    bool direct_allocated = false;
+    std::size_t direct_size = 0;
+};
+
+void teardown_menu(const RuntimeFns& rt, const VideoOutFns& vo,
+                   MenuResources* res) {
+    if (res->buffers_registered) {
+        vo.unregister_buffers(res->handle, 0);
+        res->buffers_registered = false;
+    }
+    if (res->flip_event_added && vo.delete_flip_event)
+        (void)vo.delete_flip_event(res->queue, res->handle,
+                                   nullptr);
+    res->flip_event_added = false;
+    if (res->queue_created) {
+        (void)rt.delete_equeue(res->queue);
+        res->queue_created = false;
+    }
+    if (res->handle >= 0) {
+        vo.close(res->handle);
+        res->handle = -1;
+    }
+    if (res->pad > 0 && rt.pad_close)
+        (void)rt.pad_close(res->pad);
+    res->pad = 0;
+    if (res->direct_allocated && rt.release_direct_memory)
+        (void)rt.release_direct_memory(res->direct,
+                                       res->direct_size);
+    res->direct_allocated = false;
+}
+
 }  // namespace
 
 extern "C" int pne_menu_app_run(void) {
-    menu_log("menu entered DLSZIKA experimental 0.22 "
-             "(PKG 022, APP_VER 01.17)\n");
+    menu_log("menu entered DLSZIKA experimental 0.23 "
+             "(PKG 023, APP_VER 01.18)\n");
     RuntimeFns rt{};
     if (!resolve_runtime(&rt))
         return menu_exit(9, "runtime_resolve");
@@ -382,11 +441,13 @@ extern "C" int pne_menu_app_run(void) {
     if (!resolve_video_out(&vo))
         return menu_exit(10, "videoout_resolve");
 
-    int32_t handle = vo.open(0, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
-    if (handle < 0) return menu_exit(11, "videoout_open");
+    MenuResources res;
+    res.handle = vo.open(0, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
+    if (res.handle < 0) return menu_exit(11, "videoout_open");
+    const int32_t handle = res.handle;
     OrbisVideoOutResolutionStatus status{};
     if (vo.get_resolution(handle, &status) != 0) {
-        vo.close(handle);
+        teardown_menu(rt, vo, &res);
         return menu_exit(12, "videoout_resolution");
     }
     // ResolutionStatus carries full (status.width/height,
@@ -396,21 +457,29 @@ extern "C" int pne_menu_app_run(void) {
     // buffer: VideoOut then presented it anisotropically --
     // device photo 2026-12-13 showed the panel stretched
     // across ~87% of the screen instead of its designed
-    // third, glyphs wide, Carbon Pro washed out. Register
-    // the pane size; fall back to full only when the pane
+    // third, glyphs wide, theme washed out. Register the
+    // pane size; fall back to full only when the pane
     // fields are absent/implausible.
     const bool pane_ok =
         status.paneWidth >= 640 && status.paneWidth <= 7680 &&
         status.paneHeight >= 480 && status.paneHeight <= 4320;
-    const uint32_t width =
-        pane_ok ? status.paneWidth : status.width;
-    const uint32_t height =
+    // App menu is a 1080p surface (homebrew VideoOut apps
+    // register 1920x1080 pane buffers; a 4K buffer quadruples
+    // every CPU fill/raster into WC direct memory and was a
+    // root cause of the 0.22 navigation lag). Never register
+    // larger than 1920x1080 for this menu. Whether VideoOut
+    // upscales a 1920x1080 buffer on a 3840x2160 pane (vs
+    // presenting it unscaled) is console-proof still owed;
+    // the log line below records the geometry it ran with.
+    uint32_t width = pane_ok ? status.paneWidth : status.width;
+    uint32_t height =
         pane_ok ? status.paneHeight : status.height;
+    if (width > 1920) width = 1920;
+    if (height > 1080) height = 1080;
     // Fail closed on an implausible resolution instead of
     // allocating/registering buffers for a guessed geometry.
-    if (width < 640 || width > 7680 || height < 480 ||
-        height > 4320) {
-        vo.close(handle);
+    if (width < 640 || height < 480) {
+        teardown_menu(rt, vo, &res);
         return menu_exit(12, "videoout_resolution_bounds");
     }
     {
@@ -427,21 +496,22 @@ extern "C" int pne_menu_app_run(void) {
         static_cast<std::size_t>(width) * height * 4;
     const std::size_t stride =
         (buffer_size + 0xffffu) & ~std::size_t(0xffffu);
+    res.direct_size = stride * kBufferCount;
 
-    off_t direct = -1;
     if (rt.allocate_direct_memory(
             0, static_cast<off_t>(rt.get_direct_memory_size()),
-            stride * kBufferCount, 64 * 1024, 3 /* WC_GARLIC */,
-            &direct) != 0) {
-        vo.close(handle);
+            res.direct_size, 64 * 1024, 3 /* WC_GARLIC */,
+            &res.direct) != 0) {
+        teardown_menu(rt, vo, &res);
         return menu_exit(13, "direct_memory_alloc");
     }
+    res.direct_allocated = true;
     void* mapped = nullptr;
     const int protection = 0x01 | 0x02 | 0x10;  // CPU R/W + GPU R
-    if (rt.map_direct_memory(&mapped, stride * kBufferCount,
-                                 protection, 0, direct,
-                                 64 * 1024) != 0) {
-        vo.close(handle);
+    if (rt.map_direct_memory(&mapped, res.direct_size,
+                                 protection, 0, res.direct,
+                                 64 * 1024) != 0 || !mapped) {
+        teardown_menu(rt, vo, &res);
         return menu_exit(14, "direct_memory_map");
     }
     void* addresses[kBufferCount] = {
@@ -453,40 +523,41 @@ extern "C" int pne_menu_app_run(void) {
                      ORBIS_VIDEO_OUT_ASPECT_RATIO_16_9, width, height,
                      width);
     if (vo.register_buffers(handle, 0, addresses, kBufferCount,
-                            &attr) < 0) {
-        vo.close(handle);
+                            &attr) != 0) {
+        teardown_menu(rt, vo, &res);
         return menu_exit(15, "register_buffers");
     }
-    OrbisKernelEqueue queue = 0;
-    if (rt.create_equeue(&queue, "pne menu flips") != 0 ||
-        vo.add_flip_event(queue, handle, nullptr) != 0) {
-        vo.unregister_buffers(handle, 0);
-        if (queue) (void)rt.delete_equeue(queue);
-        vo.close(handle);
+    res.buffers_registered = true;
+    if (rt.create_equeue(&res.queue, "pne menu flips") != 0) {
+        teardown_menu(rt, vo, &res);
         return menu_exit(16, "flip_event");
     }
+    res.queue_created = true;
+    if (vo.add_flip_event(res.queue, handle, nullptr) != 0) {
+        teardown_menu(rt, vo, &res);
+        return menu_exit(16, "flip_event");
+    }
+    res.flip_event_added = true;
     vo.set_flip_rate(handle, ORBIS_VIDEO_OUT_FLIP_60HZ);
 
     OrbisUserServiceInitializeParams params{};
     params.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
     (void)rt.user_service_initialize(&params);
-    const bool pad_ok = rt.pad_init() >= 0;
-    int pad = pad_ok ? open_pad(rt) : 0;
+    bool pad_ok = rt.pad_init() >= 0;
+    res.pad = pad_ok ? open_pad(rt) : 0;
 
     RenderConfigStore store;
     load_store(&store);
     RenderMenuState menu{};
-    // Tray app: Default + Per-game tabs (L1/R1), same
-    // Carbon Pro panel the in-game menu draws.
+    // Tray app: Default + Per-game tabs (L1/R1), Minimal
+    // White default panel (Deniz order 2026-12-13).
     if (!render_menu_open_tabs(&menu, &store)) {
-        vo.unregister_buffers(handle, 0);
-        (void)rt.delete_equeue(queue);
-        vo.close(handle);
+        teardown_menu(rt, vo, &res);
         return menu_exit(17, "menu_open");
     }
     {
         // Theme proof line: reopening the app after saving a
-        // theme logs the persisted value (3 = Carbon Pro,
+        // theme logs the persisted value (5 = Minimal White,
         // the default; order in render_config_menu.h).
         char line[96];
         std::snprintf(line, sizeof(line), "menu theme=%u tabs=default/per-game per_game=%u\n",
@@ -495,12 +566,17 @@ extern "C" int pne_menu_app_run(void) {
         menu_log(line);
     }
     // Last store known to be on disk. A failed file save
-    // restores it (the model already mutated `store`) and
-    // blocks closing until a save actually lands, so the
-    // user can never leave believing an unsaved config
-    // persisted.
+    // restores it AND the pre-confirm menu state (the model
+    // already mutated both: saved=pending, submenu closed,
+    // profile loaded), so the screen never shows values as
+    // saved that are not on disk and confirm retries from
+    // exactly where the user was. Closing is blocked while
+    // unsaved -- but not forever: a second consecutive close
+    // attempt discards explicitly (logged), so a permanently
+    // unwritable config cannot trap the user in the app.
     RenderConfigStore persisted_store = store;
     bool unsaved = false;
+    int unsaved_close_attempts = 0;
 
     const PneMenuButtons buttons{ORBIS_PAD_BUTTON_UP,
                                  ORBIS_PAD_BUTTON_DOWN,
@@ -512,27 +588,64 @@ extern "C" int pne_menu_app_run(void) {
                                  ORBIS_PAD_BUTTON_R1};
     PneMenuInput input{0};
     int64_t frame = 0;
-    int frames_without_pad = 0;
+    int polls_without_pad = 0;
+    int polls_until_pad_reopen = 0;
     int flip_failures = 0;
     bool running = true;
+    bool input_seeded = false;
+    // APP loop, separate from the in-game overlay: poll the
+    // pad every ~8 ms independent of flips, act on the press
+    // immediately, and redraw+flip ONLY when state changed
+    // (dirty). The 0.22 loop filled the full frame and
+    // re-rasterized the whole menu into WC direct memory on
+    // every flip-paced frame and sampled input once per such
+    // frame with no auto-repeat: a heavy frame directly
+    // became input lag (Deniz, 2026-12-13). Idle = no draw,
+    // no flip, just polling. Every visible state change
+    // arrives as a pad action (no clock/animation in the
+    // raster), so dirty-on-action redraws every change.
+    bool dirty = true;
+    // A rendered buffer whose flip was refused: resubmit it
+    // as-is instead of re-rasterizing the whole menu into
+    // WC memory every 8 ms until the flip queue drains.
+    bool flip_pending = false;
+    uint64_t now_ms = 0;
     while (running) {
-        if (pad <= 0 && pad_ok) pad = open_pad(rt);
+        if (res.pad <= 0 &&
+            --polls_until_pad_reopen <= 0) {
+            polls_until_pad_reopen = kPadReopenPolls;
+            if (!pad_ok) pad_ok = rt.pad_init() >= 0;
+            if (pad_ok) res.pad = open_pad(rt);
+        }
         OrbisPadData data{};
-        const bool pad_read = pad > 0 &&
-            rt.pad_read_state(pad, &data) == 0;
-        if (pad > 0 && !pad_read) {
-            // Stale handle (pad disconnected/re-paired): drop
-            // it so the next frame reopens instead of reading
-            // a dead handle until the no-pad timeout.
-            pad = 0;
-            input.previous = 0;
+        const bool pad_read = res.pad > 0 &&
+            rt.pad_read_state(res.pad, &data) == 0;
+        if (res.pad > 0 && !pad_read) {
+            // Stale handle (pad disconnected/re-paired):
+            // close it before dropping, or the next open
+            // returns ALREADY_OPENED -> the same dead handle
+            // forever and the menu can never recover a pad.
+            if (rt.pad_close) (void)rt.pad_close(res.pad);
+            res.pad = 0;
+            polls_until_pad_reopen = 0;
+            pne_menu_input_seed(&input, 0);
+            input_seeded = false;
         }
         const bool pad_connected = pad_read && data.connected;
         if (pad_connected) {
-            frames_without_pad = 0;
-            PneMenuAction action = pne_menu_input_sample(
-                &input, &buttons, data.buttons);
+            polls_without_pad = 0;
+            if (!input_seeded) {
+                // First sample after launch/reconnect: seed
+                // held buttons so the Cross that launched
+                // the app does not confirm a row by itself.
+                pne_menu_input_seed(&input, data.buttons);
+                input_seeded = true;
+            }
+            PneMenuAction action = pne_menu_input_sample_at(
+                &input, &buttons, data.buttons, now_ms);
             if (action != PNE_MENU_NONE) {
+                dirty = true;
+                const RenderMenuState menu_before = menu;
                 RenderMenuVerdict verdict = render_menu_update(
                     &menu, &store,
                     static_cast<RenderMenuAction>(action));
@@ -540,82 +653,99 @@ extern "C" int pne_menu_app_run(void) {
                     if (save_store(store)) {
                         persisted_store = store;
                         unsaved = false;
+                        unsaved_close_attempts = 0;
                     } else {
                         store = persisted_store;
+                        menu = menu_before;
                         unsaved = true;
-                        menu_log("menu config unsaved; close blocked until a save lands\n");
+                        unsaved_close_attempts = 0;
+                        menu_log("menu config unsaved; close blocked until a save lands or close is repeated to discard\n");
                     }
                 }
-                if (!verdict.open && !unsaved) {
+                if (!verdict.open && unsaved) {
+                    if (++unsaved_close_attempts >= 2) {
+                        menu_log("menu config unsaved discarded by repeated close\n");
+                        running = false;
+                    } else {
+                        menu.open = true;
+                    }
+                } else if (!verdict.open) {
                     running = false;
-                } else if (!verdict.open && unsaved) {
-                    // Back/close after a failed save: reopen
-                    // instead of discarding into a false
-                    // "saved" state; confirm retries the save.
-                    menu.open = true;
                 }
             }
-        } else if (++frames_without_pad > kMaxFramesWithoutPad) {
-            vo.unregister_buffers(handle, 0);
-            (void)rt.delete_equeue(queue);
-            vo.close(handle);
-            return menu_exit(18, "no_pad_timeout");
-        }
-        const int index = static_cast<int>(frame % kBufferCount);
-        auto* pixels = static_cast<uint8_t*>(addresses[index]);
-        // Opaque background fill. The old memset(0x10) set
-        // alpha=16, so the shell/previous frame bled through
-        // and washed the Carbon Pro panel out on device.
-        // A8B8G8R8 packs R in the low byte: 0xFF0E0A08 is
-        // RGB(8,10,14) with alpha 255. Slight vertical
-        // gradient so the card sits on a backdrop, not a void.
-        {
-            auto* px32 = reinterpret_cast<uint32_t*>(pixels);
-            for (uint32_t y = 0; y < height; ++y) {
-                const uint32_t lift = y * 10 / height;
-                const uint32_t bg =
-                    0xff000000u | ((14 + lift) << 16) |
-                    ((10 + lift) << 8) | (8 + lift);
-                for (uint32_t x = 0; x < width; ++x)
-                    px32[static_cast<std::size_t>(y) * width +
-                         x] = bg;
-            }
-        }
-        (void)buffer_size;
-        Rgba8Staging staging{pixels, width, height, width * 4};
-        (void)render_menu_rasterize(menu, &staging);
-        if (vo.submit_flip(handle, index,
-                           ORBIS_VIDEO_OUT_FLIP_VSYNC, frame) != 0) {
-            // A screen that never flips is indistinguishable
-            // from a hang; give up loudly after ~2 s of
-            // consecutive failures instead of looping forever.
-            if (++flip_failures > 120) {
-                vo.unregister_buffers(handle, 0);
-                (void)rt.delete_equeue(queue);
-                vo.close(handle);
-                return menu_exit(19, "submit_flip_failed");
-            }
         } else {
-            flip_failures = 0;
+            input_seeded = false;
+            if (++polls_without_pad > kMaxPollsWithoutPad) {
+                if (unsaved)
+                    menu_log("menu config unsaved discarded by no-pad timeout\n");
+                teardown_menu(rt, vo, &res);
+                return menu_exit(18, "no_pad_timeout");
+            }
         }
-        ++frame;
-        // Pace on the flip event (bounded 50 ms) instead of a
-        // fixed sleep: the next buffer is only redrawn after
-        // the display consumed the previous flip, so input
-        // latency and tearing do not depend on sleep drift.
-        OrbisKernelEvent event{};
-        int out = 0;
-        OrbisKernelUseconds timeout_us = 50000;
-        if (rt.wait_equeue(queue, &event, 1, &out,
-                                &timeout_us) != 0 || out < 1)
-            sceKernelUsleep(1000);
+        bool paced_by_flip = false;
+        if ((dirty || flip_pending) && running) {
+            const int index =
+                static_cast<int>(frame % kBufferCount);
+            if (dirty) {
+                dirty = false;
+                auto* pixels =
+                    static_cast<uint8_t*>(addresses[index]);
+                Rgba8Staging staging{pixels, width, height,
+                                     width * 4};
+                if (render_app_menu_rasterize(menu,
+                                              &staging) == 0) {
+                    // Nothing drawn: flipping would present
+                    // a stale buffer as the new state. Fail
+                    // bounded like a refused flip instead.
+                    if (++flip_failures > 120) {
+                        teardown_menu(rt, vo, &res);
+                        return menu_exit(19, "rasterize_failed");
+                    }
+                    dirty = true;
+                } else {
+                    flip_pending = true;
+                }
+            }
+            if (flip_pending && !dirty) {
+                if (vo.submit_flip(handle, index,
+                                   ORBIS_VIDEO_OUT_FLIP_VSYNC,
+                                   frame) != 0) {
+                    // A screen that never flips is
+                    // indistinguishable from a hang; give up
+                    // loudly after ~1 s of consecutive
+                    // refusals instead of looping forever.
+                    if (++flip_failures > 120) {
+                        teardown_menu(rt, vo, &res);
+                        return menu_exit(19,
+                                         "submit_flip_failed");
+                    }
+                } else {
+                    flip_pending = false;
+                    flip_failures = 0;
+                    ++frame;
+                    // Bounded wait for this flip only; input
+                    // polling resumes right after. This wait
+                    // is the pacing (~one vsync), so no extra
+                    // 8 ms sleep is stacked on top of it --
+                    // that stack delayed the next pad sample
+                    // to ~25 ms after a redraw and stretched
+                    // the 80 ms auto-repeat well past spec.
+                    OrbisKernelEvent event{};
+                    int out = 0;
+                    OrbisKernelUseconds timeout_us = 20000;
+                    (void)rt.wait_equeue(res.queue, &event, 1,
+                                         &out, &timeout_us);
+                    paced_by_flip = true;
+                }
+            }
+        }
+        if (paced_by_flip) {
+            now_ms += 16;  // nominal 60 Hz flip cadence
+        } else {
+            sceKernelUsleep(8000);
+            now_ms += 8;
+        }
     }
-    vo.unregister_buffers(handle, 0);
-    (void)rt.delete_equeue(queue);
-    vo.close(handle);
-    if (pad > 0 && rt.pad_close) (void)rt.pad_close(pad);
-    if (rt.release_direct_memory)
-        (void)rt.release_direct_memory(direct,
-                                       stride * kBufferCount);
+    teardown_menu(rt, vo, &res);
     return menu_exit(0, "closed");
 }

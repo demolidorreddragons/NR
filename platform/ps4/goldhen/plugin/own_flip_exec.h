@@ -207,9 +207,13 @@ static inline int pne_own_flip_surface_qualified(
 // minus the planner guard. Unmeasured (0) never authorizes.
 static inline int pne_own_flip_copy_budget_ok(
     uint64_t measured_copy_us, uint64_t interval_us) {
-  return measured_copy_us != 0 && interval_us != 0 &&
-         measured_copy_us + PNE_OWN_FLIP_SUBMIT_GUARD_US <
-             interval_us / 2;
+  // Subtraction form: measured + guard overflowed for a
+  // near-UINT64_MAX measured value and read as in-budget.
+  const uint64_t half = interval_us / 2;
+  return measured_copy_us != 0 &&
+         half > PNE_OWN_FLIP_SUBMIT_GUARD_US &&
+         measured_copy_us <
+             half - PNE_OWN_FLIP_SUBMIT_GUARD_US;
 }
 
 typedef enum PneOwnFlipExecState {
@@ -285,14 +289,18 @@ static inline const char* pne_own_flip_exec_decide(
   if (x->state == PNE_OWN_FLIP_LATCHED) return x->latch_blocker;
   if (x->state != PNE_OWN_FLIP_IDLE)
     return "own_flip_already_attempted";
-  if (in->plan.blocker[0] != 'n' || in->plan.blocker[1] != 'o' ||
-      in->plan.blocker[2] != 'n' || in->plan.blocker[3] != 'e')
-    return in->plan.blocker;
+  if (!in->plan.blocker ||
+      strcmp(in->plan.blocker, "none") != 0)
+    return in->plan.blocker ? in->plan.blocker
+                             : "own_flip_plan_missing";
   if (!in->opt_in) return "own_flip_opt_in_missing";
   if (!in->surface_qualified)
     return "own_flip_generated_surface_missing";
   if (!in->status_ok) return "own_flip_status_failed";
-  if (in->current_buffer < in->game_start ||
+  if (!in->generation) return "own_flip_stale_generation";
+  if (in->game_start < 0 || in->game_num < 2 ||
+      in->game_num > 16 ||
+      in->current_buffer < in->game_start ||
       in->current_buffer >= in->game_start + in->game_num)
     return "own_flip_current_out_of_range";
   if (in->num_gpu_pending != 0) return "own_flip_gpu_pending";
@@ -316,7 +324,10 @@ static inline void pne_own_flip_exec_record_submit(
     int32_t game_num, uint64_t interval_us,
     uint64_t previous_present_us, uint64_t submit_us,
     int flip_result) {
-  if (!x) return;
+  // One-shot: a second recording must not overwrite the
+  // assembled proof (or resurrect a DONE/LATCHED executor
+  // into SUBMITTED with fresh indices and timestamps).
+  if (!x || x->state != PNE_OWN_FLIP_IDLE) return;
   x->generation = generation;
   x->generated_index = generated_index;
   x->previous_index = previous_index;
@@ -353,8 +364,19 @@ static inline int pne_own_flip_exec_observe(
     PneOwnFlipExec* x, uint64_t generation,
     int32_t status_result, int32_t current_buffer,
     int32_t game_start, int32_t game_num, uint64_t event_us) {
-  if (!x || (x->state != PNE_OWN_FLIP_SUBMITTED &&
-             x->state != PNE_OWN_FLIP_PRESENTED))
+  if (!x) return 0;
+  if (x->state == PNE_OWN_FLIP_DONE) {
+    // A closed proof describes its registration's buffers:
+    // a generation change after DONE stales it, instead of
+    // the proof reading proven forever for later titles.
+    if (!generation || generation != x->generation) {
+      pne_own_flip_exec_latch(x, "own_flip_stale_generation");
+      return 1;
+    }
+    return 0;
+  }
+  if (x->state != PNE_OWN_FLIP_SUBMITTED &&
+      x->state != PNE_OWN_FLIP_PRESENTED)
     return 0;
   if (!generation || generation != x->generation) {
     pne_own_flip_exec_latch(x, "own_flip_stale_generation");
@@ -411,7 +433,10 @@ static inline int pne_own_flip_exec_observe(
 // proof frame. Labelling only; it authorizes nothing.
 static inline void pne_own_flip_exec_set_content(
     PneOwnFlipExec* x, int content_synthesized) {
-  if (x) x->content_synthesized = content_synthesized != 0;
+  // Labelling is decided before submit; relabelling a raw
+  // copy as synthesized after the fact must not stick.
+  if (x && x->state == PNE_OWN_FLIP_IDLE)
+    x->content_synthesized = content_synthesized != 0;
 }
 // Midpoint own-flip never authorizes generated
 // presentation, whatever the content: raw copy is a proof
@@ -450,6 +475,19 @@ static inline PneOwnFlipProofInput pne_own_flip_exec_proof(
       x->interval_us ? x->interval_us / 8 : 0;
   p.fallback_observed = x->fallback_observed;
   return p;
+}
+// Generation-aware proof verdict: pne_own_flip_exec_proof
+// stamps proof_generation from the executor itself, so a
+// caller judging a later registration must compare against
+// the current generation explicitly (or feed observe(),
+// which now latches a DONE proof on generation change).
+static inline int pne_own_flip_exec_proven_for_generation(
+    const PneOwnFlipExec* x, uint64_t generation) {
+  if (!x || !generation || x->generation != generation ||
+      x->state != PNE_OWN_FLIP_DONE)
+    return 0;
+  const PneOwnFlipProofInput p = pne_own_flip_exec_proof(x);
+  return pne_own_flip_proven(&p);
 }
 // Executor-level blocker for the log: latch reason wins,
 // then the v9 verifier over assembled proof. DONE with a

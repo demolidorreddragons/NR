@@ -6,7 +6,12 @@
 // activation shapes/sources, weight internal order, pre/post)
 // are evidenced -- ceded_semantics_blockers() decides that,
 // never this file. Kernels take explicit shapes/attrs from
-// the caller; nothing here invents graph semantics.
+// the caller; nothing here invents graph semantics. Shape
+// products are overflow-checked against data size, bias/
+// gamma/beta must be exactly [len], out may alias any input
+// (kernels compute into a local result first), and
+// allocation failure / non-finite LayerNorm-Attention
+// intermediates return unsupported with *out untouched.
 #include <cstddef>
 #include <cstdint>
 #include <vector>

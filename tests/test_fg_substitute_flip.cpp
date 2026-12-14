@@ -9,6 +9,7 @@
 #include <initializer_list>
 
 #include "fg_substitute_flip.h"
+#include "fg_synthesis_gate.h"
 
 namespace {
 bool eq(const char* a, const char* b) {
@@ -514,6 +515,88 @@ int main() {
     assert(x.present_timeout_us > 4 * in.interval_us);
   }
 
+  // DONE by presents alone, before record_submit: the proof
+  // does not close and may_present stays 0 until both flip
+  // results are recorded; a late failed recording latches
+  // instead of being silently dropped.
+  {
+    PneFgSubstituteExec x;
+    pne_fg_substitute_init(&x);
+    auto in = arm_input();
+    in.synthesis_opt_in = 1;
+    in.content_synthesized = 1;
+    in.prior_substitute_proven = 1;
+    in.synthesized_at_us = in.now_us;
+    assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
+    assert(x.state == PNE_FG_SUB_DONE);
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_awaiting_submit_record"));
+    assert(!pne_fg_substitute_may_present_generated(&x));
+    pne_fg_substitute_record_submit(&x, 1090000, 0, 0);
+    assert(pne_fg_substitute_may_present_generated(&x));
+    assert(pne_fg_substitute_may_present_generated_for_generation(
+        &x, 7));
+    assert(!pne_fg_substitute_may_present_generated_for_generation(
+        &x, 8));
+  }
+  {
+    PneFgSubstituteExec x = armed();
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
+    pne_fg_substitute_record_submit(&x, 1090000, -1, -1);
+    assert(x.state == PNE_FG_SUB_LATCHED);
+    assert(eq(pne_fg_substitute_proof_blocker(&x),
+              "fg_substitute_both_flips_failed"));
+    assert(!pne_fg_substitute_may_present_generated(&x));
+  }
+  // Synthesis gate / decision / calibration accounting:
+  // inconsistent matched counts, a 60 fps interval that can
+  // never arm substitute, unqualified geometry, and
+  // pre-measurement calibration blockers.
+  {
+    PneFgDecisionInput d{};
+    d.config_mode = 1;
+    d.substitute_opt_in = 1;
+    d.synthesis_opt_in = 1;
+    d.cadence_intervals = 40;
+    d.cadence_jitter_us = 100;
+    d.interval_us = 33332;
+    d.synthesis_cost_us = 1000;
+    d.calibration_blocks_total = 100;
+    d.calibration_blocks_matched = 80;
+    assert(pne_fg_decision_authorized(&d));
+    auto bad = d;
+    bad.calibration_blocks_matched = 101;  // matched > total
+    assert(eq(pne_fg_decision_blocker(&bad),
+              "fg_decision_motion_unproven"));
+    bad = d;
+    bad.interval_us = 16666;  // 60 fps: half off-vsync
+    bad.synthesis_cost_us = 1000;
+    assert(eq(pne_fg_decision_blocker(&bad),
+              "fg_substitute_interval_too_short"));
+    assert(!pne_fg_calibration_attempt_counts(
+        "fg_synthesis_opt_in_missing"));
+    assert(!pne_fg_calibration_attempt_counts(
+        "fg_stage2_waiting_stage1_proof"));
+    assert(!pne_fg_calibration_attempt_counts(
+        "fg_cost_already_calibrated"));
+    assert(pne_fg_calibration_attempt_counts("none"));
+    assert(eq(pne_fg_calibration_blocker(1, 1, 1, 0, 3840, 2160,
+                                         3840, 0, 1),
+              "none"));
+    assert(eq(pne_fg_calibration_blocker(1, 1, 1, 0, 3840, 2160,
+                                         3841, 0, 1),
+              "fg_synthesis_geometry_invalid"));  // tiled pitch
+    assert(eq(pne_fg_calibration_blocker(1, 1, 1, 0, 100000,
+                                         2160, 100000, 1, 1),
+              "fg_synthesis_geometry_invalid"));
+  }
   // Midpoint path untouched: its pending==0 requirement is
   // exactly as before (regression guard for this front).
   {

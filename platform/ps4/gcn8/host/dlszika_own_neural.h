@@ -31,9 +31,13 @@ std::uint32_t dlszika_own_relevance_permille(
     std::uint32_t multiplier) noexcept;
 std::uint64_t dlszika_own_weights_fnv1a64() noexcept;
 
-// One RGB triple in native channel depth (mx 255 or 1023).
-// base is the already menu-enhanced pixel; the MLP residual
-// is computed from base and relevance-blended against base.
+// One RGB triple in native channel depth (mx 255 or 1023;
+// any other mx leaves the outputs untouched). Features are
+// depth-normalized, so the same normalized color gets the
+// same relevance effect at either depth. base is the
+// already menu-enhanced pixel; the MLP residual is computed
+// from base and relevance-blended against base. Multiplier
+// clamps to 1..10, vibrance to 0..100.
 void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
                             std::int32_t b, std::int32_t mx,
                             std::uint32_t multiplier,

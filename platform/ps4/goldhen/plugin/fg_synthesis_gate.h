@@ -76,6 +76,25 @@ extern "C" {
 // <= 2000 us.
 #define PNE_FG_SYNTHESIS_MIN_CADENCE_INTERVALS 30u
 #define PNE_FG_SYNTHESIS_MAX_CADENCE_JITTER_US 2000ull
+// Geometry bounds mirror display_surface_qualified: a
+// surface outside them can never present, so synthesizing
+// (or calibrating) on it only burns the bounded attempts --
+// and an unbounded pitch/height pair overflowed the byte
+// extents the alias checks downstream rely on.
+#define PNE_FG_SYNTHESIS_MIN_SIDE 64u
+#define PNE_FG_SYNTHESIS_MAX_WIDTH 7680u
+#define PNE_FG_SYNTHESIS_MAX_HEIGHT 4320u
+#define PNE_FG_SYNTHESIS_MAX_PITCH 8192u
+static inline int pne_fg_synthesis_geometry_ok(
+    uint32_t width, uint32_t height, uint32_t pitch,
+    int32_t tiling_mode) {
+  return width >= PNE_FG_SYNTHESIS_MIN_SIDE &&
+         width <= PNE_FG_SYNTHESIS_MAX_WIDTH &&
+         height >= PNE_FG_SYNTHESIS_MIN_SIDE &&
+         height <= PNE_FG_SYNTHESIS_MAX_HEIGHT &&
+         pitch >= width && pitch <= PNE_FG_SYNTHESIS_MAX_PITCH &&
+         (tiling_mode != 0 || pitch % 128u == 0);
+}
 
 // Exact token only, optional single trailing newline. Any
 // other content is not opt-in (same rule as own-flip).
@@ -134,7 +153,8 @@ static inline const char* pne_fg_synthesis_gate_blocker(
     return "fg_synthesis_tiled_surface_unproven";
   if (in->tiling_mode == 0 && !in->layout_proven)
     return "fg_synthesis_tiled_surface_unproven";
-  if (!in->width || !in->height || in->pitch < in->width)
+  if (!pne_fg_synthesis_geometry_ok(in->width, in->height,
+                                    in->pitch, in->tiling_mode))
     return "fg_synthesis_geometry_invalid";
   if (!in->previous_present)
     return "fg_synthesis_previous_frame_missing";
@@ -145,6 +165,11 @@ static inline const char* pne_fg_synthesis_gate_blocker(
   if (!in->decision_authorized)
     return "fg_synthesis_decision_unproven";
   if (in->mode_substitute) {
+    // Half of a <25 ms interval cannot land on a vsync
+    // (fg_substitute_flip.h arm gate): synthesizing for a
+    // slot that can never arm only burns bounded attempts.
+    if (in->interval_us && in->interval_us < 25000ull)
+      return "fg_substitute_interval_too_short";
     if (!in->substitute_opt_in)
       return "fg_synthesis_substitute_opt_in_missing";
     if (!in->substitute_executed_proven ||
@@ -245,7 +270,8 @@ static inline const char* pne_fg_calibration_blocker(
   if (!synthesis_opt_in) return "fg_synthesis_opt_in_missing";
   if (!stage1_proven) return "fg_stage2_waiting_stage1_proof";
   if (already_calibrated) return "fg_cost_already_calibrated";
-  if (!width || !height || pitch < width)
+  if (!pne_fg_synthesis_geometry_ok(width, height, pitch,
+                                    tiling_mode))
     return "fg_synthesis_geometry_invalid";
   // Calibration must time the exact work synthesis will run:
   // on tiled storage that is de-tile + synthesis + re-tile
@@ -335,7 +361,11 @@ static inline int pne_fg_calibration_attempt_counts(
     const char* blocker) {
   if (!blocker) return 0;
   return strcmp(blocker, "none") == 0 ||
-         (strcmp(blocker, "fg_synthesis_cost_unproven") != 0 &&
+         (strcmp(blocker, "fg_substitute_opt_in_missing") != 0 &&
+          strcmp(blocker, "fg_synthesis_opt_in_missing") != 0 &&
+          strcmp(blocker, "fg_stage2_waiting_stage1_proof") != 0 &&
+          strcmp(blocker, "fg_cost_already_calibrated") != 0 &&
+          strcmp(blocker, "fg_synthesis_cost_unproven") != 0 &&
              strcmp(blocker,
                     "fg_synthesis_tiled_surface_unproven") != 0 &&
              strcmp(blocker,
@@ -391,11 +421,19 @@ static inline const char* pne_fg_decision_blocker(
       in->cadence_jitter_us >
           PNE_FG_SYNTHESIS_MAX_CADENCE_JITTER_US)
     return "fg_synthesis_cadence_unstable";
+  // This decision authorizes substitute presentation only:
+  // half of a <25 ms interval cannot land on a vsync, so a
+  // 60 fps title must name that here instead of authorizing
+  // synthesis attempts the arm gate then always rejects.
+  if (in->interval_us < 25000ull)
+    return "fg_substitute_interval_too_short";
   if (!in->synthesis_cost_us)
     return "fg_synthesis_cost_unproven";
   if (in->synthesis_cost_us > in->interval_us / 2)
     return "fg_synthesis_cost_over_budget";
-  if (!in->calibration_blocks_total)
+  if (!in->calibration_blocks_total ||
+      in->calibration_blocks_matched >
+          in->calibration_blocks_total)
     return "fg_decision_motion_unproven";
   const uint64_t matched_permille =
       (uint64_t)in->calibration_blocks_matched * 1000u /

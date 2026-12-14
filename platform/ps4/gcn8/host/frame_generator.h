@@ -184,6 +184,12 @@ struct FrameGeneratorDecision {
 // Caller-owned state: Auto warm-up streak + metrics. Zero-init.
 struct FrameGeneratorState {
     std::uint32_t eligible_streak = 0;
+    // Mode the streak was accumulated under: x2 eligibility
+    // is weaker than Auto (lower confidence floor, no pacing
+    // evidence), so an x2 streak must not satisfy Auto's
+    // warm-up on the first Auto evaluation after a menu
+    // mode switch (opt-ins recalculate, streaks do not carry).
+    FrameGeneratorMode last_mode = FrameGeneratorMode::off;
     std::uint64_t evaluated = 0;
     std::uint64_t generated = 0;
     std::uint64_t blocked = 0;

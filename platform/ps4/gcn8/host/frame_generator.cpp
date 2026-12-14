@@ -40,13 +40,27 @@ SrCameraMotion estimate_motion(const SrFlipSample* samples,
     const SrFlipSample& prev = samples[count - 2];
     const SrFlipSample& last = samples[count - 1];
     if (last.timestamp_us <= prev.timestamp_us) return motion;
+    // A non-finite camera coordinate is broken evidence, not
+    // zero motion: finite_or_zero masked an inf/NaN teleport
+    // as a static camera with passing confidence.
+    if (!finite_float(prev.camera_x_tiles) ||
+        !finite_float(prev.camera_y_tiles) ||
+        !finite_float(last.camera_x_tiles) ||
+        !finite_float(last.camera_y_tiles))
+        return motion;
     motion.velocity_x_tiles =
         finite_or_zero(last.camera_x_tiles - prev.camera_x_tiles);
     motion.velocity_y_tiles =
         finite_or_zero(last.camera_y_tiles - prev.camera_y_tiles);
+    if (!finite_float(last.camera_x_tiles - prev.camera_x_tiles) ||
+        !finite_float(last.camera_y_tiles - prev.camera_y_tiles))
+        return SrCameraMotion{};
     float confidence = 0.6f;
     if (count >= 3) {
         const SrFlipSample& prev2 = samples[count - 3];
+        if (!finite_float(prev2.camera_x_tiles) ||
+            !finite_float(prev2.camera_y_tiles))
+            return SrCameraMotion{};
         if (prev.timestamp_us > prev2.timestamp_us) {
             const float ax = motion.velocity_x_tiles -
                              finite_or_zero(prev.camera_x_tiles -
@@ -111,6 +125,10 @@ FrameGeneratorDecision frame_generator_evaluate(
     if (state == nullptr || !frame_generator_config_valid(config)) {
         return blocked(state, decision,
                        FrameGeneratorBlocker::invalid_config);
+    }
+    if (state->last_mode != config.mode) {
+        state->eligible_streak = 0;
+        state->last_mode = config.mode;
     }
     if (config.mode == FrameGeneratorMode::off) {
         return blocked(state, decision, FrameGeneratorBlocker::mode_off);
@@ -297,7 +315,11 @@ namespace {
 bool view_geometry_valid(const std::uint8_t* pixels,
                          std::uint32_t width, std::uint32_t height,
                          std::uint32_t stride_bytes) noexcept {
+    // Side cap far above any display surface: half-pixel
+    // sample coordinates are int32 (x2 = 2*x), and an
+    // uncapped width overflowed them.
     return pixels != nullptr && width > 0 && height > 0 &&
+           width <= 65536u && height <= 65536u &&
            static_cast<std::uint64_t>(width) * 4u <= stride_bytes;
 }
 
@@ -314,6 +336,11 @@ bool ranges_overlap(const std::uint8_t* a, std::uint64_t a_bytes,
         reinterpret_cast<std::uintptr_t>(a);
     const std::uintptr_t b_begin =
         reinterpret_cast<std::uintptr_t>(b);
+    // An extent wrapping the address space is invalid, never
+    // non-overlapping.
+    if (a_bytes > ~std::uintptr_t{0} - a_begin ||
+        b_bytes > ~std::uintptr_t{0} - b_begin)
+        return true;
     return a_begin < b_begin + b_bytes &&
            b_begin < a_begin + a_bytes;
 }

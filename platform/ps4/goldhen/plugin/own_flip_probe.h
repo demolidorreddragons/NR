@@ -32,6 +32,7 @@ typedef struct PneFlipCadence {
 
 static inline void pne_flip_cadence_reset(PneFlipCadence* c,
                                           uint64_t generation) {
+  if (!c) return;
   c->generation = generation;
   c->last_event_us = 0;
   c->intervals = 0;
@@ -112,7 +113,8 @@ static inline PneOwnFlipPlan pne_own_flip_plan(
   const PneFlipCadence* c = in->cadence;
   p.interval_us = pne_flip_cadence_avg_us(c);
   p.jitter_us = pne_flip_cadence_jitter_us(c);
-  if (!c || c->generation != in->generation ||
+  if (!c || !in->generation ||
+      c->generation != in->generation ||
       c->intervals < PNE_OWN_FLIP_MIN_INTERVALS ||
       !p.interval_us) {
     p.blocker = "own_flip_cadence_unproven";

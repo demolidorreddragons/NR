@@ -31,6 +31,45 @@ int main() {
          ((x1 >> 20) & 0x3ffu));
   assert((x10 & 0xc0000000u) == (3u << 30));
 
+  // Depth normalization: the same normalized color in
+  // A8R8G8B8 (190,90,45) must get ~the same relevance
+  // effect as A2R10G10B10 (760,360,180), within a few
+  // 10-bit LSBs. Before depth_shift the A8 red channel
+  // moved 190->194 at 10x vs 760->871 (x4: 776 vs 871).
+  const std::uint32_t base8 = (255u << 24) | (190u << 16) |
+                              (90u << 8) | 45u;
+  const std::uint32_t x10_8 =
+      dlszika_own_neural_packed_pixel(
+          static_cast<std::int32_t>(0x80000000u), base8, 10);
+  assert((x10_8 & 0xff000000u) == (255u << 24));
+  for (int shift10 = 0; shift10 < 30; shift10 += 10) {
+    const int c10 =
+        static_cast<int>((x10 >> shift10) & 0x3ffu);
+    const int c8 =
+        static_cast<int>(
+            (x10_8 >> (shift10 / 10 * 8)) & 0xffu) * 4;
+    assert(c8 > c10 - 8 && c8 < c10 + 8);
+  }
+  // Multiplier clamps: 0 behaves as 1x, 99 as 10x.
+  assert(dlszika_own_neural_packed_pixel(
+             static_cast<std::int32_t>(0x88000000u), base, 0) ==
+         x1);
+  assert(dlszika_own_neural_packed_pixel(
+             static_cast<std::int32_t>(0x88000000u), base, 99) ==
+         x10);
+  // Unqualified mx leaves outputs untouched; vibrance
+  // clamps to 100 instead of overflowing the cast.
+  std::int32_t orr = 7, og = 8, ob = 9;
+  dlszika_own_neural_rgb(10, 20, 30, 100, 1, 0, &orr, &og,
+                         &ob);
+  assert(orr == 7 && og == 8 && ob == 9);
+  std::int32_t vr = 0, vg = 0, vb = 0, wr = 0, wg = 0, wb = 0;
+  dlszika_own_neural_rgb(760, 360, 180, 1023, 2, 100, &vr,
+                         &vg, &vb);
+  dlszika_own_neural_rgb(760, 360, 180, 1023, 2, 0xffffffffu,
+                         &wr, &wg, &wb);
+  assert(vr == wr && vg == wg && vb == wb);
+
   // Black/white stay bounded; unknown format is identity.
   assert(dlszika_own_neural_packed_pixel(
              static_cast<std::int32_t>(0x88000000u), 0, 10) ==

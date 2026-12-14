@@ -37,6 +37,7 @@
 #include "fg_pair_coherence.h"
 #include "nr_runtime_bridge.h"
 #include "pad_suppress.h"
+#include "pad_got_hook.h"
 #include "../../../../installer/fnv1a64.h"
 #include "plugin_common.h"
 #include "telemetry_bridge.h"
@@ -296,6 +297,20 @@ static void remove_display_probe_hook(void) {
 // the handle cannot distinguish caller). Installed from the
 // input thread after pad init, never at plugin_load (flicker
 // guard: no load-time work beyond registration capture).
+//
+// DISABLED after the 0.22 device crash (klog run
+// 49192250179): both detours installed, then the title
+// SIGSEGV'd in the stub on its first pad read. The dlsym'd
+// addresses were 16 bytes apart -- FF 25 import thunks, not
+// implementations -- and the SDK detour copies the prologue
+// into its stub without relocating the RIP-relative slot
+// displacement (see pad_suppress.h). install_pad_hooks now
+// only logs the thunk bytes and the resolved target
+// read-only, so a future resolved-target detour can be
+// designed from evidence; it patches nothing. Fail-closed:
+// the menu navigates by this thread's own poll and the
+// title sees its input exactly as in 0.21, but the game
+// opens. Re-enable only behind a device-proven safe target.
 int32_t scePadRead(int32_t handle, OrbisPadData *data,
  int32_t count);
 int32_t scePadReadState(int32_t handle, OrbisPadData *data);
@@ -352,69 +367,257 @@ static void pad_suppress_apply(OrbisPadData *data, int32_t count) {
  atomic_store(&g_pad_suppress_latch,
   state.suppress_until_neutral ? 1 : 0);
 }
+typedef int32_t (*PnePadReadFn)(int32_t, OrbisPadData *,
+ int32_t);
+typedef int32_t (*PnePadReadStateFn)(int32_t, OrbisPadData *);
+static PnePadReadFn g_pad_read_orig = NULL;
+static PnePadReadStateFn g_pad_read_state_orig = NULL;
 int32_t scePadRead_hook(int32_t handle, OrbisPadData *data,
  int32_t count) {
- const int32_t result = HOOK_CONTINUE(scePadRead,
-  int32_t(*)(int32_t, OrbisPadData *, int32_t),
-  handle, data, count);
+ if (!g_pad_read_orig) return -1;
+ const int32_t result = g_pad_read_orig(handle, data, count);
  if (result > 0)
   pad_suppress_apply(data, result < count ? result : count);
  return result;
 }
 int32_t scePadReadState_hook(int32_t handle,
  OrbisPadData *data) {
- const int32_t result = HOOK_CONTINUE(scePadReadState,
-  int32_t(*)(int32_t, OrbisPadData *), handle, data);
+ if (!g_pad_read_state_orig) return -1;
+ const int32_t result = g_pad_read_state_orig(handle, data);
  if (result == 0) pad_suppress_apply(data, 1);
  return result;
 }
-static void install_pad_hooks(void) {
- if (g_pad_read_hook_installed &&
-     g_pad_read_state_hook_installed)
+// Read-only diagnosis of one pad export: log its first 16
+// bytes and prologue class; for an FF 25 thunk also log the
+// slot target and, only when the target sits in the same
+// 256 MiB system-module window as the thunk (device:
+// 0x8004c60a0/b0), its first 16 bytes. Nothing is patched
+// and no target outside that window is dereferenced, so
+// this cannot fault the title. The bytes are the evidence
+// a future resolved-target detour must be designed from.
+static void log_pad_export_diagnosis(const char *name,
+                                     const void *address) {
+ if (!address) {
+  final_printf("pad_export %s unresolved\n", name);
   return;
- int32_t module = (int32_t)sceKernelLoadStartModule(
+ }
+ const uint8_t *bytes = (const uint8_t *)address;
+ char hex[16 * 2 + 1];
+ for (int i = 0; i < 16; ++i)
+  snprintf(hex + i * 2, 3, "%02x", bytes[i]);
+ const PnePadPrologue cls =
+  pne_pad_prologue_classify(bytes, 16);
+ final_printf("pad_export %s addr=%p class=%d bytes=%s\n",
+  name, address, (int)cls, hex);
+ int32_t disp = 0;
+ if (!pne_pad_thunk_rip_disp(bytes, 16, &disp)) return;
+ const uintptr_t slot =
+  (uintptr_t)address + 6 + (intptr_t)disp;
+ const uintptr_t target = *(const uintptr_t *)slot;
+ final_printf("pad_export %s thunk slot=%p target=%p\n",
+  name, (void *)slot, (void *)target);
+ if (!target || target == (uintptr_t)address ||
+     (target & ~(uintptr_t)0xfffffff) !=
+      ((uintptr_t)address & ~(uintptr_t)0xfffffff)) {
+  final_printf("pad_export %s target_outside_window "
+   "bytes_unread\n", name);
+  return;
+ }
+ const uint8_t *target_bytes = (const uint8_t *)target;
+ for (int i = 0; i < 16; ++i)
+  snprintf(hex + i * 2, 3, "%02x", target_bytes[i]);
+ final_printf("pad_export %s target_class=%d "
+  "target_bytes=%s\n", name,
+  (int)pne_pad_prologue_classify(target_bytes, 16), hex);
+}
+// GOT-slot pad hook, menu-scoped (Deniz order 2026-12-13:
+// hooks activate only on Up+X menu open, deactivate on
+// Exit; nothing installed at load/registration). Method:
+// scan non-executable segments of every loaded module
+// except our own PRX for import slots holding the
+// scePadRead/scePadReadState export addresses
+// (NIDs q1cHNfGycLI / YndgXqQVV7c), atomically swap in
+// the hooks saving orig, restore orig on close. No code
+// patch, no trampoline, never a detour on the FF 25 thunk
+// that crashed 0.22. Fail-closed: any resolution/scan/
+// mprotect failure restores every slot already swapped,
+// logs pad_hooks active=0 and the menu navigates by poll.
+// Sources: docs/PAD_HOOK_METHOD.md.
+typedef struct PneKernelModuleSegment {
+ void *addr;
+ uint32_t size;
+ int32_t prot;
+} PneKernelModuleSegment;
+typedef struct PneKernelModuleInfo {
+ size_t size;
+ char name[256];
+ PneKernelModuleSegment segment[4];
+ uint32_t segment_count;
+ char fingerprint[20];
+} PneKernelModuleInfo;
+typedef int32_t (*PneGetModuleListFn)(int32_t *, size_t,
+ size_t *);
+typedef int32_t (*PneGetModuleInfoFn)(int32_t,
+ PneKernelModuleInfo *);
+typedef int32_t (*PneMprotectFn)(void *, size_t, int32_t);
+#define PNE_PAD_GOT_MAX_SLOTS 64
+static uintptr_t g_pad_got_slots[PNE_PAD_GOT_MAX_SLOTS];
+static uintptr_t g_pad_got_orig[PNE_PAD_GOT_MAX_SLOTS];
+static uint32_t g_pad_got_count = 0;
+static bool g_pad_hooks_active = false;
+static bool pad_got_swap(uintptr_t slot, uintptr_t value,
+ PneMprotectFn mprotect_fn) {
+ const uintptr_t page = slot & ~(uintptr_t)0x3fff;
+ if (mprotect_fn((void *)page, 0x4000, 1 | 2) != 0)
+  return false;
+ __atomic_store_n((uintptr_t *)slot, value,
+  __ATOMIC_RELEASE);
+ (void)mprotect_fn((void *)page, 0x4000, 1);
+ return __atomic_load_n((uintptr_t *)slot,
+  __ATOMIC_ACQUIRE) == value;
+}
+static void install_pad_hooks(void) {
+ if (g_pad_hooks_active) return;
+ int32_t pad_module = (int32_t)sceKernelLoadStartModule(
   "libScePad.sprx", 0, NULL, 0, NULL, NULL);
- if (module < 0)
-  module = (int32_t)sceKernelLoadStartModule(
+ if (pad_module < 0)
+  pad_module = (int32_t)sceKernelLoadStartModule(
    "/system/common/lib/libScePad.sprx", 0, NULL, 0,
    NULL, NULL);
  void *read_address = NULL;
  void *read_state_address = NULL;
- if (module >= 0) {
-  (void)sceKernelDlsym(module, "scePadRead", &read_address);
-  (void)sceKernelDlsym(module, "scePadReadState",
+ if (pad_module >= 0) {
+  (void)sceKernelDlsym(pad_module, "scePadRead",
+   &read_address);
+  (void)sceKernelDlsym(pad_module, "scePadReadState",
    &read_state_address);
  }
- if (!g_pad_read_hook_installed && read_address) {
-  Detour_Construct(&Detour_scePadRead, DetourMode_x32);
-  g_pad_read_hook_installed = Detour_DetourFunction(
-   &Detour_scePadRead, (uint64_t)read_address,
-   (void *)&scePadRead_hook);
+ int32_t kernel_module = (int32_t)sceKernelLoadStartModule(
+  "libkernel.sprx", 0, NULL, 0, NULL, NULL);
+ PneGetModuleListFn get_list = NULL;
+ PneGetModuleInfoFn get_info = NULL;
+ PneMprotectFn mprotect_fn = NULL;
+ if (kernel_module >= 0) {
+  (void)sceKernelDlsym(kernel_module,
+   "sceKernelGetModuleList", (void **)&get_list);
+  (void)sceKernelDlsym(kernel_module,
+   "sceKernelGetModuleInfo", (void **)&get_info);
+  (void)sceKernelDlsym(kernel_module, "sceKernelMprotect",
+   (void **)&mprotect_fn);
  }
- if (!g_pad_read_state_hook_installed && read_state_address) {
-  Detour_Construct(&Detour_scePadReadState, DetourMode_x32);
-  g_pad_read_state_hook_installed = Detour_DetourFunction(
-   &Detour_scePadReadState, (uint64_t)read_state_address,
-   (void *)&scePadReadState_hook);
+ if (!read_address || !read_state_address || !get_list ||
+     !get_info || !mprotect_fn) {
+  final_printf("pad_hooks active=0 reason=unresolved "
+   "menu_input=poll_only game_sees_all_input\n");
+  return;
  }
- final_printf("pad_hooks read=%d read_state=%d "
-  "menu_input=%s\n",
-  g_pad_read_hook_installed ? 1 : 0,
-  g_pad_read_state_hook_installed ? 1 : 0,
-  (g_pad_read_hook_installed ||
-   g_pad_read_state_hook_installed)
-   ? "suppressed_while_menu_open"
-   : "unresolved_game_sees_all_input");
+ log_pad_export_diagnosis("scePadRead", read_address);
+ log_pad_export_diagnosis("scePadReadState",
+  read_state_address);
+ int32_t handles[128];
+ size_t available = 0;
+ if (get_list(handles, sizeof(handles), &available) != 0 ||
+     available == 0 || available > sizeof(handles)) {
+  final_printf("pad_hooks active=0 reason=module_list "
+   "menu_input=poll_only game_sees_all_input\n");
+  return;
+ }
+ const uintptr_t own_code =
+  (uintptr_t)(void *)&install_pad_hooks;
+ uintptr_t slots[PNE_PAD_GOT_MAX_SLOTS];
+ uintptr_t hooks[PNE_PAD_GOT_MAX_SLOTS];
+ uint32_t found = 0;
+ const size_t module_count = available / sizeof(int32_t);
+ for (size_t m = 0; m < module_count; ++m) {
+  PneKernelModuleInfo info;
+  memset(&info, 0, sizeof(info));
+  info.size = sizeof(info);
+  if (get_info(handles[m], &info) != 0) continue;
+  bool own_module = false;
+  for (uint32_t s = 0; s < info.segment_count && s < 4;
+       ++s) {
+   const uintptr_t a = (uintptr_t)info.segment[s].addr;
+   if (own_code >= a &&
+       own_code < a + info.segment[s].size)
+    own_module = true;
+  }
+  if (own_module) continue;
+  for (uint32_t s = 0; s < info.segment_count && s < 4;
+       ++s) {
+   PneGotSegment segment = {
+    (uintptr_t)info.segment[s].addr,
+    info.segment[s].size, info.segment[s].prot};
+   uint32_t before = found;
+   found = pne_got_scan_segment(&segment,
+    (uintptr_t)read_address, slots,
+    PNE_PAD_GOT_MAX_SLOTS, found);
+   for (uint32_t i = before;
+        i < found && i < PNE_PAD_GOT_MAX_SLOTS; ++i)
+    hooks[i] = (uintptr_t)(void *)&scePadRead_hook;
+   before = found;
+   found = pne_got_scan_segment(&segment,
+    (uintptr_t)read_state_address, slots,
+    PNE_PAD_GOT_MAX_SLOTS, found);
+   for (uint32_t i = before;
+        i < found && i < PNE_PAD_GOT_MAX_SLOTS; ++i)
+    hooks[i] = (uintptr_t)(void *)&scePadReadState_hook;
+  }
+ }
+ if (found == 0 || found > PNE_PAD_GOT_MAX_SLOTS) {
+  final_printf("pad_hooks active=0 reason=slots_%u "
+   "menu_input=poll_only game_sees_all_input\n",
+   (unsigned)found);
+  return;
+ }
+ g_pad_read_orig = (PnePadReadFn)read_address;
+ g_pad_read_state_orig =
+  (PnePadReadStateFn)read_state_address;
+ uint32_t swapped = 0;
+ for (uint32_t i = 0; i < found; ++i) {
+  g_pad_got_slots[i] = slots[i];
+  g_pad_got_orig[i] = *(uintptr_t *)slots[i];
+  if (!pad_got_swap(slots[i], hooks[i], mprotect_fn))
+   break;
+  ++swapped;
+ }
+ if (swapped != found) {
+  for (uint32_t i = 0; i < swapped; ++i)
+   (void)pad_got_swap(g_pad_got_slots[i],
+    g_pad_got_orig[i], mprotect_fn);
+  final_printf("pad_hooks active=0 reason=swap_failed "
+   "menu_input=poll_only game_sees_all_input\n");
+  return;
+ }
+ g_pad_got_count = found;
+ g_pad_read_hook_installed = true;
+ g_pad_read_state_hook_installed = true;
+ g_pad_hooks_active = true;
+ final_printf("pad_hooks active=1 slots=%u "
+  "menu_input=got_suppressed\n", (unsigned)found);
 }
 static void remove_pad_hooks(void) {
- if (g_pad_read_hook_installed) {
-  UNHOOK(scePadRead);
-  g_pad_read_hook_installed = false;
+ if (!g_pad_hooks_active) {
+  atomic_store(&g_pad_suppress_latch, 0);
+  return;
  }
- if (g_pad_read_state_hook_installed) {
-  UNHOOK(scePadReadState);
-  g_pad_read_state_hook_installed = false;
- }
+ int32_t kernel_module = (int32_t)sceKernelLoadStartModule(
+  "libkernel.sprx", 0, NULL, 0, NULL, NULL);
+ PneMprotectFn mprotect_fn = NULL;
+ if (kernel_module >= 0)
+  (void)sceKernelDlsym(kernel_module, "sceKernelMprotect",
+   (void **)&mprotect_fn);
+ uint32_t restored = 0;
+ if (mprotect_fn)
+  for (uint32_t i = 0; i < g_pad_got_count; ++i)
+   if (pad_got_swap(g_pad_got_slots[i], g_pad_got_orig[i],
+        mprotect_fn))
+    ++restored;
+ final_printf("pad_hooks active=0 restored=%u/%u\n",
+  (unsigned)restored, (unsigned)g_pad_got_count);
+ g_pad_got_count = 0;
+ g_pad_read_hook_installed = false;
+ g_pad_read_state_hook_installed = false;
+ g_pad_hooks_active = false;
  atomic_store(&g_pad_suppress_latch, 0);
 }
 // Submit detour stays lazy: NO flip/submit hook at
@@ -721,12 +924,13 @@ static void log_component_status(const char* source) {
   "detile_layout_decision_cost_queued_pair_coherence_"
   "no_present_unproven "
   "export=verify_thread_packed_and_dlszika "
-  "menu=in_game_left_panel_pad_detour_suppress_"
-  "unproven_device pad_suppressed=%llu "
+  "menu=in_game_left_panel_"
+  "pad_got_hook_menu_scoped_unproven_device "
+  "pad_suppressed=%llu "
   "config=read_on_toggle_fnv1a64_reset_default_unproven "
   "toggle=up_cross flicker=no_load_toast_input_dormant "
   "own_flip=gated adaptive_sr=host_planning_only "
-  "installer=pkg022_appver0117_newer_unproven "
+  "installer=pkg023_appver0118_newer_unproven "
   "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off "
   "source=%s\n",
@@ -4512,7 +4716,7 @@ static void *input_thread(void *arg) {
  // thread's identity first so our own reads bypass, then
  // detour the title's reads. After pad init, never at load.
  atomic_store(&g_input_thread_id, (uintptr_t)pthread_self());
- install_pad_hooks();
+ final_printf("pad_hooks active=0 menu_closed\n");
  bool was_down = false, auth_was_down = false, upload_was_down = false, disconnect_was_down = false;
  bool nr_combo_was_down = false;
  uint32_t menu_nav_prev = 0;
@@ -4522,6 +4726,7 @@ static void *input_thread(void *arg) {
  uint64_t menu_nav_last_repeat_us = 0;
  int gpu_service_polls = 0;
  bool pad_was_connected = false;
+ bool menu_was_open = false;
  int handle = 0;
  int pad_open_backoff_polls = 0;
  int combo_settle_polls = 0;
@@ -4655,7 +4860,14 @@ static void *input_thread(void *arg) {
    // (pad_suppress.h). menu_is_open is lock-free now -- the
    // old try-lock read "closed" under flip-thread contention
    // and reset this latch every poll, eating navigation.
-   if (pne_nr_runtime_menu_is_open()) {
+   const bool menu_open_now =
+    pne_nr_runtime_menu_is_open() != 0;
+   if (menu_open_now && !menu_was_open)
+    install_pad_hooks();
+   if (!menu_open_now && menu_was_open)
+    remove_pad_hooks();
+   menu_was_open = menu_open_now;
+   if (menu_open_now) {
     const uint32_t nav_mask = ORBIS_PAD_BUTTON_UP |
      ORBIS_PAD_BUTTON_DOWN | ORBIS_PAD_BUTTON_LEFT |
      ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_CROSS |
@@ -4776,9 +4988,15 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_IDLE);
  g_frequency = sceKernelGetProcessTimeCounterFrequency();
  g_load_us = pne_now_us();
+ // Fail-closed, never fail the title: plugin_load returns 0
+ // on every path. A load error here must disable NR, not
+ // take the game down with it (0.22 crash discipline).
  if (!g_frequency) {
-  NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (timer)");
-  return -1;
+  final_printf("plugin_load timer_failed nr_disabled "
+   "game_unaffected\n");
+  atomic_store(&g_running, false);
+  pne_nr_runtime_force_off();
+  return 0;
  }
  // Bridge starts fail-closed: only "plugin loaded" is evidenced
  // here; firmware/adapter/readback/backend/hashes/activation
@@ -4804,12 +5022,15 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
   "input dormant until registration\n");
  if (scePthreadCreate(&g_input_thread, NULL,
       input_thread, NULL, "pne_input") != 0) {
-  NotifyStatic(TEX_ICON_SYSTEM, "PNE: load failed (input thread)");
+  // Same fail-closed rule: NR off, hooks removed, load
+  // still succeeds so the title opens untouched.
+  final_printf("plugin_load input_thread_failed "
+   "nr_disabled game_unaffected\n");
   atomic_store(&g_running, false);
   remove_hooks();
   pne_nr_runtime_force_off();
   disp_clear();
-  return -1;
+  return 0;
  }
  g_input_thread_started = true;
  final_printf("plugin_load step=input_thread_started\n");

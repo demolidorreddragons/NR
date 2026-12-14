@@ -23,7 +23,7 @@ OUT="$ROOT/dist/pkg"
 TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
 PKGTOOL="${PKGTOOL_CORE:-$TOOLS/PkgTool.Core}"
 TITLE_ID="PNEU00001"
-APP_VERSION="${APP_VERSION:-01.17}"
+APP_VERSION="${APP_VERSION:-01.18}"
 if [[ ! "$APP_VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
   echo "APP_VERSION must use Sony XX.YY format (for example 01.01)." >&2
   exit 1
@@ -34,11 +34,11 @@ fi
 # docs/PKG_INSTALLER.md). A menu PKG must be strictly newer
 # than both, so a rebuilt PKG never reuses a claimed version.
 APP_VERSION_NUM=$((10#${APP_VERSION%.*} * 100 + 10#${APP_VERSION#*.}))
-if [[ "$APP_VERSION_NUM" -le 116 ]]; then
-  echo "APP_VERSION $APP_VERSION is not newer than PKG 021 01.16; refusing to build a downgrade/same-version full-base PKG." >&2
+if [[ "$APP_VERSION_NUM" -le 117 ]]; then
+  echo "APP_VERSION $APP_VERSION is not newer than PKG 022 01.17; refusing to build a downgrade/same-version full-base PKG." >&2
   exit 1
 fi
-echo "APP_VERSION: $APP_VERSION (PKG 021 claimed 01.16)"
+echo "APP_VERSION: $APP_VERSION (PKG 022 claimed 01.17)"
 CONTENT_ID="IV0000-PNEU00001_00-PS4NEURALENG0000"
 # Release number is embedded in the user-facing PKG filename and preserved by the PS4 bridge.
 # The bridge clears its persistent workspace before downloading this build's artifact.
@@ -47,12 +47,34 @@ if [[ ! "$PKG_NUMBER" =~ ^[0-9]{3,}$ ]]; then
   echo "PKG_BUILD_NUMBER must contain at least three digits." >&2
   exit 1
 fi
-# Single source for the user-facing identity: PKG 022 is
-# DLSZIKA experimental 0.22, file DLSZIKA-experimental-0.22.pkg.
+# Single source for the user-facing identity: PKG 023 is
+# DLSZIKA experimental 0.23, file DLSZIKA-experimental-0.23.pkg.
 # QA and staging derive the same name from PKG_BUILD_NUMBER.
 PKG_NUMBER_INT=$((10#$PKG_NUMBER))
 EXPERIMENTAL_VERSION="$(printf '%d.%02d' $((PKG_NUMBER_INT / 100)) $((PKG_NUMBER_INT % 100)))"
 PKG_FILENAME="DLSZIKA-experimental-${EXPERIMENTAL_VERSION}.pkg"
+# APP_VER must move with PKG_BUILD_NUMBER (016/01.11 ...
+# 023/01.18, docs/PKG_INSTALLER.md): bumping only the PKG
+# number would rebuild the claimed APP_VER with new bytes
+# and the console refuses the same-version overwrite.
+# A claimed APP_VER is skipped by bumping both numbers.
+EXPECTED_APP_NUM=$((95 + PKG_NUMBER_INT))
+if [[ "$APP_VERSION_NUM" -ne "$EXPECTED_APP_NUM" ]]; then
+  printf 'APP_VERSION %s does not match PKG %s; expected %02d.%02d. Bump PKG_BUILD_NUMBER and APP_VERSION together.\n' \
+    "$APP_VERSION" "$PKG_NUMBER" \
+    $((EXPECTED_APP_NUM / 100)) $((EXPECTED_APP_NUM % 100)) >&2
+  exit 1
+fi
+# The menu log line hardcodes the same identity; refuse to
+# ship a PKG whose on-screen/log version disagrees with
+# the filename/SFO (stale 0.22 log inside a 0.23 PKG).
+if ! grep -Fq "menu entered DLSZIKA experimental $EXPERIMENTAL_VERSION" \
+      "$ROOT/installer/menu_app.cpp" ||
+   ! grep -Fq "(PKG $PKG_NUMBER, APP_VER $APP_VERSION)" \
+      "$ROOT/installer/menu_app.cpp"; then
+  echo "installer/menu_app.cpp menu log identity does not match PKG $PKG_NUMBER / experimental $EXPERIMENTAL_VERSION / APP_VER $APP_VERSION." >&2
+  exit 1
+fi
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/sce_sys/about" "$STAGE/sce_module" "$OUT"
@@ -141,8 +163,8 @@ sfo FORMAT Utf8 4 obs
 sfo CONTENT_ID Utf8 48 "$CONTENT_ID"
 sfo DOWNLOAD_DATA_SIZE Integer 4 0
 sfo SYSTEM_VER Integer 4 1020
-# User-facing name derived above (PKG 022 -> 0.22);
-# APP_VER/VERSION above stay the internal 01.17.
+# User-facing name derived above (PKG 023 -> 0.23);
+# APP_VER/VERSION above stay the internal 01.18.
 sfo TITLE Utf8 128 "DLSZIKA experimental $EXPERIMENTAL_VERSION"
 sfo TITLE_ID Utf8 12 "$TITLE_ID"
 sfo VERSION Utf8 8 "$APP_VERSION"
@@ -183,24 +205,45 @@ echo "EXTRACTION_STAGE: extracting PKG payload for file-level verification"
 echo "EXTRACTION_STAGE: PKG payload extraction completed"
 echo "VERIFY_STAGE: checking extracted uroot payload"
 find "$VERIFY" -maxdepth 5 -type f -printf '%p (%s bytes)\\n' | sort
-python3 - "$VERIFY" <<'PY'
+python3 - "$VERIFY" "$ROOT/dist/ps4/ps4_neural_engine.prx" \
+  "$STAGE/eboot.bin" <<'PY'
+import hashlib
 import os
 import sys
 
 root = sys.argv[1]
 required = {"ps4_neural_engine.prx", "eboot.bin", "keystone", "libc.prx", "libSceFios2.prx", "right.sprx"}
-found = set()
+found = {}
 for current, _, files in os.walk(root):
     for name in files:
         path = os.path.join(current, name)
         size = os.path.getsize(path)
         if name in required and size > 0:
-            found.add(name)
+            if name in found:
+                print(f"VERIFY_STAGE: duplicate extracted {name}", file=sys.stderr)
+                raise SystemExit(1)
+            found[name] = path
             print(f"VERIFY_STAGE: found {name} ({size} bytes)")
-missing = sorted(required - found)
+missing = sorted(required - set(found))
 if missing:
     print("VERIFY_STAGE: missing or empty extracted payload: " + ", ".join(missing), file=sys.stderr)
     raise SystemExit(1)
+# Presence is not identity: the packaged PRX/eboot must be
+# byte-identical to the ones this build staged, or a stale
+# or swapped payload ships under the new version name.
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+for name, staged in (("ps4_neural_engine.prx", sys.argv[2]),
+                     ("eboot.bin", sys.argv[3])):
+    if sha256(found[name]) != sha256(staged):
+        print(f"VERIFY_STAGE: extracted {name} differs from staged {staged}", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"VERIFY_STAGE: extracted {name} hash matches staged file")
 print("VERIFY_STAGE: extracted executable payload is complete")
 PY
 sha256sum "$pkg"

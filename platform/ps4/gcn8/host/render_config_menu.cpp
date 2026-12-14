@@ -27,12 +27,14 @@ constexpr std::int32_t kTenthsPerDegree = 10;
 constexpr std::uint32_t kFrameTime30FpsUs = 33333;
 constexpr std::uint32_t kFrameTime60FpsUs = 16667;
 
-// Serialized store: V9 has 22 fields (effects switch last);
-// V8 has 21 fields per entry (menu theme
-// last, in Deniz's exact theme order); V7 also has 21 but
-// its theme values used the old order, so they migrate to
-// the nearest V8 theme on load. Older versions have fewer
-// fields, theme defaulting to Carbon Pro.
+// Serialized store: V10 has 22 fields (effects switch last,
+// same layout as V9; the version bump marks the one-time
+// Minimal White theme migration as done). V8 has 21 fields
+// per entry (menu theme last, in Deniz's exact theme
+// order); V7 also has 21 but its theme values used the old
+// order. Any pre-V10 theme migrates once to Minimal White
+// on load (other settings preserved); older versions have
+// fewer fields, absent ones taking the universal default.
 constexpr int kMaxSerializedFields = 22;
 constexpr std::size_t kSerializedEntryScratchBytes = 128;
 constexpr std::uint64_t kSerializedBoolMax = 1;
@@ -53,7 +55,22 @@ Enum cycle_enum(Enum value, bool right, int count) noexcept {
 }
 
 bool store_sane(const RenderConfigStore* store) noexcept {
-    return store != nullptr && store->count <= kMaxTitleRenderConfigs;
+    if (store == nullptr || store->count > kMaxTitleRenderConfigs) {
+        return false;
+    }
+    // Duplicate title keys are an insane store: first-match
+    // lookup would shadow one entry, reset would resurrect
+    // the other, and serialize would emit text deserialize
+    // rejects. Fail closed everywhere instead.
+    for (std::size_t i = 0; i < store->count; ++i) {
+        for (std::size_t k = i + 1; k < store->count; ++k) {
+            if (store->entries[i].title_key ==
+                store->entries[k].title_key) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 std::size_t find_entry(const RenderConfigStore* store,
@@ -92,6 +109,13 @@ TitleRenderConfig plain_for(std::uint64_t title_key) noexcept {
     TitleRenderConfig config;
     config.title_key = title_key;
     config.multiplier = kRenderMultiplierDefault;
+    // Effects OFF is the marker that makes this profile
+    // plain in resolve_render_config: a corrupt/unknown
+    // config must never resolve to neural work.
+    config.effects_enabled = false;
+    config.dynamic_resolution = false;
+    config.temporal_strength = 0;
+    config.sharpness = 0;
     config.fps_counter = false;
     config.frame_prediction = false;
     config.frame_generator = FrameGeneratorMode::off;
@@ -112,6 +136,7 @@ RenderMenuVerdict verdict_for(const RenderMenuState& state) noexcept {
 }
 
 constexpr char kHeaderV8[] = "PNE_RENDER_CONFIG_V8\n";
+constexpr char kHeaderV10[] = "PNE_RENDER_CONFIG_V10\n";
 constexpr char kHeaderV9[] = "PNE_RENDER_CONFIG_V9\n";
 constexpr char kHeaderV7[] = "PNE_RENDER_CONFIG_V7\n";
 constexpr char kHeaderV6[] = "PNE_RENDER_CONFIG_V6\n";
@@ -120,29 +145,6 @@ constexpr char kHeaderV4[] = "PNE_RENDER_CONFIG_V4\n";
 constexpr char kHeaderV3[] = "PNE_RENDER_CONFIG_V3\n";
 constexpr char kHeaderV2[] = "PNE_RENDER_CONFIG_V2\n";
 constexpr char kHeaderV1[] = "PNE_RENDER_CONFIG_V1\n";
-
-// V7 theme values (old order: Carbon Pro, Midnight, Neon
-// Cyan, Sunset, Emerald, Violet, Crimson, Amber, Frost,
-// Monochrome) mapped to the nearest V8 theme by hue/mood,
-// so a saved V7 theme -- above all the Carbon Pro default
-// (0) -- does not silently become a different theme.
-MenuTheme migrate_v7_theme(std::uint64_t value) noexcept {
-    static constexpr MenuTheme kV7ToV8[] = {
-        MenuTheme::carbon_pro,   // Carbon Pro -> Carbon Pro
-        MenuTheme::deep_lens,    // Midnight -> Deep Lens
-        MenuTheme::cyber_hud,    // Neon Cyan -> Cyber HUD
-        MenuTheme::sunset,       // Sunset -> Sunset
-        MenuTheme::aurora,       // Emerald -> Aurora
-        MenuTheme::neon_jelly,   // Violet -> Neon Jelly
-        MenuTheme::sunset,       // Crimson -> Sunset (warm)
-        MenuTheme::goldhen_dark, // Amber -> GoldHEN Dark
-        MenuTheme::apple_glass,  // Frost -> Apple Glass
-        MenuTheme::carbon_pro,   // Monochrome -> Carbon Pro
-    };
-    return value < static_cast<std::uint64_t>(MenuTheme::count)
-               ? kV7ToV8[value]
-               : MenuTheme::carbon_pro;
-}
 
 template <std::size_t N>
 bool consume_header(const char*& p, std::size_t length,
@@ -156,6 +158,7 @@ bool consume_header(const char*& p, std::size_t length,
 
 int serialized_field_count(int version) noexcept {
     switch (version) {
+        case 10:
         case 9: return 22;
         case 8:
         case 7: return 21;
@@ -323,6 +326,7 @@ constexpr std::uint64_t kTitleKeyPackedMax = 101559956668416ull;  // 36^9
 
 bool title_key_from_title_id(const char* title_id,
                              std::uint64_t* key_out) noexcept {
+    if (key_out != nullptr) *key_out = 0;
     if (title_id == nullptr || key_out == nullptr) return false;
     std::uint64_t packed = 0;
     for (int i = 0; i < 9; ++i) {
@@ -345,6 +349,7 @@ bool title_key_from_title_id(const char* title_id,
 bool title_id_from_title_key(std::uint64_t title_key,
                              char* out,
                              std::size_t capacity) noexcept {
+    if (out != nullptr && capacity > 0) out[0] = '\0';
     if (out == nullptr || capacity < 10) return false;
     if (title_key < kTitleKeyOffset ||
         title_key - kTitleKeyOffset >= kTitleKeyPackedMax)
@@ -431,18 +436,25 @@ bool render_config_set(RenderConfigStore* store,
         return false;
     }
     const std::size_t i = find_entry(store, config.title_key);
-    if (i < store->count) {
-        if (changed != nullptr) {
-            *changed = !configs_equal(store->entries[i], config);
-        }
-        store->entries[i] = config;
-        return true;
+    if (i >= store->count &&
+        store->count >= kMaxTitleRenderConfigs) {
+        return false;
     }
-    if (store->count >= kMaxTitleRenderConfigs) return false;
-    store->entries[store->count++] = config;
+    // `changed` is against the profile in effect before the
+    // save (saved entry, inherited Default, or universal),
+    // so callers flush exactly when the effective config
+    // moves -- e.g. a new per-game profile equal to the
+    // universal default still changes a title that was
+    // inheriting a customized Default.
+    const TitleRenderConfig before =
+        render_config_for_title(store, config.title_key);
+    if (i < store->count) {
+        store->entries[i] = config;
+    } else {
+        store->entries[store->count++] = config;
+    }
     if (changed != nullptr) {
-        *changed = !configs_equal(
-            universal_default_render_config(config.title_key), config);
+        *changed = !configs_equal(before, config);
     }
     return true;
 }
@@ -460,15 +472,21 @@ bool render_config_reset(RenderConfigStore* store,
     if (!store_sane(store) || title_key == 0) return false;
     const std::size_t i = find_entry(store, title_key);
     if (i >= store->count) return true;
-    if (changed != nullptr) {
-        *changed = !configs_equal(
-            store->entries[i], universal_default_render_config(title_key));
-    }
+    const TitleRenderConfig before =
+        render_config_for_title(store, title_key);
     for (std::size_t k = i + 1; k < store->count; ++k) {
         store->entries[k - 1] = store->entries[k];
     }
     --store->count;
     store->entries[store->count] = TitleRenderConfig{};
+    if (changed != nullptr) {
+        // Against what the title inherits after removal
+        // (Default profile or universal), not the universal
+        // alone: resetting a 4x game onto a 6x Default is a
+        // real change and must flush.
+        *changed = !configs_equal(
+            before, render_config_for_title(store, title_key));
+    }
     return true;
 }
 
@@ -477,9 +495,9 @@ std::size_t render_config_store_serialize(
     std::size_t capacity) noexcept {
     if (out != nullptr && capacity > 0) out[0] = '\0';
     if (!store_sane(store)) return 0;
-    char scratch[sizeof(kHeaderV9) +
+    char scratch[sizeof(kHeaderV10) +
                  kMaxTitleRenderConfigs * kSerializedEntryScratchBytes];
-    int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV9);
+    int n = std::snprintf(scratch, sizeof(scratch), "%s", kHeaderV10);
     if (n < 0) return 0;
     std::size_t used = static_cast<std::size_t>(n);
     for (std::size_t i = 0; i < store->count; ++i) {
@@ -536,7 +554,9 @@ bool render_config_store_deserialize(RenderConfigStore* store,
     const char* p = text;
     const char* end = text + length;
     int version = 1;
-    if (consume_header(p, length, kHeaderV9)) {
+    if (consume_header(p, length, kHeaderV10)) {
+        version = 10;
+    } else if (consume_header(p, length, kHeaderV9)) {
         version = 9;
     } else if (consume_header(p, length, kHeaderV8)) {
         version = 8;
@@ -635,17 +655,22 @@ bool render_config_store_deserialize(RenderConfigStore* store,
                 if (version >= 8) {
                     config.menu_theme =
                         static_cast<MenuTheme>(fields[20]);
-                } else if (version == 7) {
-                    config.menu_theme =
-                        migrate_v7_theme(fields[20]);
                 }
                 if (version >= 9)
                     config.effects_enabled = fields[21] != 0;
+                // One-time theme migration (Deniz 2026-12-13):
+                // a theme saved by <=0.22 (Carbon Pro default
+                // era) must not hide the Minimal White default
+                // he chose. Other settings are preserved;
+                // themes stay switchable, and V10 saves keep
+                // whatever he picks next.
+                if (version < 10)
+                    config.menu_theme = MenuTheme::minimal_white;
                 // Before V9 effects default ON (universal).
                 // Older versions: absent fields take the
                 // universal default already in `config`
                 // (deep lens before V5, default size
-                // before V6, Carbon Pro before V7).
+                // before V6, Minimal White theme).
             } else {
                 config.fps_counter = fields[8] != 0;
                 config.frame_prediction = fields[9] != 0;
@@ -668,7 +693,12 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
     out[0] = '\0';
     const char* text = nullptr;
     char scratch[24];
-    auto percent = [&](std::uint8_t value) {
+    auto percent = [&](std::uint8_t value,
+                       std::uint8_t max = kPercentMax) {
+        if (value > max) {
+            text = "Invalid";
+            return;
+        }
         std::snprintf(scratch, sizeof(scratch), "%u%%",
                       static_cast<unsigned>(value));
         text = scratch;
@@ -679,6 +709,10 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
             on_off(config.effects_enabled);
             break;
         case RenderMenuRow::multiplier:
+            if (!render_multiplier_valid(config.multiplier)) {
+                text = "Invalid";
+                break;
+            }
             std::snprintf(scratch, sizeof(scratch), "%ux",
                           static_cast<unsigned>(config.multiplier));
             text = scratch;
@@ -721,6 +755,11 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
             percent(config.deep_blacks);
             break;
         case RenderMenuRow::color_temperature:
+            if (config.color_temperature < kColorTemperatureMin ||
+                config.color_temperature > kColorTemperatureMax) {
+                text = "Invalid";
+                break;
+            }
             std::snprintf(scratch, sizeof(scratch), "%+d",
                           static_cast<int>(config.color_temperature));
             text = scratch;
@@ -750,6 +789,11 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
             on_off(config.temperature_display);
             break;
         case RenderMenuRow::temperature_alert:
+            if (config.temperature_alert_c < kTemperatureAlertMinC ||
+                config.temperature_alert_c > kTemperatureAlertMaxC) {
+                text = "Invalid";
+                break;
+            }
             std::snprintf(scratch, sizeof(scratch), "%uC",
                           static_cast<unsigned>(
                               config.temperature_alert_c));
@@ -780,7 +824,8 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
             if (percent_value == 0) {
                 text = "Invalid";
             } else {
-                percent(percent_value);
+                // Bubble size runs to 200%, past kPercentMax.
+                percent(percent_value, 200);
             }
             break;
         }
@@ -872,6 +917,18 @@ void menu_show_tab(RenderMenuState* state,
     }
 }
 
+bool per_game_keys_sane(const RenderMenuState& state) noexcept {
+    for (std::uint8_t i = 0; i < state.per_game_count; ++i) {
+        const std::uint64_t key = state.per_game_keys[i];
+        if (key == 0 || key == kUniversalTitleKey) return false;
+        for (std::uint8_t k = static_cast<std::uint8_t>(i + 1);
+             k < state.per_game_count; ++k) {
+            if (state.per_game_keys[k] == key) return false;
+        }
+    }
+    return true;
+}
+
 bool title_editor_valid(const RenderMenuState& state) noexcept {
     std::uint64_t key = 0;
     return state.title_editor_cursor < 9 &&
@@ -932,7 +989,17 @@ RenderMenuVerdict render_menu_update(RenderMenuState* state,
         (state->title_editor_open && !title_editor_valid(*state)) ||
         (state->per_game_list_open &&
          (!state->tabs_enabled ||
-          state->tab != RenderMenuTab::per_game))) {
+          state->tab != RenderMenuTab::per_game)) ||
+        (state->title_editor_open &&
+         (!state->tabs_enabled ||
+          state->tab != RenderMenuTab::per_game ||
+          state->per_game_list_open)) ||
+        (state->themes_open &&
+         (state->per_game_list_open ||
+          state->title_editor_open)) ||
+        (!state->tabs_enabled &&
+         state->tab != RenderMenuTab::default_profile) ||
+        !per_game_keys_sane(*state)) {
         *state = RenderMenuState{};
         RenderMenuVerdict verdict = verdict_for(*state);
         verdict.plain_flip = true;
@@ -1334,7 +1401,10 @@ void apply_image_enhance_preset(TitleRenderConfig* config) noexcept {
 ImageEnhanceSettings image_enhance_settings(
     const TitleRenderConfig& config) noexcept {
     ImageEnhanceSettings settings;
-    if (!title_render_config_valid(config)) return settings;
+    if (!title_render_config_valid(config) ||
+        !config.effects_enabled) {
+        return settings;
+    }
     settings.veil_reduction = config.veil_reduction;
     settings.vibrance = config.vibrance;
     settings.clarity = config.clarity;
@@ -1529,7 +1599,8 @@ EffectiveRenderConfig resolve_render_config(
 
     // 1x already applies neural (relevance 1:1, native
     // scale); only toggle/menu/config/effects gate it.
-    const bool allowed = config_ok && toggle.enabled && !menu_open &&
+    const bool allowed = config_ok && title.effects_enabled &&
+                         toggle.enabled && !menu_open &&
                          render_multiplier_valid(effective_multiplier) &&
                          effective_multiplier <= title.multiplier;
     if (!allowed) {
@@ -1629,6 +1700,7 @@ PredictionPlan resolve_prediction_plan(
     plan.schedule.budget = 0;
     plan.schedule.max_scale = SrScale::fallback;
     if (!effective.neural_allowed || effective.plain_flip ||
+        !title.effects_enabled ||
         !effective.prediction_enabled || !title.frame_prediction ||
         scene_cut || !(prediction_confidence == prediction_confidence) || prediction_confidence - prediction_confidence != 0.0f ||
         prediction_confidence <= 0.0f || prediction_confidence > 1.0f) {

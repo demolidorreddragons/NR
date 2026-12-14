@@ -161,6 +161,8 @@ static int copy_file_verified(const char* src, const char* tmp,
     }
     return 1;
 }
+static int make_executable_path(const char* path);
+
 /* Preserve the currently installed PRX as DEST_BAK before it is
    replaced. Returns 1 when a backup exists or none was needed,
    0 (fail-closed) when an existing PRX could not be backed up. */
@@ -176,9 +178,13 @@ static int backup_existing_prx(int* had_backup, char* error,
                  errno);
         return 0;
     }
+    /* The backup copy is created 0644; a rollback renaming it
+       over DEST_PRX would restore a non-executable PRX and
+       GoldHEN would load 0 plugins. Make it 0755 first. */
     if (bytes <= 0 ||
         !copy_file_verified(DEST_PRX, DEST_BAK_TMP, hash, bytes) ||
-        rename(DEST_BAK_TMP, DEST_BAK) != 0) {
+        rename(DEST_BAK_TMP, DEST_BAK) != 0 ||
+        !make_executable_path(DEST_BAK)) {
         int saved_errno = errno;
         remove(DEST_BAK_TMP);
         snprintf(error, error_size,
@@ -194,7 +200,8 @@ static int backup_existing_prx(int* had_backup, char* error,
 /* chmod/fchmod resolved at runtime: direct calls would add
    new eboot imports and trip the PKG 018 allowlist gate
    (tools/check_eboot_imports.py). Same bootstrap pattern as
-   LoadExec/VideoOut; failure leaves the open() mode. */
+   LoadExec/VideoOut. Failure is reported, never ignored:
+   a silently non-executable PRX is the 0.20 Loaded-0 bug. */
 typedef int (*PneChmodFn)(const char*, mode_t);
 typedef int (*PneFchmodFn)(int, mode_t);
 static void* resolve_libkernel_symbol(const char* name) {
@@ -210,15 +217,15 @@ static void* resolve_libkernel_symbol(const char* name) {
         return address;
     return NULL;
 }
-static void make_executable_fd(int fd) {
+static int make_executable_fd(int fd) {
     PneFchmodFn fn =
         (PneFchmodFn)resolve_libkernel_symbol("fchmod");
-    if (fn) (void)fn(fd, 0755);
+    return fn && fn(fd, 0755) == 0;
 }
-static void make_executable_path(const char* path) {
+static int make_executable_path(const char* path) {
     PneChmodFn fn =
         (PneChmodFn)resolve_libkernel_symbol("chmod");
-    if (fn) (void)fn(path, 0755);
+    return fn && fn(path, 0755) == 0;
 }
 
 /* On success also returns the verified bundled-PRX fingerprint
@@ -240,11 +247,18 @@ static int copy_prx(char* error, size_t error_size,
        (device 2026-12-13, PKG 0.20). The FTP-deployed PRX
        worked because FTP left it executable. Force 0755
        regardless of umask. */
-    if (out >= 0) make_executable_fd(out);
     if (out < 0) {
         int saved_errno = errno;
         close(in);
         snprintf(error, error_size, "ERROR: cannot create temporary PRX in %s (errno=%d).", DEST_DIR, saved_errno);
+        return 0;
+    }
+    if (!make_executable_fd(out)) {
+        int saved_errno = errno;
+        close(in);
+        close(out);
+        remove(DEST_TMP);
+        snprintf(error, error_size, "ERROR: cannot make temporary PRX executable 0755 (errno=%d); not installing a PRX GoldHEN cannot load.", saved_errno);
         return 0;
     }
 
@@ -368,7 +382,8 @@ static int copy_prx(char* error, size_t error_size,
         installed_hash != source_hash || installed_bytes != source_bytes) {
         saved_errno = errno;
         int rolled_back = had_backup
-                              ? rename(DEST_BAK, DEST_PRX) == 0
+                              ? rename(DEST_BAK, DEST_PRX) == 0 &&
+                                    make_executable_path(DEST_PRX)
                               : remove(DEST_PRX) == 0;
         snprintf(error, error_size,
                  "ERROR: installed PRX hash mismatch (errno=%d); %s.",
@@ -710,18 +725,28 @@ int main(void) {
     int source_ok = hash_file(SOURCE_PRX, &source_hash, &source_bytes) &&
                     source_bytes > 0;
     struct stat dest_stat;
-    int dest_present = stat(DEST_PRX, &dest_stat) == 0 &&
-                       S_ISREG(dest_stat.st_mode);
+    int dest_stat_ok = stat(DEST_PRX, &dest_stat) == 0;
+    /* Only ENOENT proves absence: an unstatable PRX counts as
+       present so a matching marker keeps menu-only instead of
+       reinstalling over a copy we could not inspect. */
+    int dest_present = dest_stat_ok
+                           ? S_ISREG(dest_stat.st_mode)
+                           : errno != ENOENT;
     /* Repair a previously installed PRX that lacks +x (the
        0644 copy above): without it GoldHEN reports
-       VOP_ACCESS 0x8002000d and loads 0 plugins. */
-    if (dest_present && (dest_stat.st_mode & 0111) == 0)
-        make_executable_path(DEST_PRX);
+       VOP_ACCESS 0x8002000d and loads 0 plugins. If the
+       repair fails, reinstall instead of menu-only over a
+       PRX GoldHEN still cannot load. */
+    int exec_repair_failed =
+        dest_stat_ok && dest_present &&
+        (dest_stat.st_mode & 0111) == 0 &&
+        !make_executable_path(DEST_PRX);
     PneInstallDecision decision = PNE_INSTALL_THEN_MENU;
     if (source_ok)
         decision = pne_install_decision(
             marker_matches(source_hash, source_bytes), dest_present,
             loader_configured());
+    if (exec_repair_failed) decision = PNE_INSTALL_THEN_MENU;
     if (decision == PNE_MENU_ONLY_ALREADY_INSTALLED) {
         write_status("OK: menu only; this PKG PRX was already installed "
                      "and registered, installed PRX left untouched.");

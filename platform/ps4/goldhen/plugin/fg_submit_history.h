@@ -141,8 +141,13 @@ static inline const char* pne_fg_submit_history_pair(
   if (!interval_us || !now_us || now_us < cur->submit_us ||
       now_us - cur->submit_us > 2 * interval_us ||
       cur->submit_us <= prev->submit_us ||
+      // A burst pair (catch-up submits after a hitch,
+      // spacing near zero) is not a cadence pair: block it
+      // here instead of burning a bounded synthesis attempt
+      // on content the arm judge then rejects as stale.
       cur->submit_us - prev->submit_us >
-          interval_us + interval_us / 2)
+          interval_us + interval_us / 2 ||
+      cur->submit_us - prev->submit_us < interval_us / 2)
     return "fg_submit_history_stale";
   out->previous = *prev;
   out->current = *cur;

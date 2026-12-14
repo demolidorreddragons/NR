@@ -129,6 +129,76 @@ int main() {
     assert(pne_menu_input_sample(&in, &b, 0) == PNE_MENU_NONE);
     assert(pne_menu_input_sample(&in, &b, b.tab_prev | b.down) ==
            PNE_MENU_TAB_PREV);
+    // Auto-repeat: press acts now, first repeat at 350 ms,
+    // then every 80 ms; release stops it; confirm never
+    // repeats.
+    PneMenuInput rep{0};
+    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1000) ==
+           PNE_MENU_DOWN);
+    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1349) ==
+           PNE_MENU_NONE);
+    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1350) ==
+           PNE_MENU_DOWN);
+    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1429) ==
+           PNE_MENU_NONE);
+    assert(pne_menu_input_sample_at(&rep, &b, b.down, 1430) ==
+           PNE_MENU_DOWN);
+    assert(pne_menu_input_sample_at(&rep, &b, 0, 1500) ==
+           PNE_MENU_NONE);
+    assert(pne_menu_input_sample_at(&rep, &b, b.confirm, 1600) ==
+           PNE_MENU_CONFIRM);
+    assert(pne_menu_input_sample_at(&rep, &b, b.confirm, 3000) ==
+           PNE_MENU_NONE);
+    // Seed on (re)connect: a button already held in the
+    // first connected sample (the Cross that launched the
+    // app) must not fire; release + press fires normally,
+    // and a seeded direction does not auto-repeat.
+    PneMenuInput seeded{};
+    pne_menu_input_seed(&seeded, b.confirm | b.down);
+    assert(pne_menu_input_sample_at(&seeded, &b,
+                                    b.confirm | b.down, 100) ==
+           PNE_MENU_NONE);
+    assert(pne_menu_input_sample_at(&seeded, &b, b.down, 5000) ==
+           PNE_MENU_NONE);
+    assert(pne_menu_input_sample_at(&seeded, &b, 0, 5100) ==
+           PNE_MENU_NONE);
+    assert(pne_menu_input_sample_at(&seeded, &b, b.confirm,
+                                    5200) == PNE_MENU_CONFIRM);
+    pne_menu_input_seed(nullptr, b.down);  // no crash
+    // Repeat never bursts: a long gap (save/flip stall while
+    // held) yields one repeat, then the normal 80 ms cadence.
+    PneMenuInput gap{};
+    assert(pne_menu_input_sample_at(&gap, &b, b.left, 0) ==
+           PNE_MENU_LEFT);
+    assert(pne_menu_input_sample_at(&gap, &b, b.left, 10000) ==
+           PNE_MENU_LEFT);
+    assert(pne_menu_input_sample_at(&gap, &b, b.left, 10040) ==
+           PNE_MENU_NONE);
+    assert(pne_menu_input_sample_at(&gap, &b, b.left, 10080) ==
+           PNE_MENU_LEFT);
+    // Switching held direction replaces the repeat target;
+    // the released direction never repeats afterwards.
+    PneMenuInput sw{};
+    assert(pne_menu_input_sample_at(&sw, &b, b.down, 0) ==
+           PNE_MENU_DOWN);
+    assert(pne_menu_input_sample_at(&sw, &b, b.down | b.up,
+                                    100) == PNE_MENU_UP);
+    assert(pne_menu_input_sample_at(&sw, &b, b.up, 449) ==
+           PNE_MENU_NONE);
+    assert(pne_menu_input_sample_at(&sw, &b, b.up, 450) ==
+           PNE_MENU_UP);
+    // Back/tabs never repeat, however long held.
+    PneMenuInput once{};
+    assert(pne_menu_input_sample_at(&once, &b, b.back, 0) ==
+           PNE_MENU_BACK);
+    assert(pne_menu_input_sample_at(&once, &b, b.back, 5000) ==
+           PNE_MENU_NONE);
+    assert(pne_menu_input_sample_at(&once, &b, 0, 5100) ==
+           PNE_MENU_NONE);
+    assert(pne_menu_input_sample_at(&once, &b, b.tab_next,
+                                    5200) == PNE_MENU_TAB_NEXT);
+    assert(pne_menu_input_sample_at(&once, &b, b.tab_next,
+                                    9000) == PNE_MENU_NONE);
     // Menu-first launch: install once, then menu only; a
     // missing marker/copy reinstalls, an incomplete
     // plugins.ini is repaired without recopying the PRX.
