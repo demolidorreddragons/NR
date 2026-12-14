@@ -30,9 +30,16 @@ typedef struct PneDescriptorProofInput {
   uint32_t mismatches;
   uint64_t descriptor_table_addr;
 } PneDescriptorProofInput;
+// 0.26: sceGnmSubmitDone is never called from the hook
+// (sync on the game thread froze Up+X); done_result stays
+// NOT_RUN and the GPU-written fence label is the completion
+// proof. A real done failure (other nonzero) still blocks.
+#define PNE_DESCRIPTOR_DONE_NOT_RUN 0x7fffffff
 static inline int pne_descriptor_qualified(
     const PneDescriptorProofInput* in) {
-  return in && in->submit_result == 0 && in->done_result == 0 &&
+  return in && in->submit_result == 0 &&
+         (in->done_result == 0 ||
+          in->done_result == PNE_DESCRIPTOR_DONE_NOT_RUN) &&
          in->fence_label_seen && in->pixels_checked == 4096u &&
          in->mismatches == 0 && in->descriptor_table_addr != 0 &&
          in->descriptor_table_addr + 16u <= 0x100000000ull;
@@ -44,7 +51,9 @@ static inline const char* pne_descriptor_proof_blocker(
     const PneDescriptorProofInput* in) {
   if (!in) return "descriptor_proof_input_missing";
   if (in->submit_result != 0) return "descriptor_submit_failed";
-  if (in->done_result != 0) return "descriptor_submit_done_failed";
+  if (in->done_result != 0 &&
+      in->done_result != PNE_DESCRIPTOR_DONE_NOT_RUN)
+    return "descriptor_submit_done_failed";
   if (!in->fence_label_seen) return "descriptor_fence_label_missing";
   if (in->pixels_checked != 4096u)
     return "descriptor_pixels_incomplete";

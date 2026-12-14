@@ -51,15 +51,15 @@ assert "-lScePad" not in build and "-lSceUserService" not in build
 assert "check_eboot_imports.py" in build
 assert 'sfo TITLE Utf8 128 "DLSZIKA experimental $EXPERIMENTAL_VERSION"' in build
 assert 'PKG_FILENAME="DLSZIKA-experimental-${EXPERIMENTAL_VERSION}.pkg"' in build
-assert 'APP_VERSION="${APP_VERSION:-01.20}"' in build
-assert (ROOT / "PKG_BUILD_NUMBER").read_text().strip() == "025"
+assert 'APP_VERSION="${APP_VERSION:-01.21}"' in build
+assert (ROOT / "PKG_BUILD_NUMBER").read_text().strip() == "026"
 
 menu = (ROOT / "installer/menu_app.cpp").read_text()
 for token in ('load_module("libScePad.sprx")',
               'load_module("libSceUserService.sprx")',
               'load_module("libkernel.sprx")',
               'menu_exit(9, "runtime_resolve")',
-              "DLSZIKA experimental 0.25"):
+              "DLSZIKA experimental 0.26"):
     assert token in menu, token
 # No direct calls remain outside the dlsym name strings.
 for call in ("scePadInit(", "scePadOpen(", "scePadReadState(",

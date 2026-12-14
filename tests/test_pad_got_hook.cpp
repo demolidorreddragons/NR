@@ -16,7 +16,13 @@ int main() {
   data[9] = target;
 
   uintptr_t out[4] = {};
+  // Only RELRO (prot==1) is patchable; RW is refused.
   PneGotSegment rw{(uintptr_t)data, sizeof(data), 1 | 2};
+  assert(pne_got_scan_segment(&rw, target, out, 4, 0) == 0);
+  assert(!pne_got_segment_patchable(1 | 2));
+  assert(!pne_got_segment_patchable(1 | 4));
+  assert(pne_got_segment_patchable(1));
+  rw.prot = 1;
   uint32_t found = pne_got_scan_segment(&rw, target, out, 4, 0);
   assert(found == 2);
   assert(out[0] == (uintptr_t)&data[2]);
@@ -39,7 +45,17 @@ int main() {
   // Null/zero inputs find nothing.
   assert(pne_got_scan_segment(nullptr, target, out, 4, 0) == 0);
   assert(pne_got_scan_segment(&rw, 0, out, 4, 0) == 0);
-  PneGotSegment empty{0, 0, 1 | 2};
+  PneGotSegment empty{0, 0, 1};
   assert(pne_got_scan_segment(&empty, target, out, 4, 0) == 0);
+  // Module exclusion + cache slot revalidation predicates.
+  assert(pne_got_module_excluded("libScePad.sprx"));
+  assert(pne_got_module_excluded("libkernel.sprx"));
+  assert(pne_got_module_excluded(nullptr));
+  assert(!pne_got_module_excluded("eboot.bin"));
+  PneGotSegment relro{(uintptr_t)data, sizeof(data), 1};
+  assert(pne_got_slot_in_segment(&relro, (uintptr_t)&data[2]));
+  assert(!pne_got_slot_in_segment(&relro, (uintptr_t)data - 8));
+  relro.prot = 1 | 2;
+  assert(!pne_got_slot_in_segment(&relro, (uintptr_t)&data[2]));
   return 0;
 }

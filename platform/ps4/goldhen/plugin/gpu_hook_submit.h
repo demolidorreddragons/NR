@@ -26,8 +26,10 @@ extern "C" {
 //   SetCsShader/DispatchDirect encoding), surface fill,
 //   label zero. The hook only reads atomics, queries
 //   AreSubmitsAllowed, and on a positive answer issues the
-//   evidenced sceGnmSubmitCommandBuffers + sceGnmSubmitDone
-//   pair for our own arena DCB. No allocation, no mutex, no
+//   sceGnmSubmitCommandBuffers for our own arena DCB.
+//   sceGnmSubmitDone is never called from the hook (0.26:
+//   sync on the game thread froze Up+X); the fence label
+//   is the completion proof. No allocation, no mutex, no
 //   bridge call, no klog, no label polling in the hook, so
 //   the flip path cannot stall on this probe.
 // - Single-flight: the hook must CAS armed -> claimed
@@ -41,11 +43,12 @@ extern "C" {
 //   the load (the DCB may have reached the GPU; never
 //   retry it). Expiry without a submit may re-arm a
 //   bounded number of times (nothing was submitted).
-// - Two stages, in order: fence-only DCB first; the
-//   enhance dispatch arms only after the input thread saw
-//   the fence label the GPU wrote (same per-load proof the
-//   bridge prepare gate already requires). Label polling
-//   and surface verification stay on the input thread.
+// - Two stages, in order: fence-only DCB first (Up+X arms
+//   fence only); the enhance dispatch arms only after the
+//   input thread saw the fence label AND the explicit
+//   exact-token opt-in is present (default off, 0.26).
+//   Label polling and surface verification stay on the
+//   input thread.
 // - The DCB writes only our own arena (label + 64x64
 //   self-test surface). No title/display buffer is read or
 //   written; no ABI beyond the already-imported GNM calls
@@ -116,6 +119,14 @@ static inline int pne_gpu_hook_arm_fence(uint32_t state,
   return 1;
 }
 
+// Enhance may arm only behind fence proof + explicit
+// opt-in token (default off). Display dispatch shares the
+// same opt-in (gpu_display_enhance.h).
+static inline int pne_gpu_hook_may_arm_enhance(
+    int opt_in, int fence_proven) {
+  return opt_in && fence_proven;
+}
+
 static inline int pne_gpu_hook_arm_enhance(
     uint32_t state, int fence_proven, int expired_was_enhance,
     uint32_t* next) {
@@ -159,12 +170,11 @@ static inline int pne_gpu_hook_claim(uint32_t state,
   return 1;
 }
 
-// Submit outcome (hook, right after the submit pair). A
+// Submit outcome (hook, right after the submit). A
 // nonzero submit result is terminal: the DCB may have
-// reached the GPU, so it is never resubmitted. SubmitDone
-// failure alone does not fail the stage -- the label the
-// input thread polls is the verdict -- but it is recorded
-// by the caller and logged.
+// reached the GPU, so it is never resubmitted. No
+// SubmitDone is issued; the label the input thread polls
+// is the verdict.
 static inline int pne_gpu_hook_on_submit(uint32_t state,
                                          int32_t submit_result,
                                          uint32_t* next) {

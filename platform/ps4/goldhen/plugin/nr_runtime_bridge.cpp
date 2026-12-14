@@ -258,6 +258,12 @@ struct BridgeState {
   std::uint64_t diag_bubble_skips = 0;
   std::uint64_t diag_prebuild_runs = 0;
   bool menu_cpu_disabled = false;
+  // Overlay session count (1-based once begun) + epoch:
+  // epoch bumps on every session begin/end/reset so a draw
+  // or prebuild that started in a dead session cannot apply
+  // marks/latches/diag into the next one (0.26).
+  std::uint32_t overlay_sessions = 0;
+  std::uint64_t session_epoch = 0;
   const char* diag_menu_blocker = "menu_closed";
   const char* diag_bubble_blocker = "none";
   PneOverlayCostModel bubble_cost = pne_overlay_cost_init();
@@ -334,8 +340,17 @@ struct StateLock {
 // thread); no path takes cache -> state.
 pthread_mutex_t g_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 struct CacheLock {
-  CacheLock() { pthread_mutex_lock(&g_cache_mutex); }
-  ~CacheLock() { pthread_mutex_unlock(&g_cache_mutex); }
+  bool locked;
+  // Flip thread try-locks (0.26): a cold prebuild build on
+  // the input thread must never block a flip; the frame is
+  // skipped as cache_busy instead. Prebuild/reset block.
+  explicit CacheLock(bool try_only = false)
+      : locked(try_only
+                   ? pthread_mutex_trylock(&g_cache_mutex) == 0
+                   : (pthread_mutex_lock(&g_cache_mutex), true)) {}
+  ~CacheLock() {
+    if (locked) pthread_mutex_unlock(&g_cache_mutex);
+  }
   CacheLock(const CacheLock&) = delete;
   CacheLock& operator=(const CacheLock&) = delete;
 };
@@ -363,15 +378,25 @@ FpsOverlay update_fps_overlay(std::uint64_t title_key,
 // Fresh overlay session (maybe a different title): requalify
 // the layout and restart the enhance budget tiny.
 void begin_overlay_session() {
-  g_state.layout_locked = false;
-  g_state.layout_winner = PNE_NR_LAYOUT_NONE;
-  g_state.layout_streak = 0;
+  ++g_state.overlay_sessions;
+  ++g_state.session_epoch;
+  // Keep a locked layout across sessions (0.26): scoring
+  // under the state lock on every Up+X was part of the
+  // freeze; decide_layout revalidates the surface and only
+  // rescores when geometry/format actually changed.
+  if (!g_state.layout_locked) {
+    g_state.layout_winner = PNE_NR_LAYOUT_NONE;
+    g_state.layout_streak = 0;
+  }
   g_state.layout_fast_scores = 0;
   g_state.enhance_budget = kEnhanceInitialPx;
   g_state.enhance_cursor = 0;
-  // A fresh overlay session retries the CPU menu draw; the
-  // blown-budget latch is per session, not per load.
-  g_state.menu_cpu_disabled = false;
+  // Blown-budget latch: reset only once the menu cost model
+  // is calibrated (then the budget decision refuses safely).
+  // Resetting it uncalibrated repeated the unbounded first
+  // blit every session (0.26).
+  if (g_state.menu_cost.calibrated)
+    g_state.menu_cpu_disabled = false;
 }
 
 // Observe-only pacing evidence, recorded regardless of gates.
@@ -501,41 +526,49 @@ DisplayGpuMode gpu_for_winner(int winner) {
 // the surface and would corrupt the smoothness scores. A
 // blocked layout defers only the bubble. Linear surfaces
 // need no detection (offset math ignores the GPU mode).
-LayoutDecision decide_layout(const DisplaySurface& surf,
-                             const std::uint8_t* buffer,
-                             std::uint64_t buffer_bytes) {
+// 0.26: scoring (~222k offset computations) never runs
+// under the state lock. layout_plan_locked (lock held)
+// decides locked/throttled/score-needed and reserves the
+// throttle slot; the caller scores with no lock held, then
+// layout_apply_score_locked (lock held, epoch revalidated
+// by the caller) folds the scores into streak/lock state.
+struct LayoutPlan {
+  bool score = false;
+  LayoutDecision decision{true, DisplayGpuMode::neo};
+};
+LayoutPlan layout_plan_locked(const DisplaySurface& surf) {
   if (surf.tiling_mode != 0)
-    return LayoutDecision{false, DisplayGpuMode::neo};
+    return LayoutPlan{false, LayoutDecision{false, DisplayGpuMode::neo}};
   if (g_state.layout_locked &&
       same_surface(g_state.locked_surface, surf)) {
-    // Locked: no more scoring cost in the hook, bubble draws
-    // through the proven layout every flip.
-    return LayoutDecision{false, gpu_for_winner(g_state.layout_winner)};
+    // Locked: no more scoring cost, bubble draws through
+    // the proven layout every flip.
+    return LayoutPlan{false, LayoutDecision{
+        false, gpu_for_winner(g_state.layout_winner)}};
   }
   g_state.layout_locked = false;
   // Throttled scoring (see kLayoutScoreEvery): the layout
   // depends only on surface+GPU, so score at most once per
   // kLayoutScoreEvery unlocked attempts. A non-scored attempt
   // defers the bubble and pauses the streak; it must not
-  // reset it (an ambiguous frame pauses since 2d26ce1, and a
-  // skipped sample is weaker evidence than an ambiguous one).
-  // Menu open: score every flip until lock or the fast-score
-  // cap (kMenuLayoutFastScores), so the menu the user just
-  // asked for draws within ~3 flips instead of ~31.
+  // reset it. Menu open: score every flip until lock or the
+  // fast-score cap (kMenuLayoutFastScores).
   const bool fast_score =
       g_state.menu.open &&
       g_state.layout_fast_scores < kMenuLayoutFastScores;
   if (!fast_score &&
       ++g_state.layout_score_calls % kLayoutScoreEvery != 1) {
     g_state.diag_reason = PNE_NR_REASON_LAYOUT_STREAK;
-    return LayoutDecision{true, gpu_for_winner(g_state.layout_winner)};
+    return LayoutPlan{false, LayoutDecision{
+        true, gpu_for_winner(g_state.layout_winner)}};
   }
   if (fast_score) ++g_state.layout_fast_scores;
   ++g_state.diag_layout_scores;
-  const std::uint64_t score_base = display_layout_score(
-      surf, DisplayGpuMode::base, buffer, buffer_bytes);
-  const std::uint64_t score_neo = display_layout_score(
-      surf, DisplayGpuMode::neo, buffer, buffer_bytes);
+  return LayoutPlan{true, LayoutDecision{true, DisplayGpuMode::neo}};
+}
+LayoutDecision layout_apply_score_locked(
+    const DisplaySurface& surf, std::uint64_t score_base,
+    std::uint64_t score_neo) {
   g_state.diag_score_base = score_base;
   g_state.diag_score_neo = score_neo;
   constexpr std::uint64_t kInvalidScore = ~std::uint64_t{0};
@@ -550,13 +583,9 @@ LayoutDecision decide_layout(const DisplaySurface& surf,
   const std::uint64_t lose = winner == PNE_NR_LAYOUT_NEO ? score_base
                                                          : score_neo;
   // Fail-closed but attainable: winner must beat the loser by
-  // >1.5% on 3 consistent flips. Device evidence 2026-12-09:
-  // score_base=80 score_neo=60 (25% margin, winner=neo) yet
-  // streak=1 and no bubble: any ambiguous/opposite frame
-  // reset the streak, so under motion it never reached 3.
-  // Now an ambiguous frame only pauses the streak; only a
-  // clear opposite winner restarts it. Pure noise (~0.3%
-  // separation) still never accumulates a streak.
+  // >1.5% on 3 consistent flips; an ambiguous frame only
+  // pauses the streak, only a clear opposite winner restarts
+  // it. Pure noise (~0.3% separation) never locks.
   if (lose == 0 ||
       win * kLayoutMarginWinScale > lose * kLayoutMarginLoseScale) {
     g_state.diag_reason = PNE_NR_REASON_LAYOUT_AMBIGUOUS;
@@ -571,7 +600,6 @@ LayoutDecision decide_layout(const DisplaySurface& surf,
   if (g_state.layout_streak >= kLayoutStreakToLock) {
     g_state.layout_locked = true;
     g_state.locked_surface = surf;
-    // Bubble draws on this same flip (caller continues).
     return LayoutDecision{false, gpu_for_winner(winner)};
   }
   g_state.diag_reason = PNE_NR_REASON_LAYOUT_STREAK;
@@ -850,8 +878,12 @@ std::uint64_t menu_state_key(const RenderMenuState& menu) noexcept {
   mix(static_cast<std::uint8_t>(menu.tab));
   mix(menu.per_game_list_open ? 1 : 0);
   mix(menu.per_game_cursor);
-  mix(menu.per_game_count);
-  for (std::uint32_t i = 0; i < menu.per_game_count; ++i)
+  const std::uint32_t per_game_count =
+      menu.per_game_count < kMaxTitleRenderConfigs
+          ? menu.per_game_count
+          : static_cast<std::uint32_t>(kMaxTitleRenderConfigs);
+  mix(per_game_count);
+  for (std::uint32_t i = 0; i < per_game_count; ++i)
     mix(menu.per_game_keys[i]);
   mix(menu.title_editor_open ? 1 : 0);
   mix(menu.title_editor_cursor);
@@ -1155,6 +1187,8 @@ struct OverlayDrawSnapshot {
   OverlayBufferMark mark{};
   bool force = false;
   bool menu_cpu_disabled = false;
+  std::uint32_t session = 0;
+  std::uint64_t epoch = 0;
   PneOverlayCostModel bubble_cost = pne_overlay_cost_init();
   PneOverlayCostModel menu_cost = pne_overlay_cost_init();
 };
@@ -1171,6 +1205,13 @@ struct OverlayDrawResult {
   bool bubble_failed = false;
   bool menu_failed = false;
   bool menu_budget_blown = false;
+  bool menu_slice_blitted = false;
+  std::uint32_t menu_slice_written = 0;
+  std::uint32_t menu_slice_us = 0;
+  std::uint32_t menu_slice_alpha_px = 0;
+  std::uint32_t menu_slice_opaque_px = 0;
+  std::uint32_t menu_slice_spans = 0;
+  bool cache_busy = false;
   BubbleDisplayedValues bubble_shown_drawn{};
   std::uint32_t menu_alpha_px = 0;
   std::uint32_t menu_opaque_px = 0;
@@ -1228,7 +1269,8 @@ OverlayDrawResult blit_overlay_snapshot(
   in.menu_spans = menu_ready ? g_menu_blit_cache.span_count : 0;
   in.bubble_cost = &snap.bubble_cost;
   in.menu_cost = &snap.menu_cost;
-  const PneOverlayDrawDecision decision = pne_overlay_decide(&in);
+  in.session = snap.session;
+  PneOverlayDrawDecision decision = pne_overlay_decide(&in);
   r.menu_est_us =
       decision.menu_est_us > 0xffffffffull
           ? 0xffffffffu
@@ -1256,11 +1298,73 @@ OverlayDrawResult blit_overlay_snapshot(
       r.bubble_shown_drawn = g_bubble_blit_cache.shown;
     }
   }
-  // Menu second, refused whole by the decision above.
+  // Menu second: re-decide with real post-bubble time
+  // (0.26). The pre-bubble decision must not authorize a
+  // menu blit whose deadline the bubble already consumed.
+  in.now_us = now_us ? now_us() : in.now_us;
+  decision = pne_overlay_decide(&in);
+  r.menu_est_us =
+      decision.menu_est_us > 0xffffffffull
+          ? 0xffffffffu
+          : static_cast<std::uint32_t>(decision.menu_est_us);
+  r.menu_blocker = decision.menu_blocker;
   if (snap.menu_open && !menu_needed) {
     r.menu_mark_skip = true;
     r.menu_written = snap.mark.menu_pixels;
     r.menu_blocker = "none";
+  } else if (decision.draw_menu_slice) {
+    // Calibration band slice: first spans (banded build
+    // order = top bands) up to the pixel cap. Measured by
+    // the caller into the cost model; never marked drawn.
+    if (g_menu_blit_cache.max_end > snap.buffer_bytes) {
+      r.menu_failed = true;
+      r.menu_blocker = "menu_buffer_too_small";
+    } else {
+      std::uint32_t slice_spans = 0;
+      std::uint64_t slice_px = 0;
+      while (slice_spans < g_menu_blit_cache.span_count &&
+             slice_px + g_menu_blit_cache.spans[slice_spans].count <=
+                 PNE_OVERLAY_MENU_SLICE_PX) {
+        slice_px += g_menu_blit_cache.spans[slice_spans].count;
+        ++slice_spans;
+      }
+      if (slice_spans == 0) {
+        r.menu_blocker = "menu_slice_empty";
+      } else {
+        const std::uint64_t t0 = now_us ? now_us() : 0;
+        const std::uint32_t w =
+            display_overlay_draw_sorted_spans_unchecked(
+                snap.buffer, g_menu_blit_cache.spans, slice_spans);
+        r.menu_slice_us = elapsed_us(now_us, t0);
+        r.menu_us = r.menu_slice_us;
+        if (!w || w != slice_px) {
+          r.menu_failed = true;
+          r.menu_blocker = "menu_slice_blit_failed";
+        } else {
+          r.menu_slice_blitted = true;
+          r.menu_slice_written = w;
+          r.menu_slice_spans = slice_spans;
+          for (std::uint32_t i = 0; i < slice_spans; ++i) {
+            if (g_menu_blit_cache.spans[i].alpha == 255)
+              r.menu_slice_opaque_px +=
+                  g_menu_blit_cache.spans[i].count;
+            else
+              r.menu_slice_alpha_px +=
+                  g_menu_blit_cache.spans[i].count;
+          }
+          r.menu_blocker =
+              "menu_uncalibrated_slice_calibrating";
+          const std::uint64_t finish = now_us ? now_us() : 0;
+          if (now_us && pne_overlay_menu_budget_blown(
+                            r.menu_slice_us, finish,
+                            budget.deadline_us)) {
+            r.menu_budget_blown = true;
+            r.menu_blocker =
+                "menu_budget_blown_session_disabled";
+          }
+        }
+      }
+    }
   } else if (decision.draw_menu) {
     if (g_menu_blit_cache.max_end > snap.buffer_bytes) {
       r.menu_failed = true;
@@ -1302,16 +1406,15 @@ extern "C" {
 void pne_nr_runtime_reset(void) {
   StateLock lock;
   fg_scratch_free();
+  const std::uint64_t epoch = g_state.session_epoch + 1;
   g_state = BridgeState{};
+  g_state.session_epoch = epoch;
   sync_menu_open_mirror();
   // The bubble caches live outside BridgeState (globals); a
   // reset that left them would keep drawing a stale raster
   // while diag_raster_runs restarts at 0. Both rebuild on
   // demand from their keys, so clearing them is exact.
-  g_bubble_raster_valid = false;
-  g_bubble_expected_written = 0;
-  g_bubble_raster_generation = 0;
-  g_bubble_raster_key = BubbleRasterKey{};
+  // (cache globals cleared under CacheLock below)
   // Never assign BubbleBlitCache{} here: the writes array
   // is ~778 KiB, so the value-initialized temporary lives
   // on the caller's stack and overflowed plugin_load
@@ -1319,6 +1422,13 @@ void pne_nr_runtime_reset(void) {
   // the validity fields is exact: rebuild is key-driven
   // and overwrites count/writes before any use.
   CacheLock cache_lock;
+  // 0.26: every cache-guarded global clears inside the
+  // cache lock, never before it (a concurrent blit/prebuild
+  // could observe torn raster state).
+  g_bubble_raster_valid = false;
+  g_bubble_expected_written = 0;
+  g_bubble_raster_generation = 0;
+  g_bubble_raster_key = BubbleRasterKey{};
   g_bubble_blit_cache.valid = false;
   g_menu_blit_cache.valid = false;
   g_menu_blit_cache.span_count = 0;
@@ -1344,6 +1454,7 @@ void pne_nr_runtime_force_off(void) {
   sync_menu_open_mirror();
   g_state.bubble_write_authorized = false;
   g_state.diag_reason = PNE_NR_REASON_OVERLAY_OFF;
+  ++g_state.session_epoch;
   clear_overlay_marks();
 }
 
@@ -1426,6 +1537,7 @@ uint32_t pne_nr_runtime_combo_sample(int combo_held,
     } else {
       g_state.menu.open = false;
       g_state.menu.themes_open = false;
+      ++g_state.session_epoch;
       clear_overlay_marks();
     }
   }
@@ -1495,19 +1607,34 @@ PneNrFgLayoutEvidence pne_nr_runtime_fg_layout_probe(
     const void* buffer, uint64_t buffer_bytes,
     int32_t pixel_format, int32_t tiling_mode, uint32_t width,
     uint32_t height, uint32_t pitch, int identity_proven) {
-  StateLock lock;
   const DisplaySurface surf{pixel_format, tiling_mode, width,
                             height, pitch};
-  PneNrFgLayoutEvidence out = fg_layout_evidence_locked(surf);
-  if (out.proven || !identity_proven || !buffer ||
-      !display_surface_qualified(surf) || tiling_mode != 0)
-    return out;
-  // Same throttled streak scoring as the bubble path, but
-  // reachable without the bubble gate: FG layout evidence
-  // must not depend on bubble draw authorization.
-  (void)decide_layout(
-      surf, static_cast<const std::uint8_t*>(buffer),
-      buffer_bytes);
+  LayoutPlan plan;
+  std::uint64_t epoch = 0;
+  {
+    StateLock lock;
+    PneNrFgLayoutEvidence out = fg_layout_evidence_locked(surf);
+    if (out.proven || !identity_proven || !buffer ||
+        !display_surface_qualified(surf) || tiling_mode != 0)
+      return out;
+    plan = layout_plan_locked(surf);
+    epoch = g_state.session_epoch;
+  }
+  if (!plan.score) {
+    StateLock lock;
+    return fg_layout_evidence_locked(surf);
+  }
+  // Score with no lock held (0.26); apply only if the
+  // session did not change under us.
+  const std::uint64_t score_base = display_layout_score(
+      surf, DisplayGpuMode::base,
+      static_cast<const std::uint8_t*>(buffer), buffer_bytes);
+  const std::uint64_t score_neo = display_layout_score(
+      surf, DisplayGpuMode::neo,
+      static_cast<const std::uint8_t*>(buffer), buffer_bytes);
+  StateLock lock;
+  if (epoch == g_state.session_epoch)
+    (void)layout_apply_score_locked(surf, score_base, score_neo);
   return fg_layout_evidence_locked(surf);
 }
 
@@ -1674,7 +1801,8 @@ uint32_t pne_nr_runtime_gpu_probe_report(
   // earlier in this load survives the probe re-evaluation.
   if (from_c_bool(result->submitted_from_hook) &&
       steps.label_seen && steps.submit_result == 0 &&
-      steps.submit_done_result == 0)
+      (steps.submit_done_result == 0 ||
+       steps.submit_done_result == kGpuProbeStepNotRun))
     g_state.hook_submit_proven = true;
   steps.descriptor_qualified = g_state.descriptor_qualified;
   steps.hook_submit_proven = g_state.hook_submit_proven;
@@ -1907,7 +2035,9 @@ uint32_t pne_nr_runtime_gpu_enhance_selftest_report(
   // pne_descriptor_qualified): any deviation leaves the
   // descriptor bit set, named in the plan.
   const bool qualified = submit_result == 0 &&
-      done_result == 0 && from_c_bool(label_seen) &&
+      (done_result == 0 ||
+       done_result == kGpuProbeStepNotRun) &&
+      from_c_bool(label_seen) &&
       pixels_checked == kEnhanceSelfTestPixels &&
       mismatches == 0 && descriptor_table_addr != 0 &&
       descriptor_table_addr + 16u <= 0x100000000ull;
@@ -2221,16 +2351,25 @@ int pne_nr_runtime_overlay_on(void) {
 // thread. build_inline=false is the flip-thread entry: it
 // only blits caches prebuilt by the input thread, bubble
 // first and decoupled, under the budget/deadline decision.
+// 0.26: layout scoring runs with no lock held, the cache
+// lock is try-only on this path (cache_busy skip, never a
+// blocked flip), and marks/latches apply only if the
+// session epoch is unchanged after the blit.
 static uint32_t draw_overlay_impl(
     void* buffer, uint64_t buffer_bytes, int32_t pixel_format,
     int32_t tiling_mode, uint32_t width, uint32_t height,
     uint32_t pitch, uint32_t frame_time_us, uint64_t event_us,
     PneNrClockUsFn now_us, const PneNrOverlayDrawBudget& budget,
     bool build_inline) {
-  // t0 BEFORE the state lock: lock wait is part of the
-  // scanout race. draw_last/max stamp on EVERY return path.
   const std::uint64_t draw_t0 = now_us ? now_us() : 0;
+  const DisplaySurface surf{pixel_format, tiling_mode, width,
+                            height, pitch};
   OverlayDrawSnapshot snap;
+  snap.surf = surf;
+  snap.buffer = static_cast<std::uint8_t*>(buffer);
+  snap.buffer_bytes = buffer_bytes;
+  snap.height = height;
+  LayoutPlan plan;
   {
     StateLock lock;
     ++g_state.diag_attempts;
@@ -2267,40 +2406,48 @@ static uint32_t draw_overlay_impl(
       return finish_locked(0);
     }
     if (!g_state.bubble_write_authorized) {
-      // Fail-closed before any display read/write: layout
-      // scoring reads the surface and the composite writes
-      // it; neither may touch a buffer whose displayed
-      // identity is unproven.
       g_state.diag_reason =
           PNE_NR_REASON_DISPLAY_IDENTITY_UNPROVEN;
       return finish_locked(0);
     }
-    const DisplaySurface surf{pixel_format, tiling_mode, width,
-                              height, pitch};
     if (!display_surface_qualified(surf)) {
       g_state.diag_reason = PNE_NR_REASON_SURFACE_UNQUALIFIED;
       return finish_locked(0);
     }
-    // A truncated buffer must fail even when the redraw mark
-    // would skip both blits.
     if (buffer_bytes < display_surface_bytes(surf)) {
       g_state.diag_reason = PNE_NR_REASON_DRAW_WROTE_NOTHING;
       return finish_locked(0);
     }
-    std::uint8_t* pixels = static_cast<std::uint8_t*>(buffer);
-    // Layout first (throttled scoring, locks), then the
-    // disabled CPU enhance pass, then snapshot. No raster,
-    // span build or blit happens under this lock on the
-    // flip path.
-    const LayoutDecision layout =
-        decide_layout(surf, pixels, buffer_bytes);
-    run_enhance_pass(surf, pixels, buffer_bytes, now_us);
-    if (layout.blocked) return finish_locked(0);
-    snap.surf = surf;
+    snap.epoch = g_state.session_epoch;
+    snap.session = g_state.overlay_sessions;
+    plan = layout_plan_locked(surf);
+    if (!plan.score && plan.decision.blocked)
+      return finish_locked(0);
+  }
+  LayoutDecision layout = plan.decision;
+  if (plan.score) {
+    // Score with NO lock held (0.26): the state lock must
+    // never be held across ~222k offset computations on
+    // the Up+X path.
+    const std::uint64_t score_base = display_layout_score(
+        surf, DisplayGpuMode::base, snap.buffer, buffer_bytes);
+    const std::uint64_t score_neo = display_layout_score(
+        surf, DisplayGpuMode::neo, snap.buffer, buffer_bytes);
+    StateLock lock;
+    if (snap.epoch != g_state.session_epoch ||
+        !g_state.overlay_on)
+      return 0;  // session changed while scoring
+    layout = layout_apply_score_locked(surf, score_base,
+                                       score_neo);
+    if (layout.blocked) return 0;
+  }
+  {
+    StateLock lock;
+    if (snap.epoch != g_state.session_epoch ||
+        !g_state.overlay_on)
+      return 0;
+    run_enhance_pass(surf, snap.buffer, buffer_bytes, now_us);
     snap.gpu = layout.gpu;
-    snap.buffer = pixels;
-    snap.buffer_bytes = buffer_bytes;
-    snap.height = height;
     snap.overlay = bubble_overlay_for_draw(frame_time_us);
     snap.shown = fps_bubble_displayed_values(snap.overlay);
     snap.menu_open = g_state.menu.open;
@@ -2315,26 +2462,33 @@ static uint32_t draw_overlay_impl(
     snap.menu_cpu_disabled = g_state.menu_cpu_disabled;
     snap.bubble_cost = g_state.bubble_cost;
     snap.menu_cost = g_state.menu_cost;
-    // Bubble geometry diag names what will draw.
     std::uint32_t d =
         height * snap.shown.diameter_permille / 1000;
     if (d < 8) d = 8;
     g_state.diag_bubble_diameter_px = d;
     g_state.diag_bubble_frame_height_px = height;
   }
-  // Blit without the state lock (cache lock only): menu
-  // navigation/combo sampling can never stall behind the
-  // panel blend, and the blend cannot stall them.
+  // Blit without the state lock; cache lock is try-only so
+  // a cold prebuild on the input thread skips this frame
+  // (cache_busy) instead of blocking the flip thread.
   OverlayDrawResult result;
   {
-    CacheLock cache_lock;
-    result = blit_overlay_snapshot(snap, build_inline, budget,
-                                   now_us);
+    CacheLock cache_lock(true);
+    if (!cache_lock.locked) {
+      result.cache_busy = true;
+      result.bubble_blocker = "cache_busy";
+      result.menu_blocker =
+          snap.menu_open ? "cache_busy" : "menu_closed";
+    } else {
+      result = blit_overlay_snapshot(snap, build_inline, budget,
+                                     now_us);
+    }
   }
   const std::uint32_t total =
       result.bubble_written + result.menu_written;
   {
     StateLock lock;
+    if (snap.epoch != g_state.session_epoch) return total;
     g_state.diag_raster_runs += result.build.raster_runs;
     if (result.build.raster_us)
       g_state.diag_raster_us = result.build.raster_us;
@@ -2361,6 +2515,14 @@ static uint32_t draw_overlay_impl(
           result.menu_opaque_px, result.menu_spans,
           result.menu_us);
     }
+    if (result.menu_slice_blitted) {
+      // The capped slice is the calibration sample for the
+      // whole-menu estimate; it never marks the buffer.
+      pne_overlay_cost_calibrate(
+          &g_state.menu_cost, result.menu_slice_alpha_px,
+          result.menu_slice_opaque_px, result.menu_slice_spans,
+          result.menu_slice_us);
+    }
     if (result.bubble_mark_skip) ++g_state.diag_redraw_skips;
     if (result.menu_mark_skip) ++g_state.diag_redraw_skips;
     if (!result.bubble_written && !result.bubble_mark_skip)
@@ -2379,9 +2541,6 @@ static uint32_t draw_overlay_impl(
     }
     if (result.menu_budget_blown)
       g_state.menu_cpu_disabled = true;
-    // Marks update only for what actually landed (or was
-    // already present): a refused menu keeps its mark clear
-    // so a later eligible flip redraws it whole.
     if (OverlayBufferMark* mark = overlay_mark_for(buffer)) {
       if (result.bubble_written) {
         mark->bubble_valid = true;
@@ -2400,7 +2559,7 @@ static uint32_t draw_overlay_impl(
       mark->surf = snap.surf;
       mark->gpu = snap.gpu;
     }
-    g_state.diag_blit_cached = 1;
+    g_state.diag_blit_cached = result.cache_busy ? 0 : 1;
     g_state.diag_written_last = total;
     if (result.bubble_written) {
       g_state.diag_reason = PNE_NR_REASON_DRAWN;
@@ -2484,6 +2643,8 @@ int pne_nr_runtime_overlay_prebuild(
     snap.menu = g_state.menu;
     snap.menu_key = snap.menu_open ? menu_state_key(snap.menu) : 0;
     snap.menu_cpu_disabled = g_state.menu_cpu_disabled;
+    snap.session = g_state.overlay_sessions;
+    snap.epoch = g_state.session_epoch;
   }
   OverlayBuildTiming timing;
   bool bubble_ok = false;
@@ -2499,6 +2660,7 @@ int pne_nr_runtime_overlay_prebuild(
   }
   {
     StateLock lock;
+    if (snap.epoch != g_state.session_epoch) return 0;
     ++g_state.diag_prebuild_runs;
     g_state.diag_raster_runs += timing.raster_runs;
     if (timing.raster_us) g_state.diag_raster_us = timing.raster_us;
