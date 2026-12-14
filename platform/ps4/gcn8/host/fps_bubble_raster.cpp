@@ -1,5 +1,6 @@
 #include "fps_bubble_raster.h"
 #include <cstddef>
+#include <cstring>
 
 namespace pne::gcn8 {
 namespace {
@@ -30,6 +31,67 @@ Rgba mix_rgba(Rgba lo, Rgba hi, std::uint32_t num,
     };
     return Rgba{ch(lo.r, hi.r), ch(lo.g, hi.g), ch(lo.b, hi.b),
                 ch(lo.a, hi.a)};
+}
+// Exact x/255 for x <= 255*255 without a division: the
+// panel/text blend used to divide per channel per pixel
+// (619k panel pixels x 3 divisions per press on the app
+// surface, where the backdrop is opaque and out_a is
+// always 255). 32-bit division on the PS4 Jaguar is the
+// single most expensive thing in the old raster.
+constexpr std::uint32_t div255(std::uint32_t x) noexcept {
+    x += 128;
+    return (x + (x >> 8)) >> 8;
+}
+// Source-over blend of `src` onto the RGBA8 pixel at dst.
+// Division-free whenever dst is opaque (app surface) or
+// transparent (in-game panel body); only translucent-over-
+// translucent (selected row/text over the in-game panel)
+// still divides, over a few tens of thousands of pixels.
+void blend_over(Rgba src, std::uint8_t* dst) noexcept {
+    if (src.a == 255 || dst[3] == 0) {
+        dst[0] = src.r; dst[1] = src.g;
+        dst[2] = src.b; dst[3] = src.a;
+        return;
+    }
+    const std::uint32_t a = src.a, ia = 255 - a;
+    if (dst[3] == 255) {
+        dst[0] = static_cast<std::uint8_t>(
+            div255(src.r * a + dst[0] * ia));
+        dst[1] = static_cast<std::uint8_t>(
+            div255(src.g * a + dst[1] * ia));
+        dst[2] = static_cast<std::uint8_t>(
+            div255(src.b * a + dst[2] * ia));
+        return;  // alpha stays 255
+    }
+    const std::uint32_t da = dst[3];
+    const std::uint32_t out_a = a + div255(da * ia);
+    auto chan = [&](std::uint8_t sc, std::uint8_t dc) {
+        const std::uint32_t premul =
+            sc * a + div255(dc * da * ia);
+        std::uint32_t v = premul / out_a;
+        return static_cast<std::uint8_t>(v > 255 ? 255 : v);
+    };
+    dst[0] = chan(src.r, dst[0]);
+    dst[1] = chan(src.g, dst[1]);
+    dst[2] = chan(src.b, dst[2]);
+    dst[3] = static_cast<std::uint8_t>(out_a);
+}
+// Blend result over a known opaque backdrop pixel, for
+// span fills whose color is constant across the row.
+Rgba blend_over_opaque(Rgba src, Rgba dst) noexcept {
+    if (src.a == 255) return src;
+    const std::uint32_t a = src.a, ia = 255 - a;
+    return Rgba{
+        static_cast<std::uint8_t>(div255(src.r * a + dst.r * ia)),
+        static_cast<std::uint8_t>(div255(src.g * a + dst.g * ia)),
+        static_cast<std::uint8_t>(div255(src.b * a + dst.b * ia)),
+        255};
+}
+constexpr std::uint32_t pack_rgba(Rgba c) noexcept {
+    return static_cast<std::uint32_t>(c.r) |
+           (static_cast<std::uint32_t>(c.g) << 8) |
+           (static_cast<std::uint32_t>(c.b) << 16) |
+           (static_cast<std::uint32_t>(c.a) << 24);
 }
 }  // namespace
 
@@ -706,11 +768,20 @@ constexpr MenuGlyph kMenuFont[] = {
     // END GENERATED MENU FONT
 };
 const MenuGlyph& menu_glyph(char c) noexcept {
-    for (const MenuGlyph& g : kMenuFont)
-        if (g.c == c) return g;
-    for (const MenuGlyph& g : kMenuFont)
-        if (g.c == ' ') return g;
-    return kMenuFont[0];
+    // Direct index table (built once): the linear scan ran
+    // per character per width measure and per draw, several
+    // hundred times per full raster.
+    static const MenuGlyph* const* const table = [] {
+        static const MenuGlyph* t[128];
+        const MenuGlyph* space = &kMenuFont[0];
+        for (const MenuGlyph& g : kMenuFont)
+            if (g.c == ' ') space = &g;
+        for (int i = 0; i < 128; ++i) t[i] = space;
+        for (const MenuGlyph& g : kMenuFont)
+            t[static_cast<unsigned char>(g.c) & 127] = &g;
+        return t;
+    }();
+    return *table[static_cast<unsigned char>(c) & 127];
 }
 std::uint32_t menu_glyph_dest_w(const MenuGlyph& g,
                                 std::uint32_t height) noexcept {
@@ -728,90 +799,110 @@ std::uint32_t menu_text_width(const char* text,
                               std::uint32_t height) noexcept {
     return menu_text_width_h(text, height);
 }
-void menu_text_h(Rgba8Staging* s, std::int32_t ox, std::int32_t oy,
-                 std::uint32_t x, std::uint32_t y,
-                 std::uint32_t height, const char* text,
-                 Rgba color) noexcept {
+// Draw target + clip rectangle (frame coordinates) for
+// the menu raster: the clip is what lets a navigation
+// press repaint only the two changed row bands instead
+// of the whole panel (render_app_menu_rasterize_dirty).
+struct MenuDraw {
+    Rgba8Staging* s;
+    std::int32_t ox, oy;
+    std::uint32_t cx0, cy0, cx1, cy1;  // clip, frame coords
+};
+void menu_text_h(const MenuDraw& d, std::uint32_t x,
+                 std::uint32_t y, std::uint32_t height,
+                 const char* text, Rgba color) noexcept {
+    Rgba8Staging* s = d.s;
+    if (height == 0 || !text) return;
+    // Whole-string clip: rows outside the dirty band cost
+    // one width measure, not a glyph raster.
+    if (y + height <= d.cy0 || y >= d.cy1 || x >= d.cx1 ||
+        x + menu_text_width_h(text, height) <= d.cx0)
+        return;
     std::uint32_t gx = x;
-    for (std::uint32_t i = 0; text && text[i]; ++i) {
+    for (std::uint32_t i = 0; text[i]; ++i) {
         const MenuGlyph& g = menu_glyph(text[i]);
         const std::uint32_t dest_w =
             menu_glyph_dest_w(g, height);
-        for (std::uint32_t dy = 0; dy < height; ++dy) {
-            // Box sampling: a dest pixel is lit if any
-            // source pixel under its footprint is lit, so
-            // thin regular-weight stems survive downscale
-            // (tab/footer text) instead of being skipped.
-            const std::uint32_t row0 = dy * 48 / height;
-            std::uint32_t row1 = (dy + 1) * 48 / height;
-            if (row1 <= row0) row1 = row0 + 1;
-            for (std::uint32_t dx = 0; dx < dest_w; ++dx) {
-                const std::uint32_t col0 =
-                    dx * g.advance / dest_w;
-                std::uint32_t col1 =
-                    (dx + 1) * g.advance / dest_w;
-                if (col1 <= col0) col1 = col0 + 1;
-                // Antialiased coverage: fraction of the
-                // 48-row source footprint that is lit,
-                // blended over the panel pixel, matching
-                // the smooth lettering Deniz chose.
-                std::uint32_t lit = 0, total = 0;
+        if (gx + dest_w > d.cx0 && gx < d.cx1) {
+            // Source footprints precomputed once per glyph:
+            // the old inner loop divided four times per
+            // destination pixel just to find its footprint,
+            // then divided again per channel to blend.
+            std::uint32_t col0[64], col1[64];
+            const bool cached = dest_w <= 64;
+            if (cached)
+                for (std::uint32_t dx = 0; dx < dest_w; ++dx) {
+                    col0[dx] = dx * g.advance / dest_w;
+                    col1[dx] = (dx + 1) * g.advance / dest_w;
+                    if (col1[dx] <= col0[dx])
+                        col1[dx] = col0[dx] + 1;
+                }
+            for (std::uint32_t dy = 0; dy < height; ++dy) {
+                const std::uint32_t fy = y + dy;
+                if (fy < d.cy0 || fy >= d.cy1) continue;
+                // Box sampling: a dest pixel is lit if any
+                // source pixel under its footprint is lit,
+                // so thin regular-weight stems survive
+                // downscale (tab/footer text).
+                const std::uint32_t row0 = dy * 48 / height;
+                std::uint32_t row1 = (dy + 1) * 48 / height;
+                if (row1 <= row0) row1 = row0 + 1;
+                std::uint64_t any = 0;
                 for (std::uint32_t r = row0; r < row1; ++r)
-                    for (std::uint32_t c = col0; c < col1; ++c) {
-                        ++total;
-                        if (g.rows[r] & (1ull << (47 - c)))
-                            ++lit;
-                    }
-                if (!lit || !total) continue;
-                const std::int64_t px =
-                    static_cast<std::int64_t>(ox) + gx + dx;
+                    any |= g.rows[r];
+                if (!any) continue;
                 const std::int64_t py =
-                    static_cast<std::int64_t>(oy) + y + dy;
-                if (px < 0 || py < 0 ||
-                    px >= static_cast<std::int64_t>(s->width) ||
+                    static_cast<std::int64_t>(d.oy) + fy;
+                if (py < 0 ||
                     py >= static_cast<std::int64_t>(s->height))
                     continue;
-                std::uint8_t* dst = s->pixels +
-                    static_cast<std::size_t>(py) *
-                        s->stride_bytes +
-                    static_cast<std::size_t>(px) * 4;
-                // Source-over with coverage as the text
-                // alpha, over a possibly translucent panel
-                // pixel (alpha 175/210 in game, opaque in
-                // the app). Blending RGB as if the panel
-                // were opaque and only raising alpha
-                // afterwards dimmed the glyph edge toward
-                // the panel colour and left a panel halo
-                // once the span draw blended over the game;
-                // premultiplied math is exact for both.
-                const std::uint32_t cov = lit * 255 / total;
-                const std::uint32_t da = dst[3];
-                const std::uint32_t out_a =
-                    cov + da * (255 - cov) / 255;
-                if (out_a == 0) continue;
-                auto chan = [&](std::uint8_t sc,
-                                std::uint8_t dc) {
-                    const std::uint32_t premul =
-                        sc * cov +
-                        dc * da * (255 - cov) / 255;
-                    std::uint32_t v = premul / out_a;
-                    return static_cast<std::uint8_t>(
-                        v > 255 ? 255 : v);
-                };
-                dst[0] = chan(color.r, dst[0]);
-                dst[1] = chan(color.g, dst[1]);
-                dst[2] = chan(color.b, dst[2]);
-                dst[3] = static_cast<std::uint8_t>(out_a);
+                for (std::uint32_t dx = 0; dx < dest_w; ++dx) {
+                    const std::uint32_t fx = gx + dx;
+                    if (fx < d.cx0 || fx >= d.cx1) continue;
+                    std::uint32_t c0, c1;
+                    if (cached) {
+                        c0 = col0[dx]; c1 = col1[dx];
+                    } else {
+                        c0 = dx * g.advance / dest_w;
+                        c1 = (dx + 1) * g.advance / dest_w;
+                        if (c1 <= c0) c1 = c0 + 1;
+                    }
+                    // Antialiased coverage: fraction of the
+                    // source footprint lit, blended
+                    // source-over (premultiplied, exact for
+                    // translucent panel and opaque app
+                    // backdrop alike; see blend_over).
+                    std::uint32_t lit = 0, total = 0;
+                    for (std::uint32_t r = row0; r < row1; ++r)
+                        for (std::uint32_t c = c0; c < c1; ++c) {
+                            ++total;
+                            if (g.rows[r] & (1ull << (47 - c)))
+                                ++lit;
+                        }
+                    if (!lit || !total) continue;
+                    const std::int64_t px =
+                        static_cast<std::int64_t>(d.ox) + fx;
+                    if (px < 0 ||
+                        px >= static_cast<std::int64_t>(s->width))
+                        continue;
+                    std::uint8_t* dst = s->pixels +
+                        static_cast<std::size_t>(py) *
+                            s->stride_bytes +
+                        static_cast<std::size_t>(px) * 4;
+                    const std::uint32_t cov = lit * 255 / total;
+                    blend_over(Rgba{color.r, color.g, color.b,
+                                    static_cast<std::uint8_t>(cov)},
+                               dst);
+                }
             }
         }
         gx += dest_w;
     }
 }
-void menu_text(Rgba8Staging* s, std::int32_t ox, std::int32_t oy,
-               std::uint32_t x, std::uint32_t y,
-               std::uint32_t height, const char* text,
-               Rgba color) noexcept {
-    menu_text_h(s, ox, oy, x, y, height, text, color);
+void menu_text(const MenuDraw& d, std::uint32_t x,
+               std::uint32_t y, std::uint32_t height,
+               const char* text, Rgba color) noexcept {
+    menu_text_h(d, x, y, height, text, color);
 }
 bool row_has_bar(RenderMenuRow row) noexcept {
     switch (row) {
@@ -833,16 +924,33 @@ bool row_has_bar(RenderMenuRow row) noexcept {
 }  // namespace
 
 namespace {
+// APP backdrop: opaque vertical gradient, a function of
+// y only -- which is what makes the panel/selected span
+// fills below exact (constant color across each row).
+Rgba app_backdrop_color(std::uint32_t y,
+                        std::uint32_t height) noexcept {
+    const std::uint32_t lift = height ? y * 10 / height : 0;
+    return Rgba{static_cast<std::uint8_t>(8 + lift),
+                static_cast<std::uint8_t>(10 + lift),
+                static_cast<std::uint8_t>(14 + lift), 255};
+}
 std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                                        Rgba8Staging* s,
                                        std::uint32_t frame_w,
                                        std::uint32_t frame_h,
                                        std::int32_t ox,
-                                       std::int32_t oy) noexcept {
+                                       std::int32_t oy,
+                                       bool app_backdrop,
+                                       std::uint32_t cx0,
+                                       std::uint32_t cy0,
+                                       std::uint32_t cx1,
+                                       std::uint32_t cy1) noexcept {
     RenderMenuPanel panel{};
     if (!render_menu_panel_geometry(frame_w, frame_h, &panel))
         return 0;
+    const MenuDraw draw{s, ox, oy, cx0, cy0, cx1, cy1};
     auto put_at = [&](std::uint32_t x, std::uint32_t y, Rgba c) {
+        if (x < cx0 || x >= cx1 || y < cy0 || y >= cy1) return;
         const std::int64_t px =
             static_cast<std::int64_t>(ox) + x;
         const std::int64_t py =
@@ -851,37 +959,35 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             px >= static_cast<std::int64_t>(s->width) ||
             py >= static_cast<std::int64_t>(s->height))
             return;
-        // Source-over for every layer, in both surfaces:
-        // the app staging holds the opaque backdrop, the
-        // in-game staging starts transparent and the span
-        // draw blends the result over the game frame. The
-        // old code overwrote a translucent panel pixel
-        // with the selected-row colour at its raw alpha
-        // (205 over alpha-175 Minimal White stayed 205,
-        // losing the panel under it), so the in-game card
-        // composited differently from the app card and
-        // the selected row let more game through than the
-        // palette specifies. Premultiplied math makes
-        // the two surfaces identical up to the backdrop.
-        std::uint8_t* p = s->pixels +
-            static_cast<std::size_t>(py) * s->stride_bytes +
-            static_cast<std::size_t>(px) * 4;
-        if (c.a == 255 || p[3] == 0) {
-            p[0] = c.r; p[1] = c.g; p[2] = c.b; p[3] = c.a;
-            return;
-        }
-        const std::uint32_t a = c.a, da = p[3];
-        const std::uint32_t out_a = a + da * (255 - a) / 255;
-        auto chan = [&](std::uint8_t sc, std::uint8_t dc) {
-            const std::uint32_t premul =
-                sc * a + dc * da * (255 - a) / 255;
-            const std::uint32_t v = premul / out_a;
-            return static_cast<std::uint8_t>(v > 255 ? 255 : v);
-        };
-        p[0] = chan(c.r, p[0]);
-        p[1] = chan(c.g, p[1]);
-        p[2] = chan(c.b, p[2]);
-        p[3] = static_cast<std::uint8_t>(out_a);
+        // Source-over for every layer, in both surfaces
+        // (blend_over): the app staging holds the opaque
+        // backdrop, the in-game staging starts transparent
+        // and the span draw blends the result over the
+        // game frame. Premultiplied math makes the two
+        // surfaces identical up to the backdrop.
+        blend_over(c, s->pixels +
+                          static_cast<std::size_t>(py) *
+                              s->stride_bytes +
+                          static_cast<std::size_t>(px) * 4);
+    };
+    // Opaque span fill, frame coordinates, clipped. Only
+    // used on the app surface (ox=oy=0, known backdrop),
+    // where the blended color is constant across the row:
+    // one 32-bit store per pixel into WC direct memory
+    // instead of a read-blend-write per pixel.
+    auto span_fill = [&](std::uint32_t y, std::uint32_t x0,
+                         std::uint32_t x1, Rgba c) {
+        if (y < cy0 || y >= cy1 || y >= s->height) return;
+        if (x0 < cx0) x0 = cx0;
+        if (x1 > cx1) x1 = cx1;
+        if (x1 > s->width) x1 = s->width;
+        if (x0 >= x1) return;
+        const std::uint32_t v = pack_rgba(c);
+        std::uint8_t* row = s->pixels +
+            static_cast<std::size_t>(y) * s->stride_bytes;
+        for (std::uint32_t x = x0; x < x1; ++x)
+            std::memcpy(row + static_cast<std::size_t>(x) * 4,
+                             &v, 4);
     };
     // Mixed-case labels, regular weight, like the
     // Minimal White reference card (Deniz 2026-12-13).
@@ -939,20 +1045,59 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
     std::uint32_t written = 0;
     // Panel body (rounded card, smooth translucent fill;
     // the in-game span blit blends it over the game, the
-    // app backdrop is already opaque under it).
-    for (std::uint32_t y = panel.y; y < panel.y + panel.h; ++y)
-        for (std::uint32_t x = panel.x; x < panel.x + panel.w;
-             ++x) {
-            if (!inside_panel(x, y)) continue;
-            Rgba px = panel_pixel(x, y);
-            const bool border =
-                x < panel.x + unit || y < panel.y + unit ||
-                x >= panel.x + panel.w - unit ||
+    // app backdrop is already opaque under it). Only the
+    // clipped band is iterated: a dirty redraw never walks
+    // the other 900 panel rows.
+    {
+        const std::uint32_t y0 =
+            panel.y > cy0 ? panel.y : cy0;
+        const std::uint32_t y1 =
+            panel.y + panel.h < cy1 ? panel.y + panel.h : cy1;
+        for (std::uint32_t y = y0; y < y1; ++y) {
+            // Rounded-corner inset for this row.
+            std::uint32_t inset = 0;
+            while (inset < radius &&
+                   !inside_panel(panel.x + inset, y))
+                ++inset;
+            const std::uint32_t x0 = panel.x + inset;
+            const std::uint32_t x1 = panel.x + panel.w - inset;
+            if (x0 >= x1) continue;
+            written += x1 - x0;
+            const bool border_y =
+                y < panel.y + unit ||
                 y >= panel.y + panel.h - unit;
-            if (border) px = pal.accent;
-            put_at(x, y, px);
-            ++written;
+            if (app_backdrop && ox == 0 && oy == 0) {
+                if (border_y) {
+                    span_fill(y, x0, x1, pal.accent);
+                } else {
+                    const Rgba body = blend_over_opaque(
+                        pal.panel,
+                        app_backdrop_color(y, frame_h));
+                    // Border columns are the panel's outer
+                    // unit, not the corner inset's.
+                    span_fill(y, x0, panel.x + unit, pal.accent);
+                    span_fill(y,
+                              x0 > panel.x + unit
+                                  ? x0
+                                  : panel.x + unit,
+                              x1 < panel.x + panel.w - unit
+                                  ? x1
+                                  : panel.x + panel.w - unit,
+                              body);
+                    span_fill(y, panel.x + panel.w - unit, x1,
+                              pal.accent);
+                }
+                continue;
+            }
+            for (std::uint32_t x = x0; x < x1; ++x) {
+                Rgba px = panel_pixel(x, y);
+                if (border_y || x < panel.x + unit ||
+                    x >= panel.x + panel.w - unit)
+                    px = pal.accent;
+                put_at(x, y, px);
+            }
         }
+    }
     // Header: larger regular title left, theme name
     // right, accent rule. Tray app (tabs_enabled) adds
     // the Default/Per-game tab bar under the title.
@@ -975,7 +1120,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             !menu.per_game_list_open && !menu.title_editor_open &&
             title_id_from_title_key(menu.title_key, title_id,
                                     sizeof(title_id));
-        menu_text_h(s, ox, oy, panel.x + pad, ty, title_h,
+        menu_text_h(draw, panel.x + pad, ty, title_h,
                     menu.themes_open ? "Themes"
                     : menu.title_editor_open ? "New game"
                     : menu.per_game_list_open ? "Per-game"
@@ -1009,7 +1154,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                                        ? pal.accent
                                        : pal.selected);
                         }
-                menu_text_h(s, ox, oy, tab_x + 12 * unit,
+                menu_text_h(draw, tab_x + 12 * unit,
                             tab_y + (tab_h > tab_text_h
                                          ? (tab_h - tab_text_h) / 2
                                          : 0),
@@ -1025,7 +1170,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             const std::uint32_t tw =
                 menu_text_width(value, text_h);
             if (tw + pad * 2 < panel.w)
-                menu_text(s, ox, oy, panel.x + panel.w - pad - tw,
+                menu_text(draw, panel.x + panel.w - pad - tw,
                           ty + (title_h > text_h
                                     ? title_h - text_h : 0),
                           text_h, value, pal.accent);
@@ -1055,7 +1200,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                                       ? (panel.footer_h - hint_h) / 2
                                       : 0);
         if (tw + pad * 2 <= panel.w)
-            menu_text_h(s, ox, oy, panel.x + (panel.w - tw) / 2,
+            menu_text_h(draw, panel.x + (panel.w - tw) / 2,
                         ty, hint_h, hint, pal.muted);
     }
     const std::uint32_t rows_top = panel.y + panel.header_h;
@@ -1075,7 +1220,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                            ? (panel.w - total_w) / 2
                            : pad);
         const std::uint32_t y0 = rows_top + 48 * unit;
-        menu_text(s, ox, oy, x0, rows_top + 16 * unit, text_h,
+        menu_text(draw, x0, rows_top + 16 * unit, text_h,
                   "Title ID", pal.muted);
         for (std::uint32_t i = 0; i < 9; ++i) {
             const std::uint32_t sx = x0 + i * (slot_w + 8 * unit);
@@ -1094,11 +1239,11 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                 }
             char glyph[2] = {menu.title_editor[i], '\0'};
             const std::uint32_t tw = menu_text_width(glyph, text_h);
-            menu_text(s, ox, oy, sx + (slot_w - tw) / 2,
+            menu_text(draw, sx + (slot_w - tw) / 2,
                       y0 + (slot_h - text_h) / 2, text_h, glyph,
                       cursor ? pal.text : pal.muted);
         }
-        menu_text(s, ox, oy, x0, y0 + slot_h + 24 * unit, text_h,
+        menu_text(draw, x0, y0 + slot_h + 24 * unit, text_h,
                   "From Default profile", pal.muted);
         return written;
     }
@@ -1115,7 +1260,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             menu.per_game_cursor >= visible)
             first = menu.per_game_cursor - visible + 1;
         if (menu.per_game_count == 0)
-            menu_text(s, ox, oy, panel.x + pad,
+            menu_text(draw, panel.x + pad,
                       rows_top + panel.row_h / 4, text_h,
                       "No game profiles yet", pal.muted);
         for (std::uint32_t v = 0; v < visible && first + v < items;
@@ -1171,14 +1316,14 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                 row_y + (panel.row_h > text_h
                              ? (panel.row_h - text_h) / 2
                              : 0);
-            menu_text(s, ox, oy, panel.x + pad, ty, text_h, label,
+            menu_text(draw, panel.x + pad, ty, text_h, label,
                       cursor ? pal.text
                       : item < menu.per_game_count ? pal.muted
                                                    : pal.accent);
             if (item < menu.per_game_count) {
                 const std::uint32_t tw =
                     menu_text_width("Custom", text_h);
-                menu_text(s, ox, oy,
+                menu_text(draw,
                           panel.x + panel.w - pad - tw, ty, text_h,
                           "Custom", pal.accent);
             }
@@ -1224,12 +1369,12 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             if (render_menu_row_value_text(
                     probe, RenderMenuRow::themes, name,
                     sizeof(name)))
-                menu_text(s, ox, oy, sw_x + sw + 16 * unit, ty, text_h,
+                menu_text(draw, sw_x + sw + 16 * unit, ty, text_h,
                           name, cursor ? pal.text : pal.muted);
             if (row_theme == menu.saved.menu_theme) {
                 const std::uint32_t tw =
                     menu_text_width("Active", text_h);
-                menu_text(s, ox, oy, panel.x + panel.w - pad - tw, ty,
+                menu_text(draw, panel.x + panel.w - pad - tw, ty,
                           text_h, "Active", pal.accent);
             }
         }
@@ -1247,7 +1392,26 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             r == static_cast<std::uint32_t>(menu.row);
         const auto row = static_cast<RenderMenuRow>(r);
         const std::uint32_t row_y = rows_top + r * panel.row_h;
-        if (selected)
+        // Dirty band: untouched rows cost nothing at all.
+        if (row_y + panel.row_h <= cy0 || row_y >= cy1)
+            continue;
+        if (selected && app_backdrop && ox == 0 && oy == 0) {
+            // Constant blended color across each row of
+            // the band (backdrop is y-only): span stores,
+            // no per-pixel read-blend-write into WC memory.
+            for (std::uint32_t y = row_y;
+                 y < row_y + panel.row_h; ++y) {
+                const Rgba body = blend_over_opaque(
+                    pal.selected,
+                    blend_over_opaque(
+                        pal.panel,
+                        app_backdrop_color(y, frame_h)));
+                span_fill(y, panel.x + 2 * unit,
+                          panel.x + 8 * unit, pal.accent);
+                span_fill(y, panel.x + 8 * unit,
+                          panel.x + panel.w - 2 * unit, body);
+            }
+        } else if (selected)
             for (std::uint32_t y = row_y;
                  y < row_y + panel.row_h; ++y)
                 for (std::uint32_t x = panel.x + 2 * unit;
@@ -1264,7 +1428,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             row_y + (panel.row_h > text_h
                          ? (panel.row_h - text_h) / 2
                          : 0);
-        menu_text(s, ox, oy, panel.x + pad, ty, text_h, kLabels[r],
+        menu_text(draw, panel.x + pad, ty, text_h, kLabels[r],
                   selected ? pal.text : pal.muted);
         if (row_has_bar(row)) {
             const std::uint32_t pct =
@@ -1301,26 +1465,24 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                                : 0);
                     const std::int32_t rr = rad - 1;
                     if (cx * cx + cy * cy > rr * rr) continue;
-                    // Track must read as empty against the
-                    // row it sits on, in both light and
-                    // dark themes (style 03: white fill
-                    // over gray, never black). The old
-                    // light track (205,212,220) matched
-                    // the Minimal White selected row
-                    // (214,221,231) to within 9 levels, so
-                    // the empty part vanished on exactly
-                    // the row being adjusted; mid gray
-                    // keeps contrast with the white fill,
-                    // the light panel and the selected row.
+                    // White fill over NEUTRAL gray track
+                    // (kMenuBar*, r==g==b), every theme,
+                    // never black and never blue: the old
+                    // slate tracks (148,163,184) /
+                    // (74,84,100) read as blue bars on the
+                    // Minimal White card (Deniz 2026-12-14).
+                    // Mid gray keeps contrast with the
+                    // white fill, the light panel and the
+                    // selected row it sits on.
                     const bool dark_panel =
                         (pal.panel.r + pal.panel.g +
                          pal.panel.b) < 384;
-                    const Rgba px =
+                    const MenuBarColor bc =
                         x < bar_x + fill_w
-                            ? Rgba{255, 255, 255, 255}
-                            : (dark_panel
-                                   ? Rgba{74, 84, 100, 255}
-                                   : Rgba{148, 163, 184, 255});
+                            ? kMenuBarFill
+                            : (dark_panel ? kMenuBarTrackDark
+                                          : kMenuBarTrackLight);
+                    const Rgba px{bc.r, bc.g, bc.b, 255};
                     put_at(x, y, px);
                 }
         }
@@ -1330,7 +1492,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             const std::uint32_t tw =
                 menu_text_width(value, text_h);
             if (tw + pad < panel.w)
-                menu_text(s, ox, oy, panel.x + panel.w - pad - tw, ty,
+                menu_text(draw, panel.x + panel.w - pad - tw, ty,
                           text_h, value,
                           selected ? pal.accent : pal.text);
         }
@@ -1343,26 +1505,124 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
                                     Rgba8Staging* s) noexcept {
     if (!menu.open || !staging_valid(s)) return 0;
     return render_menu_rasterize_at(menu, s, s->width, s->height,
-                                    0, 0);
+                                    0, 0, false, 0, 0, s->width,
+                                    s->height);
 }
+
+namespace {
+// Backdrop span for rows [y0,y1), columns [x0,x1): one
+// 32-bit store per pixel (the old byte-at-a-time fill of
+// 2.07M pixels into WC direct memory ran on every press).
+void paint_app_backdrop(Rgba8Staging* s, std::uint32_t x0,
+                        std::uint32_t y0, std::uint32_t x1,
+                        std::uint32_t y1) noexcept {
+    if (x1 > s->width) x1 = s->width;
+    if (y1 > s->height) y1 = s->height;
+    for (std::uint32_t y = y0; y < y1; ++y) {
+        const std::uint32_t v =
+            pack_rgba(app_backdrop_color(y, s->height));
+        std::uint8_t* row = s->pixels +
+            static_cast<std::size_t>(y) * s->stride_bytes;
+        for (std::uint32_t x = x0; x < x1; ++x)
+            std::memcpy(row + static_cast<std::size_t>(x) * 4,
+                        &v, 4);
+    }
+}
+bool menu_structurally_same(const RenderMenuState& a,
+                            const RenderMenuState& b) noexcept {
+    // Anything that moves the header, tabs, submenu, list
+    // or editor, or recolors the panel, is not a row-band
+    // update. Pending row values/selection are handled
+    // per row by the caller.
+    if (a.open != b.open || a.title_key != b.title_key ||
+        a.themes_open != b.themes_open ||
+        a.theme_cursor != b.theme_cursor ||
+        a.tabs_enabled != b.tabs_enabled || a.tab != b.tab ||
+        a.per_game_list_open != b.per_game_list_open ||
+        a.per_game_count != b.per_game_count ||
+        a.per_game_cursor != b.per_game_cursor ||
+        a.title_editor_open != b.title_editor_open ||
+        a.title_editor_cursor != b.title_editor_cursor ||
+        a.pending.menu_theme != b.pending.menu_theme ||
+        a.saved.menu_theme != b.saved.menu_theme)
+        return false;
+    for (int i = 0; i < 10; ++i)
+        if (a.title_editor[i] != b.title_editor[i]) return false;
+    for (std::uint32_t i = 0; i < a.per_game_count &&
+                                i < kMaxTitleRenderConfigs;
+         ++i)
+        if (a.per_game_keys[i] != b.per_game_keys[i])
+            return false;
+    return true;
+}
+}  // namespace
 
 std::uint32_t render_app_menu_rasterize(
     const RenderMenuState& menu, Rgba8Staging* s) noexcept {
     if (!menu.open || !staging_valid(s)) return 0;
     // Opaque vertical-gradient backdrop (app-owned screen;
     // the in-game overlay never paints a backdrop).
-    for (std::uint32_t y = 0; y < s->height; ++y) {
-        const std::uint32_t lift = y * 10 / s->height;
-        std::uint8_t* row = s->pixels +
-            static_cast<std::size_t>(y) * s->stride_bytes;
-        for (std::uint32_t x = 0; x < s->width; ++x) {
-            row[x * 4] = static_cast<std::uint8_t>(8 + lift);
-            row[x * 4 + 1] = static_cast<std::uint8_t>(10 + lift);
-            row[x * 4 + 2] = static_cast<std::uint8_t>(14 + lift);
-            row[x * 4 + 3] = 255;
-        }
+    paint_app_backdrop(s, 0, 0, s->width, s->height);
+    return render_menu_rasterize_at(menu, s, s->width, s->height,
+                                    0, 0, true, 0, 0, s->width,
+                                    s->height);
+}
+
+std::uint32_t render_app_menu_rasterize_dirty(
+    const RenderMenuState& prev, const RenderMenuState& menu,
+    Rgba8Staging* s) noexcept {
+    if (!menu.open || !prev.open || !staging_valid(s)) return 0;
+    RenderMenuPanel panel{};
+    if (!render_menu_panel_geometry(s->width, s->height, &panel))
+        return 0;
+    // Submenus/list/editor have no row bands to patch;
+    // structural changes repaint fully (rare, and the
+    // full path is span-filled now).
+    if (!menu_structurally_same(prev, menu) || menu.themes_open ||
+        menu.per_game_list_open || menu.title_editor_open)
+        return render_app_menu_rasterize(menu, s);
+    const std::uint32_t rows =
+        static_cast<std::uint32_t>(RenderMenuRow::count);
+    std::uint32_t dirty_rows[24];
+    std::uint32_t dirty_count = 0;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const auto row = static_cast<RenderMenuRow>(r);
+        char before[24], after[24];
+        const bool text_same =
+            render_menu_row_value_text(prev.pending, row, before,
+                                       sizeof(before)) ==
+                render_menu_row_value_text(menu.pending, row,
+                                           after,
+                                           sizeof(after)) &&
+            std::strcmp(before, after) == 0;
+        const bool selected_moved =
+            (r == static_cast<std::uint32_t>(prev.row)) !=
+            (r == static_cast<std::uint32_t>(menu.row));
+        const bool bar_moved =
+            row_value_percent_clamped(prev.pending, row) !=
+            row_value_percent_clamped(menu.pending, row);
+        if (selected_moved || !text_same || bar_moved)
+            dirty_rows[dirty_count++] = r;
     }
-    return render_menu_rasterize(menu, s);
+    if (dirty_count == 0) return 1;  // already showing it
+    if (dirty_count > 6)
+        return render_app_menu_rasterize(menu, s);
+    std::uint32_t written = 0;
+    const std::uint32_t rows_top = panel.y + panel.header_h;
+    for (std::uint32_t i = 0; i < dirty_count; ++i) {
+        const std::uint32_t y0 =
+            rows_top + dirty_rows[i] * panel.row_h;
+        const std::uint32_t y1 = y0 + panel.row_h;
+        // Restore the band to backdrop, then redraw the
+        // panel slice clipped to it: same layers, same
+        // order as the full raster, byte-identical band.
+        paint_app_backdrop(s, panel.x, y0, panel.x + panel.w,
+                           y1);
+        written += render_menu_rasterize_at(
+            menu, s, s->width, s->height, 0, 0, true, panel.x,
+            y0, panel.x + panel.w, y1);
+    }
+    return written ? written : 1;
 }
 
 // Panel-sized staging variant for the in-game overlay: the
@@ -1380,6 +1640,7 @@ std::uint32_t render_menu_rasterize_panel(
     return render_menu_rasterize_at(
         menu, s, frame_w, frame_h,
         -static_cast<std::int32_t>(panel.x),
-        -static_cast<std::int32_t>(panel.y));
+        -static_cast<std::int32_t>(panel.y), false, 0, 0,
+        frame_w, frame_h);
 }
 }  // namespace pne::gcn8

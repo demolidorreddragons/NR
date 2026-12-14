@@ -224,6 +224,26 @@ bool display_overlay_build_sorted_spans(
     DisplayOverlaySpan* out_spans, std::uint32_t capacity,
     std::uint32_t* out_count,
     std::uint32_t* out_pixels) noexcept;
+// Banded variant for large rects (menu panel): builds
+// each horizontal band into caller temp storage and
+// appends the merged spans to out_spans. The single-shot
+// builder's capacity must hold the pre-merge run count
+// (~panel_px/4 in tiled layout, 354k at 960x1440) even
+// though the merged result is ~39k spans; banding bounds
+// temp to one band's runs. Output spans are disjoint and
+// sorted within each band, bands in display order (not
+// globally ascending in tiled layout), which the
+// unchecked draw accepts; the checked draw requires
+// ascending order and must not be used with this list.
+bool display_overlay_build_spans_banded(
+    const DisplaySurface& s, DisplayGpuMode gpu,
+    const Rgba8Staging& staging, std::uint32_t x0,
+    std::uint32_t y0, std::uint32_t w, std::uint32_t h,
+    std::uint32_t display_x0, std::uint32_t display_y0,
+    std::uint32_t band_rows, DisplayOverlaySpan* temp_spans,
+    std::uint32_t temp_capacity, DisplayOverlaySpan* out_spans,
+    std::uint32_t out_capacity, std::uint32_t* out_count,
+    std::uint32_t* out_pixels) noexcept;
 std::uint32_t display_overlay_draw_sorted_spans(
     const DisplaySurface& s, std::uint8_t* buffer,
     std::uint64_t buffer_bytes,

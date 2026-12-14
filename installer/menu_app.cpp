@@ -117,15 +117,22 @@ bool hash_file(const char* path, std::uint64_t* hash_out,
     *bytes_out = total;
     return true;
 }
-// ~30 s of 8 ms polls with no connected pad: exit instead
-// of running forever on a screen nobody can dismiss.
-constexpr int kMaxPollsWithoutPad = 3750;
+// ~30 s with no connected pad: exit instead of running
+// forever on a screen nobody can dismiss. Time-based (the
+// poll cadence is 1 ms now, not a frame).
+constexpr std::uint64_t kNoPadTimeoutMs = 30000;
 // Reopen attempts are throttled to ~256 ms: hammering
-// scePadOpen/get-initial-user every 8 ms poll for 30 s
-// when no pad exists buys nothing and churns the system
-// services the menu is waiting on.
-constexpr int kPadReopenPolls = 32;
-constexpr int kBufferCount = 2;
+// scePadOpen/get-initial-user every poll when no pad
+// exists buys nothing and churns the system services the
+// menu is waiting on.
+constexpr std::uint64_t kPadReopenMs = 256;
+// Triple buffer: displayed + flip-queued + being drawn.
+// With two buffers a press arriving while a flip was
+// queued forced either drawing into the displayed buffer
+// (tearing) or waiting for vsync before even sampling
+// the pad again; the third buffer lets every press draw
+// and submit immediately, polling never blocks on flip.
+constexpr int kBufferCount = 3;
 
 struct VideoOutFns {
     int32_t (*open)(int32_t, int32_t, int32_t, void*);
@@ -211,6 +218,13 @@ struct RuntimeFns {
     // and process exit reclaims anything left behind.
     int32_t (*pad_close)(int32_t);
     int32_t (*release_direct_memory)(off_t, std::size_t);
+    // Monotonic clock for input repeat timing, resolved
+    // optionally (same symbols the plugin uses): the old
+    // fake clock advanced 8/16 ms per loop iteration
+    // regardless of real raster+flip time, so a held
+    // direction repeated far slower than its 80 ms spec.
+    std::uint64_t (*get_process_time_counter)();
+    std::uint64_t (*get_process_time_counter_frequency)();
 };
 
 int32_t load_module(const char* name) {
@@ -256,6 +270,11 @@ bool resolve_runtime(RuntimeFns* fns) {
     (void)resolve(pad, "scePadClose", &fns->pad_close);
     (void)resolve(kernel, "sceKernelReleaseDirectMemory",
                   &fns->release_direct_memory);
+    (void)resolve(kernel, "sceKernelGetProcessTimeCounter",
+                  &fns->get_process_time_counter);
+    (void)resolve(kernel,
+                  "sceKernelGetProcessTimeCounterFrequency",
+                  &fns->get_process_time_counter_frequency);
     return true;
 }
 
@@ -432,8 +451,8 @@ void teardown_menu(const RuntimeFns& rt, const VideoOutFns& vo,
 }  // namespace
 
 extern "C" int pne_menu_app_run(void) {
-    menu_log("menu entered DLSZIKA experimental 0.23 "
-             "(PKG 023, APP_VER 01.18)\n");
+    menu_log("menu entered DLSZIKA experimental 0.24 "
+             "(PKG 024, APP_VER 01.19)\n");
     RuntimeFns rt{};
     if (!resolve_runtime(&rt))
         return menu_exit(9, "runtime_resolve");
@@ -514,9 +533,10 @@ extern "C" int pne_menu_app_run(void) {
         teardown_menu(rt, vo, &res);
         return menu_exit(14, "direct_memory_map");
     }
-    void* addresses[kBufferCount] = {
-        mapped,
-        static_cast<uint8_t*>(mapped) + stride};
+    void* addresses[kBufferCount];
+    for (int i = 0; i < kBufferCount; ++i)
+        addresses[i] =
+            static_cast<uint8_t*>(mapped) + stride * i;
     OrbisVideoOutBufferAttribute attr{};
     vo.set_attribute(&attr, ORBIS_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB,
                      ORBIS_VIDEO_OUT_TILING_MODE_LINEAR,
@@ -588,32 +608,69 @@ extern "C" int pne_menu_app_run(void) {
                                  ORBIS_PAD_BUTTON_R1};
     PneMenuInput input{0};
     int64_t frame = 0;
-    int polls_without_pad = 0;
-    int polls_until_pad_reopen = 0;
     int flip_failures = 0;
     bool running = true;
     bool input_seeded = false;
-    // APP loop, separate from the in-game overlay: poll the
-    // pad every ~8 ms independent of flips, act on the press
-    // immediately, and redraw+flip ONLY when state changed
-    // (dirty). The 0.22 loop filled the full frame and
-    // re-rasterized the whole menu into WC direct memory on
-    // every flip-paced frame and sampled input once per such
-    // frame with no auto-repeat: a heavy frame directly
-    // became input lag (Deniz, 2026-12-13). Idle = no draw,
-    // no flip, just polling. Every visible state change
-    // arrives as a pad action (no clock/animation in the
-    // raster), so dirty-on-action redraws every change.
+    // APP loop, separate from the in-game overlay. A press
+    // must be instant (Deniz 2026-12-14: 0.23 navigation
+    // still very slow). The old loop per press: full
+    // 1920x1080 backdrop byte-fill + whole-panel raster
+    // with per-pixel blend divisions into WC direct
+    // memory, then a blocking wait for the flip event
+    // before sampling the pad again, on a fake clock that
+    // stretched auto-repeat -- short taps during the
+    // raster+wait were lost entirely. Now: poll every
+    // 1 ms on a real monotonic clock, never block on
+    // flip (triple buffer, events drained non-blocking),
+    // and repaint only the changed row bands of the draw
+    // buffer (render_app_menu_rasterize_dirty, byte-equal
+    // to a full redraw; structural changes repaint fully
+    // through the span-filled fast path). Idle = no draw,
+    // no flip, just polling.
     bool dirty = true;
-    // A rendered buffer whose flip was refused: resubmit it
-    // as-is instead of re-rasterizing the whole menu into
-    // WC memory every 8 ms until the flip queue drains.
+    // A rendered buffer whose flip was refused: resubmit
+    // it as-is; a newer press redraws it in place
+    // (coalesced) instead of queueing stale frames.
     bool flip_pending = false;
-    uint64_t now_ms = 0;
+    int pending_buffer = -1;
+    int next_buffer = 0;
+    // What each buffer currently shows, so the dirty
+    // raster can patch it to the current state.
+    RenderMenuState buffer_state[kBufferCount];
+    bool buffer_valid[kBufferCount] = {};
+    const std::uint64_t counter_frequency =
+        rt.get_process_time_counter &&
+                rt.get_process_time_counter_frequency
+            ? rt.get_process_time_counter_frequency()
+            : 0;
+    std::uint64_t fake_ms = 0;
+    auto now_ms = [&]() -> std::uint64_t {
+        if (counter_frequency > 0) {
+            const std::uint64_t counter =
+                rt.get_process_time_counter();
+            return counter / counter_frequency * 1000 +
+                   counter % counter_frequency * 1000 /
+                       counter_frequency;
+        }
+        return fake_ms;
+    };
+    std::uint64_t last_pad_ms = now_ms();
+    std::uint64_t next_pad_reopen_ms = 0;
     while (running) {
-        if (res.pad <= 0 &&
-            --polls_until_pad_reopen <= 0) {
-            polls_until_pad_reopen = kPadReopenPolls;
+        // Drain flip events without blocking: the queue
+        // must not fill up, but polling never waits on it.
+        for (int i = 0; i < 8; ++i) {
+            OrbisKernelEvent event{};
+            int out = 0;
+            OrbisKernelUseconds timeout_us = 1;
+            if (rt.wait_equeue(res.queue, &event, 1, &out,
+                               &timeout_us) != 0 ||
+                out == 0)
+                break;
+        }
+        const std::uint64_t now = now_ms();
+        if (res.pad <= 0 && now >= next_pad_reopen_ms) {
+            next_pad_reopen_ms = now + kPadReopenMs;
             if (!pad_ok) pad_ok = rt.pad_init() >= 0;
             if (pad_ok) res.pad = open_pad(rt);
         }
@@ -627,13 +684,13 @@ extern "C" int pne_menu_app_run(void) {
             // forever and the menu can never recover a pad.
             if (rt.pad_close) (void)rt.pad_close(res.pad);
             res.pad = 0;
-            polls_until_pad_reopen = 0;
+            next_pad_reopen_ms = 0;
             pne_menu_input_seed(&input, 0);
             input_seeded = false;
         }
         const bool pad_connected = pad_read && data.connected;
         if (pad_connected) {
-            polls_without_pad = 0;
+            last_pad_ms = now;
             if (!input_seeded) {
                 // First sample after launch/reconnect: seed
                 // held buttons so the Cross that launched
@@ -642,7 +699,7 @@ extern "C" int pne_menu_app_run(void) {
                 input_seeded = true;
             }
             PneMenuAction action = pne_menu_input_sample_at(
-                &input, &buttons, data.buttons, now_ms);
+                &input, &buttons, data.buttons, now);
             if (action != PNE_MENU_NONE) {
                 dirty = true;
                 const RenderMenuState menu_before = menu;
@@ -675,76 +732,71 @@ extern "C" int pne_menu_app_run(void) {
             }
         } else {
             input_seeded = false;
-            if (++polls_without_pad > kMaxPollsWithoutPad) {
+            if (now - last_pad_ms > kNoPadTimeoutMs) {
                 if (unsaved)
                     menu_log("menu config unsaved discarded by no-pad timeout\n");
                 teardown_menu(rt, vo, &res);
                 return menu_exit(18, "no_pad_timeout");
             }
         }
-        bool paced_by_flip = false;
         if ((dirty || flip_pending) && running) {
             const int index =
-                static_cast<int>(frame % kBufferCount);
+                flip_pending ? pending_buffer : next_buffer;
+            bool rendered = !dirty;
             if (dirty) {
-                dirty = false;
                 auto* pixels =
                     static_cast<uint8_t*>(addresses[index]);
                 Rgba8Staging staging{pixels, width, height,
                                      width * 4};
-                if (render_app_menu_rasterize(menu,
-                                              &staging) == 0) {
+                const std::uint32_t written =
+                    buffer_valid[index]
+                        ? render_app_menu_rasterize_dirty(
+                              buffer_state[index], menu,
+                              &staging)
+                        : render_app_menu_rasterize(menu,
+                                                    &staging);
+                if (written == 0) {
                     // Nothing drawn: flipping would present
                     // a stale buffer as the new state. Fail
                     // bounded like a refused flip instead.
-                    if (++flip_failures > 120) {
+                    if (++flip_failures > 500) {
                         teardown_menu(rt, vo, &res);
                         return menu_exit(19, "rasterize_failed");
                     }
-                    dirty = true;
                 } else {
-                    flip_pending = true;
+                    rendered = true;
+                    buffer_state[index] = menu;
+                    buffer_valid[index] = true;
                 }
             }
-            if (flip_pending && !dirty) {
+            if (rendered) {
                 if (vo.submit_flip(handle, index,
                                    ORBIS_VIDEO_OUT_FLIP_VSYNC,
                                    frame) != 0) {
-                    // A screen that never flips is
-                    // indistinguishable from a hang; give up
-                    // loudly after ~1 s of consecutive
-                    // refusals instead of looping forever.
-                    if (++flip_failures > 120) {
+                    // Flip queue full: keep the rendered
+                    // buffer pending and retry next poll;
+                    // a screen that never flips is
+                    // indistinguishable from a hang, so give
+                    // up loudly after ~0.5 s of refusals.
+                    flip_pending = true;
+                    pending_buffer = index;
+                    if (++flip_failures > 500) {
                         teardown_menu(rt, vo, &res);
-                        return menu_exit(19,
-                                         "submit_flip_failed");
+                        return menu_exit(19, "submit_flip_failed");
                     }
                 } else {
                     flip_pending = false;
+                    pending_buffer = -1;
+                    dirty = false;
                     flip_failures = 0;
                     ++frame;
-                    // Bounded wait for this flip only; input
-                    // polling resumes right after. This wait
-                    // is the pacing (~one vsync), so no extra
-                    // 8 ms sleep is stacked on top of it --
-                    // that stack delayed the next pad sample
-                    // to ~25 ms after a redraw and stretched
-                    // the 80 ms auto-repeat well past spec.
-                    OrbisKernelEvent event{};
-                    int out = 0;
-                    OrbisKernelUseconds timeout_us = 20000;
-                    (void)rt.wait_equeue(res.queue, &event, 1,
-                                         &out, &timeout_us);
-                    paced_by_flip = true;
+                    next_buffer =
+                        (index + 1) % kBufferCount;
                 }
             }
         }
-        if (paced_by_flip) {
-            now_ms += 16;  // nominal 60 Hz flip cadence
-        } else {
-            sceKernelUsleep(8000);
-            now_ms += 8;
-        }
+        sceKernelUsleep(1000);
+        fake_ms += 1;
     }
     teardown_menu(rt, vo, &res);
     return menu_exit(0, "closed");

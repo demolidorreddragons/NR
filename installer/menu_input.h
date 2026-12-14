@@ -30,15 +30,18 @@ typedef struct PneMenuButtons {
 typedef struct PneMenuInput {
     uint32_t previous;
     // Auto-repeat for held directions (menu navigation):
-    // first repeat after 350 ms, then every 80 ms. Times
+    // first repeat after 250 ms, then every 50 ms (Deniz
+    // 2026-12-14: navigation must feel instant; the old
+    // 350/80 plus a fake clock stretched by raster+flip
+    // blocking read as very slow). Times
     // are caller-supplied monotonic milliseconds so the
     // mapping stays host-testable.
     uint32_t held_button;
     uint64_t next_repeat_ms;
 } PneMenuInput;
 
-#define PNE_MENU_REPEAT_DELAY_MS 350
-#define PNE_MENU_REPEAT_INTERVAL_MS 80
+#define PNE_MENU_REPEAT_DELAY_MS 250
+#define PNE_MENU_REPEAT_INTERVAL_MS 50
 
 // Fresh press (rising edge) acts immediately. Priority
 // when several buttons land in the same sample: back,
