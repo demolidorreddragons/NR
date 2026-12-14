@@ -1,15 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# App-generation gate (Deniz: nothing stuck in a gate passes
+# without being fixed before generating an app): refuse to
+# build if the shader visible path regresses to structural
+# descriptor/hook_submit blockers or loses its display
+# wiring. Exact remaining blocker stays named in the gate.
+python3 "$ROOT/tools/check_shader_visible_gate.py" "$ROOT"
+# App-generation gate (Deniz, 2026-12-13): nothing stuck behind
+# a gate passes without fixing it before generating the app.
+# Own DLSZIKA MLP is the visible path; ceded graph is
+# optional/unproven and not a dependency. Refuse if own
+# executor/shader/FG/menu wiring regresses.
+python3 "$ROOT/tools/check_own_neural_gate.py" "$ROOT"
+# FG gate: no generated frame presented on console yet.
+python3 "$ROOT/tools/check_fg_app_gate.py" "$ROOT"
 : "${OO_PS4_TOOLCHAIN:?OO_PS4_TOOLCHAIN is required}"
 : "${GOLDHEN_SDK:?GOLDHEN_SDK is required}"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 STAGE="$ROOT/build/pkg-stage"
 OUT="$ROOT/dist/pkg"
 TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
 PKGTOOL="${PKGTOOL_CORE:-$TOOLS/PkgTool.Core}"
 TITLE_ID="PNEU00001"
-APP_VERSION="${APP_VERSION:-01.16}"
+APP_VERSION="${APP_VERSION:-01.17}"
 if [[ ! "$APP_VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
   echo "APP_VERSION must use Sony XX.YY format (for example 01.01)." >&2
   exit 1
@@ -20,11 +34,11 @@ fi
 # docs/PKG_INSTALLER.md). A menu PKG must be strictly newer
 # than both, so a rebuilt PKG never reuses a claimed version.
 APP_VERSION_NUM=$((10#${APP_VERSION%.*} * 100 + 10#${APP_VERSION#*.}))
-if [[ "$APP_VERSION_NUM" -le 115 ]]; then
-  echo "APP_VERSION $APP_VERSION is not newer than PKG 020 01.15; refusing to build a downgrade/same-version full-base PKG." >&2
+if [[ "$APP_VERSION_NUM" -le 116 ]]; then
+  echo "APP_VERSION $APP_VERSION is not newer than PKG 021 01.16; refusing to build a downgrade/same-version full-base PKG." >&2
   exit 1
 fi
-echo "APP_VERSION: $APP_VERSION (PKG 020 claimed 01.15)"
+echo "APP_VERSION: $APP_VERSION (PKG 021 claimed 01.16)"
 CONTENT_ID="IV0000-PNEU00001_00-PS4NEURALENG0000"
 # Release number is embedded in the user-facing PKG filename and preserved by the PS4 bridge.
 # The bridge clears its persistent workspace before downloading this build's artifact.
@@ -33,8 +47,8 @@ if [[ ! "$PKG_NUMBER" =~ ^[0-9]{3,}$ ]]; then
   echo "PKG_BUILD_NUMBER must contain at least three digits." >&2
   exit 1
 fi
-# Single source for the user-facing identity: PKG 021 is
-# DLSZIKA experimental 0.21, file DLSZIKA-experimental-0.21.pkg.
+# Single source for the user-facing identity: PKG 022 is
+# DLSZIKA experimental 0.22, file DLSZIKA-experimental-0.22.pkg.
 # QA and staging derive the same name from PKG_BUILD_NUMBER.
 PKG_NUMBER_INT=$((10#$PKG_NUMBER))
 EXPERIMENTAL_VERSION="$(printf '%d.%02d' $((PKG_NUMBER_INT / 100)) $((PKG_NUMBER_INT % 100)))"
@@ -127,8 +141,8 @@ sfo FORMAT Utf8 4 obs
 sfo CONTENT_ID Utf8 48 "$CONTENT_ID"
 sfo DOWNLOAD_DATA_SIZE Integer 4 0
 sfo SYSTEM_VER Integer 4 1020
-# User-facing name derived above (PKG 021 -> 0.21);
-# APP_VER/VERSION above stay the internal 01.16.
+# User-facing name derived above (PKG 022 -> 0.22);
+# APP_VER/VERSION above stay the internal 01.17.
 sfo TITLE Utf8 128 "DLSZIKA experimental $EXPERIMENTAL_VERSION"
 sfo TITLE_ID Utf8 12 "$TITLE_ID"
 sfo VERSION Utf8 8 "$APP_VERSION"

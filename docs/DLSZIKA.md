@@ -236,3 +236,84 @@ do `component_status` (load/toggle/flip, então aparece na
 captura de gameplay) rotulada `host_pinned_manifest=1
 source=...`, em vez de uma linha só no load que predatava
 toda captura de klog e parecia medição do aparelho.
+
+## Semântica de dispatch: derivação 0.22 e gate de geração do app
+
+Derivando só do manifesto/pesos/framing evidenciados, sem
+inventar: provado está `topo_order` 0..105, op por bloco
+(Input/Conv×64/Attention×16/Linear×16/LayerNorm×8/Output),
+shapes de entrada/saída, identidade dos 153 pesos, aritmética
+do framing (lexicográfico, primeiro offset 67, gaps
+`16 + len(nome)`, referência+40 em 153/153, extent arquivo+24),
+tamanhos de segmento em coordenadas de referência,
+`transition_scale` como vetor por canal e `blend_scale` de
+2 B. Isso não fecha nenhuma chamada do executor
+(`dlszika_executor`) para o grafo cedido: cada nó precisaria
+de fonte/shape de ativação, attrs e pesos decodificados, e
+nenhum dos três é declarado. Bloqueadores exatos, nomeados em
+`ceded_dispatch_blocker_names()` (fonte única):
+
+- `activation_wiring_undeclared` — inputs/outputs nomeiam
+  tensores de peso, não a ativação anterior (única aresta:
+  `block70` → `output_block`); 157 = 153 pesos + 3 entradas +
+  1 saída, zero intermediários declarados.
+- `activation_shapes_undeclared` — sem shapes intermediárias;
+  só entrada/saída e a geometria condicional das transições
+  48/56/62/66.
+- `attrs_empty_106_of_106` — sem kernel/stride/pad/groups do
+  Conv, heads/scale/máscara do Attention, transposição/bias
+  do Linear, eps/eixo/afinidade do LayerNorm, nem função de
+  ativação ou onde ela entra.
+- `weight_internal_order_unproven` — shapes de peso flat
+  `[(referência+40)/2]`; ordem/dtype/escala dentro de cada
+  segmento não provados (matrizes fatoram a 1 B/elemento,
+  manifesto declara `float16`: contradição aberta).
+- `record_framing_payload_unproven` — posição dos +40 B por
+  registro, conteúdo dos gaps e dos 67 B iniciais e o extent
+  arquivo+24 não provados: nem extrair os bytes do peso é
+  confiável ainda.
+- `pre_post_process_undeclared` — ordem/normalização dos
+  canais cor/profundidade/movimento, histórico e fórmula de
+  blend da saída (uso do `blend_scale`) não declarados.
+- `boundary_vectors_unpinned` — sem vetores numéricos
+  esperado/candidato pinados para validar qualquer wiring.
+
+Regra de Deniz (2026-12-13): nada travado em gate passa sem
+corrigir antes de gerar o app. Logo
+`tools/dlszika_dispatch_gate.py` lê a lista canônica e a
+máscara de `ceded_neural.cpp` (fail-closed em parse ou
+inconsistência, sem bypass) e `tools/build_pkg.sh` o executa
+antes de qualquer staging: enquanto houver bloqueador, a
+geração do PKG é recusada nomeando cada um. Limpar um
+bloqueador exige evidência nova (payload/vetores de fronteira
+na máquina do dono, emitindo só vereditos) e remover o nome na
+mesma mudança; dispatch segue `dispatch=0` até lá.
+
+## Discovery de semântica sem boundary vectors (2026-12-13)
+
+`tools/dlszika_semantics_discovery.py` roda somente leitura na
+máquina do dono (workflow manual
+`nr-dlszika-semantics-discovery.yml`, runner `ps4-lan`,
+confirmação `DISCOVER-DLSZIKA-SEMANTICS`): lê manifesto/pesos e,
+opcionalmente, strings da DLL (nunca carrega/executa), emitindo só
+contagens, hashes e vereditos — nenhum peso/DLL sai da máquina.
+Sem boundary vectors e sem export auditado, a derivação possível é
+estrutural: para cada shift candidato do payload (0..40 dentro do
+registro referência+40), pontua os segmentos de padding zero
+conhecidos do layout de referência, finitude dos segmentos f16 e
+códigos NaN E4M3 nas matrizes; também confere se os gaps do
+framing carregam o nome do próximo tensor. Shift só é derivado com
+pads exatamente zero e unicidade; caso contrário
+`record_framing_payload_unproven` permanece. Mesmo com shift
+provado, wiring/shapes de ativação, attrs, ordem interna,
+pré/pós e boundary vectors seguem bloqueadores nomeados:
+`dispatch_allowed=false`, `app_generation_allowed=false` e o gate
+de geração do app continua recusando PKG. A saída v1 também deriva do manifesto (sem inventar): contagem
+de ops, arestas de entrada por tipo (peso/IO/não declarada),
+arestas de ativação declaradas, tensores intermediários, shapes
+IO, kinds de shape de peso, attrs não vazios, margem do shift
+(pads/f16/f32/E4M3) e presença de chaves de vetores. Ordem
+interna só é corroborada por estatística de segmentos, nunca
+provada por ela. Discovery ainda não executada no runner nesta
+rodada (sem merge/transferência): subir o workflow pela web e
+disparar `DISCOVER-DLSZIKA-SEMANTICS` é o próximo passo.

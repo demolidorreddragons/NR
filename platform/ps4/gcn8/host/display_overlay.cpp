@@ -1,4 +1,5 @@
 #include "display_overlay.h"
+#include "dlszika_own_neural.h"
 namespace pne::gcn8 {
 namespace {
 constexpr std::int32_t kFmtA2R10G10B10 =
@@ -103,48 +104,14 @@ std::int32_t enhance_channel(std::int32_t v, int channel,
       1000 + p.veil_reduction * 4 + p.clarity * 3;
   c -= p.veil_reduction * mx / 1000;
   const std::int32_t mid = mx / 2;
-  c = mid + (c - mid) * factor / 1000;
+  c = mid + (((c - mid) * factor) >> 10);
   if (c > 0 && c < mx)
-    c -= c * (mx - c) / mx * p.deep_blacks / 200;
+    c -= ((c * (mx - c) >> (mx > 255 ? 10 : 8)) * p.deep_blacks) >> 8;
   return clamp_chan(c, mx);
-}
-// Vibrance damping variant: bit0 already saturated, bit1
-// skin-like (menu skin/HUD protection intent).
-int vibrance_variant(std::int32_t r, std::int32_t g,
-                     std::int32_t b, std::int32_t mx) {
-  const std::int32_t hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
-  const std::int32_t lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
-  int variant = 0;
-  if (hi - lo > mx / 2) variant |= 1;
-  if (r > g && g > b && r - b > mx / 16 && r - b < mx / 2)
-    variant |= 2;
-  return variant;
-}
-// Saturation excess (permille over 1000) for a variant.
-std::int32_t vibrance_excess(std::uint8_t vibrance, int variant) {
-  std::int32_t excess = 6 * vibrance;
-  if (variant & 1) excess /= 2;
-  if (variant & 2) excess = excess * 7 / 10;
-  return excess;
 }
 struct Rgb {
   std::int32_t r, g, b;
 };
-// Apply vibrance gain around the channel average. The packed
-// reference divides by 1000; the timed hot loop uses the
-// equivalent x1024 fixed-point gain with a shift. Both gains
-// derive from vibrance_excess above; only the fixed-point
-// representation differs.
-Rgb apply_vibrance(Rgb in, std::int32_t mx, std::int32_t gain,
-                   bool fixed_point_1024) {
-  const std::int32_t avg = (in.r + in.g + in.b) / 3;
-  auto scale = [&](std::int32_t c) {
-    const std::int32_t delta = (c - avg) * gain;
-    return clamp_chan(
-        avg + (fixed_point_1024 ? delta >> 10 : delta / 1000), mx);
-  };
-  return Rgb{scale(in.r), scale(in.g), scale(in.b)};
-}
 }  // namespace
 bool display_surface_qualified(const DisplaySurface& s) noexcept {
   if (s.pixel_format != kFmtA2R10G10B10 &&
@@ -169,12 +136,17 @@ std::uint32_t display_pack_pixel(std::int32_t format,
     return kAlphaMask8 | r << 16 | g << 8 | b;
   return 0;
 }
-std::uint64_t display_pixel_offset(const DisplaySurface& s,
-                                   DisplayGpuMode gpu,
-                                   std::uint32_t x,
-                                   std::uint32_t y) noexcept {
-  if (!display_surface_qualified(s) || x >= s.width || y >= s.height)
-    return kInvalidOffset;
+namespace {
+// Offset core for callers that already qualified the
+// surface and bounded x/y once (span/write builders run it
+// per panel pixel -- 3.08M times for the 2160p menu -- so
+// re-qualifying the surface per pixel dominated the menu
+// rebuild delay). Public display_pixel_offset keeps the
+// fail-closed checks.
+std::uint64_t pixel_offset_unchecked(const DisplaySurface& s,
+                                     DisplayGpuMode gpu,
+                                     std::uint32_t x,
+                                     std::uint32_t y) noexcept {
   if (s.tiling_mode == 1)
     return (static_cast<std::uint64_t>(y) * s.pitch + x) *
            kBytesPerPixel;
@@ -202,27 +174,27 @@ std::uint64_t display_pixel_offset(const DisplaySurface& s,
   // DISPLAY_2D_THIN, 32bpp. Base: 8 pipes, 16 banks, bank
   // height 1, macro aspect 2. Neo: 16 pipes, 8 banks, bank
   // height 2, macro aspect 1. (OpenGNM sceGpaGetTileInfo.)
+  // Written with the constants folded to shifts: this runs
+  // once per panel pixel when the menu span cache rebuilds
+  // (3.08M pixels at 3840x2160, on menu open and on every
+  // cursor/value change), and the generic form's runtime
+  // divisions (macro_height, pipes, bank_h) made that build
+  // ~240ms on host -- seconds of menu delay on the PS4 CPU.
+  // Macro pitch is 128 in both modes; macro height/bytes
+  // are 128/512 (Neo) and 64/256 (base).
   const bool neo = gpu == DisplayGpuMode::neo;
-  const std::uint32_t pipes = neo ? 16 : 8;
-  const std::uint32_t banks = neo ? 8 : 16;
-  const std::uint32_t bank_h = neo ? 2 : 1;
-  const std::uint32_t aspect = neo ? 1 : 2;
-  const std::uint32_t macro_pitch = 8 * pipes * aspect;   // 128
-  const std::uint32_t macro_height = 8 * bank_h * banks / aspect;
-  const std::uint64_t macro_bytes =
-      256ull * (macro_pitch / 8) * (macro_height / 8) / (pipes * banks);
-  const std::uint64_t macro_off =
-      (static_cast<std::uint64_t>(y / macro_height) *
-           (s.pitch / macro_pitch) +
-       x / macro_pitch) *
-      macro_bytes;
+  const std::uint64_t macro_off = neo
+      ? (static_cast<std::uint64_t>(y >> 7) * (s.pitch >> 7) +
+         (x >> 7)) * 512ull
+      : (static_cast<std::uint64_t>(y >> 6) * (s.pitch >> 7) +
+         (x >> 7)) * 256ull;
   // Display micro-tile pixel index (32bpp).
   const std::uint32_t idx = bit(x,0) | bit(x,1) << 1 | bit(y,0) << 2 |
                             bit(x,2) << 3 | bit(y,1) << 4 | bit(y,2) << 5;
-  const std::uint32_t tile_row = (y / 8) % bank_h;
+  const std::uint32_t tile_row = neo ? ((y >> 3) & 1u) : 0;
   const std::uint64_t total = macro_off + idx * 4 + tile_row * 256;
   // Pipe from coord.
-  const std::uint32_t tx = x / 8, ty = y / 8;
+  const std::uint32_t tx = x >> 3, ty = y >> 3;
   std::uint32_t pipe;
   if (neo)
     pipe = (bit(tx,1) ^ bit(ty,0)) | (bit(tx,0) ^ bit(ty,1)) << 1 |
@@ -231,19 +203,29 @@ std::uint64_t display_pixel_offset(const DisplaySurface& s,
     pipe = (bit(tx,0) ^ bit(ty,0) ^ bit(tx,1)) |
            (bit(tx,1) ^ bit(ty,1)) << 1 | (bit(tx,2) ^ bit(ty,2)) << 2;
   // Bank from coord.
-  const std::uint32_t bx = tx / pipes, by = ty / bank_h;
   std::uint32_t bank;
-  if (banks == 16)
-    bank = (bit(bx,0) ^ bit(by,3)) | (bit(bx,1) ^ bit(by,2) ^ bit(by,3)) << 1 |
-           (bit(bx,2) ^ bit(by,1)) << 2 | (bit(bx,3) ^ bit(by,0)) << 3;
-  else
+  if (neo) {
+    const std::uint32_t bx = tx >> 4, by = ty >> 1;
     bank = (bit(bx,0) ^ bit(by,2)) | (bit(bx,1) ^ bit(by,1) ^ bit(by,2)) << 1 |
            (bit(bx,2) ^ bit(by,0)) << 2;
+  } else {
+    const std::uint32_t bx = tx >> 3, by = ty;
+    bank = (bit(bx,0) ^ bit(by,3)) | (bit(bx,1) ^ bit(by,2) ^ bit(by,3)) << 1 |
+           (bit(bx,2) ^ bit(by,1)) << 2 | (bit(bx,3) ^ bit(by,0)) << 3;
+  }
   const std::uint32_t pipe_bits = neo ? 4 : 3;
-  const std::uint32_t bank_bits = neo ? 3 : 4;
   return (total & 255) | static_cast<std::uint64_t>(pipe) << 8 |
          static_cast<std::uint64_t>(bank) << (8 + pipe_bits) |
-         (total >> 8) << (8 + pipe_bits + bank_bits);
+         (total >> 8) << (8 + pipe_bits + (neo ? 3 : 4));
+}
+}  // namespace
+std::uint64_t display_pixel_offset(const DisplaySurface& s,
+                                   DisplayGpuMode gpu,
+                                   std::uint32_t x,
+                                   std::uint32_t y) noexcept {
+  if (!display_surface_qualified(s) || x >= s.width || y >= s.height)
+    return kInvalidOffset;
+  return pixel_offset_unchecked(s, gpu, x, y);
 }
 std::uint64_t display_layout_score(const DisplaySurface& s,
                                    DisplayGpuMode gpu,
@@ -281,8 +263,10 @@ std::uint64_t display_layout_score(const DisplaySurface& s,
   return samples ? score / samples : kInvalidOffset;
 }
 bool display_enhance_enabled(const DisplayEnhanceParams& p) noexcept {
-  return p.veil_reduction || p.vibrance || p.clarity ||
-         p.deep_blacks || p.color_temperature;
+  // Own neural is always part of the effect pass; EFFECTS
+  // off is decided by config before this pass is staged.
+  (void)p;
+  return true;
 }
 std::uint32_t display_enhance_packed_pixel(
     std::int32_t format, std::uint32_t packed,
@@ -291,16 +275,12 @@ std::uint32_t display_enhance_packed_pixel(
   std::int32_t r = 0, g = 0, b = 0, mx = 0;
   if (!unpack_channels(format, packed, &alpha, &r, &g, &b, &mx))
     return packed;
-  if (!display_enhance_enabled(p)) return packed;
   Rgb rgb{enhance_channel(r, 0, mx, p), enhance_channel(g, 1, mx, p),
           enhance_channel(b, 2, mx, p)};
-  if (p.vibrance) {
-    const std::int32_t gain =
-        1000 + vibrance_excess(p.vibrance,
-                               vibrance_variant(rgb.r, rgb.g, rgb.b, mx));
-    rgb = apply_vibrance(rgb, mx, gain, /*fixed_point_1024=*/false);
-  }
-  return pack_channels(format, alpha, rgb.r, rgb.g, rgb.b);
+  std::int32_t nr = rgb.r, ng = rgb.g, nb = rgb.b;
+  dlszika_own_neural_rgb(rgb.r, rgb.g, rgb.b, mx,
+                         p.multiplier, p.vibrance, &nr, &ng, &nb);
+  return pack_channels(format, alpha, nr, ng, nb);
 }
 std::uint64_t display_surface_bytes(const DisplaySurface& s) noexcept {
   if (!display_surface_qualified(s)) return 0;
@@ -341,12 +321,12 @@ std::uint32_t display_enhance_buffer_timed(
   std::uint64_t count = total - start_pixel;
   if (count > max_pixels) count = max_pixels;
   // Per-channel LUTs built from the single-source curve
-  // (enhance_channel); only vibrance runs per pixel.
+  // (enhance_channel); the own MLP runs per pixel.
   // Sequential raw scan, no volatile: same CPU buffer the
   // overlay already writes.
   const bool ten_bit = s.pixel_format == kFmtA2R10G10B10;
   const std::int32_t mx = ten_bit ? 1023 : 255;
-  // LUT/gains cached across flips (params are stable in a
+  // LUT cached across flips (params are stable in a
   // session): rebuilding 3x1024 enhance_channel entries with
   // divisions every flip burned part of the measured cap
   // before any pixel was processed. Single hook thread;
@@ -356,7 +336,6 @@ std::uint32_t display_enhance_buffer_timed(
     bool ten_bit = false;
     bool valid = false;
     std::uint16_t lut[3][1024];
-    std::int32_t gains[4];
   };
   static EnhanceLutCache cache;
   const bool same_params =
@@ -365,26 +344,20 @@ std::uint32_t display_enhance_buffer_timed(
       cache.params.vibrance == p.vibrance &&
       cache.params.clarity == p.clarity &&
       cache.params.deep_blacks == p.deep_blacks &&
-      cache.params.color_temperature == p.color_temperature;
+      cache.params.color_temperature == p.color_temperature &&
+      cache.params.multiplier == p.multiplier;
   if (!same_params) {
     for (int ch = 0; ch < 3; ++ch)
       for (std::int32_t v = 0; v <= mx; ++v)
         cache.lut[ch][v] =
             static_cast<std::uint16_t>(enhance_channel(v, ch, mx, p));
-    // Vibrance x1024 fixed-point gains per damping variant,
-    // derived from the same vibrance_excess as the reference.
-    for (int variant = 0; variant < 4; ++variant)
-      cache.gains[variant] =
-          1024 + vibrance_excess(p.vibrance, variant) * 1024 / 1000;
     cache.params = p;
     cache.ten_bit = ten_bit;
     cache.valid = true;
   }
   const auto& lut = cache.lut;
-  const std::int32_t* gains = cache.gains;
   std::uint32_t* px =
       reinterpret_cast<std::uint32_t*>(buffer) + start_pixel;
-  const std::int32_t vib = 6 * p.vibrance;
   std::uint64_t done = 0;
   for (std::uint64_t i = 0; i < count; ++i) {
     // Hard cap: clock checked every kEnhanceClockCheckPx
@@ -405,11 +378,10 @@ std::uint32_t display_enhance_buffer_timed(
       rgb = Rgb{lut[0][(v >> 16) & 0xff], lut[1][(v >> 8) & 0xff],
                 lut[2][v & 0xff]};
     }
-    if (vib)
-      rgb = apply_vibrance(
-          rgb, mx, gains[vibrance_variant(rgb.r, rgb.g, rgb.b, mx)],
-          /*fixed_point_1024=*/true);
-    px[i] = pack_channels(s.pixel_format, alpha, rgb.r, rgb.g, rgb.b);
+    std::int32_t nr = rgb.r, ng = rgb.g, nb = rgb.b;
+    dlszika_own_neural_rgb(rgb.r, rgb.g, rgb.b, mx,
+                           p.multiplier, p.vibrance, &nr, &ng, &nb);
+    px[i] = pack_channels(s.pixel_format, alpha, nr, ng, nb);
     done = i + 1;
   }
   if (elapsed_us_out && now_us) {
@@ -550,6 +522,65 @@ std::uint32_t display_overlay_draw_offsets(
     }
   return written;
 }
+namespace {
+// In-place MSD radix sort by offset (American flag, one
+// byte at a time, no auxiliary buffer -- the PRX cannot
+// pull STL sort and a second span array would double the
+// menu cache). The menu span build sorts ~770k initial
+// runs at 3840x2160 on menu open and on every cursor/value
+// change; heap sort there cost ~150ms of the ~200ms host
+// build (far more on the PS4 CPU: the visible menu delay),
+// radix is linear with sequential bucket passes.
+template <typename T>
+void radix_sort_by_offset(T* a, std::uint32_t n, int byte) {
+  if (n < 2 || byte < 0) return;
+  if (n < 32) {
+    for (std::uint32_t i = 1; i < n; ++i) {
+      const T v = a[i];
+      std::uint32_t j = i;
+      while (j > 0 && a[j - 1].offset > v.offset) {
+        a[j] = a[j - 1];
+        --j;
+      }
+      a[j] = v;
+    }
+    return;
+  }
+  const int shift = byte * 8;
+  std::uint32_t count[256] = {};
+  for (std::uint32_t i = 0; i < n; ++i)
+    ++count[(a[i].offset >> shift) & 0xffu];
+  std::uint32_t start[256];
+  std::uint32_t next[256];
+  std::uint32_t sum = 0;
+  for (int b = 0; b < 256; ++b) {
+    start[b] = sum;
+    next[b] = sum;
+    sum += count[b];
+  }
+  for (int b = 0; b < 256; ++b) {
+    while (next[b] < start[b] + count[b]) {
+      const std::uint32_t eb =
+          (a[next[b]].offset >> shift) & 0xffu;
+      if (eb == static_cast<std::uint32_t>(b)) {
+        ++next[b];
+      } else {
+        const T tmp = a[next[b]];
+        a[next[b]] = a[next[eb]];
+        a[next[eb]++] = tmp;
+      }
+    }
+  }
+  if (byte == 0) return;
+  for (int b = 0; b < 256; ++b)
+    if (count[b] > 1)
+      radix_sort_by_offset(a + start[b], count[b], byte - 1);
+}
+template <typename T>
+void sort_by_offset(T* a, std::uint32_t n) {
+  radix_sort_by_offset(a, n, 3);
+}
+}  // namespace
 bool display_overlay_build_sorted_writes(
     const DisplaySurface& s, DisplayGpuMode gpu,
     const Rgba8Staging& staging, std::uint32_t x0,
@@ -564,6 +595,7 @@ bool display_overlay_build_sorted_writes(
       x0 + w > staging.width || y0 + h > staging.height)
     return false;
   std::uint32_t count = 0;
+  std::uint32_t last_rgba = 0, last_packed = 0;
   for (std::uint32_t row = 0; row < h; ++row)
     for (std::uint32_t col = 0; col < w; ++col) {
       const std::uint32_t x = x0 + col, y = y0 + row;
@@ -571,57 +603,24 @@ bool display_overlay_build_sorted_writes(
           staging.pixels + y * staging.stride_bytes + x * 4;
       if (p[3] == 0) continue;
       if (p[3] != 255 || count >= capacity) return false;
-      const std::uint64_t off = display_pixel_offset(
+      const std::uint64_t off = pixel_offset_unchecked(
           s, gpu, display_x0 + col, display_y0 + row);
       if (off == kInvalidOffset || off > 0xffffffffull)
         return false;
       const std::uint32_t rgba = p[0] | p[1] << 8 | p[2] << 16 |
                                  255u << 24;
-      const std::uint32_t packed =
-          display_pack_pixel(s.pixel_format, rgba);
+      // Panel colors repeat for long runs; pack once per
+      // color change instead of per pixel.
+      if (rgba != last_rgba) {
+        last_rgba = rgba;
+        last_packed = display_pack_pixel(s.pixel_format, rgba);
+      }
+      const std::uint32_t packed = last_packed;
       if (!packed) return false;
       out_writes[count++] = DisplayOverlayWrite{
           static_cast<std::uint32_t>(off), packed};
     }
-  // Heap sort by offset: allocation-free and no STL sort
-  // (the PRX cannot pull the threading-support headers).
-  // This runs once per raster/layout, never per flip.
-  for (std::uint32_t start = count / 2; start > 0; --start) {
-    std::uint32_t root = start - 1;
-    for (;;) {
-      std::uint32_t child = root * 2 + 1;
-      if (child >= count) break;
-      if (child + 1 < count &&
-          out_writes[child].offset < out_writes[child + 1].offset)
-        ++child;
-      if (!(out_writes[root].offset < out_writes[child].offset))
-        break;
-      const DisplayOverlayWrite tmp = out_writes[root];
-      out_writes[root] = out_writes[child];
-      out_writes[child] = tmp;
-      root = child;
-    }
-  }
-  for (std::uint32_t end = count; end > 1; --end) {
-    const DisplayOverlayWrite tmp = out_writes[0];
-    out_writes[0] = out_writes[end - 1];
-    out_writes[end - 1] = tmp;
-    std::uint32_t root = 0;
-    const std::uint32_t heap = end - 1;
-    for (;;) {
-      std::uint32_t child = root * 2 + 1;
-      if (child >= heap) break;
-      if (child + 1 < heap &&
-          out_writes[child].offset < out_writes[child + 1].offset)
-        ++child;
-      if (!(out_writes[root].offset < out_writes[child].offset))
-        break;
-      const DisplayOverlayWrite swap = out_writes[root];
-      out_writes[root] = out_writes[child];
-      out_writes[child] = swap;
-      root = child;
-    }
-  }
+  sort_by_offset(out_writes, count);
   for (std::uint32_t i = 1; i < count; ++i)
     if (out_writes[i].offset <= out_writes[i - 1].offset)
       return false;
@@ -669,6 +668,7 @@ bool display_overlay_build_sorted_spans(
     return false;
   std::uint32_t count = 0;
   std::uint32_t pixels = 0;
+  std::uint32_t last_rgba = 0, last_packed = 0;
   // Emit runs in staging order first (a run extends only
   // while the display offset stays contiguous and the packed
   // color is unchanged), then sort by offset and merge.
@@ -679,20 +679,22 @@ bool display_overlay_build_sorted_spans(
       const std::uint8_t* px =
           staging.pixels + y * staging.stride_bytes + x * 4;
       if (px[3] == 0) { open = false; continue; }
-      if (px[3] != 255) return false;
-      const std::uint64_t off = display_pixel_offset(
+      const std::uint64_t off = pixel_offset_unchecked(
           s, gpu, display_x0 + col, display_y0 + row);
       if (off == kInvalidOffset || off > 0xffffffffull)
         return false;
       const std::uint32_t rgba = px[0] | px[1] << 8 |
-                                 px[2] << 16 | 255u << 24;
-      const std::uint32_t packed =
-          display_pack_pixel(s.pixel_format, rgba);
+                                 px[2] << 16 | static_cast<std::uint32_t>(px[3]) << 24;
+      if (rgba != last_rgba) {
+        last_rgba = rgba;
+        last_packed = display_pack_pixel(s.pixel_format, rgba);
+      }
+      const std::uint32_t packed = last_packed;
       if (!packed) return false;
       ++pixels;
       if (open && count > 0) {
         DisplayOverlaySpan& last = out_spans[count - 1];
-        if (last.packed == packed &&
+        if (last.packed == packed && last.alpha == px[3] &&
             static_cast<std::uint64_t>(last.offset) +
                     static_cast<std::uint64_t>(last.count) *
                         kBytesPerPixel ==
@@ -703,48 +705,13 @@ bool display_overlay_build_sorted_spans(
       }
       if (count >= capacity) return false;
       out_spans[count++] = DisplayOverlaySpan{
-          static_cast<std::uint32_t>(off), 1, packed};
+          static_cast<std::uint32_t>(off), 1, packed, px[3],
+          s.pixel_format};
       open = true;
     }
   }
   if (count == 0) return false;
-  // Heap sort by offset (allocation-free, as above).
-  for (std::uint32_t start = count / 2; start > 0; --start) {
-    std::uint32_t root = start - 1;
-    for (;;) {
-      std::uint32_t child = root * 2 + 1;
-      if (child >= count) break;
-      if (child + 1 < count &&
-          out_spans[child].offset < out_spans[child + 1].offset)
-        ++child;
-      if (!(out_spans[root].offset < out_spans[child].offset))
-        break;
-      const DisplayOverlaySpan tmp = out_spans[root];
-      out_spans[root] = out_spans[child];
-      out_spans[child] = tmp;
-      root = child;
-    }
-  }
-  for (std::uint32_t end = count; end > 1; --end) {
-    const DisplayOverlaySpan tmp = out_spans[0];
-    out_spans[0] = out_spans[end - 1];
-    out_spans[end - 1] = tmp;
-    std::uint32_t root = 0;
-    const std::uint32_t heap = end - 1;
-    for (;;) {
-      std::uint32_t child = root * 2 + 1;
-      if (child >= heap) break;
-      if (child + 1 < heap &&
-          out_spans[child].offset < out_spans[child + 1].offset)
-        ++child;
-      if (!(out_spans[root].offset < out_spans[child].offset))
-        break;
-      const DisplayOverlaySpan swap = out_spans[root];
-      out_spans[root] = out_spans[child];
-      out_spans[child] = swap;
-      root = child;
-    }
-  }
+  sort_by_offset(out_spans, count);
   // Merge adjacent same-color spans; reject overlap.
   std::uint32_t merged = 0;
   for (std::uint32_t i = 0; i < count; ++i) {
@@ -756,7 +723,8 @@ bool display_overlay_build_sorted_spans(
               kBytesPerPixel;
       if (out_spans[i].offset < last_end) return false;
       if (out_spans[i].offset == last_end &&
-          out_spans[i].packed == last.packed) {
+          out_spans[i].packed == last.packed &&
+          out_spans[i].alpha == last.alpha) {
         last.count += out_spans[i].count;
         continue;
       }
@@ -788,13 +756,72 @@ std::uint32_t display_overlay_draw_sorted_spans(
     prev_end = end;
     pixels += spans[i].count;
   }
+  return display_overlay_draw_sorted_spans_unchecked(
+      buffer, spans, count);
+}
+// Hot path for a span list the caller already validated at
+// build time (bridge menu cache: ascending, non-overlapping,
+// max end checked against buffer_bytes once per draw in
+// O(1) instead of re-walking ~66k spans per flip before the
+// first store). Stores are paired into 64-bit pattern
+// writes where alignment allows: the panel is 3.08M pixels
+// at 2160p, so per-pixel volatile stores dominated draw_us.
+std::uint32_t display_overlay_draw_sorted_spans_unchecked(
+    std::uint8_t* buffer, const DisplayOverlaySpan* spans,
+    std::uint32_t count) noexcept {
+  if (!buffer || !spans || count == 0) return 0;
   volatile std::uint32_t* base =
       reinterpret_cast<volatile std::uint32_t*>(buffer);
+  const bool base_aligned =
+      (reinterpret_cast<std::uintptr_t>(buffer) & 7u) == 0;
+  std::uint32_t pixels = 0;
   for (std::uint32_t i = 0; i < count; ++i) {
-    volatile std::uint32_t* dst =
-        base + spans[i].offset / kBytesPerPixel;
-    for (std::uint32_t k = 0; k < spans[i].count; ++k)
-      dst[k] = spans[i].packed;
+    std::uint32_t idx = spans[i].offset / kBytesPerPixel;
+    std::uint32_t left = spans[i].count;
+    pixels += left;
+    if (spans[i].alpha != 255) {
+      // Blend source over game frame (panel transparency).
+      const std::uint32_t a = spans[i].alpha, ia = 255 - a;
+      const bool ten = spans[i].format == kFmtA2R10G10B10;
+      const std::uint32_t sr = ten ? (spans[i].packed >> 22) & 0xff
+                                   : (spans[i].packed >> 16) & 0xff;
+      const std::uint32_t sg = ten ? (spans[i].packed >> 12) & 0xff
+                                   : (spans[i].packed >> 8) & 0xff;
+      const std::uint32_t sb = ten ? (spans[i].packed >> 2) & 0xff
+                                   : spans[i].packed & 0xff;
+      for (std::uint32_t k = 0; k < left; ++k) {
+        const std::uint32_t dst = base[idx + k];
+        const std::uint32_t dr = ten ? (dst >> 22) & 0xff
+                                     : (dst >> 16) & 0xff;
+        const std::uint32_t dg = ten ? (dst >> 12) & 0xff
+                                     : (dst >> 8) & 0xff;
+        const std::uint32_t db = ten ? (dst >> 2) & 0xff
+                                     : dst & 0xff;
+        const std::uint32_t r = (sr * a + dr * ia) / 255;
+        const std::uint32_t g = (sg * a + dg * ia) / 255;
+        const std::uint32_t b = (sb * a + db * ia) / 255;
+        base[idx + k] = display_pack_pixel(
+            spans[i].format, r | g << 8 | b << 16 | 255u << 24);
+      }
+      continue;
+    }
+    if (base_aligned && left >= 2) {
+      if (idx & 1u) {
+        base[idx++] = spans[i].packed;
+        --left;
+      }
+      const std::uint64_t pair =
+          static_cast<std::uint64_t>(spans[i].packed) |
+          static_cast<std::uint64_t>(spans[i].packed) << 32;
+      volatile std::uint64_t* dst64 =
+          reinterpret_cast<volatile std::uint64_t*>(base + idx);
+      const std::uint32_t pairs = left / 2;
+      for (std::uint32_t k = 0; k < pairs; ++k) dst64[k] = pair;
+      idx += pairs * 2;
+      left -= pairs * 2;
+    }
+    for (std::uint32_t k = 0; k < left; ++k)
+      base[idx + k] = spans[i].packed;
   }
   return pixels;
 }

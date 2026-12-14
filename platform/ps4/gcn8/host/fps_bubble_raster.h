@@ -83,10 +83,13 @@ std::uint32_t overlay_text_rasterize(Rgba8Staging* staging,
 std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
                                     Rgba8Staging* staging) noexcept;
 
-// Centered menu card geometry for a staging/frame size,
-// shared by the menu app and the in-game overlay blit so
-// both draw the identical panel. Left-anchored, capped (760x1240) so the
-// in-game CPU blit into a 3840x2160 frame stays bounded.
+// Menu card geometry for a staging/frame size, shared by
+// the menu app and the in-game overlay blit so both draw
+// the identical panel. Left-anchored and proportional to
+// the frame (39.6% x 94%, as presented at 1920x1080:
+// 760x1015), capped at 960x1440 so the 3840x2160 CPU
+// blit stays frame-affordable; font scale follows row
+// height (2 at 1080p, 3 at 2160p).
 struct RenderMenuPanel {
     std::uint32_t x = 0, y = 0, w = 0, h = 0;
     std::uint32_t header_h = 0, footer_h = 0, row_h = 0;

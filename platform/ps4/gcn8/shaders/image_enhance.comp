@@ -13,13 +13,15 @@
 // raw pixel, no LDS, no local arrays (ACO GFX8 store_deref), no
 // subgroup ops. Thread group 8x8x1 = 64 (wave64), as the stage kernels.
 // Channel loops are rolled with [[dont_unroll]] (stage-kernel technique)
-// so the enhance/vibrance bodies exist once in GCN code, and channels
-// travel packed in one uint (extract/insert by shift) instead of r/g/b
-// select chains. Measured 904 B of GCN code, under the ~1016 B .sb
-// ceiling (uint8 chunkusagebaseoffsetdwords;
-// docs/GCN8_CHUNK_USAGE_OFFSET.md). The first version (select chains,
-// per-format constant divisions) measured 1036 B and failed the .sb
-// validator with the slot table resolving to 0x458 instead of 0x58.
+// so the enhance and MLP/blend bodies exist once in GCN code, and
+// channels travel packed in one uint (extract/insert by shift) instead
+// of r/g/b select chains. Measured 920 B of GCN code with the own
+// residual MLP included, under the ~1016 B .sb ceiling (uint8
+// chunkusagebaseoffsetdwords; docs/GCN8_CHUNK_USAGE_OFFSET.md).
+// Earlier versions measured 1036 B (select chains, per-format
+// constant divisions) and, with the MLP unrolled plus the integer
+// relevance division, failed the .sb validator with the slot table
+// resolving to 0x458 instead of 0x58.
 // Dispatch must cover pixel_count threads (grid x*y*64 >= pixel_count);
 // surplus threads return. Params use DisplayEnhanceParams ranges
 // (veil/vibrance/clarity/deep_blacks 0..100, color_temperature -50..50);
@@ -35,7 +37,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(push_constant) uniform PushConstants {
     uint resource_table_base_lo;
     uint resource_table_base_hi;
-    uint ten_bit;            // 1 = A2R10G10B10, 0 = A8R8G8B8
+    uint ten_bit;            // bit0 format; bits8..11 multiplier 1..10
     uint pixel_count;        // raw surface pixels to process
     uint veil_reduction;     // 0..100
     uint vibrance;           // 0..100
@@ -55,16 +57,20 @@ layout(set = 0, binding = 0, std430) buffer DisplayBuffer {
 // temp_off = color_temperature * mx / 500; factor = 1000 +
 // veil_reduction * 4 + clarity * 3; veil_off = veil_reduction * mx /
 // 1000; mid = mx / 2.
+int leaky_relu_permille(int x) {
+    return x > 0 ? x : x / 8;
+}
+
 int enhance_channel(int v, int temp_delta, int mx, int factor,
                     int veil_off, int mid) {
     int c = v + temp_delta - veil_off;
-    c = mid + (c - mid) * factor / 1000;
+    c = mid + (((c - mid) * factor) >> 10);
     if (c > 0 && c < mx) {
         // One division by the runtime mx (1023 or 255): identical value
         // to the CPU term, and smaller than two per-format constant
         // division sequences selected by ten_bit.
-        int q = c * (mx - c) / mx;
-        c -= q * int(push.deep_blacks) / 200;
+        int q = c * (mx - c) >> (mx > 255 ? 10 : 8);
+        c -= (q * int(push.deep_blacks)) >> 8;
     }
     return clamp(c, 0, mx);
 }
@@ -75,7 +81,8 @@ void main() {
                    gl_NumWorkGroups.x;
     if (gid >= push.pixel_count) return;
 
-    bool ten = push.ten_bit != 0u;
+    bool ten = (push.ten_bit & 1u) != 0u;
+    int mult = int((push.ten_bit >> 8) & 15u);
     int mx = ten ? 1023 : 255;
     uint px = pixels[gid];
     // Channel step: r/g/b sit at shifts 2*step, step, 0 in both
@@ -92,7 +99,6 @@ void main() {
     // accumulated here for the vibrance pass (v is clamped to 0..mx,
     // so hi/lo seeds 0/mx are exact).
     uint packed = 0u;
-    int sum = 0;
     int hi = 0;
     int lo = mx;
     [[dont_unroll]]
@@ -103,32 +109,58 @@ void main() {
         v = enhance_channel(v, temp_off * (1 - int(i)), mx, factor,
                             veil_off, mid);
         packed |= uint(v) << sh;
-        sum += v;
         hi = max(hi, v);
         lo = min(lo, v);
     }
 
-    // Vibrance (vibrance_variant + vibrance_excess + apply_vibrance,
-    // /1000 reference form). Applied unconditionally: vibrance == 0
-    // gives gain 1000 and avg + (c - avg) * 1000 / 1000 == c exactly,
-    // matching the CPU skip.
-    int r = int((packed >> (2u * step)) & uint(mx));
-    int g = int((packed >> step) & uint(mx));
-    int b = int(packed & uint(mx));
-    int excess = 6 * int(push.vibrance);
-    if (hi - lo > mx / 2) excess /= 2;
-    if (r > g && g > b && r - b > mx / 16 && r - b < mx / 2)
-        excess = excess * 7 / 10;
-    int gain = 1000 + excess;
-    int avg = sum / 3;
-
+    // Vibrance folded into MLP residual (mirrors CPU).
+    int br = int((packed >> (2u * step)) & uint(mx));
+    int bg = int((packed >> step) & uint(mx));
+    int bb = int(packed & uint(mx));
+    int vib = int(push.vibrance);
+    if (hi - lo > mid) vib /= 2;
+    // DLSZIKA own residual MLP: 3 -> 3 integer leaky-ReLU -> 3.
+    // Fixed weights mirror dlszika_own_neural.cpp exactly:
+    //   R: 112*h0 + 40*h1 + 88*h2
+    //   G: 100*h0 + 32*h1
+    //   B:  88*h0 + 32*h1 - 88*h2
+    int luma = (54 * br + 182 * bg + 18 * bb) >> (ten ? 8 : 6);
+    int sat = hi - lo;
+    int h0 = leaky_relu_permille(2 * luma - 1000);
+    int h1 = leaky_relu_permille(2 * sat - 500);
+    int h2 = leaky_relu_permille(2 * (br - bb));
+    int total = br + bg + bb;
+    // Relevance: 1x = 1:1 vs base, 2x doubles, 10x = 10:1.
+    // recip = 65536 / (1 + mult) exactly as the CPU mirror, via
+    // float division: mult is host-qualified to 1..10, and for
+    // every value in that range the float quotient truncates to
+    // the integer quotient (exact when 1+mult is a power of two;
+    // otherwise the true quotient is >= 0.18 from any integer,
+    // far above the GCN reciprocal approximation error at this
+    // magnitude). This avoids the ~30-instruction integer
+    // division sequence in GCN code.
+    int recip = int(65536.0 / float(1 + mult));
+    int blend = mult * recip;
     uint out_px = px & (ten ? 0xc0000000u : 0xff000000u);
+    // Running residual walks the MLP rows R -> G -> B exactly:
+    // R->G subtracts 12*h0 + 8*h1 + 88*h2, G->B subtracts
+    // 12*h0 + 88*h2; dev_i = 3*b_i - total. Rolled with
+    // [[dont_unroll]] like the enhance loop so the MLP/blend
+    // body exists once in GCN code.
+    int residual = 112*h0 + 40 * h1 + 88 * h2;
+    int dec = 12 * h0 + 8 * h1 + 88 * h2;
+    int dec_step = 8 * h1;
+    uint sh = 2u * step;
     [[dont_unroll]]
     for (uint i = 0u; i < 3u; ++i) {
-        uint sh = (2u - i) * step;
-        int v = int((packed >> sh) & uint(mx));
-        v = clamp(avg + (v - avg) * gain / 1000, 0, mx);
+        int b = int((packed >> sh) & uint(mx));
+        int neural = clamp(b + ((residual * mx) >> 20) +
+                           ((3 * b - total) * vib >> 9), 0, mx);
+        int v = clamp(b + ((neural - b) * blend >> 16), 0, mx);
         out_px |= uint(v) << sh;
+        residual -= dec;
+        dec -= dec_step;
+        sh -= step;
     }
     pixels[gid] = out_px;
 }

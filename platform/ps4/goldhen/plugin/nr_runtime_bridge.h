@@ -101,9 +101,12 @@ void pne_nr_runtime_reset_config(void);
 uint32_t pne_nr_runtime_config_entries(void);
 // Menu Frame Generator mode for the universal profile:
 // 0 off, 1 x2, 2 automatic. FG decision evidence input
-// (fg_synthesis_gate.h pne_fg_decision_blocker); the mode
-// alone never arms anything -- opt-ins and every proof gate
-// still apply.
+// (fg_synthesis_gate.h pne_fg_decision_blocker) and, since
+// 0.22, the user-facing opt-in itself: main.c resolves
+// x2/auto into synthesis+substitute opt-ins (x2 also
+// own-flip) and Off disarms them again
+// (pne_fg_opt_ins_resolve); every proof gate still applies
+// before anything presents.
 int pne_nr_runtime_fg_config_mode(void);
 // Layout evidence for one exact surface: proven only when
 // the base/Neo winner is locked for this surface signature
@@ -208,13 +211,18 @@ typedef struct PneNrGpuProbeResult {
   int label_seen;
   uint32_t elapsed_us;
   uint64_t arena_base;  // never logged; qualifies the arena
+  // 1 only when this DCB was submitted post-flip from the
+  // submit hook (gpu_hook_submit.h). With label_seen it is
+  // the hook-submit proof; any other context leaves the
+  // hook_submit blocker set.
+  int submitted_from_hook;
 } PneNrGpuProbeResult;
 // 1 exactly once per reset; later calls return 0.
 int pne_nr_runtime_gpu_probe_begin(void);
 // Record the probe outcome; returns the GpuProbeBlocker mask
-// still blocking a GPU enhance dispatch (shader absent,
-// display descriptor unqualified and hook submit unproven
-// stay set until device evidence exists). A proven arena +
+// still blocking a GPU enhance dispatch. Descriptor and
+// hook-submit bits are evidence-fed (self-test report /
+// hook-submitted fence label), never structural. A proven arena +
 // fence qualifies arena/fence in the submit gate and a
 // positive AreSubmitsAllowed answer is recorded; hook
 // reentrancy/ordering/queue-full stay unproven, so
@@ -226,13 +234,18 @@ uint32_t pne_nr_runtime_gpu_probe_blockers(void);
 // computed only from the saved profile + captured surface,
 // never submitted here. ready=1 requires zero blockers:
 // probe-proven arena/fence/submit in this load, the
-// image_enhance .sb embedded, a qualified GPU descriptor
-// for the display buffer and proven hook submit. The last
-// three have no device evidence yet (shader not in the
-// embedded 20, descriptor/coherence unproven), so today
-// ready stays 0 and blockers name why; the CPU enhance
-// write is disabled until then (running-slice artifact on
-// device). Bits 0..6 mirror GpuProbeBlocker.
+// image_enhance .sb embedded (it is), an exact own-surface
+// self-test pass qualifying the raw-buffer descriptor ABI,
+// and a hook-submitted fence label proving hook submit.
+// Until that same-load device evidence is reported, ready
+// stays 0 and blockers name why; the CPU enhance write
+// stays disabled (running-slice artifact on device).
+// pixel_count/groups cover the RAW surface
+// (pitch x padded height): image_enhance is pointwise on
+// the raw scan, tiling-permutation invariant, so covering
+// only width x height would miss visible pixels whose raw
+// offset lies in the padding tail. Bits 0..6 mirror
+// GpuProbeBlocker.
 enum PneNrGpuEnhanceBlocker {
   PNE_NR_GPU_BLOCK_SYMBOLS = 1u << 0,
   PNE_NR_GPU_BLOCK_SUBMITS = 1u << 1,
@@ -253,6 +266,7 @@ typedef struct PneNrGpuEnhancePlan {
   int ten_bit;  // A2R10G10B10 vs A8R8G8B8
   uint32_t veil_reduction, vibrance, clarity, deep_blacks;
   int32_t color_temperature;
+  uint32_t multiplier;  // own-neural relevance 1..10
 } PneNrGpuEnhancePlan;
 int pne_nr_runtime_gpu_enhance_plan(int32_t pixel_format,
     int32_t tiling_mode, uint32_t width, uint32_t height,
@@ -302,6 +316,44 @@ void pne_nr_runtime_gpu_enhance_selftest_fill(uint32_t* surface);
 uint32_t pne_nr_runtime_gpu_enhance_selftest_verify(
     const uint32_t* surface, uint32_t* first_index,
     uint32_t* first_expected, uint32_t* first_got);
+// Report the own-surface self-test outcome (raw evidence,
+// recomputed fail-closed here, never a caller-asserted
+// bool): submit/done 0, fence label seen, exactly 4096
+// pixels checked, mismatches=0 and descriptor table below
+// 4 GiB qualify the descriptor; submitted_from_hook with
+// the label also proves hook submit. Returns the blocker
+// mask after the report. A failed report clears nothing
+// and latches nothing: the bits stay named in the plan.
+uint32_t pne_nr_runtime_gpu_enhance_selftest_report(
+    int32_t submit_result, int32_t done_result, int label_seen,
+    uint32_t pixels_checked, uint32_t mismatches,
+    uint64_t descriptor_table_addr, int submitted_from_hook);
+// Display-surface dispatch staging: the self-test path
+// pointed at a captured display buffer. Requires the plan
+// ready (zero blockers: same-load fence + descriptor +
+// hook-submit evidence, overlay on, qualified surface),
+// effects enabled with a non-zero param set, and a display
+// address whose raw surface fits the 44-bit V# base.
+// Descriptor is the same raw uint32 V# the self-test
+// qualified, over pitch x padded-height bytes; user-data
+// carries the menu params (or preset) and raw pixel count;
+// groups cover the raw surface. Staging only: submit
+// ordering vs scanout is gated in gpu_display_enhance.h
+// and the caller owns the DCB encode/submit. On failure
+// *out is untouched and *blocker (if non-NULL) names why.
+typedef struct PneNrGpuEnhanceDisplay {
+  uint32_t descriptor[4];      // V# over raw display bytes
+  uint32_t user_data_dcb[10];  // SET_SH_REG USER_DATA_2..9
+  uint32_t groups_x, groups_y; // cover raw pixel_count
+  uint32_t pixel_count;        // pitch x padded height
+  uint64_t surface_bytes;
+  int ten_bit;
+} PneNrGpuEnhanceDisplay;
+int pne_nr_runtime_gpu_enhance_display_prepare(
+    uint64_t table_addr, uint64_t display_addr,
+    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
+    uint32_t height, uint32_t pitch,
+    PneNrGpuEnhanceDisplay* out, const char** blocker);
 
 // Flip pacing recorded from on_flip metadata (observe-only
 // stage-8 evidence). valid=0 until >=120 flips with sane
@@ -339,7 +391,9 @@ uint32_t pne_nr_runtime_menu_action(uint32_t action);
 int pne_nr_runtime_menu_is_open(void);
 // Serialize the config store (after a menu save) for the
 // device layer to persist to the menu app's config path.
-// Returns bytes written (0 = buffer too small/invalid).
+// Returns bytes needed incl. the NUL terminator (0 =
+// invalid store); persist return-1 text bytes, never the
+// NUL -- a trailing NUL in the file reads back corrupt.
 uint32_t pne_nr_runtime_serialize_config(char* out,
                                          uint32_t capacity);
 // Rasterize menu (when open) or FPS bubble into RGBA8 staging.
@@ -450,6 +504,10 @@ int pne_nr_runtime_overlay_on(void);
 // only after pne_bubble_gate_ready() in the same load and
 // registration generation; toggle-off/desync/unload clear it.
 void pne_nr_runtime_set_bubble_write_authorized(int authorized);
+// Report that a display buffer reached scanout, clearing
+// its redraw mark (the title re-renders it after display,
+// so the next queueing must redraw menu/bubble into it).
+void pne_nr_runtime_overlay_buffer_displayed(void* buffer);
 int pne_nr_runtime_display_write_enabled(void);
 // Build identity logged at plugin_load and on every toggle
 // edge so a klog capture proves WHICH plugin binary is
@@ -535,6 +593,11 @@ typedef struct PneNrOverlayDiag {
   uint32_t draw_max_us;
   uint32_t blit_cached;  // last draw used precomputed offsets
   uint64_t raster_runs;  // times fps_bubble_rasterize ran
+  // Redraw-only-on-change: actual menu/bubble blits vs
+  // per-buffer skips (state already in that buffer).
+  uint64_t menu_redraws;
+  uint64_t bubble_redraws;
+  uint64_t redraw_skips;
   uint64_t layout_scores;  // layout-scoring runs (throttled while unlocked)
   uint32_t draw_delay_last_us;  // flip-event instant to draw start
   uint32_t draw_delay_max_us;

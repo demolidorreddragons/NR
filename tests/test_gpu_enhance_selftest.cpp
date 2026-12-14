@@ -14,9 +14,9 @@
 // Chain proved here, end to end through the real bridge:
 //   1. A fully-proven fence probe (symbols/submits/arena/
 //      fence) at a low garlic arena leaves only the
-//      display-descriptor + hook-submit blockers (0x60), so
-//      the full-display dispatch stays gated while the
-//      own-surface self-test is armed.
+//      display-descriptor + hook-submit blockers (0x60):
+//      evidence-fed, cleared by the exact self-test report
+//      in section 8, never structural.
 //   2. Self-test prepare fails closed at a high arena
 //      (table >= 4 GiB) and succeeds once at the low arena,
 //      with the exact stage registers / V# descriptor /
@@ -123,8 +123,9 @@ int main() {
         assert((pre.blockers &
                 PNE_NR_GPU_BLOCK_OVERLAY_OFF) == 0);
         assert((pre.blockers & PNE_NR_GPU_BLOCK_SURFACE) == 0);
-        assert(pre.groups_x == 480 && pre.groups_y == 270);
-        assert(pre.pixel_count == 8294400ull);
+        // Raw coverage: pitch x padded height (2160->2176).
+        assert(pre.groups_x == 480 && pre.groups_y == 272);
+        assert(pre.pixel_count == 3840ull * 2176);
     }
 
     // Prepare before any fence proof: named exactly, and the
@@ -154,7 +155,8 @@ int main() {
 
     // Full-display enhance plan: shader bit clears (the .sb
     // is embedded), probe bits clear; descriptor + hook
-    // submit stay set -- the display dispatch stays gated.
+    // submit stay set until the self-test evidence report
+    // in section 8 -- missing evidence, not a dead gate.
     PneNrGpuEnhancePlan plan{};
     assert(pne_nr_runtime_gpu_enhance_plan(
                (std::int32_t)0x88000000u, 0, 3840, 2160, 3840,
@@ -163,8 +165,8 @@ int main() {
     assert(plan.blockers ==
            (PNE_NR_GPU_BLOCK_DESCRIPTOR |
             PNE_NR_GPU_BLOCK_HOOK_SUBMIT));
-    assert(plan.groups_x == 480 && plan.groups_y == 270);
-    assert(plan.pixel_count == 3840ull * 2160);
+    assert(plan.groups_x == 480 && plan.groups_y == 272);
+    assert(plan.pixel_count == 3840ull * 2176);
     assert(plan.ten_bit == 1);
 
     // ---- 2. Prepare: high arena fails, low arena succeeds --
@@ -251,7 +253,8 @@ int main() {
     assert(selftest.user_data_dcb[2] ==
            static_cast<std::uint32_t>(kArena +
                                       kEnhanceSelfTestTableOffset));
-    assert(selftest.user_data_dcb[3] == 1u);  // ten_bit
+    assert(selftest.user_data_dcb[3] ==
+           (1u | (kEnhanceSelfTestMultiplier << 8)));
     assert(selftest.user_data_dcb[4] == kEnhanceSelfTestPixels);
     assert(selftest.user_data_dcb[5] == kEnhanceSelfTestVeil);
     assert(selftest.user_data_dcb[6] == kEnhanceSelfTestVibrance);
@@ -546,6 +549,107 @@ int main() {
                 (unsigned long long)swept_mismatches);
     assert(swept_mismatches == 0);
     assert(compared > 100000);
+
+    // ---- 8. Self-test evidence -> display path ----
+    // Display staging refuses before the evidence report,
+    // naming the exact blocker, and leaves *out untouched.
+    {
+        PneNrGpuEnhanceDisplay disp{};
+        std::memset(&disp, 0xA5, sizeof(disp));
+        PneNrGpuEnhanceDisplay before = disp;
+        const char* blocker = nullptr;
+        assert(pne_nr_runtime_gpu_enhance_display_prepare(
+                   kArena + kEnhanceSelfTestTableOffset,
+                   0x200000000ull, (std::int32_t)0x88000000u, 0,
+                   3840, 2160, 3840, &disp, &blocker) == 0);
+        assert(blocker != nullptr &&
+               std::strcmp(blocker,
+                   "display_descriptor_unqualified") == 0);
+        assert(std::memcmp(&disp, &before, sizeof(disp)) == 0);
+    }
+    // A non-exact report (one mismatch) clears nothing.
+    assert(pne_nr_runtime_gpu_enhance_selftest_report(
+               0, 0, 1, kEnhanceSelfTestPixels, 1,
+               kArena + kEnhanceSelfTestTableOffset, 1) ==
+           0x70u);
+    // Exact pass from the hook: descriptor + hook-submit
+    // clear, only the shader registry bit remains in the
+    // raw verdict and the plan reaches ready=1.
+    assert(pne_nr_runtime_gpu_enhance_selftest_report(
+               0, 0, 1, kEnhanceSelfTestPixels, 0,
+               kArena + kEnhanceSelfTestTableOffset, 1) ==
+           (std::uint32_t)PNE_NR_GPU_BLOCK_SHADER_ABSENT);
+    assert(pne_nr_runtime_gpu_enhance_plan(
+               (std::int32_t)0x88000000u, 0, 3840, 2160, 3840,
+               &plan) == 1);
+    assert(plan.ready == 1 && plan.blockers == 0);
+    // Stage the display dispatch: same raw V# over the full
+    // raw surface, menu/preset params in user-data, groups
+    // covering every raw pixel.
+    PneNrGpuEnhanceDisplay disp{};
+    const char* disp_blocker = nullptr;
+    assert(pne_nr_runtime_gpu_enhance_display_prepare(
+               kArena + kEnhanceSelfTestTableOffset,
+               0x200000000ull, (std::int32_t)0x88000000u, 0,
+               3840, 2160, 3840, &disp, &disp_blocker) == 1);
+    assert(disp.pixel_count == 3840u * 2176u);
+    assert(disp.surface_bytes == disp.pixel_count * 4ull);
+    assert(disp.groups_x == 480 && disp.groups_y == 272);
+    assert(disp.ten_bit == 1);
+    assert(disp.descriptor[2] == disp.surface_bytes);
+    assert(disp.user_data_dcb[4] == disp.pixel_count);
+    assert(disp.user_data_dcb[5] == plan.veil_reduction);
+    // Simulate the staged dispatch over a raw surface and
+    // compare every pixel with the CPU reference: the
+    // display path executes the menu enhance bit-exact,
+    // padding tail included.
+    {
+        EnhanceSimParams dp{};
+        assert(decode_enhance_dispatch(disp.user_data_dcb,
+                                       disp.descriptor,
+                                       &dp) ==
+               EnhanceSimError::none);
+        assert(dp.surface_addr == 0x200000000ull);
+        assert(dp.pixel_count == disp.pixel_count);
+        static std::uint32_t raw[3840 * 2176];
+        for (std::uint32_t i = 0; i < disp.pixel_count; ++i)
+            raw[i] = enhance_selftest_pattern_pixel(i);
+        assert(simulate_enhance_dispatch(
+                   dp, disp.groups_x, disp.groups_y, 8, 8,
+                   raw) == EnhanceSimError::none);
+        const DisplayEnhanceParams ref{
+            static_cast<std::uint8_t>(plan.veil_reduction),
+            static_cast<std::uint8_t>(plan.vibrance),
+            static_cast<std::uint8_t>(plan.clarity),
+            static_cast<std::uint8_t>(plan.deep_blacks),
+            static_cast<std::int8_t>(
+                plan.color_temperature),
+            static_cast<std::uint8_t>(plan.multiplier)};
+        std::uint32_t mismatches = 0;
+        for (std::uint32_t i = 0; i < disp.pixel_count; ++i) {
+            const std::uint32_t want =
+                display_enhance_packed_pixel(
+                    (std::int32_t)0x88000000u,
+                    enhance_selftest_pattern_pixel(i), ref);
+            if (raw[i] != want) ++mismatches;
+        }
+        std::printf("gpu_display_enhance host pixels=%u "
+                    "mismatches=%u\n",
+                    disp.pixel_count, mismatches);
+        assert(mismatches == 0);
+    }
+    // Bad display address fails closed, named.
+    {
+        PneNrGpuEnhanceDisplay bad{};
+        const char* blocker = nullptr;
+        assert(pne_nr_runtime_gpu_enhance_display_prepare(
+                   kArena + kEnhanceSelfTestTableOffset, 0,
+                   (std::int32_t)0x88000000u, 0, 3840, 2160,
+                   3840, &bad, &blocker) == 0);
+        assert(std::strcmp(
+                   blocker,
+                   "gpu_display_descriptor_build_failed") == 0);
+    }
 
     std::printf("gpu_enhance_selftest ok\n");
     return 0;

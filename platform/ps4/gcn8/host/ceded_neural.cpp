@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -664,6 +665,24 @@ std::uint32_t ceded_semantics_blockers() noexcept {
   return 4 | 8 | 16 | 32 | 64 | 128;
 }
 bool ceded_semantics_complete() noexcept { return false; }
+// Canonical exact blocker names. tools/dlszika_dispatch_gate.py
+// parses this array (single source) and blocks app generation
+// while it is non-empty; clearing a blocker means removing its
+// name here in the same change that evidences the semantics.
+const char* const kCededDispatchBlockerNames[] = {
+    "activation_wiring_undeclared",
+    "activation_shapes_undeclared",
+    "attrs_empty_106_of_106",
+    "weight_internal_order_unproven",
+    "record_framing_payload_unproven",
+    "pre_post_process_undeclared",
+    "boundary_vectors_unpinned",
+};
+std::vector<std::string> ceded_dispatch_blocker_names() {
+  if (ceded_semantics_blockers() == 0) return {};
+  return {std::begin(kCededDispatchBlockerNames),
+          std::end(kCededDispatchBlockerNames)};
+}
 
 float f16_to_f32(std::uint16_t h) noexcept {
   int s = (h >> 15) & 1, e = (h >> 10) & 31, f = h & 1023;

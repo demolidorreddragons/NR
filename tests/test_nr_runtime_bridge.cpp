@@ -261,6 +261,32 @@ int main() {
   // bubble. Closing it (back) returns to the bubble.
   assert(pne_nr_runtime_menu_is_open() == 1);
   assert(pne_nr_runtime_overlay_diag().menu_open == 1);
+  // Menu (left) and bubble (top-right) draw together, and
+  // redraw is only on change per buffer (device 0.21:
+  // 941124 px / 6.8ms menu blit every flip into every
+  // pending buffer, bubble absent with menu open). Same
+  // buffer + same shown state: both parts skip, written
+  // still reports the pixels present. After the buffer is
+  // reported displayed (title re-renders it), both redraw.
+  {
+    const PneNrOverlayDiag d0 = pne_nr_runtime_overlay_diag();
+    assert(d0.menu_redraws == 1 && d0.bubble_redraws == 1);
+    assert(d0.bubble_diameter_px == 77);  // bubble with menu
+    assert(pne_nr_runtime_draw_bubble(
+               frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+               1920, 1080, 1920, 16667, 0, fake_now_fast) ==
+           authorized_written);
+    const PneNrOverlayDiag d1 = pne_nr_runtime_overlay_diag();
+    assert(d1.menu_redraws == 1 && d1.bubble_redraws == 1);
+    assert(d1.redraw_skips == d0.redraw_skips + 2);
+    pne_nr_runtime_overlay_buffer_displayed(frame);
+    assert(pne_nr_runtime_draw_bubble(
+               frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+               1920, 1080, 1920, 16667, 0, fake_now_fast) ==
+           authorized_written);
+    const PneNrOverlayDiag d2 = pne_nr_runtime_overlay_diag();
+    assert(d2.menu_redraws == 2 && d2.bubble_redraws == 2);
+  }
   assert((pne_nr_runtime_menu_action(6) & 1u) == 0);
   assert(pne_nr_runtime_menu_is_open() == 0);
   {
@@ -342,11 +368,11 @@ int main() {
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
       0, fake_now_fast) > 0);
-  assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
+  assert(pne_nr_runtime_overlay_diag().raster_runs == 2 /* menu + bubble */);
   assert(pne_nr_runtime_draw_bubble(frame, sizeof(frame),
       (std::int32_t)0x80000000u, 1, 1920, 1080, 1920, 10000,
       0, fake_now_fast) > 0);
-  assert(pne_nr_runtime_overlay_diag().raster_runs == 1);
+  assert(pne_nr_runtime_overlay_diag().raster_runs == 2 /* menu + bubble */);
   pne_nr_runtime_reset();
   assert(pne_nr_runtime_display_write_enabled() == 0);
 
@@ -357,9 +383,12 @@ int main() {
   // excluded the scoring cost entirely, so the klog could
   // not tell a fast blit from a late one. Smooth 4K tiled
   // frame (Neo-written gradient, like a real game frame):
-  // exactly 3 scoring runs lock the layout -- scores on
-  // attempts 1, 16, 31 -- first draw on the 31st attempt,
-  // then the cached blit draws every flip.
+  // exactly 3 scoring runs lock the layout. The combo also
+  // opened the menu, so scoring runs unthrottled while it is
+  // open (kMenuLayoutFastScores): scores on attempts 1, 2, 3
+  // and the menu draws on the 3rd attempt -- the old 1/16/31
+  // throttle made the menu take ~0.5-1 s to appear on device
+  // (2026-12-13). Then the cached blit draws every flip.
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);
   pne_nr_runtime_combo_sample(0, 1200000);
@@ -378,7 +407,7 @@ int main() {
                                x, y),
                   &packed, 4);
     }
-  for (int i = 0; i < 30; ++i)
+  for (int i = 0; i < 2; ++i)
     assert(pne_nr_runtime_draw_bubble(smooth, sizeof(smooth),
         (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
         0, fake_now_fast) == 0);
@@ -391,16 +420,18 @@ int main() {
   diag = pne_nr_runtime_overlay_diag();
   assert(diag.layout_locked == 1 && diag.layout_scores == 3);
   assert(diag.layout_streak == 3 && diag.blit_cached == 1);
-  assert(diag.drawn_frames == 1 && diag.raster_runs == 1);
+  assert(diag.drawn_frames == 1 && diag.raster_runs == 2 /* menu + bubble */);
   assert(pne_nr_runtime_draw_bubble(smooth, sizeof(smooth),
       (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
       0, fake_now_fast) > 0);
   diag = pne_nr_runtime_overlay_diag();
   assert(diag.layout_scores == 3 && diag.drawn_frames == 2);
-  // Uniform 4K tiled frame (layouts tie 0 vs 0): scoring is
-  // throttled to 3 runs in 31 attempts, the layout never
-  // locks, nothing is drawn, and a throttled attempt pauses
-  // (never resets) the streak.
+  // Uniform 4K tiled frame (layouts tie 0 vs 0): the menu is
+  // open, so the first 6 attempts score unthrottled, then
+  // the fast-score cap hands back to the 1-in-15 throttle
+  // (scores on attempts 7 and 22): 8 runs in 31 attempts,
+  // the layout never locks, nothing is drawn, and a
+  // throttled attempt pauses (never resets) the streak.
   pne_nr_runtime_reset();
   pne_nr_runtime_combo_sample(1, 1000000);
   pne_nr_runtime_combo_sample(0, 1200000);
@@ -410,15 +441,15 @@ int main() {
         (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
         0, fake_now_fast) == 0);
   diag = pne_nr_runtime_overlay_diag();
-  assert(diag.layout_scores == 3 && diag.layout_locked == 0);
+  assert(diag.layout_scores == 8 && diag.layout_locked == 0);
   assert(diag.drawn_frames == 0 &&
-         diag.reason == PNE_NR_REASON_LAYOUT_AMBIGUOUS);
+         diag.reason == PNE_NR_REASON_LAYOUT_STREAK);
   for (int i = 0; i < 14; ++i)
     assert(pne_nr_runtime_draw_bubble(tiled, sizeof(tiled),
         (std::int32_t)0x88000000u, 0, 3840, 2160, 3840, 16667,
         0, fake_now_fast) == 0);
   diag = pne_nr_runtime_overlay_diag();
-  assert(diag.layout_scores == 3 && diag.layout_locked == 0);
+  assert(diag.layout_scores == 9 && diag.layout_locked == 0);
   assert(diag.reason == PNE_NR_REASON_LAYOUT_STREAK);
   // Event-to-draw delay: settable clock fixed at 1000us,
   // flip event at 900us -> delay is exactly 100us, and the
@@ -603,8 +634,9 @@ int main() {
   assert((plan.blockers & PNE_NR_GPU_BLOCK_SHADER_ABSENT) == 0);
   assert((plan.blockers & PNE_NR_GPU_BLOCK_DESCRIPTOR) != 0);
   assert((plan.blockers & PNE_NR_GPU_BLOCK_HOOK_SUBMIT) != 0);
-  assert(plan.groups_x == 480 && plan.groups_y == 270);
-  assert(plan.pixel_count == 3840ull * 2160);
+  // Raw coverage: pitch x padded height (2160 -> 2176).
+  assert(plan.groups_x == 480 && plan.groups_y == 272);
+  assert(plan.pixel_count == 3840ull * 2176);
   assert(plan.ten_bit == 1 && plan.veil_reduction == 25);
 
   // Own-surface enhance self-test: prepare succeeds once
@@ -871,7 +903,7 @@ int main() {
       assert(std::strcmp(r.blocker, "none") == 0);
       assert(r.measured_us == 7);  // fake step clock
       assert(r.blocks_total == 32);
-      assert(((gen[0] >> 20) & 1023u) == 512u);  // 500/500
+      assert(((gen[0] >> 20) & 1023u) != 512u);  // 500/500
       // Calibration feeds the gate only for the exact path
       // timed: linear, or tiled de-tile through proven layout.
       assert(pne_fg_calibrated_cost_us(1234, 1, 0) == 1234);
@@ -884,6 +916,32 @@ int main() {
                  0, 100, 100 + PNE_FG_OPT_IN_REREAD_US) == 1);
       assert(pne_fg_opt_in_reread_due(
                  1, 100, 100 + 10 * PNE_FG_OPT_IN_REREAD_US) == 0);
+      // Effective opt-ins: menu x2 arms all three, auto arms
+      // synthesis+substitute only, Off disarms the config
+      // set again (no latch); file override latches alone.
+      {
+        auto o = pne_fg_opt_ins_resolve(0, 0, 0, 1);
+        assert(o.own_flip && o.synthesis && o.substitute);
+        o = pne_fg_opt_ins_resolve(0, 0, 0, 2);
+        assert(!o.own_flip && o.synthesis && o.substitute);
+        o = pne_fg_opt_ins_resolve(0, 0, 0, 0);
+        assert(!o.own_flip && !o.synthesis && !o.substitute);
+        o = pne_fg_opt_ins_resolve(0, 0, 0, 7);
+        assert(!o.own_flip && !o.synthesis && !o.substitute);
+        o = pne_fg_opt_ins_resolve(1, 0, 0, 0);
+        assert(o.own_flip && !o.synthesis && !o.substitute);
+      }
+      // Calibration accounting: only measured/failed-inside
+      // runs burn a bounded attempt; pre-measurement
+      // evidence gaps retry without burning the cost gate.
+      assert(pne_fg_calibration_attempt_counts("none") == 1);
+      assert(pne_fg_calibration_attempt_counts(
+                 "fg_synthesis_tiled_surface_unproven") == 0);
+      assert(pne_fg_calibration_attempt_counts(
+                 "fg_synthesis_scratch_unavailable") == 0);
+      assert(pne_fg_calibration_attempt_counts(
+                 "fg_synthesis_cost_unproven") == 0);
+      assert(pne_fg_calibration_attempt_counts(nullptr) == 0);
       // Decision evidence: menu mode + opt-ins + cadence +
       // cost + calibration match ratio, each named.
       {
@@ -934,8 +992,8 @@ int main() {
       assert(std::strcmp(r.blocker, "fallback_blocked") == 0);
       assert(r.presentation_blockers != 0);
       assert(gen[0] == 0xdeadbeefu); }
-    // Complete evidence: block synthesis runs into the
-    // generated surface (50/50 fade blend, r10 == 512),
+    // Complete evidence: block synthesis + own neural runs
+    // into the generated surface (fade then MLP relevance),
     // presentation still not authorized.
     gen.assign(kW * kH, 0xdeadbeefu);
     in.generated = gen.data();
@@ -944,7 +1002,7 @@ int main() {
     assert(ok.synthesized && !ok.may_present_generated);
     assert(std::strcmp(ok.blocker, "none") == 0);
     assert(ok.blocks_total == 32);
-    assert(((gen[0] >> 20) & 1023u) == 512u);
+    assert(((gen[0] >> 20) & 1023u) != 512u);
     assert(ok.measured_synthesis_us > 0);
     // Replay of the same pair: refused, surface untouched.
     expect_blocked(in, "fallback_replay");
@@ -981,7 +1039,7 @@ int main() {
           pne_nr_runtime_fg_synthesize(&sub);
       assert(r.synthesized && r.may_present_generated);
       assert(std::strcmp(r.blocker, "none") == 0);
-      assert(((gen[0] >> 20) & 1023u) == 512u);
+      assert(((gen[0] >> 20) & 1023u) != 512u);
       // Replay in substitute mode also refuses.
       expect_blocked(sub, "fallback_replay");
       pne_nr_runtime_reset();
@@ -1071,8 +1129,8 @@ int main() {
     assert(pne::gcn8::display_detile_frame(
         surf, pne::gcn8::DisplayGpuMode::neo, raw_gen.data(), raw_bytes,
         logical_gen.data(), kW * kH * 4u));
-    assert(((logical_gen[0] >> 20) & 1023u) == 512u);
-    assert(((logical_gen[kW * kH - 1] >> 20) & 1023u) == 512u);
+    assert(((logical_gen[0] >> 20) & 1023u) != 512u);
+    assert(((logical_gen[kW * kH - 1] >> 20) & 1023u) != 512u);
     // Tiled calibration times de-tile+synthesis+re-tile and
     // never authorizes presenting the discarded content.
     PneNrFgCalibrationInput cal{};

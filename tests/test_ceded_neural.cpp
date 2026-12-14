@@ -112,6 +112,19 @@ int main() {
         !plan.dispatch_allowed);
   CHECK(load(true) == CededError::profile_mismatch);
   CHECK(!ceded_semantics_complete() && ceded_semantics_blockers() != 0);
+  // Exact dispatch blockers (0.22 audit): wiring the executor
+  // to the ceded graph would invent each of these; the
+  // app-generation gate reads the same canonical list.
+  CHECK(ceded_dispatch_blocker_names() ==
+        std::vector<std::string>({
+            "activation_wiring_undeclared",
+            "activation_shapes_undeclared",
+            "attrs_empty_106_of_106",
+            "weight_internal_order_unproven",
+            "record_framing_payload_unproven",
+            "pre_post_process_undeclared",
+            "boundary_vectors_unpinned",
+        }));
 
   // Old invented schema (version/block_count/total_size) refuses.
   write_manifest(

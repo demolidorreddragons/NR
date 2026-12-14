@@ -69,6 +69,7 @@ struct EnhanceSimParams {
     std::uint32_t clarity = 0;
     std::uint32_t deep_blacks = 0;
     std::int32_t color_temperature = 0;
+    std::uint32_t multiplier = 1;
     std::uint64_t surface_addr = 0;  // from the V#
     std::uint32_t surface_bytes = 0; // == num_records
 };

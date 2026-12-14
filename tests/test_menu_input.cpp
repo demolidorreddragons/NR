@@ -104,7 +104,8 @@ void test_plugins_ini() {
 
 int main() {
     const PneMenuButtons b{1u << 0, 1u << 1, 1u << 2,
-                           1u << 3, 1u << 4, 1u << 5};
+                           1u << 3, 1u << 4, 1u << 5,
+                           1u << 6, 1u << 7};
     PneMenuInput in{0};
     assert(pne_menu_input_sample(&in, &b, 0) == PNE_MENU_NONE);
     assert(pne_menu_input_sample(&in, &b, b.down) == PNE_MENU_DOWN);
@@ -119,6 +120,15 @@ int main() {
     assert(pne_menu_input_sample(&in, &b, b.back | b.confirm) ==
            PNE_MENU_BACK);
     assert(pne_menu_input_sample(nullptr, &b, b.up) == PNE_MENU_NONE);
+    // L1/R1 tab switching (tray app Default/Per-game).
+    assert(pne_menu_input_sample(&in, &b, 0) == PNE_MENU_NONE);
+    assert(pne_menu_input_sample(&in, &b, b.tab_next) ==
+           PNE_MENU_TAB_NEXT);
+    assert(pne_menu_input_sample(&in, &b, b.tab_next) ==
+           PNE_MENU_NONE);  // held: no repeat
+    assert(pne_menu_input_sample(&in, &b, 0) == PNE_MENU_NONE);
+    assert(pne_menu_input_sample(&in, &b, b.tab_prev | b.down) ==
+           PNE_MENU_TAB_PREV);
     // Menu-first launch: install once, then menu only; a
     // missing marker/copy reinstalls, an incomplete
     // plugins.ini is repaired without recopying the PRX.

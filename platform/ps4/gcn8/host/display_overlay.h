@@ -54,6 +54,10 @@ struct DisplayEnhanceParams {
   std::uint8_t veil_reduction = 0, vibrance = 0, clarity = 0,
                deep_blacks = 0;
   std::int8_t color_temperature = 0;
+  // DLSZIKA own-neural relevance multiplier (1..10). The
+  // MLP runs even when the menu enhance fields are zero:
+  // 1x is strong neural, not an identity/off state.
+  std::uint8_t multiplier = 1;
 };
 bool display_enhance_enabled(const DisplayEnhanceParams& p) noexcept;
 // Enhance one packed pixel in its native depth (10-bit for
@@ -207,6 +211,10 @@ struct DisplayOverlaySpan {
   std::uint32_t offset = 0;
   std::uint32_t count = 0;  // pixels
   std::uint32_t packed = 0;
+  // Panel transparency (Deniz proposal): alpha<255 blends
+  // over the game frame at draw; format selects unpacking.
+  std::uint8_t alpha = 255;
+  std::int32_t format = 0;
 };
 bool display_overlay_build_sorted_spans(
     const DisplaySurface& s, DisplayGpuMode gpu,
@@ -220,5 +228,12 @@ std::uint32_t display_overlay_draw_sorted_spans(
     const DisplaySurface& s, std::uint8_t* buffer,
     std::uint64_t buffer_bytes,
     const DisplayOverlaySpan* spans,
+    std::uint32_t count) noexcept;
+// Same store stream without the per-draw validation walk,
+// for a span list validated at build time whose max end
+// the caller checked against the buffer size. Paired
+// 64-bit pattern stores where alignment allows.
+std::uint32_t display_overlay_draw_sorted_spans_unchecked(
+    std::uint8_t* buffer, const DisplayOverlaySpan* spans,
     std::uint32_t count) noexcept;
 }  // namespace pne::gcn8

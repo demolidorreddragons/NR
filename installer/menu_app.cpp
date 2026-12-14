@@ -120,7 +120,6 @@ bool hash_file(const char* path, std::uint64_t* hash_out,
 // ~30 s at the 60 Hz flip cadence with no connected pad: exit instead
 // of running forever on a screen nobody can dismiss.
 constexpr int kMaxFramesWithoutPad = 1800;
-constexpr std::uint64_t kUniversalTitleKey = 1;
 constexpr int kBufferCount = 2;
 
 struct VideoOutFns {
@@ -374,8 +373,8 @@ int open_pad(const RuntimeFns& rt) {
 }  // namespace
 
 extern "C" int pne_menu_app_run(void) {
-    menu_log("menu entered DLSZIKA experimental 0.21 "
-             "(PKG 021, APP_VER 01.16)\n");
+    menu_log("menu entered DLSZIKA experimental 0.22 "
+             "(PKG 022, APP_VER 01.17)\n");
     RuntimeFns rt{};
     if (!resolve_runtime(&rt))
         return menu_exit(9, "runtime_resolve");
@@ -477,7 +476,9 @@ extern "C" int pne_menu_app_run(void) {
     RenderConfigStore store;
     load_store(&store);
     RenderMenuState menu{};
-    if (!render_menu_open(&menu, &store, kUniversalTitleKey)) {
+    // Tray app: Default + Per-game tabs (L1/R1), same
+    // Carbon Pro panel the in-game menu draws.
+    if (!render_menu_open_tabs(&menu, &store)) {
         vo.unregister_buffers(handle, 0);
         (void)rt.delete_equeue(queue);
         vo.close(handle);
@@ -487,9 +488,10 @@ extern "C" int pne_menu_app_run(void) {
         // Theme proof line: reopening the app after saving a
         // theme logs the persisted value (3 = Carbon Pro,
         // the default; order in render_config_menu.h).
-        char line[64];
-        std::snprintf(line, sizeof(line), "menu theme=%u\n",
-                      static_cast<unsigned>(menu.pending.menu_theme));
+        char line[96];
+        std::snprintf(line, sizeof(line), "menu theme=%u tabs=default/per-game per_game=%u\n",
+                      static_cast<unsigned>(menu.pending.menu_theme),
+                      static_cast<unsigned>(menu.per_game_count));
         menu_log(line);
     }
     // Last store known to be on disk. A failed file save
@@ -505,7 +507,9 @@ extern "C" int pne_menu_app_run(void) {
                                  ORBIS_PAD_BUTTON_LEFT,
                                  ORBIS_PAD_BUTTON_RIGHT,
                                  ORBIS_PAD_BUTTON_CROSS,
-                                 ORBIS_PAD_BUTTON_CIRCLE};
+                                 ORBIS_PAD_BUTTON_CIRCLE,
+                                 ORBIS_PAD_BUTTON_L1,
+                                 ORBIS_PAD_BUTTON_R1};
     PneMenuInput input{0};
     int64_t frame = 0;
     int frames_without_pad = 0;

@@ -93,7 +93,8 @@ int main() {
   assert(spread(display_enhance_packed_pixel(
              s.pixel_format, gray, preset)) <= 2);
   const DisplayEnhanceParams off{};
-  assert(display_enhance_packed_pixel(s.pixel_format, muted, off) ==
+  // Zero menu fields still run own neural at 1x.
+  assert(display_enhance_packed_pixel(s.pixel_format, muted, off) !=
          muted);
   assert(display_enhance_packed_pixel(0, muted, preset) == muted);
   // Deep blacks darken shadows; warm temperature shifts R/B.
@@ -112,7 +113,7 @@ int main() {
   assert(display_enhance_buffer(s, buf, sizeof(buf), preset, 0,
                                 1000) == 1000);
   assert(display_enhance_buffer(s, buf, sizeof(buf), off, 0,
-                                1000) == 0);
+                                1000) == 1000);
   assert(display_enhance_buffer(bad, buf, sizeof(buf), preset, 0,
                                 1000) == 0);
   assert(display_enhance_buffer(s, buf, sizeof(buf), preset,
@@ -299,11 +300,16 @@ int main() {
                  span_count) == span_pixels);
       assert(std::memcmp(buf_spans, buf_sorted,
                          sizeof(buf_spans)) == 0);
-      // Partial alpha rejects, tiny capacity rejects.
+      // Partial alpha builds a blended span (panel glass);
+      // tiny capacity still rejects.
       opaque[(17 * 512 + 17) * 4 + 3] = 128;
-      assert(!display_overlay_build_sorted_spans(
+      assert(display_overlay_build_sorted_spans(
           s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,
           17, 17, spans, 77 * 77, &span_count, &span_pixels));
+      bool blended = false;
+      for (std::uint32_t i = 0; i < span_count; ++i)
+        blended = blended || spans[i].alpha == 128;
+      assert(blended);
       opaque[(17 * 512 + 17) * 4 + 3] = 255;
       assert(!display_overlay_build_sorted_spans(
           s, DisplayGpuMode::neo, ostaging, 17, 17, 77, 77,

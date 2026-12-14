@@ -9,6 +9,7 @@
 
 #include "display_buffer_probe.h"
 #include "display_overlay.h"
+#include "dlszika_own_neural.h"
 #include "flip_pacing_calibration.h"
 #include "flip_probe.h"
 #include "fg_synthesis_gate.h"
@@ -83,9 +84,20 @@ constexpr std::uint64_t kLayoutMarginLoseScale = 197;
 // LAYOUT_STREAK and leave the streak untouched (paused,
 // same as an ambiguous frame since the 2d26ce1 re-audit).
 constexpr std::uint64_t kLayoutScoreEvery = 15;
-// Title key of the universal default profile (any title
-// without a saved profile; also what the menu app saves).
-constexpr std::uint64_t kUniversalTitleKey = 1;
+// Menu-open fast path (device 2026-12-13, 0.21: the menu
+// "took long to appear"): Up+X opens the menu on the same
+// edge that starts a fresh overlay session, so the first
+// menu draw waited out the throttle -- scores on attempts
+// 1/16/31, first draw ~0.5 s at 60 fps, ~1 s at 30 fps.
+// While the menu is open the user is explicitly waiting on
+// it and pad input is suppressed, so score every flip until
+// the layout locks -- but cap the fast scores per session:
+// on tying content the layout never locks, and uncapped
+// per-flip scoring is the exact burn the throttle exists to
+// stop. Past the cap the 1-in-15 throttle resumes.
+constexpr std::uint32_t kMenuLayoutFastScores = 6;
+// Universal/Default title key: kUniversalTitleKey in
+// render_config_menu.h (shared with the tray app tabs).
 // Overlay staging geometry; heights above this are rejected
 // before drawing (staging is sized for it).
 constexpr std::uint32_t kBubbleStagingWidth = 512;
@@ -136,6 +148,12 @@ struct BridgeState {
   // Minimal GPU proof probe (one-shot, input thread).
   GpuProbeGate gpu_probe_gate{};
   bool enhance_selftest_attempted = false;
+  // Same-load device evidence for the two formerly
+  // structural blockers; fed only by the probe/self-test
+  // reports below, reset with the bridge state.
+  GpuProbeSteps gpu_probe_steps{};
+  bool descriptor_qualified = false;
+  bool hook_submit_proven = false;
   GpuProbeVerdict gpu_probe_verdict =
       evaluate_gpu_probe(GpuProbeSteps{});
   // Flip pacing ring (observe-only stage-8 evidence).
@@ -194,6 +212,9 @@ struct BridgeState {
   // never-locking surface is diagnosable as scoring-bound
   // rather than draw-bound.
   std::uint64_t layout_score_calls = 0;
+  // Fast (unthrottled) layout scores spent this overlay
+  // session while the menu is open; see kMenuLayoutFastScores.
+  std::uint32_t layout_fast_scores = 0;
   std::uint64_t diag_layout_scores = 0;
   std::uint32_t diag_draw_delay_last_us = 0;
   std::uint32_t diag_draw_delay_max_us = 0;
@@ -210,6 +231,13 @@ struct BridgeState {
   // every flip, so this counter is the klog proof the
   // displayed-values key below really hits.
   std::uint64_t diag_raster_runs = 0;
+  // Redraw-only-on-change proof (device 0.21: menu blit
+  // 941124 px, draw_us=6.8ms every flip into every pending
+  // buffer): actual menu/bubble blits vs per-buffer skips
+  // where the shown state was already in that buffer.
+  std::uint64_t diag_menu_redraws = 0;
+  std::uint64_t diag_bubble_redraws = 0;
+  std::uint64_t diag_redraw_skips = 0;
   // FG synthesis executor replay/metrics state
   // (frame_generator_executor.h): persists across attempts
   // within a load so the same pair cannot synthesize twice;
@@ -238,6 +266,25 @@ BridgeState g_state{};
 // bubble draw in progress) instead of stalling the game's
 // submit thread; dropped observations are the documented cost.
 pthread_mutex_t g_state_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Lock-free mirror of g_state.menu.open for readers that must
+// never block or fail closed on contention: the input
+// thread's navigation gate and the pad detours (game threads).
+// The old menu_is_open try-locked and reported "closed"
+// whenever the flip thread held the state lock -- which,
+// while the menu panel (up to 960x1240 px of span stores per
+// flip) is drawing, is most of every frame. Each false
+// "closed" reset the input thread's navigation latch, so
+// D-pad presses were eaten indefinitely (device 2026-12-13,
+// 0.21: buttons acted on the game, menu never navigated).
+// Every menu.open mutation re-syncs this mirror under the
+// state lock (sync_menu_open_mirror); readers load it
+// atomically and always get the true open state.
+volatile int g_menu_open_mirror = 0;  // __atomic, no <atomic> (STL threading breaks PRX)
+void sync_menu_open_mirror() {
+  __atomic_store_n(&g_menu_open_mirror,
+                   g_state.menu.open ? 1 : 0, __ATOMIC_RELEASE);
+}
 
 struct StateLock {
   bool locked;
@@ -279,6 +326,7 @@ void begin_overlay_session() {
   g_state.layout_locked = false;
   g_state.layout_winner = PNE_NR_LAYOUT_NONE;
   g_state.layout_streak = 0;
+  g_state.layout_fast_scores = 0;
   g_state.enhance_budget = kEnhanceInitialPx;
   g_state.enhance_cursor = 0;
 }
@@ -428,10 +476,18 @@ LayoutDecision decide_layout(const DisplaySurface& surf,
   // defers the bubble and pauses the streak; it must not
   // reset it (an ambiguous frame pauses since 2d26ce1, and a
   // skipped sample is weaker evidence than an ambiguous one).
-  if (++g_state.layout_score_calls % kLayoutScoreEvery != 1) {
+  // Menu open: score every flip until lock or the fast-score
+  // cap (kMenuLayoutFastScores), so the menu the user just
+  // asked for draws within ~3 flips instead of ~31.
+  const bool fast_score =
+      g_state.menu.open &&
+      g_state.layout_fast_scores < kMenuLayoutFastScores;
+  if (!fast_score &&
+      ++g_state.layout_score_calls % kLayoutScoreEvery != 1) {
     g_state.diag_reason = PNE_NR_REASON_LAYOUT_STREAK;
     return LayoutDecision{true, gpu_for_winner(g_state.layout_winner)};
   }
+  if (fast_score) ++g_state.layout_fast_scores;
   ++g_state.diag_layout_scores;
   const std::uint64_t score_base = display_layout_score(
       surf, DisplayGpuMode::base, buffer, buffer_bytes);
@@ -571,7 +627,7 @@ void run_enhance_pass(const DisplaySurface& surf,
     apply_image_enhance_preset(&config);
   const DisplayEnhanceParams params{config.veil_reduction,
       config.vibrance, config.clarity, config.deep_blacks,
-      config.color_temperature};
+      config.color_temperature, config.multiplier};
   const std::uint64_t full_pixels = display_surface_bytes(surf) / 4;
   if (!g_state.enhance_budget)
     g_state.enhance_budget = kEnhanceInitialPx;
@@ -696,9 +752,12 @@ std::uint64_t g_bubble_raster_generation = 0;
 // buffers -- never the scanout buffer, same target rule as
 // the bubble. Raster+span build runs only when the shown
 // menu state changes; per flip is the span store stream.
-constexpr std::uint32_t kMenuPanelMaxW = 960;
-constexpr std::uint32_t kMenuPanelMaxH = 1240;
-constexpr std::uint32_t kMenuSpanCapacity = 262144;
+// Panel cap matches render_menu_panel_geometry (960x1440).
+// Spans/staging are malloc'd once at the panel size, not
+// BSS: initial span runs are ~panel_px/4 (354k at
+// 960x1440, capacity panel_px/2 with margin), and a failed
+// allocation fails the menu closed instead of bloating the
+// PRX image for every load.
 struct MenuBlitCache {
   bool valid = false;
   DisplaySurface surf{};
@@ -706,7 +765,11 @@ struct MenuBlitCache {
   std::uint64_t state_key = 0;
   std::uint32_t span_count = 0;
   std::uint32_t pixel_count = 0;
-  DisplayOverlaySpan spans[kMenuSpanCapacity]{};
+  std::uint64_t max_end = 0;  // validated span end, O(1) check
+  DisplayOverlaySpan* spans = nullptr;
+  std::uint32_t span_capacity = 0;
+  std::uint8_t* staging_px = nullptr;
+  std::uint32_t staging_bytes = 0;
 };
 MenuBlitCache g_menu_blit_cache;  // flip thread, under StateLock
 std::uint64_t menu_state_key() noexcept {
@@ -720,6 +783,18 @@ std::uint64_t menu_state_key() noexcept {
     h *= 1099511628211ull;
   };
   mix(static_cast<std::uint8_t>(g_state.menu.row));
+  mix(g_state.menu.tabs_enabled ? 1 : 0);
+  mix(static_cast<std::uint8_t>(g_state.menu.tab));
+  mix(g_state.menu.per_game_list_open ? 1 : 0);
+  mix(g_state.menu.per_game_cursor);
+  mix(g_state.menu.per_game_count);
+  for (std::uint32_t i = 0; i < g_state.menu.per_game_count; ++i)
+    mix(g_state.menu.per_game_keys[i]);
+  mix(g_state.menu.title_editor_open ? 1 : 0);
+  mix(g_state.menu.title_editor_cursor);
+  for (std::uint32_t i = 0; i < 9; ++i)
+    mix(static_cast<std::uint8_t>(g_state.menu.title_editor[i]));
+  mix(g_state.menu.title_key);
   mix(g_state.menu.themes_open ? 1 : 0);
   mix(g_state.menu.theme_cursor);
   mix(static_cast<std::uint8_t>(g_state.menu.saved.menu_theme));
@@ -743,57 +818,76 @@ std::uint32_t draw_menu_staging(const DisplaySurface& surf,
                                 std::uint64_t buffer_bytes) {
   RenderMenuPanel panel{};
   if (!render_menu_panel_geometry(surf.width, surf.height,
-                                  &panel) ||
-      panel.w > kMenuPanelMaxW || panel.h > kMenuPanelMaxH) {
+                                  &panel)) {
     g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
     return 0;
   }
-  g_state.diag_bubble_diameter_px = 0;
-  g_state.diag_bubble_frame_height_px = surf.height;
   const std::uint64_t key = menu_state_key();
   MenuBlitCache& cache = g_menu_blit_cache;
   if (!cache.valid || !same_surface(cache.surf, surf) ||
       cache.gpu != gpu || cache.state_key != key) {
-    static std::uint8_t staging_px[kMenuPanelMaxW *
-                                   kMenuPanelMaxH * 4];
-    std::memset(staging_px, 0,
-                static_cast<std::size_t>(panel.w) * panel.h * 4);
-    Rgba8Staging staging{staging_px, panel.w, panel.h,
+    const std::uint32_t panel_px = panel.w * panel.h;
+    const std::uint32_t need_spans = panel_px / 2;
+    const std::uint32_t need_staging = panel_px * 4;
+    if (cache.span_capacity < need_spans) {
+      std::free(cache.spans);
+      cache.spans = static_cast<DisplayOverlaySpan*>(
+          std::malloc(static_cast<std::size_t>(need_spans) *
+                      sizeof(DisplayOverlaySpan)));
+      cache.span_capacity = cache.spans ? need_spans : 0;
+    }
+    if (cache.staging_bytes < need_staging) {
+      std::free(cache.staging_px);
+      cache.staging_px = static_cast<std::uint8_t*>(
+          std::malloc(need_staging));
+      cache.staging_bytes = cache.staging_px ? need_staging : 0;
+    }
+    cache.valid = false;
+    cache.span_count = 0;
+    cache.pixel_count = 0;
+    cache.max_end = 0;
+    if (!cache.spans || !cache.staging_px) {
+      g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
+      return 0;
+    }
+    std::memset(cache.staging_px, 0, need_staging);
+    Rgba8Staging staging{cache.staging_px, panel.w, panel.h,
                          panel.w * 4};
     ++g_state.diag_raster_runs;
     const std::uint32_t written = render_menu_rasterize_panel(
         g_state.menu, &staging, surf.width, surf.height);
-    cache.valid = false;
-    cache.span_count = 0;
-    cache.pixel_count = 0;
     if (!written ||
         !display_overlay_build_sorted_spans(
             surf, gpu, staging, 0, 0, panel.w, panel.h,
-            panel.x, panel.y, cache.spans, kMenuSpanCapacity,
+            panel.x, panel.y, cache.spans, cache.span_capacity,
             &cache.span_count, &cache.pixel_count) ||
-        cache.pixel_count != written) {
+        cache.pixel_count != written || cache.span_count == 0) {
       g_state.diag_reason = PNE_NR_REASON_RASTER_FAILED;
       return 0;
     }
+    const DisplayOverlaySpan& last =
+        cache.spans[cache.span_count - 1];
+    cache.max_end = static_cast<std::uint64_t>(last.offset) +
+                    static_cast<std::uint64_t>(last.count) * 4;
     cache.surf = surf;
     cache.gpu = gpu;
     cache.state_key = key;
     cache.valid = true;
   }
+  if (cache.max_end > buffer_bytes) {
+    g_state.diag_reason = PNE_NR_REASON_DRAW_WROTE_NOTHING;
+    return 0;
+  }
   const std::uint32_t written =
-      display_overlay_draw_sorted_spans(
-          surf, buffer, buffer_bytes, cache.spans,
-          cache.span_count);
+      display_overlay_draw_sorted_spans_unchecked(
+          buffer, cache.spans, cache.span_count);
   g_state.diag_blit_cached = 1;
-  g_state.diag_written_last = written;
   if (!written || written != cache.pixel_count) {
     g_state.diag_reason = written
         ? PNE_NR_REASON_DRAW_PARTIAL
         : PNE_NR_REASON_DRAW_WROTE_NOTHING;
     return 0;
   }
-  g_state.diag_reason = PNE_NR_REASON_DRAWN;
-  ++g_state.diag_drawn_frames;
   return written;
 }
 
@@ -804,14 +898,7 @@ std::uint32_t draw_menu_staging(const DisplaySurface& surf,
 // pass. Rasterize still sees the full height (permille
 // sizing); the draw is the cached-offset blit over the
 // bubble's d x d bounding box only.
-std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
-                                  DisplayGpuMode gpu,
-                                  std::uint8_t* buffer,
-                                  std::uint64_t buffer_bytes,
-                                  std::uint32_t height,
-                                  std::uint32_t frame_time_us) {
-  if (g_state.menu.open)
-    return draw_menu_staging(surf, gpu, buffer, buffer_bytes);
+FpsOverlay bubble_overlay_for_draw(std::uint32_t frame_time_us) {
   TitleRenderConfig config =
       render_config_for_title(&g_state.configs, kUniversalTitleKey);
   config.fps_counter = true;
@@ -827,8 +914,14 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
   // buffer. Toggle/gates are unchanged.
   config.bubble_style = BubbleStyle::simple;
   config.bubble_size_index = kBubbleSizeDefaultIndex;
-  const FpsOverlay overlay =
-      fps_counter_update(&g_state.fps, config, frame_time_us);
+  return fps_counter_update(&g_state.fps, config, frame_time_us);
+}
+std::uint32_t draw_bubble_part(const DisplaySurface& surf,
+                               DisplayGpuMode gpu,
+                               std::uint8_t* buffer,
+                               std::uint64_t buffer_bytes,
+                               std::uint32_t height,
+                               const FpsOverlay& overlay) {
   // Bubble bounding box in staging/display pixels (same
   // formulas as fps_bubble_rasterize, so the box matches
   // the rasterized circle exactly). Validated BEFORE any
@@ -920,7 +1013,6 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
                                          cache.writes,
                                          cache.count);
   g_state.diag_blit_cached = 1;
-  g_state.diag_written_last = written;
   // Incomplete write is a failure, not a drawn frame. The
   // sorted blit range-checks every offset before the first
   // store, so a truncated buffer writes nothing at all
@@ -932,9 +1024,122 @@ std::uint32_t draw_bubble_staging(const DisplaySurface& surf,
         : PNE_NR_REASON_DRAW_WROTE_NOTHING;
     return 0;
   }
-  g_state.diag_reason = PNE_NR_REASON_DRAWN;
-  ++g_state.diag_drawn_frames;
   return written;
+}
+
+// Per-buffer redraw marks: what shown state each display
+// buffer already carries. Device 0.21 redrew the whole
+// 941124-pixel menu (draw_us=6.8ms) into every pending
+// buffer on every flip, although a queued buffer cannot be
+// re-rendered by the title until it has been displayed --
+// so the same menu state in the same buffer never needs a
+// second blit, and an FPS-digit change needs only the
+// ~18k-pixel bubble, not the menu. A mark is cleared when
+// main.c reports the buffer reached scanout
+// (pne_nr_runtime_overlay_buffer_displayed): after display
+// the title re-renders it, so the next queueing redraws.
+// Menu (left) and bubble (top-right, Deniz spec) draw
+// together; the old menu-XOR-bubble path is why the bubble
+// never appeared with the menu open.
+struct OverlayBufferMark {
+  void* buffer = nullptr;
+  DisplaySurface surf{};
+  DisplayGpuMode gpu = DisplayGpuMode::neo;
+  bool menu_valid = false;
+  std::uint64_t menu_key = 0;
+  std::uint32_t menu_pixels = 0;
+  bool bubble_valid = false;
+  BubbleDisplayedValues bubble_shown{};
+  std::uint32_t bubble_height = 0;
+  std::uint32_t bubble_pixels = 0;
+};
+OverlayBufferMark g_overlay_marks[16];  // flip thread, StateLock
+void clear_overlay_marks() {
+  for (auto& m : g_overlay_marks) m = OverlayBufferMark{};
+}
+OverlayBufferMark* overlay_mark_for(void* buffer) {
+  OverlayBufferMark* free_slot = nullptr;
+  for (auto& m : g_overlay_marks) {
+    if (m.buffer == buffer) return &m;
+    if (!m.buffer && !free_slot) free_slot = &m;
+  }
+  if (free_slot) free_slot->buffer = buffer;
+  return free_slot;  // null: table full, redraw every time
+}
+std::uint32_t draw_overlay_staging(const DisplaySurface& surf,
+                                   DisplayGpuMode gpu,
+                                   std::uint8_t* buffer,
+                                   std::uint64_t buffer_bytes,
+                                   std::uint32_t height,
+                                   std::uint32_t frame_time_us) {
+  const FpsOverlay overlay = bubble_overlay_for_draw(frame_time_us);
+  const BubbleDisplayedValues shown =
+      fps_bubble_displayed_values(overlay);
+  const std::uint64_t mkey =
+      g_state.menu.open ? menu_state_key() : 0;
+  OverlayBufferMark* mark = overlay_mark_for(buffer);
+  // The CPU enhance pass rewrites frame pixels under the
+  // overlay; when it ran this flip, no skip is exact.
+  const bool force = !mark || g_state.enhance_last_pixels > 0 ||
+                     !same_surface(mark->surf, surf) ||
+                     mark->gpu != gpu;
+  const bool menu_needed =
+      g_state.menu.open &&
+      (force || !mark->menu_valid || mark->menu_key != mkey);
+  const bool bubble_needed =
+      force || !mark->bubble_valid ||
+      !(mark->bubble_shown == shown) ||
+      mark->bubble_height != height;
+  std::uint32_t total = 0;
+  if (g_state.menu.open) {
+    if (menu_needed) {
+      const std::uint32_t w =
+          draw_menu_staging(surf, gpu, buffer, buffer_bytes);
+      if (!w) return 0;
+      ++g_state.diag_menu_redraws;
+      total += w;
+      if (mark) {
+        mark->menu_valid = true;
+        mark->menu_key = mkey;
+        mark->menu_pixels = w;
+      }
+    } else {
+      ++g_state.diag_redraw_skips;
+      total += mark->menu_pixels;
+    }
+  } else if (mark) {
+    mark->menu_valid = false;
+    mark->menu_pixels = 0;
+  }
+  if (bubble_needed) {
+    const std::uint32_t w = draw_bubble_part(
+        surf, gpu, buffer, buffer_bytes, height, overlay);
+    if (!w) return 0;
+    ++g_state.diag_bubble_redraws;
+    total += w;
+    if (mark) {
+      mark->bubble_valid = true;
+      mark->bubble_shown = shown;
+      mark->bubble_height = height;
+      mark->bubble_pixels = w;
+    }
+  } else {
+    ++g_state.diag_redraw_skips;
+    total += mark->bubble_pixels;
+    // Diag geometry still names the bubble on screen.
+    g_state.diag_bubble_diameter_px =
+        height * shown.diameter_permille / 1000;
+    g_state.diag_bubble_frame_height_px = height;
+  }
+  if (mark) {
+    mark->surf = surf;
+    mark->gpu = gpu;
+  }
+  g_state.diag_reason = PNE_NR_REASON_DRAWN;
+  g_state.diag_blit_cached = 1;  // cached spans/writes or mark
+  g_state.diag_written_last = total;
+  ++g_state.diag_drawn_frames;
+  return total;
 }
 
 }  // namespace
@@ -945,6 +1150,7 @@ void pne_nr_runtime_reset(void) {
   StateLock lock;
   fg_scratch_free();
   g_state = BridgeState{};
+  sync_menu_open_mirror();
   // The bubble caches live outside BridgeState (globals); a
   // reset that left them would keep drawing a stale raster
   // while diag_raster_runs restarts at 0. Both rebuild on
@@ -966,6 +1172,7 @@ void pne_nr_runtime_reset(void) {
   g_bubble_blit_cache.count = 0;
   g_bubble_blit_cache.raster_generation = 0;
   g_bubble_blit_cache.side = 0;
+  clear_overlay_marks();
 }
 
 // Explicit off for quit/unload: clears BOTH
@@ -980,8 +1187,10 @@ void pne_nr_runtime_force_off(void) {
   g_state.overlay_on = false;
   g_state.menu.open = false;
   g_state.menu.themes_open = false;
+  sync_menu_open_mirror();
   g_state.bubble_write_authorized = false;
   g_state.diag_reason = PNE_NR_REASON_OVERLAY_OFF;
+  clear_overlay_marks();
 }
 
 void pne_nr_runtime_set_preflight(int plugin_loaded,
@@ -1039,7 +1248,11 @@ uint32_t pne_nr_runtime_combo_sample(int combo_held,
   if (non_monotonic) {
     // Fail closed: an untrusted clock clears intent too, not
     // just neural (neural_toggle_update already forced off).
+    // The menu closes with it: an open menu over a dead
+    // overlay would keep pad input suppressed with no draw.
     g_state.overlay_on = false;
+    g_state.menu.open = false;
+    g_state.menu.themes_open = false;
   } else if (held && !was_combo_down &&
              g_state.toggle.combo_down) {
     // Accepted press edge: neural_toggle_update took the
@@ -1059,9 +1272,11 @@ uint32_t pne_nr_runtime_combo_sample(int combo_held,
     } else {
       g_state.menu.open = false;
       g_state.menu.themes_open = false;
+      clear_overlay_marks();
     }
   }
   sync_neural_to_intent();
+  sync_menu_open_mirror();
   const bool intent_changed = g_state.overlay_on != was_intent;
   return flag_if(g_state.toggle.enabled, PNE_NR_FLAG_ENABLED) |
          flag_if(v.changed || intent_changed,
@@ -1300,6 +1515,16 @@ uint32_t pne_nr_runtime_gpu_probe_report(
   steps.submit_done_result = result->submit_done_result;
   steps.label_seen = from_c_bool(result->label_seen);
   steps.elapsed_us = result->elapsed_us;
+  // A hook-submitted fence DCB whose label the GPU wrote is
+  // the hook-submit proof; descriptor evidence reported
+  // earlier in this load survives the probe re-evaluation.
+  if (from_c_bool(result->submitted_from_hook) &&
+      steps.label_seen && steps.submit_result == 0 &&
+      steps.submit_done_result == 0)
+    g_state.hook_submit_proven = true;
+  steps.descriptor_qualified = g_state.descriptor_qualified;
+  steps.hook_submit_proven = g_state.hook_submit_proven;
+  g_state.gpu_probe_steps = steps;
   g_state.gpu_probe_verdict = evaluate_gpu_probe(steps);
   // allowed=0 on device (2026-12-09, input thread, one
   // sample) left submit NOT_RUN; do not latch that as a
@@ -1348,10 +1573,16 @@ int pne_nr_runtime_gpu_enhance_plan(int32_t pixel_format,
       !config.color_temperature)
     apply_image_enhance_preset(&config);
   out->blockers = blockers;
-  out->groups_x = (width + 7) / 8;
-  out->groups_y = (height + 7) / 8;
-  out->pixel_count =
-      static_cast<std::uint64_t>(width) * height;
+  // Raw-surface coverage (see header): pitch x padded
+  // height, the same extent display_surface_bytes and the
+  // CPU enhance scan use. Unqualified surfaces report 0.
+  const std::uint64_t raw_pixels =
+      display_surface_bytes(surf) / 4;
+  const std::uint32_t padded_h = pitch
+      ? static_cast<std::uint32_t>(raw_pixels / pitch) : 0;
+  out->groups_x = (pitch + 7) / 8;
+  out->groups_y = (padded_h + 7) / 8;
+  out->pixel_count = raw_pixels;
   out->ten_bit = to_c_bool(
       pixel_format == static_cast<std::int32_t>(0x88000000u));
   out->veil_reduction = config.veil_reduction;
@@ -1359,6 +1590,7 @@ int pne_nr_runtime_gpu_enhance_plan(int32_t pixel_format,
   out->clarity = config.clarity;
   out->deep_blacks = config.deep_blacks;
   out->color_temperature = config.color_temperature;
+  out->multiplier = config.multiplier;
   out->ready = to_c_bool(blockers == 0);
   return out->ready;
 }
@@ -1493,7 +1725,8 @@ uint32_t pne_nr_runtime_gpu_enhance_selftest_verify(
       static_cast<std::uint8_t>(kEnhanceSelfTestVibrance),
       static_cast<std::uint8_t>(kEnhanceSelfTestClarity),
       static_cast<std::uint8_t>(kEnhanceSelfTestDeepBlacks),
-      static_cast<std::int8_t>(kEnhanceSelfTestTemperature)};
+      static_cast<std::int8_t>(kEnhanceSelfTestTemperature),
+      static_cast<std::uint8_t>(kEnhanceSelfTestMultiplier)};
   std::uint32_t mismatches = 0;
   for (std::uint32_t i = 0; i < kEnhanceSelfTestPixels; ++i) {
     const std::uint32_t expected = display_enhance_packed_pixel(
@@ -1509,6 +1742,108 @@ uint32_t pne_nr_runtime_gpu_enhance_selftest_verify(
   if (mismatches == 0)
     write_first(kEnhanceSelfTestPixels, 0, 0);
   return mismatches;
+}
+
+uint32_t pne_nr_runtime_gpu_enhance_selftest_report(
+    int32_t submit_result, int32_t done_result, int label_seen,
+    uint32_t pixels_checked, uint32_t mismatches,
+    uint64_t descriptor_table_addr, int submitted_from_hook) {
+  StateLock lock;
+  // Exact-pass recomputation (mirror of
+  // pne_descriptor_qualified): any deviation leaves the
+  // descriptor bit set, named in the plan.
+  const bool qualified = submit_result == 0 &&
+      done_result == 0 && from_c_bool(label_seen) &&
+      pixels_checked == kEnhanceSelfTestPixels &&
+      mismatches == 0 && descriptor_table_addr != 0 &&
+      descriptor_table_addr + 16u <= 0x100000000ull;
+  if (qualified) g_state.descriptor_qualified = true;
+  if (qualified && from_c_bool(submitted_from_hook))
+    g_state.hook_submit_proven = true;
+  GpuProbeSteps steps = g_state.gpu_probe_steps;
+  steps.descriptor_qualified = g_state.descriptor_qualified;
+  steps.hook_submit_proven = g_state.hook_submit_proven;
+  g_state.gpu_probe_steps = steps;
+  g_state.gpu_probe_verdict = evaluate_gpu_probe(steps);
+  return g_state.gpu_probe_verdict.blockers;
+}
+
+int pne_nr_runtime_gpu_enhance_display_prepare(
+    uint64_t table_addr, uint64_t display_addr,
+    int32_t pixel_format, int32_t tiling_mode, uint32_t width,
+    uint32_t height, uint32_t pitch,
+    PneNrGpuEnhanceDisplay* out, const char** blocker) {
+  StateLock lock;
+  auto fail = [&](const char* reason) {
+    if (blocker) *blocker = reason;
+    return 0;
+  };
+  if (blocker) *blocker = "none";
+  if (!out) return fail("gpu_display_output_missing");
+  // Plan gate first: descriptor/hook-submit/fence/overlay/
+  // surface blockers all named by the plan bits; staging a
+  // display dispatch behind any of them is refused here,
+  // not left to the caller's discipline. The plan call
+  // re-takes the state lock, so evaluate its inputs inline
+  // instead of calling it under this lock.
+  const DisplaySurface surf{pixel_format, tiling_mode, width,
+                            height, pitch};
+  if (!display_surface_qualified(surf))
+    return fail("gpu_display_surface_unqualified");
+  if (!g_state.overlay_on)
+    return fail("gpu_display_overlay_off");
+  std::uint32_t blockers = g_state.gpu_probe_verdict.blockers;
+  if (find_shader_binary("image_enhance") != nullptr)
+    blockers &= ~static_cast<std::uint32_t>(
+        kGpuProbeBlockerEnhanceShaderAbsent);
+  if (blockers & kGpuProbeBlockerDisplayDescriptorUnqualified)
+    return fail("display_descriptor_unqualified");
+  if (blockers & kGpuProbeBlockerHookSubmitUnproven)
+    return fail("hook_submit_unproven");
+  if (blockers != 0) return fail("gpu_display_plan_not_ready");
+  TitleRenderConfig config =
+      render_config_for_title(&g_state.configs,
+                              kUniversalTitleKey);
+  if (!config.effects_enabled)
+    return fail("gpu_display_effects_off");
+  if (!config.veil_reduction && !config.vibrance &&
+      !config.clarity && !config.deep_blacks &&
+      !config.color_temperature)
+    apply_image_enhance_preset(&config);
+  const std::uint64_t surface_bytes =
+      display_surface_bytes(surf);
+  const std::uint64_t raw_pixels = surface_bytes / 4;
+  if (raw_pixels == 0 || raw_pixels > 0xffffffffull ||
+      surface_bytes > 0xffffffffull)
+    return fail("gpu_display_surface_too_large");
+  // Build into a local staging: a failed prepare leaves
+  // *out byte-identical (same discipline as self-test).
+  PneNrGpuEnhanceDisplay staged{};
+  if (build_enhance_buffer_descriptor(
+          display_addr,
+          static_cast<std::uint32_t>(surface_bytes),
+          staged.descriptor) != EnhanceDispatchError::none)
+    return fail("gpu_display_descriptor_build_failed");
+  const EnhancePushParams params{config.veil_reduction,
+      config.vibrance, config.clarity, config.deep_blacks,
+      config.color_temperature, config.multiplier};
+  const bool ten_bit =
+      pixel_format == static_cast<std::int32_t>(0x88000000u);
+  if (build_enhance_user_data_dcb_ex(
+          table_addr, ten_bit,
+          static_cast<std::uint32_t>(raw_pixels), params,
+          staged.user_data_dcb) != EnhanceDispatchError::none)
+    return fail("gpu_display_user_data_build_failed");
+  const std::uint32_t padded_h =
+      static_cast<std::uint32_t>(raw_pixels / pitch);
+  staged.groups_x = (pitch + 7) / 8;
+  staged.groups_y = (padded_h + 7) / 8;
+  staged.pixel_count =
+      static_cast<std::uint32_t>(raw_pixels);
+  staged.surface_bytes = surface_bytes;
+  staged.ten_bit = to_c_bool(ten_bit);
+  *out = staged;
+  return 1;
 }
 
 PneNrPacing pne_nr_runtime_pacing(void) {
@@ -1564,8 +1899,10 @@ int pne_nr_runtime_apply_calibration(uint32_t frame_time_p95_us,
 
 int pne_nr_runtime_menu_open(uint64_t title_key) {
   StateLock lock;
-  return to_c_bool(
-      render_menu_open(&g_state.menu, &g_state.configs, title_key));
+  const bool opened =
+      render_menu_open(&g_state.menu, &g_state.configs, title_key);
+  sync_menu_open_mirror();
+  return to_c_bool(opened);
 }
 
 uint32_t pne_nr_runtime_menu_action(uint32_t action) {
@@ -1574,6 +1911,7 @@ uint32_t pne_nr_runtime_menu_action(uint32_t action) {
   const RenderMenuVerdict v = render_menu_update(
       &g_state.menu, &g_state.configs,
       static_cast<RenderMenuAction>(action));
+  sync_menu_open_mirror();
   return flag_if(v.open, PNE_NR_MENU_FLAG_OPEN) |
          flag_if(v.saved, PNE_NR_MENU_FLAG_SAVED) |
          flag_if(v.flush_temporal_cache,
@@ -1582,8 +1920,13 @@ uint32_t pne_nr_runtime_menu_action(uint32_t action) {
 }
 
 int pne_nr_runtime_menu_is_open(void) {
-  StateLock lock(true);
-  return lock.locked && g_state.menu.open ? 1 : 0;
+  // Lock-free mirror (see g_menu_open_mirror): the old
+  // try-lock reported "closed" under flip-thread contention
+  // and starved menu navigation. Safe from any thread,
+  // including the pad detours on game threads.
+  return __atomic_load_n(&g_menu_open_mirror, __ATOMIC_ACQUIRE)
+             ? 1
+             : 0;
 }
 uint32_t pne_nr_runtime_serialize_config(char* out,
                                          uint32_t capacity) {
@@ -1600,11 +1943,23 @@ uint32_t pne_nr_runtime_rasterize_overlay(uint64_t title_key,
                                           uint32_t stride_bytes) {
   StateLock lock;
   Rgba8Staging staging{pixels, width, height, stride_bytes};
-  if (g_state.menu.open)
-    return render_menu_rasterize(g_state.menu, &staging);
-  const FpsOverlay overlay =
-      update_fps_overlay(title_key, frame_time_us);
-  return fps_bubble_rasterize(overlay, &staging);
+  std::uint32_t total = 0;
+  if (g_state.menu.open) {
+    total = render_menu_rasterize(g_state.menu, &staging);
+    if (!total) return 0;
+  }
+  // Bubble top-right, also with the menu open (left panel):
+  // rasterize into a right-anchored view of the staging.
+  const FpsOverlay overlay = bubble_overlay_for_draw(frame_time_us);
+  (void)title_key;
+  const std::uint32_t margin =
+      height * overlay.margin_permille / 1000;
+  std::uint32_t d = height * overlay.diameter_permille / 1000;
+  if (d < 8) d = 8;
+  if (!pixels || width < margin + d) return total;
+  Rgba8Staging right{pixels + (width - margin - d) * 4,
+                     margin + d, height, stride_bytes};
+  return total + fps_bubble_rasterize(overlay, &right);
 }
 
 int pne_nr_runtime_blit_plan(uint32_t width_px, uint32_t height_px,
@@ -1687,6 +2042,16 @@ void pne_nr_runtime_set_bubble_write_authorized(int authorized) {
   StateLock lock;
   g_state.bubble_write_authorized = authorized != 0;
 }
+// The buffer reached scanout: after display the title
+// re-renders it, so its redraw mark must not skip the next
+// queueing's menu/bubble blit. Called by the flip thread
+// for currentBuffer on every flip event.
+void pne_nr_runtime_overlay_buffer_displayed(void* buffer) {
+  if (!buffer) return;
+  StateLock lock;
+  for (auto& mark : g_overlay_marks)
+    if (mark.buffer == buffer) mark = OverlayBufferMark{};
+}
 int pne_nr_runtime_display_write_enabled(void) {
   StateLock lock(true);
   return lock.locked && g_state.bubble_write_authorized ? 1 : 0;
@@ -1768,6 +2133,13 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
     g_state.diag_reason = PNE_NR_REASON_SURFACE_UNQUALIFIED;
     return finish(0);
   }
+  // A truncated buffer must fail even when the redraw mark
+  // would skip both blits: the mark proves state, not that
+  // this call's byte bound covers the surface.
+  if (buffer_bytes < display_surface_bytes(surf)) {
+    g_state.diag_reason = PNE_NR_REASON_DRAW_WROTE_NOTHING;
+    return finish(0);
+  }
   std::uint8_t* pixels = static_cast<std::uint8_t*>(buffer);
   // Layout first, then the (currently disabled) CPU enhance
   // pass, then the bubble. draw_t0 above already covers the
@@ -1779,7 +2151,7 @@ uint32_t pne_nr_runtime_draw_bubble(void* buffer, uint64_t buffer_bytes,
       decide_layout(surf, pixels, buffer_bytes);
   run_enhance_pass(surf, pixels, buffer_bytes, now_us);
   if (layout.blocked) return finish(0);
-  return finish(draw_bubble_staging(
+  return finish(draw_overlay_staging(
       surf, layout.gpu, pixels, buffer_bytes, height,
       frame_time_us));
 }
@@ -1806,6 +2178,9 @@ PneNrOverlayDiag pne_nr_runtime_overlay_diag(void) {
   out.draw_max_us = g_state.diag_draw_max_us;
   out.blit_cached = g_state.diag_blit_cached;
   out.raster_runs = g_state.diag_raster_runs;
+  out.menu_redraws = g_state.diag_menu_redraws;
+  out.bubble_redraws = g_state.diag_bubble_redraws;
+  out.redraw_skips = g_state.diag_redraw_skips;
   out.layout_scores = g_state.diag_layout_scores;
   out.draw_delay_last_us = g_state.diag_draw_delay_last_us;
   out.draw_delay_max_us = g_state.diag_draw_delay_max_us;
@@ -2028,6 +2403,31 @@ PneNrFgSynthesisResult pne_nr_runtime_fg_synthesize(
     if (!detile_blocker) {
       outcome = frame_generator_executor_execute(
           &g_state.fg_executor, exec);
+      if (outcome.synthesized) {
+        // Generated frame gets the same own DLSZIKA neural
+        // relevance pass as real frames. Logical scratch
+        // when tiled; owned generated surface when linear.
+        TitleRenderConfig config = render_config_for_title(
+            &g_state.configs, kUniversalTitleKey);
+        if (config.effects_enabled) {
+          std::uint32_t* generated_pixels = tiled
+              ? g_state.fg_scratch[2]
+              : static_cast<std::uint32_t*>(input->generated);
+          DlszikaOwnStats neural_stats{};
+          const std::uint64_t neural_pixels =
+              dlszika_own_neural_frame(
+                  input->pixel_format, generated_pixels,
+                  static_cast<std::uint64_t>(input->pitch) *
+                      input->height,
+                  config.multiplier, &neural_stats);
+          if (!neural_pixels ||
+              neural_stats.changed == 0) {
+            outcome.synthesized = false;
+            outcome.may_present_generated = false;
+            detile_blocker = "fg_own_neural_failed";
+          }
+        }
+      }
       if (tiled && outcome.synthesized) {
         const std::uint64_t logical_bytes =
             static_cast<std::uint64_t>(input->pitch) *
@@ -2170,7 +2570,21 @@ PneNrFgCalibrationResult pne_nr_runtime_fg_calibrate_cost(
       }
       if (!detile_blocker) {
         result = a2r10_synthesize_blocks(request);
-        if (tiled && result == A2R10Result::ok) {
+        if (result == A2R10Result::ok) {
+          TitleRenderConfig config = render_config_for_title(
+              &g_state.configs, kUniversalTitleKey);
+          if (config.effects_enabled &&
+              !dlszika_own_neural_frame(
+                  input->pixel_format,
+                  const_cast<std::uint32_t*>(
+                      request.output.pixels),
+                  static_cast<std::uint64_t>(input->pitch) *
+                      input->height,
+                  config.multiplier, nullptr))
+            detile_blocker = "fg_own_neural_failed";
+        }
+        if (tiled && result == A2R10Result::ok &&
+            !detile_blocker) {
           const DisplayGpuMode gpu = input->layout_neo
                                          ? DisplayGpuMode::neo
                                          : DisplayGpuMode::base;

@@ -19,11 +19,16 @@ temporal cache.
   prediction on and the FPS+temperature bubble on, so
   rendering starts in a default mode that serves any game.
   Activation is still the toggle plus the external device
-  gates; unknown/corrupt config resolves to plain 1x.
-- **Render multiplier 1x–10x** (1x = no amplification).
-  Caps scheduler scale (2→x2, 3–4→x4, 5–8→x8, 9–10→x16) and
-  multiplies calibrated per-unit cost by ceil(m²/4), so it
-  enters the flip-deadline budget directly.
+  gates; unknown/corrupt config resolves to plain flip.
+- **Render multiplier 1x–10x = neural relevance scale**
+  (Deniz spec): 1x already applies the neural pass with
+  strong relevance — weight 1:1 against the base image at
+  native scale; 2x doubles the relevance (2:1), and so on
+  to 10x (10:1). Blend: `out=(base+m*neural)/(1+m)`
+  (neural share 500‰ at 1x, 667‰ at 2x, 909‰ at 10x).
+  It also caps scheduler scale (1→x1, 2→x2, 3–4→x4,
+  5–8→x8, 9–10→x16) and multiplies calibrated per-unit
+  cost by ceil(m²/4), entering the flip-deadline budget.
 - **Mode Desempenho / Equilibrado / Qualidade**: Desempenho
   caps scale at x4, spends 60% of tile budget, doubles
   deadline reserve, min importance 0.15; Equilibrado neutral

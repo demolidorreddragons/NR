@@ -13,10 +13,6 @@ constexpr std::uint32_t kEventIndexTs = 5;
 constexpr std::uint32_t kEopIntSelSendAfterConfirm = 3;
 constexpr std::uint32_t kEopDataSelSendData64 = 2;
 
-constexpr std::uint32_t kPermanentBlockers =
-    kGpuProbeBlockerEnhanceShaderAbsent |
-    kGpuProbeBlockerDisplayDescriptorUnqualified |
-    kGpuProbeBlockerHookSubmitUnproven;
 
 bool step_ok(std::int32_t result) { return result == 0; }
 
@@ -52,7 +48,9 @@ GpuProbeError build_gpu_probe_fence_dcb(
 GpuProbeVerdict evaluate_gpu_probe(
     const GpuProbeSteps& steps) noexcept {
     GpuProbeVerdict verdict{};
-    verdict.blockers = kPermanentBlockers;
+    // Shader presence is a registry fact the bridge plan
+    // clears; descriptor/hook-submit are evidence below.
+    verdict.blockers = kGpuProbeBlockerEnhanceShaderAbsent;
     if ((steps.resolved_mask & kGpuProbeSymAll) != kGpuProbeSymAll)
         verdict.blockers |= kGpuProbeBlockerSymbolsUnresolved;
     if (steps.submits_allowed != 1)
@@ -71,6 +69,22 @@ GpuProbeVerdict evaluate_gpu_probe(
         verdict.proven_mask |= kGpuProbeProvenFence;
     } else {
         verdict.blockers |= kGpuProbeBlockerFenceUnproven;
+    }
+    // Descriptor proof is meaningless without the fence that
+    // ordered the self-test verify: a qualified claim with no
+    // proven fence in this load stays blocked.
+    if (steps.descriptor_qualified &&
+        (verdict.proven_mask & kGpuProbeProvenFence) != 0) {
+        verdict.proven_mask |= kGpuProbeProvenDescriptor;
+    } else {
+        verdict.blockers |=
+            kGpuProbeBlockerDisplayDescriptorUnqualified;
+    }
+    if (steps.hook_submit_proven &&
+        (verdict.proven_mask & kGpuProbeProvenFence) != 0) {
+        verdict.proven_mask |= kGpuProbeProvenHookSubmit;
+    } else {
+        verdict.blockers |= kGpuProbeBlockerHookSubmitUnproven;
     }
     return verdict;
 }

@@ -12,6 +12,7 @@ std::uint32_t passes_for(SrScale scale, bool from_cache) noexcept {
     if (from_cache) return 0;
     switch (scale) {
         case SrScale::fallback: return 0;
+        case SrScale::x1:
         case SrScale::x2:
         case SrScale::x4: return 1;
         case SrScale::x8:
