@@ -7,7 +7,7 @@ namespace {
 // offset (0x00B908 - 0x00B000) >> 2 = 0x908 >> 2 = 0x242
 // (COMPUTE_USER_DATA_2). Mirrors gnm_enhance_dispatch.cpp.
 constexpr std::uint32_t kSetShRegHeader =
-    (3u << 30) | (8u << 16) | (0x76u << 8);
+    (3u << 30) | (8u << 16) | (0x76u << 8) | 2u;  // compute shader type (device c0027602)
 constexpr std::uint32_t kUserData2Offset = 0x242u;
 // SQ_BUF_RSRC word3 (amdgfxregs.h): DST_SEL_X/Y/Z/W at
 // 0/3/6/9 (X=4,Y=5,Z=6,W=7), NUM_FORMAT at 12 (UINT=4),

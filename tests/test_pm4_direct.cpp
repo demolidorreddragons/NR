@@ -15,7 +15,7 @@ int main() {
   ud[1] = 0x242u;
   ud[2] = 0x80002000u;
   for (int i = 3; i < 10; ++i) ud[i] = (uint32_t)i;
-  assert(ud[0] == 0xC0087600u);
+  assert(ud[0] == 0xC0087602u);  // compute shader type, device c0027602
 
   uint32_t dcb[PNE_PM4_MAX_DCB_DWORDS] = {};
   const uint32_t n = pne_pm4_build_compute_dcb(

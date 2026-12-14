@@ -90,6 +90,32 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
 // only when state changed (dirty), never per idle frame.
 std::uint32_t render_app_menu_rasterize(
     const RenderMenuState& menu, Rgba8Staging* staging) noexcept;
+// Incremental APP redraw: staging already holds `prev`
+// rendered by render_app_menu_rasterize at the same size;
+// repaint only the row bands whose selection/value moved
+// (a navigation press touches 2 rows, a value adjust 1),
+// byte-identical to a full redraw of `menu`. Structural
+// changes (tab, submenu, theme, list/editor, many rows)
+// fall back to the full redraw. This is what makes a
+// press instant: the full raster repaints the 1920x1080
+// backdrop plus the whole panel into write-combining
+// direct memory on every movement.
+std::uint32_t render_app_menu_rasterize_dirty(
+    const RenderMenuState& prev, const RenderMenuState& menu,
+    Rgba8Staging* staging) noexcept;
+
+// Slider bar colors (style 03, Deniz 2026-12-13/14):
+// white fill over a gray track, NEVER blue-tinted, in
+// every theme. r==g==b for all three is a hard gate
+// (test_fps_bubble_raster scans the drawn bar in all 10
+// themes); the old slate tracks (148,163,184)/(74,84,100)
+// read as blue bars on the Minimal White card.
+struct MenuBarColor {
+    std::uint8_t r, g, b;
+};
+inline constexpr MenuBarColor kMenuBarFill{255, 255, 255};
+inline constexpr MenuBarColor kMenuBarTrackLight{160, 160, 160};
+inline constexpr MenuBarColor kMenuBarTrackDark{96, 96, 96};
 
 // Menu card geometry for a staging/frame size, shared by
 // the menu app and the in-game overlay blit so both draw

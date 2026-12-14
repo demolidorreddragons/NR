@@ -16,7 +16,7 @@ constexpr std::uint32_t kBufferWord3 =
 // writes dword[1] = (regaddr - SI_SH_REG_OFFSET) >> 2,
 // SI_SH_REG_OFFSET = 0xB000).
 constexpr std::uint32_t kSetShRegHeader =
-    (3u << 30) | (8u << 16) | (0x76u << 8);
+    (3u << 30) | (8u << 16) | (0x76u << 8) | 2u;  // compute shader type (device c0027602)
 constexpr std::uint32_t kUserData2Offset = 0x242u;
 }  // namespace
 

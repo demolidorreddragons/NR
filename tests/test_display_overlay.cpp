@@ -324,6 +324,53 @@ int main() {
     assert(buf_sorted[0] == 0x5a &&
            buf_sorted[sizeof(buf_sorted) - 1] == 0x5a);
   }
+  // Menu panel span capacity (bridge BSS cache, device
+  // 2026-12-14 klog35: the old panel_px/2-span malloc
+  // died pre-raster in the game process, attempts=867
+  // drawn=0 reason=6 raster=0): the real panel raster
+  // must fit the static 65536-span capacity (banded
+  // build, 128-row temp) for every
+  // theme/submenu, base and Neo, at 3840x2160 (960x1440
+  // panel) -- measured max 39106 spans.
+  {
+    RenderMenuPanel panel{};
+    assert(render_menu_panel_geometry(3840, 2160, &panel));
+    assert(panel.w <= 960 && panel.h <= 1440);
+    static std::uint8_t staging_px[960 * 1440 * 4];
+    static DisplayOverlaySpan spans[65536];
+    static DisplayOverlaySpan spans_temp[65536];
+    for (int theme = 0; theme < 10; ++theme) {
+      for (int sub = 0; sub < 3; ++sub) {
+        RenderMenuState menu;
+        menu.open = true;
+        menu.pending = universal_default_render_config(1);
+        menu.saved = menu.pending;
+        menu.pending.menu_theme =
+            static_cast<MenuTheme>(theme);
+        if (sub == 1) { menu.themes_open = true;
+                        menu.theme_cursor = 3; }
+        if (sub == 2) menu.per_game_list_open = true;
+        std::memset(staging_px, 0, panel.w * panel.h * 4);
+        Rgba8Staging staging{staging_px, panel.w, panel.h,
+                             panel.w * 4};
+        const std::uint32_t written =
+            render_menu_rasterize_panel(menu, &staging,
+                                        3840, 2160);
+        assert(written > 0);
+        for (int gpu = 0; gpu < 2; ++gpu) {
+          std::uint32_t span_count = 0, span_pixels = 0;
+          assert(display_overlay_build_spans_banded(
+              s, gpu ? DisplayGpuMode::neo
+                     : DisplayGpuMode::base,
+              staging, 0, 0, panel.w, panel.h, panel.x,
+              panel.y, 128, spans_temp, 65536, spans, 65536,
+              &span_count, &span_pixels));
+          assert(span_pixels == written);
+          assert(span_count <= 65536);
+        }
+      }
+    }
+  }
   // Bubble raster geometry is round: the non-transparent
   // set has a square bounding box, empty bbox corners (a
   // square fill would set them), and the four cardinal

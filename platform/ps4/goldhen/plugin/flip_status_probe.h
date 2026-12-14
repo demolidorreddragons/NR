@@ -117,40 +117,47 @@ typedef struct PneFlipIdentity {
   uint32_t window_head;
 } PneFlipIdentity;
 
-// Identity match for one sample: currentBuffer names the
-// submitted buffer, or the previously submitted one (one
-// flip of scanout lag at submit time). Device 0.21: with
-// the menu blit loading the flip thread, 3 of the last 30
-// sparse samples lagged one buffer (window 27/30), the
-// gate fell back to index_identity_unproven after being
-// ready, and the bubble vanished -- yet a lagging current
-// still proves the index numbering is the registration's,
-// which is all identity means here (pending targets are
-// computed from currentBuffer itself, not from submitted).
-// This is not a threshold relaxation: window, 95%, >=2
-// distinct submitted and no-failure rules are unchanged,
-// out-of-range current never matches, and with disp_num<3
-// lag is ambiguous (2 buffers: current is always submitted
-// or lagging) so only exact equality matches there, as
-// when the registration was missed (disp_num=0).
+// Identity match for one sample. With a captured
+// registration the match is the exact queue-depth identity
+//   current == start + (submitted_rel - num_flip_pending)
+//              mod disp_num
+// evidenced on device 2026-12-14 (0.23, klog35): 106/106
+// samples satisfy it (pending=3 -> current==submitted,
+// pending=2 -> current==submitted+1 mod 3, pending=1 ->
+// current==submitted-1). The previous lag-0-or-1 heuristic
+// rejected every pending=2 sample as a non-match, so any
+// 30-sample window containing >=2 of them fell below the
+// 95% verdict (window 27/30, failures=0) and the bubble
+// gate never stayed ready on a title whose queue depth
+// oscillates 2<->3. The identity is invariant under a
+// scanout advance between submit and status read (current
+// and pending move together), and a shifted status
+// numbering satisfies it for no pending value, so this is
+// stricter than the heuristic, not a relaxation: window,
+// 95%, >=2 distinct submitted and no-failure rules are
+// unchanged, out-of-range current/submitted never match,
+// and pending outside [0, disp_num] never matches. With
+// no captured registration (disp_num<=0) the modulus is
+// unknown, so only exact equality matches (2026-12-10
+// evidence); that path can never authorize a draw, which
+// separately requires the registration.
 static inline int pne_flip_identity_sample_matches(
     const PneFlipStatusSample* s) {
   if (!s || s->status_result != 0) return 0;
-  if (pne_flip_status_current_eq_submitted(s)) {
-    // Exact match still must lie in the registration when
-    // one was captured; a submitted index outside it was
-    // already gated out by the caller, never invented here.
-    return s->disp_num <= 0 ||
-           pne_flip_status_current_in_range(s);
-  }
-  if (s->disp_num < 3 || !pne_flip_status_current_in_range(s))
+  if (s->disp_num <= 0)
+    return pne_flip_status_current_eq_submitted(s);
+  if (s->disp_num < 2 || !pne_flip_status_current_in_range(s) ||
+      s->num_flip_pending < 0 ||
+      s->num_flip_pending > s->disp_num)
     return 0;
   const int64_t rel =
       (int64_t)s->submitted_index - (int64_t)s->disp_start;
   if (rel < 0 || rel >= s->disp_num) return 0;
-  const int64_t lag1 = (int64_t)s->disp_start +
-      (rel + s->disp_num - 1) % s->disp_num;
-  return (int64_t)s->current_buffer == lag1;
+  int64_t predicted =
+      (rel - (int64_t)s->num_flip_pending) % s->disp_num;
+  if (predicted < 0) predicted += s->disp_num;
+  return (int64_t)s->current_buffer ==
+         (int64_t)s->disp_start + predicted;
 }
 
 static inline void pne_flip_identity_add(PneFlipIdentity* id,
@@ -191,8 +198,8 @@ static inline int pne_flip_identity_index_proven(
     const PneFlipIdentity* id) {
   if (!id || id->window_count < PNE_FLIP_IDENTITY_MIN_SAMPLES)
     return 0;
-  // >=95% identity match over the recent window (exact or
-  // one-buffer lag, see pne_flip_identity_sample_matches)
+  // >=95% identity match over the recent window (exact
+  // queue-depth identity, see pne_flip_identity_sample_matches)
   // over >=2 distinct submitted indices, no status failure
   // in window: a constant index proves nothing, and early
   // transition lag neither proves nor permanently blocks.

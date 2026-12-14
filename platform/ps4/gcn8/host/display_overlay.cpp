@@ -816,6 +816,61 @@ bool display_overlay_build_sorted_spans(
   *out_pixels = pixels;
   return true;
 }
+bool display_overlay_build_spans_banded(
+    const DisplaySurface& s, DisplayGpuMode gpu,
+    const Rgba8Staging& staging, std::uint32_t x0,
+    std::uint32_t y0, std::uint32_t w, std::uint32_t h,
+    std::uint32_t display_x0, std::uint32_t display_y0,
+    std::uint32_t band_rows, DisplayOverlaySpan* temp_spans,
+    std::uint32_t temp_capacity, DisplayOverlaySpan* out_spans,
+    std::uint32_t out_capacity, std::uint32_t* out_count,
+    std::uint32_t* out_pixels) noexcept {
+  if (out_count) *out_count = 0;
+  if (out_pixels) *out_pixels = 0;
+  if (!temp_spans || !out_spans || !out_count || !out_pixels ||
+      band_rows == 0 || temp_capacity == 0 || out_capacity == 0 ||
+      w == 0 || h == 0)
+    return false;
+  std::uint32_t total_count = 0;
+  std::uint64_t total_pixels = 0;
+  for (std::uint32_t band = 0; band < h; band += band_rows) {
+    const std::uint32_t rows =
+        band_rows < h - band ? band_rows : h - band;
+    std::uint32_t band_count = 0, band_pixels = 0;
+    if (!display_overlay_build_sorted_spans(
+            s, gpu, staging, x0, y0 + band, w, rows,
+            display_x0, display_y0 + band, temp_spans,
+            temp_capacity, &band_count, &band_pixels)) {
+      // A fully transparent band builds nothing and is not
+      // an error; any other failure (capacity, geometry)
+      // fails closed.
+      if (!staging_ok(staging) ||
+          !rect_in(x0, y0 + band, w, rows, staging.width,
+                   staging.height))
+        return false;
+      bool any_opaque = false;
+      for (std::uint32_t row = 0; row < rows && !any_opaque;
+           ++row)
+        for (std::uint32_t col = 0; col < w; ++col)
+          if (staging_at(staging, x0 + col, y0 + band + row)[3]) {
+            any_opaque = true;
+            break;
+          }
+      if (any_opaque) return false;
+      continue;
+    }
+    if (band_count > out_capacity - total_count) return false;
+    for (std::uint32_t i = 0; i < band_count; ++i)
+      out_spans[total_count + i] = temp_spans[i];
+    total_count += band_count;
+    total_pixels += band_pixels;
+    if (total_pixels > 0xffffffffull) return false;
+  }
+  if (total_count == 0) return false;
+  *out_count = total_count;
+  *out_pixels = static_cast<std::uint32_t>(total_pixels);
+  return true;
+}
 std::uint32_t display_overlay_draw_sorted_spans(
     const DisplaySurface& s, std::uint8_t* buffer,
     std::uint64_t buffer_bytes,

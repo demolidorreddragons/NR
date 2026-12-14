@@ -21,13 +21,23 @@ extern "C" {
 #define PNE_OWN_FLIP_MAX_INTERVAL_US 50000ull
 #define PNE_OWN_FLIP_SUBMIT_GUARD_US 1000ull
 
+// Recent-window cadence: avg/jitter are judged on the last
+// PNE_OWN_FLIP_MIN_INTERVALS intervals only. Device
+// 2026-12-14: cumulative max-min jitter reached 16063 us
+// from one hitch and could never decay, so cadence stayed
+// unstable for the whole generation, the FG surface never
+// prepared and substitute never armed -- a permanent latch
+// from transient evidence. Same stability thresholds,
+// judged on current pacing; a fresh hitch still blocks
+// until it leaves the window.
+#define PNE_FLIP_CADENCE_WINDOW 30u
 typedef struct PneFlipCadence {
   uint64_t generation;
   uint64_t last_event_us;
   uint32_t intervals;
-  uint64_t min_interval_us;
-  uint64_t max_interval_us;
-  uint64_t sum_interval_us;
+  uint64_t window[PNE_FLIP_CADENCE_WINDOW];
+  uint32_t window_count;
+  uint32_t window_head;
 } PneFlipCadence;
 
 static inline void pne_flip_cadence_reset(PneFlipCadence* c,
@@ -36,9 +46,10 @@ static inline void pne_flip_cadence_reset(PneFlipCadence* c,
   c->generation = generation;
   c->last_event_us = 0;
   c->intervals = 0;
-  c->min_interval_us = 0;
-  c->max_interval_us = 0;
-  c->sum_interval_us = 0;
+  c->window_count = 0;
+  c->window_head = 0;
+  for (uint32_t i = 0; i < PNE_FLIP_CADENCE_WINDOW; ++i)
+    c->window[i] = 0;
 }
 // Feed one flip event. Generation change or an insane interval
 // (loading hitch, menu, HDR transition) resets the streak:
@@ -69,24 +80,30 @@ static inline void pne_flip_cadence_add(PneFlipCadence* c,
     c->last_event_us = event_us;
     return;
   }
-  if (!c->intervals || interval < c->min_interval_us)
-    c->min_interval_us = interval;
-  if (interval > c->max_interval_us)
-    c->max_interval_us = interval;
-  c->sum_interval_us += interval;
+  c->window[c->window_head] = interval;
+  c->window_head =
+      (c->window_head + 1u) % PNE_FLIP_CADENCE_WINDOW;
+  if (c->window_count < PNE_FLIP_CADENCE_WINDOW)
+    ++c->window_count;
   c->intervals++;
 }
 static inline uint64_t pne_flip_cadence_avg_us(
     const PneFlipCadence* c) {
-  return c && c->intervals
-             ? c->sum_interval_us / c->intervals
-             : 0;
+  if (!c || !c->window_count) return 0;
+  uint64_t sum = 0;
+  for (uint32_t i = 0; i < c->window_count; ++i)
+    sum += c->window[i];
+  return sum / c->window_count;
 }
 static inline uint64_t pne_flip_cadence_jitter_us(
     const PneFlipCadence* c) {
-  return c && c->intervals
-             ? c->max_interval_us - c->min_interval_us
-             : 0;
+  if (!c || !c->window_count) return 0;
+  uint64_t lo = c->window[0], hi = c->window[0];
+  for (uint32_t i = 1; i < c->window_count; ++i) {
+    if (c->window[i] < lo) lo = c->window[i];
+    if (c->window[i] > hi) hi = c->window[i];
+  }
+  return hi - lo;
 }
 
 typedef struct PneOwnFlipPlanInput {

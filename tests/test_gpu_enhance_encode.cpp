@@ -226,7 +226,13 @@ int main() {
     // keeps the extents exact must still refuse to arm.
     {
         auto pkt3 = [](uint32_t op, uint32_t body) {
-            return (3u << 30) | ((body - 1u) << 16) | (op << 8);
+            // Driver-real headers: compute shader-type bit1
+            // on SET_SH_REG/DISPATCH_DIRECT (c0027602 /
+            // c0031502 on device 2026-12-14).
+            const uint32_t low =
+                (op == 0x76u || op == 0x15u) ? 2u : 0u;
+            return (3u << 30) | ((body - 1u) << 16) |
+                   (op << 8) | low;
         };
         uint32_t ud[PNE_GPU_ENHANCE_USER_DATA_DWORDS];
         ud[0] = pkt3(0x76u, 9u); ud[1] = 0x242u;
@@ -321,6 +327,15 @@ int main() {
         v = verdict();
         assert(!v.valid && std::strcmp(
             v.blocker, "gpu_enhance_dcb_fence_mismatch") == 0);
+        // Graphics-typed Set packet (low byte 0, the old
+        // hand-built shape): writes graphics SH registers,
+        // proves no compute state, must refuse. This exact
+        // shape was previously REQUIRED, rejecting every
+        // real driver DCB (c0027602) on device.
+        restore(); dcb[0] &= ~2u;
+        v = verdict();
+        assert(!v.valid && std::strcmp(
+            v.blocker, "gpu_enhance_dcb_set_stream_invalid") == 0);
         // Predicated Set packet: writes may not execute, so
         // they prove nothing even with exact extents.
         restore(); dcb[0] |= 1u;
