@@ -517,6 +517,8 @@ std::uint32_t row_value_percent(const TitleRenderConfig& c,
             if (v > 100) v = 100;
             return static_cast<std::uint32_t>(v + 100) / 2;
         }
+        case RenderMenuRow::effects:
+            return c.effects_enabled ? 100 : 0;
         case RenderMenuRow::image_enhance_preset: return 0;  // action row
         case RenderMenuRow::fps_counter: return c.fps_counter ? 100 : 0;
         case RenderMenuRow::frame_prediction:
@@ -767,21 +769,40 @@ constexpr MenuGlyph kMenuFont[] = {
     {')', 11, {0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x700000000000,0x380000000000,0x3c0000000000,0x1c0000000000,0xe0000000000,0xe0000000000,0xf0000000000,0x70000000000,0x78000000000,0x78000000000,0x38000000000,0x38000000000,0x38000000000,0x38000000000,0x3c000000000,0x3c000000000,0x3c000000000,0x3c000000000,0x38000000000,0x38000000000,0x38000000000,0x78000000000,0x78000000000,0x70000000000,0x70000000000,0xf0000000000,0xe0000000000,0x1e0000000000,0x1c0000000000,0x380000000000,0x780000000000,0x0,0x0,0x0,0x0,0x0}},
     // END GENERATED MENU FONT
 };
+// Direct index table, built at compile time: the linear
+// scan ran per character per width measure and per draw,
+// several hundred times per full raster. It must stay
+// constexpr -- a function-local static initialized by a
+// lambda emits __cxa_guard_acquire, which drags libc++abi
+// pthread_cond/mutex/key/once/rwlock + raise/sigaction/
+// sigprocmask direct imports into the installer eboot and
+// trips the import gate (PKG 018 crash class; CI run
+// 49307150689). Unknown chars map to the space glyph.
+struct MenuGlyphIndex {
+    std::uint8_t index[128];
+};
+constexpr MenuGlyphIndex make_menu_glyph_index() {
+    MenuGlyphIndex table{};
+    std::uint8_t space = 0;
+    for (std::uint8_t i = 0;
+         i < static_cast<std::uint8_t>(
+                 sizeof(kMenuFont) / sizeof(kMenuFont[0]));
+         ++i)
+        if (kMenuFont[i].c == ' ') space = i;
+    for (int i = 0; i < 128; ++i) table.index[i] = space;
+    for (std::uint8_t i = 0;
+         i < static_cast<std::uint8_t>(
+                 sizeof(kMenuFont) / sizeof(kMenuFont[0]));
+         ++i)
+        table.index[static_cast<unsigned char>(kMenuFont[i].c) &
+                    127] = i;
+    return table;
+}
+constexpr MenuGlyphIndex kMenuGlyphIndex =
+    make_menu_glyph_index();
 const MenuGlyph& menu_glyph(char c) noexcept {
-    // Direct index table (built once): the linear scan ran
-    // per character per width measure and per draw, several
-    // hundred times per full raster.
-    static const MenuGlyph* const* const table = [] {
-        static const MenuGlyph* t[128];
-        const MenuGlyph* space = &kMenuFont[0];
-        for (const MenuGlyph& g : kMenuFont)
-            if (g.c == ' ') space = &g;
-        for (int i = 0; i < 128; ++i) t[i] = space;
-        for (const MenuGlyph& g : kMenuFont)
-            t[static_cast<unsigned char>(g.c) & 127] = &g;
-        return t;
-    }();
-    return *table[static_cast<unsigned char>(c) & 127];
+    return kMenuFont[kMenuGlyphIndex.index
+                         [static_cast<unsigned char>(c) & 127]];
 }
 std::uint32_t menu_glyph_dest_w(const MenuGlyph& g,
                                 std::uint32_t height) noexcept {
