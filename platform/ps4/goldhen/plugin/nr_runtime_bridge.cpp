@@ -395,8 +395,9 @@ void begin_overlay_session() {
   // is calibrated (then the budget decision refuses safely).
   // Resetting it uncalibrated repeated the unbounded first
   // blit every session (0.26).
-  if (g_state.menu_cost.calibrated)
-    g_state.menu_cpu_disabled = false;
+  // 0.27: latch resets every session unconditionally; a
+  // blown blit must not silently disable the menu forever.
+  g_state.menu_cpu_disabled = false;
 }
 
 // Observe-only pacing evidence, recorded regardless of gates.
@@ -1236,15 +1237,37 @@ OverlayDrawResult blit_overlay_snapshot(
       snap.force || !snap.mark_found || !snap.mark.bubble_valid ||
       !(snap.mark.bubble_shown == snap.shown) ||
       snap.mark.bubble_height != snap.height;
-  if (build_inline) {
-    // Legacy inline entry (host tests / app): build exact
-    // caches here. The flip-thread entry never does this.
+  {
+    // 0.27 fail-visible fallback: build exact caches inline
+    // on a miss, flip thread included. Measured device cost
+    // is raster ~1.2ms + span build ~5.9ms once per state
+    // change (0.26 klog), not the 906ms RMW blend of 0.24.
+    // Depending solely on the input-thread prebuild meant
+    // cache_unbuilt could zero drawing indefinitely; now a
+    // miss self-heals in the same flip. A failed build is
+    // retried at most once per second per key so a broken
+    // raster cannot burn every flip.
+    static std::uint64_t last_fail_key = 0;
+    static std::uint64_t last_fail_us = 0;
+    const std::uint64_t now = now_us ? now_us() : 0;
+    const bool retry_ok = !now || !last_fail_us ||
+        snap.menu_key != last_fail_key ||
+        now - last_fail_us >= 1000000ull;
+    bool ok = true;
+    // build_* short-circuit internally on an exact cache;
+    // calling them whenever needed keeps digit/state
+    // changes rebuilding (geometry-only ready is not exact).
     if (bubble_needed)
-      (void)build_bubble_cache(snap.surf, snap.gpu, snap.height,
-                               snap.overlay, now_us, &r.build);
-    if (menu_needed && !snap.menu_cpu_disabled)
-      (void)build_menu_cache(snap.surf, snap.gpu, snap.menu,
-                             snap.menu_key, now_us, &r.build);
+      ok = build_bubble_cache(snap.surf, snap.gpu, snap.height,
+                              snap.overlay, now_us, &r.build) && ok;
+    if (menu_needed && !snap.menu_cpu_disabled && retry_ok)
+      ok = build_menu_cache(snap.surf, snap.gpu, snap.menu,
+                            snap.menu_key, now_us, &r.build) && ok;
+    if (!ok && now) {
+      last_fail_key = snap.menu_key;
+      last_fail_us = now;
+    }
+    (void)build_inline;
   }
   const bool bubble_ready =
       bubble_cache_ready(snap.surf, snap.gpu, snap.height,

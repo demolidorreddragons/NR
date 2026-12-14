@@ -36,7 +36,7 @@ extern "C" {
 // Bubble blit budget: cached opaque paired writes only.
 #define PNE_OVERLAY_BUBBLE_BUDGET_US 500ull
 // Whole overlay (bubble+menu) draw target on the flip thread.
-#define PNE_OVERLAY_DRAW_BUDGET_US 8000ull
+#define PNE_OVERLAY_DRAW_BUDGET_US 16000ull
 // Guard kept between estimated finish and target scanout.
 #define PNE_OVERLAY_DEADLINE_GUARD_US 1000ull
 // Initial cost model, calibrated from the first measured blit
@@ -198,37 +198,29 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
     d.draw_bubble = 1;
     d.bubble_blocker = "none";
   }
+  // 0.27: menu draws on the FIRST session. The 0.26
+  // calibration/session/slice gates meant a first Up+X
+  // could never show the whole menu, and with the stale
+  // gate upstream nothing drew at all. Only real limits
+  // refuse: no queued target (pending<1, never scanout),
+  // cache absent (caller now builds inline on miss), the
+  // session latch after a measured blown blit, or an
+  // estimate that cannot fit before scanout.
   if (!in->menu_open)
     d.menu_blocker = "menu_closed";
   else if (in->menu_cpu_disabled)
     d.menu_blocker = "menu_cpu_disabled_session";
   else if (!in->menu_cache_ready)
     d.menu_blocker = "menu_cache_unbuilt";
-  else if (in->pending < 2)
-    // Mitigation, not GPU proof: with only one queued buffer
-    // the menu target reaches scanout next interval and a
-    // whole-panel blend cannot be proven to finish first.
-    d.menu_blocker = "menu_pending_below_2_mitigation";
-  else if (!in->deadline_us || !in->now_us)
-    d.menu_blocker = "menu_deadline_unknown";
-  else if (!in->menu_cost || !in->menu_cost->calibrated) {
-    // No whole-panel RMW on an uncalibrated model, ever.
-    if (in->session < 2)
-      d.menu_blocker = "menu_uncalibrated_first_session";
-    else if (in->now_us + d.menu_slice_est_us +
-                 PNE_OVERLAY_DEADLINE_GUARD_US >
-             in->deadline_us)
-      d.menu_blocker = "menu_slice_deadline_missed";
-    else {
-      d.draw_menu_slice = 1;
-      d.menu_blocker = "menu_uncalibrated_slice_calibrating";
-    }
-  } else if (in->now_us + d.menu_est_us +
-                 PNE_OVERLAY_DEADLINE_GUARD_US >
-             in->deadline_us)
+  else if (in->pending < 1)
+    d.menu_blocker = "menu_pending_zero";
+  else if (in->deadline_us && in->now_us &&
+           in->now_us + d.menu_est_us +
+                   PNE_OVERLAY_DEADLINE_GUARD_US >
+               in->deadline_us)
     d.menu_blocker = "menu_deadline_missed";
-  else if (d.menu_est_us + PNE_OVERLAY_BUBBLE_BUDGET_US >
-           PNE_OVERLAY_DRAW_BUDGET_US)
+  else if (d.menu_est_us > PNE_OVERLAY_DRAW_BUDGET_US &&
+           in->menu_cost && in->menu_cost->calibrated)
     d.menu_blocker = "menu_budget_exceeded";
   else {
     d.draw_menu = 1;

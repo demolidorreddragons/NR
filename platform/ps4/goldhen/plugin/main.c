@@ -2712,9 +2712,18 @@ static void *flip_event_thread(void *arg) {
           ? event_us - rec.submit_us : 0;
   atomic_store(&g_overlay_event_age_us, event_age_us);
   atomic_store(&g_overlay_queue_depth, flip_queue_depth());
-  const int event_stale = pne_overlay_event_stale(
-      event_age_us, interval_before_us);
-  if (event_stale)
+  // 0.27 ROOT FIX: event_age_us is submit->now, and a flip
+  // submitted pending intervals before display is ALWAYS
+  // older than half an interval (device 0.26: age 68-101ms
+  // at 33ms cadence, skipped_stale 13508, attempts frozen
+  // at 5, drawn=0 forever). Freshness cannot gate the draw:
+  // targets are recomputed from GetFlipStatus.currentBuffer
+  // read NOW, so a late-processed event still draws into
+  // currently-queued buffers. Count only true queue delay
+  // beyond the expected pending depth, for diag only.
+  if (interval_before_us &&
+      event_age_us > (uint64_t)(st.numFlipPending > 0
+          ? st.numFlipPending + 2 : 2) * interval_before_us)
    atomic_fetch_add(&g_overlay_skipped_stale, 1);
   const int menu_open_flip =
       pne_nr_runtime_menu_is_open() != 0;
@@ -2917,7 +2926,7 @@ static void *flip_event_thread(void *arg) {
   // displayed. pending==0 -> no target, skip the draw
   // rather than race scanout.
   int32_t target_rel[8];
-  const int32_t target_count = ready && !event_stale
+  const int32_t target_count = ready
    ? pne_bubble_pending_targets(
       disp.start, disp.num, st.currentBuffer,
       st.numFlipPending, target_rel, 8)

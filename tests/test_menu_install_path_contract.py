@@ -11,10 +11,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 build = (ROOT/"tools/build_pkg.sh").read_text()
 m = re.search(r'APP_VERSION="\$\{APP_VERSION:-(\d+)\.(\d+)\}"', build)
 assert m, "APP_VERSION default not found"
-assert (int(m.group(1)), int(m.group(2))) == (1, 21), \
-    "menu PKG must be exactly PKG 026 APP_VER 01.21"
-assert "not newer than PKG 024 01.19" in build
-assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) == 26
+assert (int(m.group(1)), int(m.group(2))) == (1, 22), \
+    "menu PKG must be exactly PKG 027 APP_VER 01.22"
+assert "not newer than PKG 026 01.21" in build
+assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) == 27
 menu = (ROOT/"installer/menu_app.cpp").read_text()
 for token in ("ps4_neural_engine_menu.log", "menu entered",
               "menu config absent", "menu config %s entries=",
