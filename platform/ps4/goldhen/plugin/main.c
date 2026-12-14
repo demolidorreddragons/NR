@@ -437,15 +437,18 @@ static void log_pad_export_diagnosis(const char *name,
 // GOT-slot pad hook, menu-scoped (Deniz order 2026-12-13:
 // hooks activate only on Up+X menu open, deactivate on
 // Exit; nothing installed at load/registration). Method:
-// scan non-executable segments of every loaded module
-// except our own PRX for import slots holding the
-// scePadRead/scePadReadState export addresses
-// (NIDs q1cHNfGycLI / YndgXqQVV7c), atomically swap in
-// the hooks saving orig, restore orig on close. No code
-// patch, no trampoline, never a detour on the FF 25 thunk
-// that crashed 0.22. Fail-closed: any resolution/scan/
-// mprotect failure restores every slot already swapped,
-// logs pad_hooks active=0 and the menu navigates by poll.
+// scan RELRO (prot==1) segments of loaded modules except
+// libScePad/libkernel/our PRX for import slots holding the
+// scePadRead/scePadReadState export addresses, atomically
+// swap in the hooks saving orig+module+prot, restore orig
+// with the original prot on close. The exports' own FF 25
+// thunk slots are excluded explicitly. No code patch, no
+// trampoline, never a detour on the thunk that crashed
+// 0.22. Fail-closed: any resolution/scan/mprotect failure
+// rolls back every slot touched (including the failed
+// one), logs pad_hooks active=0 and the menu navigates by
+// poll. Cached slots are revalidated against the live
+// module list before being dereferenced (0.26).
 // Sources: docs/PAD_HOOK_METHOD.md.
 typedef struct PneKernelModuleSegment {
  void *addr;
@@ -465,15 +468,20 @@ typedef int32_t (*PneGetModuleInfoFn)(int32_t,
  PneKernelModuleInfo *);
 typedef int32_t (*PneMprotectFn)(void *, size_t, int32_t);
 #define PNE_PAD_GOT_MAX_SLOTS 64
-static uintptr_t g_pad_got_slots[PNE_PAD_GOT_MAX_SLOTS];
-static uintptr_t g_pad_got_orig[PNE_PAD_GOT_MAX_SLOTS];
+typedef struct PnePadGotSlot {
+ uintptr_t slot;
+ uintptr_t orig;
+ uintptr_t hook;
+ int32_t prot;       // original segment prot (RELRO=1)
+ int32_t module;     // module handle at scan time
+ char module_name[64];
+} PnePadGotSlot;
+static PnePadGotSlot g_pad_got[PNE_PAD_GOT_MAX_SLOTS];
 static uint32_t g_pad_got_count = 0;
-// Slot cache (0.25): first successful scan is cached with
-// hook identity per slot; later menu opens verify each slot
-// still holds orig and swap without rescanning modules.
-static uintptr_t g_pad_cache_slots[PNE_PAD_GOT_MAX_SLOTS];
-static uintptr_t g_pad_cache_orig[PNE_PAD_GOT_MAX_SLOTS];
-static uintptr_t g_pad_cache_hooks[PNE_PAD_GOT_MAX_SLOTS];
+// Slot cache: first successful scan cached with module/
+// prot identity per slot; later opens revalidate each slot
+// against the live module list before dereferencing it.
+static PnePadGotSlot g_pad_cache[PNE_PAD_GOT_MAX_SLOTS];
 static uint32_t g_pad_cache_count = 0;
 static uint32_t g_pad_cache_read_slots = 0;
 static uint32_t g_pad_cache_state_slots = 0;
@@ -481,19 +489,47 @@ static uintptr_t g_pad_cache_read_addr = 0;
 static uintptr_t g_pad_cache_state_addr = 0;
 static uint64_t pne_now_us(void);
 static bool g_pad_hooks_active = false;
-static bool pad_got_swap(uintptr_t slot, uintptr_t value,
- PneMprotectFn mprotect_fn) {
- const uintptr_t page = slot & ~(uintptr_t)0x3fff;
+static atomic_bool g_shutting_down = ATOMIC_VAR_INIT(false);
+// Swap one slot, restoring the segment's ORIGINAL prot
+// (never hardcoded PROT_READ). False if mprotect, the
+// store verify, or the prot restore failed; the caller
+// rolls back including this slot either way.
+static bool pad_got_swap(const PnePadGotSlot *entry,
+ uintptr_t value, PneMprotectFn mprotect_fn) {
+ const uintptr_t page = entry->slot & ~(uintptr_t)0x3fff;
  if (mprotect_fn((void *)page, 0x4000, 1 | 2) != 0)
   return false;
- __atomic_store_n((uintptr_t *)slot, value,
+ __atomic_store_n((uintptr_t *)entry->slot, value,
   __ATOMIC_RELEASE);
- (void)mprotect_fn((void *)page, 0x4000, 1);
- return __atomic_load_n((uintptr_t *)slot,
-  __ATOMIC_ACQUIRE) == value;
+ const bool stored = __atomic_load_n(
+  (uintptr_t *)entry->slot, __ATOMIC_ACQUIRE) == value;
+ const bool prot_restored =
+  mprotect_fn((void *)page, 0x4000, entry->prot) == 0;
+ return stored && prot_restored;
+}
+static bool pad_got_rollback(uint32_t count,
+ PneMprotectFn mprotect_fn) {
+ bool ok = true;
+ for (uint32_t i = 0; i < count; ++i)
+  if (!pad_got_swap(&g_pad_got[i], g_pad_got[i].orig,
+       mprotect_fn))
+   ok = false;
+ return ok;
+}
+// FF 25 thunk slot for an export address, or 0. That slot
+// belongs to libScePad's thunk and must never be patched.
+static uintptr_t pad_thunk_slot(const void *address) {
+ if (!address) return 0;
+ int32_t disp = 0;
+ if (!pne_pad_thunk_rip_disp((const uint8_t *)address, 16,
+      &disp))
+  return 0;
+ return (uintptr_t)address + 6 + (intptr_t)disp;
 }
 static void install_pad_hooks(void) {
- if (g_pad_hooks_active) return;
+ if (g_pad_hooks_active ||
+     atomic_load(&g_shutting_down))
+  return;
  int32_t pad_module = (int32_t)sceKernelLoadStartModule(
   "libScePad.sprx", 0, NULL, 0, NULL, NULL);
  if (pad_module < 0)
@@ -527,32 +563,74 @@ static void install_pad_hooks(void) {
    "menu_input=poll_only game_sees_all_input\n");
   return;
  }
+ const uintptr_t thunk_slots[2] = {
+  pad_thunk_slot(read_address),
+  pad_thunk_slot(read_state_address)};
  const uint64_t pad_scan_t0 = pne_now_us();
+ int32_t handles[128];
+ size_t available = 0;
+ if (get_list(handles, sizeof(handles), &available) != 0 ||
+     available == 0 || available > sizeof(handles)) {
+  final_printf("pad_hooks active=0 reason=module_list "
+   "menu_input=poll_only game_sees_all_input\n");
+  return;
+ }
+ const size_t module_count = available / sizeof(int32_t);
  if (g_pad_cache_count > 0 &&
      g_pad_cache_read_addr == (uintptr_t)read_address &&
      g_pad_cache_state_addr == (uintptr_t)read_state_address) {
+  // Revalidate module/segment/prot for every cached slot
+  // BEFORE dereferencing any of them: a stale slot address
+  // must never be read blind.
   bool cache_ok = true;
-  for (uint32_t i = 0; i < g_pad_cache_count; ++i)
-   if (*(uintptr_t *)g_pad_cache_slots[i] !=
-       g_pad_cache_orig[i])
+  for (uint32_t i = 0; i < g_pad_cache_count && cache_ok;
+       ++i) {
+   bool found = false;
+   for (size_t m = 0; m < module_count && !found; ++m) {
+    if (handles[m] != g_pad_cache[i].module) continue;
+    PneKernelModuleInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    if (get_info(handles[m], &info) != 0) break;
+    if (pne_got_module_excluded(info.name) ||
+        strcmp(info.name, g_pad_cache[i].module_name) != 0)
+     break;
+    for (uint32_t s = 0; s < info.segment_count && s < 4;
+         ++s) {
+     PneGotSegment segment = {
+      (uintptr_t)info.segment[s].addr,
+      info.segment[s].size, info.segment[s].prot};
+     if (pne_got_slot_in_segment(&segment,
+          g_pad_cache[i].slot) &&
+         info.segment[s].prot == g_pad_cache[i].prot)
+      found = true;
+    }
+   }
+   if (!found || g_pad_cache[i].slot == thunk_slots[0] ||
+       g_pad_cache[i].slot == thunk_slots[1])
     cache_ok = false;
+   else if (*(uintptr_t *)g_pad_cache[i].slot !=
+            g_pad_cache[i].orig)
+    cache_ok = false;
+  }
   if (cache_ok) {
    g_pad_read_orig = (PnePadReadFn)read_address;
    g_pad_read_state_orig =
     (PnePadReadStateFn)read_state_address;
-   uint32_t swapped = 0;
+   uint32_t attempted = 0;
+   bool swap_ok = true;
    for (uint32_t i = 0; i < g_pad_cache_count; ++i) {
-    g_pad_got_slots[i] = g_pad_cache_slots[i];
-    g_pad_got_orig[i] = g_pad_cache_orig[i];
-    if (!pad_got_swap(g_pad_cache_slots[i],
-         g_pad_cache_hooks[i], mprotect_fn))
+    g_pad_got[i] = g_pad_cache[i];
+    attempted = i + 1;
+    if (!pad_got_swap(&g_pad_got[i], g_pad_got[i].hook,
+         mprotect_fn)) {
+     swap_ok = false;
      break;
-    ++swapped;
+    }
    }
-   if (swapped != g_pad_cache_count) {
-    for (uint32_t i = 0; i < swapped; ++i)
-     (void)pad_got_swap(g_pad_got_slots[i],
-      g_pad_got_orig[i], mprotect_fn);
+   if (!swap_ok) {
+    // Rollback includes the failed slot.
+    (void)pad_got_rollback(attempted, mprotect_fn);
     final_printf("pad_hooks active=0 reason=swap_failed "
      "cache_hit=1 menu_input=poll_only "
      "game_sees_all_input\n");
@@ -578,26 +656,18 @@ static void install_pad_hooks(void) {
  log_pad_export_diagnosis("scePadRead", read_address);
  log_pad_export_diagnosis("scePadReadState",
   read_state_address);
- int32_t handles[128];
- size_t available = 0;
- if (get_list(handles, sizeof(handles), &available) != 0 ||
-     available == 0 || available > sizeof(handles)) {
-  final_printf("pad_hooks active=0 reason=module_list "
-   "menu_input=poll_only game_sees_all_input\n");
-  return;
- }
  const uintptr_t own_code =
   (uintptr_t)(void *)&install_pad_hooks;
- uintptr_t slots[PNE_PAD_GOT_MAX_SLOTS];
- uintptr_t hooks[PNE_PAD_GOT_MAX_SLOTS];
+ PnePadGotSlot found_slots[PNE_PAD_GOT_MAX_SLOTS];
  uint32_t found = 0;
  uint32_t read_slots = 0, state_slots = 0;
- const size_t module_count = available / sizeof(int32_t);
+ bool overflow = false;
  for (size_t m = 0; m < module_count; ++m) {
   PneKernelModuleInfo info;
   memset(&info, 0, sizeof(info));
   info.size = sizeof(info);
   if (get_info(handles[m], &info) != 0) continue;
+  if (pne_got_module_excluded(info.name)) continue;
   bool own_module = false;
   for (uint32_t s = 0; s < info.segment_count && s < 4;
        ++s) {
@@ -609,50 +679,74 @@ static void install_pad_hooks(void) {
   if (own_module) continue;
   for (uint32_t s = 0; s < info.segment_count && s < 4;
        ++s) {
+   if (!pne_got_segment_patchable(info.segment[s].prot))
+    continue;  // RELRO only
    PneGotSegment segment = {
     (uintptr_t)info.segment[s].addr,
     info.segment[s].size, info.segment[s].prot};
-   uint32_t before = found;
-   found = pne_got_scan_segment(&segment,
-    (uintptr_t)read_address, slots,
-    PNE_PAD_GOT_MAX_SLOTS, found);
-   for (uint32_t i = before;
-        i < found && i < PNE_PAD_GOT_MAX_SLOTS; ++i) {
-    hooks[i] = (uintptr_t)(void *)&scePadRead_hook;
-    ++read_slots;
-   }
-   before = found;
-   found = pne_got_scan_segment(&segment,
-    (uintptr_t)read_state_address, slots,
-    PNE_PAD_GOT_MAX_SLOTS, found);
-   for (uint32_t i = before;
-        i < found && i < PNE_PAD_GOT_MAX_SLOTS; ++i) {
-    hooks[i] = (uintptr_t)(void *)&scePadReadState_hook;
-    ++state_slots;
+   const uintptr_t targets[2] = {
+    (uintptr_t)read_address,
+    (uintptr_t)read_state_address};
+   const uintptr_t hooks[2] = {
+    (uintptr_t)(void *)&scePadRead_hook,
+    (uintptr_t)(void *)&scePadReadState_hook};
+   for (int t = 0; t < 2; ++t) {
+    uintptr_t slots[PNE_PAD_GOT_MAX_SLOTS];
+    const uint32_t n = pne_got_scan_segment(&segment,
+     targets[t], slots, PNE_PAD_GOT_MAX_SLOTS, 0);
+    for (uint32_t i = 0; i < n; ++i) {
+     if (i >= PNE_PAD_GOT_MAX_SLOTS ||
+         slots[i] == thunk_slots[0] ||
+         slots[i] == thunk_slots[1]) {
+      if (i >= PNE_PAD_GOT_MAX_SLOTS) overflow = true;
+      continue;
+     }
+     if (found >= PNE_PAD_GOT_MAX_SLOTS) {
+      overflow = true;
+      continue;
+     }
+     PnePadGotSlot *e = &found_slots[found++];
+     e->slot = slots[i];
+     e->orig = targets[t];
+     e->hook = hooks[t];
+     e->prot = info.segment[s].prot;
+     e->module = handles[m];
+     snprintf(e->module_name, sizeof(e->module_name),
+      "%s", info.name);
+     if (t == 0) ++read_slots; else ++state_slots;
+    }
    }
   }
  }
- if (found == 0 || found > PNE_PAD_GOT_MAX_SLOTS) {
+ if (found == 0 || overflow) {
   final_printf("pad_hooks active=0 reason=slots_%u "
-   "menu_input=poll_only game_sees_all_input\n",
-   (unsigned)found);
+   "overflow=%d menu_input=poll_only "
+   "game_sees_all_input\n",
+   (unsigned)found, overflow ? 1 : 0);
   return;
  }
  g_pad_read_orig = (PnePadReadFn)read_address;
  g_pad_read_state_orig =
   (PnePadReadStateFn)read_state_address;
- uint32_t swapped = 0;
+ uint32_t attempted = 0;
+ bool swap_ok = true;
  for (uint32_t i = 0; i < found; ++i) {
-  g_pad_got_slots[i] = slots[i];
-  g_pad_got_orig[i] = *(uintptr_t *)slots[i];
-  if (!pad_got_swap(slots[i], hooks[i], mprotect_fn))
+  g_pad_got[i] = found_slots[i];
+  attempted = i + 1;
+  final_printf("pad_got_slot module=%s slot=%p prot=%d "
+   "hook=%s\n", g_pad_got[i].module_name,
+   (void *)g_pad_got[i].slot, g_pad_got[i].prot,
+   g_pad_got[i].hook ==
+        (uintptr_t)(void *)&scePadRead_hook
+    ? "scePadRead" : "scePadReadState");
+  if (!pad_got_swap(&g_pad_got[i], g_pad_got[i].hook,
+       mprotect_fn)) {
+   swap_ok = false;
    break;
-  ++swapped;
+  }
  }
- if (swapped != found) {
-  for (uint32_t i = 0; i < swapped; ++i)
-   (void)pad_got_swap(g_pad_got_slots[i],
-    g_pad_got_orig[i], mprotect_fn);
+ if (!swap_ok) {
+  (void)pad_got_rollback(attempted, mprotect_fn);
   final_printf("pad_hooks active=0 reason=swap_failed "
    "menu_input=poll_only game_sees_all_input\n");
   return;
@@ -661,11 +755,8 @@ static void install_pad_hooks(void) {
  g_pad_read_hook_installed = true;
  g_pad_read_state_hook_installed = true;
  g_pad_hooks_active = true;
- for (uint32_t i = 0; i < found; ++i) {
-  g_pad_cache_slots[i] = slots[i];
-  g_pad_cache_orig[i] = g_pad_got_orig[i];
-  g_pad_cache_hooks[i] = hooks[i];
- }
+ for (uint32_t i = 0; i < found; ++i)
+  g_pad_cache[i] = g_pad_got[i];
  g_pad_cache_count = found;
  g_pad_cache_read_slots = read_slots;
  g_pad_cache_state_slots = state_slots;
@@ -694,19 +785,25 @@ static void remove_pad_hooks(void) {
  uint32_t restored = 0;
  if (mprotect_fn)
   for (uint32_t i = 0; i < g_pad_got_count; ++i)
-   if (pad_got_swap(g_pad_got_slots[i], g_pad_got_orig[i],
+   if (pad_got_swap(&g_pad_got[i], g_pad_got[i].orig,
         mprotect_fn))
     ++restored;
- final_printf("pad_hooks active=0 restored=%u/%u "
+ final_printf("pad_hooks active=%d restored=%u/%u "
   "suppressed=%llu\n",
+  restored == g_pad_got_count ? 0 : 1,
   (unsigned)restored, (unsigned)g_pad_got_count,
   (unsigned long long)atomic_load(
    &g_pad_suppressed_samples));
+ atomic_store(&g_pad_suppress_latch, 0);
+ // Only clear state when every slot was restored; a
+ // partial restore keeps the hooks tracked so the next
+ // close/unload retries instead of leaking a live hook
+ // into unloaded code.
+ if (restored != g_pad_got_count) return;
  g_pad_got_count = 0;
  g_pad_read_hook_installed = false;
  g_pad_read_state_hook_installed = false;
  g_pad_hooks_active = false;
- atomic_store(&g_pad_suppress_latch, 0);
 }
 // Submit detour stays lazy: NO flip/submit hook at
 // plugin_load while display writes are gated and recording
@@ -719,6 +816,7 @@ static void remove_pad_hooks(void) {
 static pthread_mutex_t g_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_submit_hook_installed = false;
 static void install_hooks_once(const char *why) {
+ if (atomic_load(&g_shutting_down)) return;
  pthread_mutex_lock(&g_hooks_lock);
  if (!g_submit_hook_installed) {
   HOOK32(sceGnmSubmitAndFlipCommandBuffers);
@@ -911,7 +1009,10 @@ static atomic_bool g_descriptor_qualified = ATOMIC_VAR_INIT(false);
 // thread publishes the queued target + gate state, input
 // thread stages per-buffer DCB slots, submit hook submits
 // post-flip. All atomics: no lock crosses into the hook.
-static atomic_int g_gpu_display_opt_in = ATOMIC_VAR_INIT(1);
+// Default OFF (0.26): enhance+display dispatch only behind
+// the exact-token opt-in file, read on the input thread.
+// Up+X arms the fence probe only.
+static atomic_int g_gpu_display_opt_in = ATOMIC_VAR_INIT(0);
 static atomic_int g_gpu_display_bubble_ready = ATOMIC_VAR_INIT(0);
 static atomic_int g_gpu_display_target_rel = ATOMIC_VAR_INIT(-1);
 static atomic_int g_gpu_display_current_rel = ATOMIC_VAR_INIT(-1);
@@ -1026,7 +1127,7 @@ static void log_component_status(const char* source) {
   "toggle=up_cross flicker=no_load_toast_input_dormant "
   "own_flip=gated adaptive_sr=host_planning_only "
   "temperature_sensor=unqualified "
-  "installer=pkg025_appver0120_newer_unproven "
+  "installer=pkg026_appver0121_newer_unproven "
   "deploy=head_pinned "
   "pm4=encoder_validator_driver_compare_submit_off "
   "source=%s\n",
@@ -1402,6 +1503,35 @@ static int fg_substitute_read_opt_in(void) {
  return opt_in;
 }
 
+// GPU enhance/display opt-in: exact-token file, absent by
+// default (gpu_display_enhance.h). Gates BOTH the enhance
+// self-test stage and the display dispatch; the fence
+// probe arms without it. Read on the input thread only.
+static int gpu_display_read_opt_in(void) {
+ static int last_logged = -1;
+ char text[64];
+ FILE *f = fopen(PNE_GPU_DISPLAY_OPT_IN_PATH, "rb");
+ if (!f) {
+  if (last_logged != 0)
+   final_printf("gpu_display_opt_in=0 source=absent\n");
+  last_logged = 0;
+  atomic_store(&g_gpu_display_opt_in, 0);
+  return 0;
+ }
+ size_t n = fread(text, 1, sizeof(text), f);
+ const int oversize = n == sizeof(text) && fgetc(f) != EOF;
+ const int read_error = ferror(f) != 0;
+ fclose(f);
+ const int opt_in = !oversize && !read_error &&
+     pne_gpu_display_opt_in_parse(text, (uint32_t)n);
+ if (last_logged != opt_in)
+  final_printf("gpu_display_opt_in=%d source=file bytes=%u\n",
+   opt_in, (unsigned)n);
+ last_logged = opt_in;
+ atomic_store(&g_gpu_display_opt_in, opt_in);
+ return opt_in;
+}
+
 // Re-read opt-ins while off (fg_synthesis_gate.h
 // pne_fg_opt_in_reread_due): files created after plugin load
 // take effect within a second instead of never. Once on, an
@@ -1492,7 +1622,10 @@ static void hook_log_printf(const char *fmt, ...) {
  pthread_mutex_unlock(&g_hook_log_lock);
 }
 static void drain_hook_log_ring(void) {
- for (;;) {
+ // Cap per drain (0.26): a full ring must not stall the
+ // input thread's pad poll behind 32 klog lines at once
+ // beyond one bounded batch.
+ for (int drained = 0; drained < 32; ++drained) {
   char line[PNE_HOOK_LOG_LINE_BYTES];
   pthread_mutex_lock(&g_hook_log_lock);
   if (g_hook_log_tail == g_hook_log_head) {
@@ -2398,6 +2531,7 @@ static void *flip_event_thread(void *arg) {
   // event still pops one flip record, preserving pairing.
   {
    uint32_t drained = 0;
+   bool drain_abort = false;
    for (int i = 0; i < 8; ++i) {
     OrbisKernelEvent extra;
     int extra_out = 0;
@@ -2406,21 +2540,34 @@ static void *flip_event_thread(void *arg) {
          &zero_timeout) != 0 || extra_out < 1)
      break;
     PneFlipRecord dropped = {0, -1, 0, 0, 0};
-    (void)flip_queue_pop(&dropped, pne_now_us());
+    if (!flip_queue_pop(&dropped, pne_now_us())) {
+     // Pairing lost mid-drain: abort this event entirely,
+     // never draw from an invalid record (0.26).
+     drain_abort = true;
+     break;
+    }
     ++drained;
    }
    if (drained)
     atomic_fetch_add(&g_overlay_drained_events, drained);
+   if (drain_abort) {
+    flip_queue_reset();  // resync pairing for next event
+    continue;
+   }
   }
   PneFlipRecord rec = {0, -1, 0, 0, 0};
   const uint64_t event_us = pne_now_us();
-  // Drain only: FIFO pairing cannot align at registration
-  // (events first fire for flips submitted before this
+  if (!flip_queue_pop(&rec, event_us)) {
+   flip_queue_reset();  // resync pairing for next event
+   continue;
+  }
+  // FIFO pairing cannot align at registration (events
+  // first fire for flips submitted before this
   // registration, pending=3 on device), so gating evidence
   // on head==current reset the streak forever
   // (scanout_timing_unproven). Evidence/target below use
-  // GetFlipStatus.currentBuffer at the flip event itself.
-  (void)flip_queue_pop(&rec, event_us);
+  // GetFlipStatus.currentBuffer at the flip event itself;
+  // the pop above only keeps pairing and validates rec.
   // Fresh snapshot for the draw: the registration may have
   // changed while waiting; never draw from torn globals, and
   // never draw a record from a previous registration.
@@ -2610,7 +2757,8 @@ static void *flip_event_thread(void *arg) {
     atomic_store(&g_gpu_display_enhanced[cur_rel], 0);
    atomic_store(&g_gpu_display_bubble_ready, ready);
    atomic_store(&g_gpu_display_current_rel, cur_rel);
-   atomic_store(&g_gpu_display_pending, st.numFlipPending);
+   atomic_store(&g_gpu_display_pending,
+    st.numFlipPending > 0 ? st.numFlipPending : 0);
    atomic_store(&g_gpu_display_start, disp.start);
    atomic_store(&g_gpu_display_generation, disp.generation);
    atomic_store(&g_gpu_display_target_rel, ready
@@ -2783,8 +2931,10 @@ static void *flip_event_thread(void *arg) {
       ? interval_before_us
       : (rec.frame_us ? rec.frame_us : 33333);
   PneNrOverlayDrawBudget draw_budget;
-  draw_budget.pending = st.numFlipPending;
-  draw_budget.gpu_pending = st.numGpuFlipPending;
+  draw_budget.pending =
+      st.numFlipPending > 0 ? st.numFlipPending : 0;
+  draw_budget.gpu_pending =
+      st.numGpuFlipPending > 0 ? st.numGpuFlipPending : 0;
   draw_budget.interval_us = (uint32_t)draw_interval_us;
   draw_budget.deadline_us = event_us +
       (uint64_t)(st.numFlipPending > 0
@@ -3853,6 +4003,7 @@ static int g_gpu_probe_reported = 0;
 static int g_gpu_hook_expired_handled = 0;
 static int g_gpu_hook_submitted_logged = 0;
 static int g_gpu_hook_failed_logged = 0;
+static int g_gpu_enhance_optin_logged = 0;
 static uint64_t g_gpu_hook_armed_us = 0;
 static uint64_t g_gpu_probe_start_us = 0;
 static int32_t g_gpu_probe_alloc_result =
@@ -4414,6 +4565,12 @@ static void gpu_display_stage(void) {
 // Input-thread service: opt-in re-read while off (proof
 // file may land after load), staging, label verdict.
 static void gpu_display_service(uint64_t now) {
+ static uint64_t last_opt_in_read_us = 0;
+ if (!atomic_load(&g_gpu_display_opt_in) &&
+     now - last_opt_in_read_us >= 1000000u) {
+  last_opt_in_read_us = now;
+  (void)gpu_display_read_opt_in();
+ }
  gpu_display_stage();
 }
 
@@ -4436,15 +4593,19 @@ static void gpu_hook_start(void) {
  atomic_store(&g_bubble_gpu_fence_proven, false);
  g_gpu_probe_reported = 0;
  g_gpu_hook_failed_logged = 0;
+ g_gpu_enhance_optin_logged = 0;
  g_gpu_probe_start_us = pne_now_us();
  if (!pne_nr_runtime_gpu_probe_begin()) {
   final_printf("gpu_hook_submit start_skipped "
    "reason=probe_gate\n");
   return;
  }
+ (void)gpu_display_read_opt_in();
  final_printf("gpu_probe symbols=linked "
   "sceGnmAreSubmitsAllowed sceGnmSubmitCommandBuffers "
-  "sceGnmSubmitDone\n");
+  "submit_done=never_from_hook enhance_opt_in=%d\n",
+  atomic_load(&g_gpu_display_opt_in));
+ // Fence only: enhance arms later, only behind opt-in.
  gpu_hook_arm_fence();
 }
 
@@ -4509,8 +4670,10 @@ static void gpu_hook_service(void) {
    atomic_load(&g_hook_allowed_samples));
   if (g_gpu_hook_arms < PNE_GPU_HOOK_MAX_ARMS &&
       pne_nr_runtime_overlay_on()) {
-   if (g_gpu_hook_stage_enhance) gpu_hook_arm_enhance();
-   else gpu_hook_arm_fence();
+   if (g_gpu_hook_stage_enhance) {
+    if (atomic_load(&g_gpu_display_opt_in))
+     gpu_hook_arm_enhance();
+   } else gpu_hook_arm_fence();
   } else if (!g_gpu_hook_stage_enhance) {
    // Nothing ever submitted: report NOT_RUN so the bridge
    // gate rearms for a later toggle.
@@ -4540,14 +4703,21 @@ static void gpu_hook_service(void) {
   if (*gpu_hook_label() != 0) {
    g_gpu_hook_fence_proven = 1;
    atomic_store(&g_bubble_gpu_fence_proven, true);
+   const int first_fence_verdict = !g_gpu_probe_reported;
    gpu_hook_report_probe(1);
-   // Plan after the probe verdict: bits 0..3 clear here, so
-   // klog shows blockers drop from the pre-probe 111 to the
-   // descriptor+hook-submit remainder instead of ending on
-   // the toggle-ON snapshot.
-   log_gpu_enhance_plan();
+   if (first_fence_verdict)
+    log_gpu_enhance_plan();
    g_gpu_hook_arms = 0; // enhance gets its own arm budget
-   gpu_hook_arm_enhance();
+   if (atomic_load(&g_gpu_display_opt_in))
+    gpu_hook_arm_enhance();
+   else if (!g_gpu_enhance_optin_logged) {
+    // Stay fence-submitted: gpu_display_service re-reads
+    // the opt-in file (1 s throttle) and a later exact
+    // token arms enhance without a re-toggle.
+    g_gpu_enhance_optin_logged = 1;
+    final_printf("gpu_enhance_selftest "
+     "skipped=opt_in_absent fence_proven=1\n");
+   }
   } else if (now - atomic_load(&g_gpu_hook_submit_us) >
              PNE_GPU_HOOK_LABEL_TIMEOUT_US) {
    uint32_t next;
@@ -4658,10 +4828,16 @@ static void gpu_hook_submit_after_flip(int32_t flip_result) {
      dcb_bytes <= PNE_GPU_PROBE_ARENA_BYTES) {
   void *dcb_addrs[1] = {dcb_arena};
   uint32_t dcb_sizes[1] = {dcb_bytes};
+  // Pre-submit evidence via ring (no klog in hook); no
+  // sceGnmSubmitDone sync on the game thread (0.26) --
+  // the fence label is the completion proof.
+  hook_log_printf("gpu_hook_submit pre_submit stage=%s "
+   "dcb_bytes=%u flips_waited=%u\n",
+   state == PNE_GPU_HOOK_ENHANCE_CLAIMED ? "enhance"
+                                         : "fence",
+   dcb_bytes, flips);
   submit_result = sceGnmSubmitCommandBuffers(1, dcb_addrs,
    dcb_sizes, NULL, NULL);
-  if (submit_result == 0)
-   done_result = sceGnmSubmitDone();
  }
  atomic_store(&g_gpu_hook_allowed, allowed);
  atomic_store(&g_gpu_hook_submit_result, submit_result);
@@ -4736,18 +4912,19 @@ static void gpu_display_submit_after_flip(int32_t flip_result,
  void *dcb_addrs[1] = {dcb};
  uint32_t dcb_sizes[1] = {
   PNE_GPU_ENHANCE_DCB_DWORDS * sizeof(uint32_t)};
+ hook_log_printf("gpu_display_enhance pre_submit "
+  "target_rel=%d pending=%d\n", target_rel,
+  atomic_load(&g_gpu_display_pending));
  const int32_t submit_result =
   sceGnmSubmitCommandBuffers(1, dcb_addrs, dcb_sizes,
                              NULL, NULL);
- int32_t done_result = PNE_NR_GPU_PROBE_STEP_NOT_RUN;
- if (submit_result == 0) done_result = sceGnmSubmitDone();
+ // No sceGnmSubmitDone from the hook (0.26).
  atomic_store(&g_gpu_display_submit_us,
   (unsigned long long)pne_now_us());
  if (submit_result != 0) {
   atomic_store(&g_gpu_display_failed, 1);
   return;
  }
- (void)done_result; // label is the verdict, logged by service
  atomic_fetch_add(&g_gpu_display_submitted, 1);
 }
 
@@ -5294,6 +5471,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[]) {
  // HDR10 transition, with no hooks/display writes at load.
  // The toast is the remaining load-time visual suspect;
  // klog above is the load proof, failure toasts stay.
+ atomic_store(&g_shutting_down, false);
  atomic_store(&g_flip_probe, false);
  atomic_store(&g_gpu_hook_state, PNE_GPU_HOOK_IDLE);
  g_frequency = sceKernelGetProcessTimeCounterFrequency();
@@ -5394,14 +5572,15 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
  // thread stops sampling. Previously the flip thread was
  // never stopped/joined and its equeue/event leaked into
  // unloaded code.
+ atomic_store(&g_shutting_down, true);
  atomic_store(&g_flip_probe, false);
  pne_nr_runtime_force_off();
  atomic_store(&g_running, false);
- remove_hooks();
- disp_clear();
- // The export thread aborts at its next 1 MiB yield once
- // g_running is false, so this join is bounded; join it
- // before resetting shared state.
+ // Join every thread BEFORE removing hooks (0.26): a
+ // thread still in install/prebuild/draw must not race
+ // hook removal or touch state after reset. The export
+ // thread aborts at its next 1 MiB yield once g_running
+ // is false, so its join is bounded.
  if (g_export_thread_started) {
   scePthreadJoin(g_export_thread, NULL);
   g_export_thread_started = false;
@@ -5414,6 +5593,7 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[]) {
   scePthreadJoin(g_input_thread, NULL);
   g_input_thread_started = false;
  }
+ remove_hooks();
  disp_clear();
  // Hooks removed and threads joined above: no hook can
  // claim a submit now. Arena stays mapped (a submitted

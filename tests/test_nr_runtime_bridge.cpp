@@ -261,31 +261,31 @@ int main() {
   // bubble. Closing it (back) returns to the bubble.
   assert(pne_nr_runtime_menu_is_open() == 1);
   assert(pne_nr_runtime_overlay_diag().menu_open == 1);
-  // Menu (left) and bubble (top-right) draw together, and
-  // redraw is only on change per buffer (device 0.21:
-  // 941124 px / 6.8ms menu blit every flip into every
-  // pending buffer, bubble absent with menu open). Same
-  // buffer + same shown state: both parts skip, written
-  // still reports the pixels present. After the buffer is
-  // reported displayed (title re-renders it), both redraw.
+  // 0.26: first session uncalibrated = bubble only (menu
+  // CPU draw refused whole-panel); bubble redraw is only
+  // on change per buffer. Same buffer + same shown state:
+  // bubble skips, written still reports pixels present.
+  // After displayed (title re-renders), bubble redraws.
   {
     const PneNrOverlayDiag d0 = pne_nr_runtime_overlay_diag();
-    assert(d0.menu_redraws == 1 && d0.bubble_redraws == 1);
+    assert(d0.menu_redraws == 0 && d0.bubble_redraws == 1);
+    assert(std::strcmp(d0.menu_blocker,
+                       "menu_uncalibrated_first_session") == 0);
     assert(d0.bubble_diameter_px == 77);  // bubble with menu
     assert(pne_nr_runtime_draw_bubble(
                frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
                1920, 1080, 1920, 16667, 0, fake_now_fast) ==
            authorized_written);
     const PneNrOverlayDiag d1 = pne_nr_runtime_overlay_diag();
-    assert(d1.menu_redraws == 1 && d1.bubble_redraws == 1);
-    assert(d1.redraw_skips == d0.redraw_skips + 2);
+    assert(d1.menu_redraws == 0 && d1.bubble_redraws == 1);
+    assert(d1.redraw_skips == d0.redraw_skips + 1);
     pne_nr_runtime_overlay_buffer_displayed(frame);
     assert(pne_nr_runtime_draw_bubble(
                frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
                1920, 1080, 1920, 16667, 0, fake_now_fast) ==
            authorized_written);
     const PneNrOverlayDiag d2 = pne_nr_runtime_overlay_diag();
-    assert(d2.menu_redraws == 2 && d2.bubble_redraws == 2);
+    assert(d2.menu_redraws == 0 && d2.bubble_redraws == 2);
   }
   assert((pne_nr_runtime_menu_action(6) & 1u) == 0);
   assert(pne_nr_runtime_menu_is_open() == 0);
@@ -582,6 +582,45 @@ int main() {
   }
   pne_nr_runtime_overlay_buffer_displayed(frame);
   {
+    // 0.26: first session uncalibrated = bubble only, no
+    // whole-panel menu RMW at pending=2 either.
+    PneNrOverlayDrawBudget budget{2, 1, 0, 33333};
+    budget.deadline_us = fake_now_fast() + 66666;
+    const std::uint32_t w = pne_nr_runtime_draw_overlay(
+        frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+        1920, 1080, 1920, 16667, 0, fake_now_fast, &budget);
+    diag = pne_nr_runtime_overlay_diag();
+    assert(w == diag.bubble_written_last);
+    assert(diag.menu_written_last == 0);
+    assert(std::strcmp(diag.menu_blocker,
+                       "menu_uncalibrated_first_session") == 0);
+    assert(diag.raster_runs == 2);
+  }
+  // Second session: capped slice calibrates, then the whole
+  // menu draws with the calibrated estimate.
+  pne_nr_runtime_combo_sample(1, 3000000);  // off
+  pne_nr_runtime_combo_sample(0, 3200000);
+  pne_nr_runtime_combo_sample(1, 3400000);  // on, session 2
+  pne_nr_runtime_combo_sample(0, 3600000);
+  pne_nr_runtime_set_bubble_write_authorized(1);
+  assert(pne_nr_runtime_overlay_prebuild(
+             (std::int32_t)0x80000000u, 1, 1920, 1080, 1920,
+             16667, fake_now_fast) == 1);
+  pne_nr_runtime_overlay_buffer_displayed(frame);
+  {
+    PneNrOverlayDrawBudget budget{2, 1, 0, 33333};
+    budget.deadline_us = fake_now_fast() + 66666;
+    (void)pne_nr_runtime_draw_overlay(
+        frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+        1920, 1080, 1920, 16667, 0, fake_now_fast, &budget);
+    diag = pne_nr_runtime_overlay_diag();
+    assert(diag.menu_written_last == 0);  // slice only
+    assert(std::strcmp(diag.menu_blocker,
+                       "menu_uncalibrated_slice_calibrating") ==
+           0);
+  }
+  pne_nr_runtime_overlay_buffer_displayed(frame);
+  {
     PneNrOverlayDrawBudget budget{2, 1, 0, 33333};
     budget.deadline_us = fake_now_fast() + 66666;
     const std::uint32_t w = pne_nr_runtime_draw_overlay(
@@ -590,7 +629,6 @@ int main() {
     diag = pne_nr_runtime_overlay_diag();
     assert(w > diag.bubble_written_last);
     assert(diag.menu_written_last > 0);
-    assert(diag.raster_runs == 2);
   }
   pne_nr_runtime_reset();
   assert(pne_nr_runtime_display_write_enabled() == 0);

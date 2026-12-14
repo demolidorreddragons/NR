@@ -14,9 +14,10 @@ extern "C" {
 // display buffer and submitted post-flip from the submit
 // hook for the queued buffer behind scanout.
 //
-// Own DLSZIKA neural dispatch is default-on when EFFECTS
-// is on. Device submit-order proof is still pending and is
-// logged as such; it is not hidden behind an opt-in file.
+// Default OFF (0.26): display dispatch and the enhance
+// self-test run only behind this exact-token opt-in file,
+// read on the input thread. Up+X alone arms the fence
+// probe only; it never submits a compute DCB.
 // Queued-target, once-per-cycle, and single-flight rules
 // below bound the first device proof run. Every
 // other precondition is evidenced or fail-closed here:

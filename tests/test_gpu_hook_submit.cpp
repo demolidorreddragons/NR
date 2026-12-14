@@ -25,6 +25,13 @@ int main() {
   assert(!pne_gpu_hook_arm_fence(PNE_GPU_HOOK_FAILED, 1, &next));
   assert(!pne_gpu_hook_arm_fence(PNE_GPU_HOOK_IDLE, 0, nullptr));
 
+  // 0.26: enhance needs explicit opt-in (default off) in
+  // addition to the proven fence; fence alone never arms it.
+  assert(!pne_gpu_hook_may_arm_enhance(0, 1));
+  assert(!pne_gpu_hook_may_arm_enhance(1, 0));
+  assert(!pne_gpu_hook_may_arm_enhance(0, 0));
+  assert(pne_gpu_hook_may_arm_enhance(1, 1));
+
   // Enhance arms only behind a proven fence label, from
   // fence-submitted or its own expiry.
   assert(pne_gpu_hook_arm_enhance(PNE_GPU_HOOK_FENCE_SUBMITTED,

@@ -22,6 +22,7 @@ static PneOverlayDrawInput base_input(
   in.menu_spans = 39000;
   in.bubble_cost = bubble;
   in.menu_cost = menu;
+  in.session = 2;
   return in;
 }
 
@@ -32,14 +33,45 @@ int main() {
   assert(!pne_overlay_event_stale(16000, 33333));
   assert(pne_overlay_event_stale(17000, 33333));
   assert(!pne_overlay_event_stale(999999, 0));  // unjudged
-  // Happy path: bubble and menu both draw; the uncalibrated
-  // first menu blit may exceed 8ms only inside the deadline.
+  // 0.26: uncalibrated session 1 is bubble-only; session 2
+  // draws only the capped calibration slice, never the
+  // whole panel RMW.
   {
     auto in = base_input(&bubble, &menu);
+    in.session = 1;
     auto d = pne_overlay_decide(&in);
-    assert(d.draw_bubble && d.draw_menu);
-    assert(d.bubble_est_us <= PNE_OVERLAY_BUBBLE_BUDGET_US ||
-           !bubble.calibrated);
+    assert(d.draw_bubble && !d.draw_menu &&
+           !d.draw_menu_slice);
+    assert(std::strcmp(d.menu_blocker,
+                       "menu_uncalibrated_first_session") == 0);
+    in.session = 2;
+    d = pne_overlay_decide(&in);
+    assert(d.draw_bubble && !d.draw_menu && d.draw_menu_slice);
+    assert(d.menu_slice_est_us < d.menu_est_us);
+    assert(PNE_OVERLAY_MENU_SLICE_PX < in.menu_alpha_px);
+  }
+  // Calibrated cheap menu draws whole inside budget+deadline.
+  {
+    PneOverlayCostModel cheap = pne_overlay_cost_init();
+    pne_overlay_cost_calibrate(&cheap, 1382400, 0, 39000, 4000);
+    auto in = base_input(&bubble, &cheap);
+    auto d = pne_overlay_decide(&in);
+    assert(d.draw_bubble && d.draw_menu && !d.draw_menu_slice);
+  }
+  // Deadline recalculated after the bubble: the same input
+  // that fit pre-bubble is refused once now_us advances past
+  // the point where estimate+guard fits the deadline.
+  {
+    PneOverlayCostModel cheap = pne_overlay_cost_init();
+    pne_overlay_cost_calibrate(&cheap, 1382400, 0, 39000, 4000);
+    auto in = base_input(&bubble, &cheap);
+    in.deadline_us = in.now_us + 8000;
+    assert(pne_overlay_decide(&in).draw_menu);
+    in.now_us += 4000;  // bubble consumed this time
+    auto d = pne_overlay_decide(&in);
+    assert(!d.draw_menu);
+    assert(std::strcmp(d.menu_blocker,
+                       "menu_deadline_missed") == 0);
   }
   // Menu failures never skip the bubble (decoupling).
   for (int variant = 0; variant < 5; ++variant) {
@@ -59,7 +91,7 @@ int main() {
     auto in = base_input(&bubble, &menu);
     in.bubble_cache_ready = 0;
     auto d = pne_overlay_decide(&in);
-    assert(!d.draw_bubble && d.draw_menu);
+    assert(!d.draw_bubble && d.draw_menu_slice);
   }
   // pending==0: no queued target for either (never scanout).
   {

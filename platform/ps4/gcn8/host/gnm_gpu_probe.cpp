@@ -62,8 +62,14 @@ GpuProbeVerdict evaluate_gpu_probe(
     } else {
         verdict.blockers |= kGpuProbeBlockerArenaUnproven;
     }
+    // SubmitDone is not called from the hook (0.26); the
+    // fence label below is the completion proof, so a
+    // NOT_RUN done with a seen label still proves submit.
     const bool submit = arena && step_ok(steps.submit_result) &&
-                        step_ok(steps.submit_done_result);
+                        (step_ok(steps.submit_done_result) ||
+                         (steps.submit_done_result ==
+                              kGpuProbeStepNotRun &&
+                          steps.label_seen));
     if (submit) verdict.proven_mask |= kGpuProbeProvenSubmit;
     if (submit && steps.label_seen) {
         verdict.proven_mask |= kGpuProbeProvenFence;

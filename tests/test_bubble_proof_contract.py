@@ -68,4 +68,22 @@ assert "bubble_us" in bridge and "menu_blocker" in bridge
 assert "temperature_sensor=unqualified" in src
 assert "skipped_stale" in src and "queue_depth" in src
 
+# 0.26 crash contracts: opt-in default off, no SubmitDone
+# call from the hook, cache trylock skip, join before
+# remove_hooks, RELRO-only pad GOT.
+assert "g_gpu_display_opt_in = ATOMIC_VAR_INIT(0)" in src
+assert "gpu_display_read_opt_in" in src
+assert src.count("sceGnmSubmitDone()") == 0
+assert "pre_submit" in src
+assert "CacheLock cache_lock(true)" in bridge
+assert "cache_busy" in bridge
+assert "layout_plan_locked" in bridge
+assert "session_epoch" in bridge
+unload = src[src.index("plugin_unload(s32"):]
+assert unload.index("scePthreadJoin(g_input_thread") < \
+    unload.index("remove_hooks();")
+assert "pne_got_segment_patchable" in src
+assert "pad_got_rollback(attempted" in src
+assert "restored != g_pad_got_count" in src
+
 print("bubble proof contract PASS")

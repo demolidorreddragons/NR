@@ -25,6 +25,14 @@ extern "C" {
 // needs pending>=2 so its whole blit is refused unless it can
 // finish before that target reaches scanout.
 
+// 0.26 crash fix: the first (uncalibrated) menu blit is
+// never a whole-panel RMW. Session 1 is bubble-only; from
+// session 2 a single band slice capped at this many pixels
+// calibrates the real display-buffer RMW cost, and only a
+// calibrated estimate inside budget+deadline may draw the
+// whole menu. A blown-budget latch is not reset while the
+// model is still uncalibrated (begin_overlay_session).
+#define PNE_OVERLAY_MENU_SLICE_PX 131072ull
 // Bubble blit budget: cached opaque paired writes only.
 #define PNE_OVERLAY_BUBBLE_BUDGET_US 500ull
 // Whole overlay (bubble+menu) draw target on the flip thread.
@@ -101,10 +109,15 @@ static inline int pne_overlay_event_stale(uint64_t event_age_us,
 typedef struct PneOverlayDrawDecision {
   int draw_bubble;
   int draw_menu;
+  // Calibration band slice (uncalibrated model, session>=2):
+  // draw at most PNE_OVERLAY_MENU_SLICE_PX, measure, calibrate.
+  // Never counts as a drawn menu and never marks the buffer.
+  int draw_menu_slice;
   const char* bubble_blocker;  // "none" when draw_bubble
   const char* menu_blocker;    // "none" when draw_menu
   uint64_t bubble_est_us;
   uint64_t menu_est_us;
+  uint64_t menu_slice_est_us;
 } PneOverlayDrawDecision;
 
 typedef struct PneOverlayDrawInput {
@@ -123,30 +136,32 @@ typedef struct PneOverlayDrawInput {
   uint64_t menu_spans;
   const PneOverlayCostModel* bubble_cost;
   const PneOverlayCostModel* menu_cost;
+  uint32_t session;  // overlay sessions this load (1-based)
 } PneOverlayDrawInput;
 
 // Bubble first, decoupled: a menu refusal (cache, pending,
 // budget, deadline, session latch) never blocks the bubble,
-// and a bubble refusal never blocks the menu. The menu is
-// refused whole -- never drawn partially -- when its estimate
-// cannot finish inside the draw budget and before the target
-// scanout deadline. The one exception is the first, still
-// uncalibrated menu blit: it may exceed the 8ms target only
-// when the deadline (pending>=2) provably contains it, so the
-// device can calibrate; if that measured blit then blows the
-// budget, pne_overlay_menu_budget_blown latches the session
-// disable. An unknown deadline refuses the menu (fail-closed)
-// but not the bubble, whose pending>=1 queue slot plus the
-// 0.5ms budget is the labeled mitigation.
+// and a bubble refusal never blocks the menu. The caller
+// re-decides after the bubble blit with a fresh now_us, so
+// the menu deadline is judged from real post-bubble time,
+// never from the pre-bubble estimate (0.26). The whole menu
+// draws only with a calibrated cost model whose estimate
+// fits budget+deadline; uncalibrated, session 1 is
+// bubble-only and later sessions draw one capped band slice
+// to calibrate. An unknown deadline refuses the menu
+// (fail-closed) but not the bubble, whose pending>=1 queue
+// slot plus the 0.5ms budget is the labeled mitigation.
 static inline PneOverlayDrawDecision pne_overlay_decide(
     const PneOverlayDrawInput* in) {
   PneOverlayDrawDecision d;
   d.draw_bubble = 0;
   d.draw_menu = 0;
+  d.draw_menu_slice = 0;
   d.bubble_blocker = "overlay_input_missing";
   d.menu_blocker = "overlay_input_missing";
   d.bubble_est_us = 0;
   d.menu_est_us = 0;
+  d.menu_slice_est_us = 0;
   if (!in) return d;
   d.bubble_est_us = pne_overlay_estimate_us(
       in->bubble_cost, in->bubble_alpha_px, in->bubble_opaque_px,
@@ -154,6 +169,19 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
   d.menu_est_us = pne_overlay_estimate_us(
       in->menu_cost, in->menu_alpha_px, in->menu_opaque_px,
       in->menu_spans);
+  {
+    const uint64_t menu_px =
+        in->menu_alpha_px + in->menu_opaque_px;
+    const uint64_t slice_px =
+        menu_px < PNE_OVERLAY_MENU_SLICE_PX
+            ? menu_px
+            : PNE_OVERLAY_MENU_SLICE_PX;
+    const uint64_t slice_alpha =
+        menu_px ? in->menu_alpha_px * slice_px / menu_px : 0;
+    d.menu_slice_est_us = pne_overlay_estimate_us(
+        in->menu_cost, slice_alpha, slice_px - slice_alpha,
+        in->menu_spans < slice_px ? in->menu_spans : slice_px);
+  }
   if (!in->bubble_cache_ready)
     d.bubble_blocker = "bubble_cache_unbuilt";
   else if (in->pending < 1)
@@ -183,13 +211,24 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
     d.menu_blocker = "menu_pending_below_2_mitigation";
   else if (!in->deadline_us || !in->now_us)
     d.menu_blocker = "menu_deadline_unknown";
-  else if (in->now_us + d.menu_est_us +
-               PNE_OVERLAY_DEADLINE_GUARD_US >
-           in->deadline_us)
+  else if (!in->menu_cost || !in->menu_cost->calibrated) {
+    // No whole-panel RMW on an uncalibrated model, ever.
+    if (in->session < 2)
+      d.menu_blocker = "menu_uncalibrated_first_session";
+    else if (in->now_us + d.menu_slice_est_us +
+                 PNE_OVERLAY_DEADLINE_GUARD_US >
+             in->deadline_us)
+      d.menu_blocker = "menu_slice_deadline_missed";
+    else {
+      d.draw_menu_slice = 1;
+      d.menu_blocker = "menu_uncalibrated_slice_calibrating";
+    }
+  } else if (in->now_us + d.menu_est_us +
+                 PNE_OVERLAY_DEADLINE_GUARD_US >
+             in->deadline_us)
     d.menu_blocker = "menu_deadline_missed";
   else if (d.menu_est_us + PNE_OVERLAY_BUBBLE_BUDGET_US >
-               PNE_OVERLAY_DRAW_BUDGET_US &&
-           in->menu_cost && in->menu_cost->calibrated)
+           PNE_OVERLAY_DRAW_BUDGET_US)
     d.menu_blocker = "menu_budget_exceeded";
   else {
     d.draw_menu = 1;
