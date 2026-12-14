@@ -53,10 +53,12 @@ erro: falha desativa o NR, loga e deixa o jogo abrir.
 
 ## O que falta para a 0.23
 
-1. Refresh do blob embutido a partir de run verde de
-   build-shaders; gates own/shader verdes.
-2. Bump conjunto PKG 023 + APP_VER 01.18 + log do menu +
-   testes que pinam 022/01.17.
+1. ~~Refresh do blob~~ feito na 0.23: pipeline idêntico ao
+   CI local, 20/20 .sb PASS, image_enhance 940 B, outros 19
+   blobs idênticos; gates own/shader/FG verdes.
+2. ~~Bump conjunto~~ feito: PKG 023 + APP_VER 01.18 + log
+   do menu + pins; hook de pad por GOT só com menu aberto
+   (docs/PAD_HOOK_METHOD.md).
 3. Decidir o stage automático pós-merge (transfere sem
    perguntar; regra de Deniz é perguntar antes).
 4. CI verde no head final, autorização de Deniz, transferência
