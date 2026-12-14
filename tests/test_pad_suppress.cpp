@@ -68,5 +68,46 @@ int main() {
   assert(r.buttons == 0);
   r = pne_pad_suppress_sample(&state, false, kCombo, 0, false);
   assert(!state.suppress_until_neutral);
+
+  // Prologue classifier (0.22 stub crash): the FF 25 import
+  // thunk libScePad exports must classify unsafe so install
+  // fails closed instead of detouring it.
+  const std::uint8_t thunk[16] = {0xff, 0x25, 0x34, 0x12,
+                                  0x00, 0x00, 0xcc, 0xcc};
+  assert(pne_pad_prologue_classify(thunk, 16) ==
+         PNE_PAD_PROLOGUE_THUNK_FF25);
+  std::int32_t disp = 0;
+  assert(pne_pad_thunk_rip_disp(thunk, 16, &disp));
+  assert(disp == 0x1234);
+  const std::uint8_t thunk_neg[16] = {0xff, 0x25, 0x00, 0xff,
+                                      0xff, 0xff, 0xcc, 0xcc};
+  assert(pne_pad_thunk_rip_disp(thunk_neg, 16, &disp));
+  assert(disp == -256);
+  // Relative branches and RIP-relative first instructions
+  // are likewise never detour candidates.
+  const std::uint8_t rel_jmp[16] = {0xe9, 0x00, 0x10, 0x00, 0x00};
+  assert(pne_pad_prologue_classify(rel_jmp, 16) ==
+         PNE_PAD_PROLOGUE_REL_BRANCH);
+  const std::uint8_t rip_mov[16] = {0x48, 0x8b, 0x05, 0x00,
+                                    0x10, 0x00, 0x00};
+  assert(pne_pad_prologue_classify(rip_mov, 16) ==
+         PNE_PAD_PROLOGUE_RIP_RELATIVE);
+  // Plain prologues (display/submit detour shape) classify
+  // as candidates -- still not proof of safety on device.
+  const std::uint8_t plain[16] = {0x55, 0x48, 0x89, 0xe5,
+                                  0x41, 0x57, 0x53};
+  assert(pne_pad_prologue_classify(plain, 16) ==
+         PNE_PAD_PROLOGUE_CANDIDATE);
+  const std::uint8_t sub_rsp[16] = {0x48, 0x83, 0xec, 0x28};
+  assert(pne_pad_prologue_classify(sub_rsp, 16) ==
+         PNE_PAD_PROLOGUE_CANDIDATE);
+  // Short/unknown input never classifies as a candidate and
+  // never yields a thunk displacement.
+  assert(pne_pad_prologue_classify(plain, 3) ==
+         PNE_PAD_PROLOGUE_UNKNOWN);
+  assert(pne_pad_prologue_classify(nullptr, 16) ==
+         PNE_PAD_PROLOGUE_UNKNOWN);
+  assert(!pne_pad_thunk_rip_disp(plain, 16, &disp));
+  assert(!pne_pad_thunk_rip_disp(thunk, 4, &disp));
   return 0;
 }

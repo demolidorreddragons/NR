@@ -2,7 +2,8 @@
 #extension GL_EXT_control_flow_attributes : enable
 
 // Image enhance (GPU) -- pointwise mirror of the CPU reference in
-// host/display_overlay.cpp (enhance_channel + vibrance, as applied by
+// host/display_overlay.cpp (enhance_channel, then the DLSZIKA own
+// residual MLP with vibrance folded in, as applied by
 // display_enhance_packed_pixel). Integer math is transcribed exactly,
 // including truncating division order, so results are bit-identical to
 // the CPU packed-pixel reference for both qualified formats:
@@ -16,7 +17,9 @@
 // so the enhance and MLP/blend bodies exist once in GCN code, and
 // channels travel packed in one uint (extract/insert by shift) instead
 // of r/g/b select chains. Measured 920 B of GCN code with the own
-// residual MLP included, under the ~1016 B .sb ceiling (uint8
+// residual MLP included (before the 8-bit depth-normalization
+// shift below; remeasure on the next green build-shaders run),
+// under the ~1016 B .sb ceiling (uint8
 // chunkusagebaseoffsetdwords; docs/GCN8_CHUNK_USAGE_OFFSET.md).
 // Earlier versions measured 1036 B (select chains, per-format
 // constant divisions) and, with the MLP unrolled plus the integer
@@ -24,10 +27,12 @@
 // resolving to 0x458 instead of 0x58.
 // Dispatch must cover pixel_count threads (grid x*y*64 >= pixel_count);
 // surplus threads return. Params use DisplayEnhanceParams ranges
-// (veil/vibrance/clarity/deep_blacks 0..100, color_temperature -50..50);
-// the host must not dispatch when all params are zero (CPU returns the
-// pixel unchanged then; this kernel is also identity in that case, but
-// the dispatch itself would be wasted work on the display buffer).
+// (veil/vibrance/clarity/deep_blacks 0..100, color_temperature
+// -50..50, multiplier 1..10 in ten_bit bits 8..11); the host
+// dispatch builder rejects anything outside those ranges, and
+// this kernel trusts that qualification. All-zero menu params
+// still dispatch: the own MLP at multiplier >= 1 is a real
+// effect, not identity (same as the CPU reference).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -95,8 +100,8 @@ void main() {
     int veil_off = int(push.veil_reduction) * mx / 1000;
     int mid = mx / 2;
 
-    // Enhance pass, channels packed back into one uint; sum/hi/lo are
-    // accumulated here for the vibrance pass (v is clamped to 0..mx,
+    // Enhance pass, channels packed back into one uint; hi/lo are
+    // accumulated here for the vibrance/MLP pass (v clamped 0..mx,
     // so hi/lo seeds 0/mx are exact).
     uint packed = 0u;
     int hi = 0;
@@ -126,9 +131,14 @@ void main() {
     //   B:  88*h0 + 32*h1 - 88*h2
     int luma = (54 * br + 182 * bg + 18 * bb) >> (ten ? 8 : 6);
     int sat = hi - lo;
+    // Depth-normalize h1/h2 to the 10-bit feature scale, as
+    // the CPU mirror: raw 8-bit sat/(br-bb) are ~1/4 of their
+    // 10-bit values and would shrink (sat: sign-flip) the MLP
+    // residual. <<2 maps 255 -> 1020 ~ 1023.
+    int depth_shift = ten ? 0 : 2;
     int h0 = leaky_relu_permille(2 * luma - 1000);
-    int h1 = leaky_relu_permille(2 * sat - 500);
-    int h2 = leaky_relu_permille(2 * (br - bb));
+    int h1 = leaky_relu_permille(2 * (sat * (1 << depth_shift)) - 500);
+    int h2 = leaky_relu_permille(2 * ((br - bb) * (1 << depth_shift)));
     int total = br + bg + bb;
     // Relevance: 1x = 1:1 vs base, 2x doubles, 10x = 10:1.
     // recip = 65536 / (1 + mult) exactly as the CPU mirror, via

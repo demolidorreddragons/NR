@@ -76,7 +76,13 @@ void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
                             std::int32_t* out_r,
                             std::int32_t* out_g,
                             std::int32_t* out_b) noexcept {
-  if (!out_r || !out_g || !out_b || mx <= 0) return;
+  // Only the two qualified depths: any other mx would make
+  // the feature scales (and the residual*mx shift below)
+  // meaningless and, for large mx, overflow int32. Outputs
+  // are left untouched on rejection.
+  if (!out_r || !out_g || !out_b ||
+      (mx != 255 && mx != 1023))
+    return;
   r = clamp_chan(r, mx);
   g = clamp_chan(g, mx);
   b = clamp_chan(b, mx);
@@ -87,15 +93,25 @@ void dlszika_own_neural_rgb(std::int32_t r, std::int32_t g,
   const std::int32_t lo = r < g ? (r < b ? r : b)
                                 : (g < b ? g : b);
   const std::int32_t sat = hi - lo;
+  // Depth-normalize h1/h2 to the 10-bit feature scale:
+  // luma is already depth-normalized by its shift, but raw
+  // sat/(r-b) in 8-bit are ~1/4 of their 10-bit values, so
+  // an A8R8G8B8 pixel got a near-negligible (and, for sat,
+  // sign-flipped past the -500 bias) MLP residual instead of
+  // the same relevance effect. <<2 maps 255 -> 1020 ~ 1023.
+  const std::int32_t depth_shift = mx > 255 ? 0 : 2;
   const std::int32_t h[kDlszikaOwnHidden] = {
       leaky_relu_permille(2 * luma - 1000),
-      leaky_relu_permille(2 * sat - 500),
-      leaky_relu_permille(2 * (r - b))};
+      leaky_relu_permille(2 * (sat * (1 << depth_shift)) - 500),
+      leaky_relu_permille(2 * ((r - b) * (1 << depth_shift)))};
   std::int32_t neural[3];
   const std::int32_t base[3] = {r, g, b};
   const std::int32_t dev[3] = {2 * r - g - b, 2 * g - r - b,
                                2 * b - r - g};
-  std::int32_t vib = static_cast<std::int32_t>(vibrance);
+  // Menu/dispatch range is 0..100; clamp instead of casting
+  // an arbitrary uint32 into int32 (overflow in dev*vib).
+  std::int32_t vib = static_cast<std::int32_t>(
+      vibrance > 100 ? 100 : vibrance);
   if (hi - lo > mx / 2) vib /= 2;
   for (int c = 0; c < 3; ++c) {
     std::int32_t residual_permille = 0;

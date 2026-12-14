@@ -140,7 +140,13 @@ static inline int pne_fg_pair_checksums_stable(
   if (!before || !after) return 0;
   for (uint32_t i = 0; i < PNE_FG_PAIR_TILES_PER_BUFFER * 2u;
        ++i)
-    if (before[i] != after[i]) return 0;
+    // A zero sample is a missing sample (the caller's arrays
+    // are zero-initialized), not evidence of stability: two
+    // never-filled arrays compared equal and passed. A real
+    // FNV tile hash of exactly 0 discards this attempt and
+    // retries on a later pair, fail-closed.
+    if (!before[i] || !after[i] || before[i] != after[i])
+      return 0;
   return 1;
 }
 #ifdef __cplusplus

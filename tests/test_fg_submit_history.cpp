@@ -72,5 +72,13 @@ int main() {
   assert(eq(pne_fg_submit_history_pair(&h, 7, 3, 0, 3, 33332,
                                        1010000, &pair),
             "fg_submit_history_index_invalid"));
+  // Burst pair (catch-up submits, spacing near zero) is not
+  // a cadence pair.
+  pne_fg_submit_history_init(&h);
+  add(&h, 50, 0, 999000);
+  add(&h, 51, 1, 1000000);
+  assert(eq(pne_fg_submit_history_pair(&h, 7, 3, 0, 3, 33332,
+                                       1010000, &pair),
+            "fg_submit_history_stale"));
   return 0;
 }

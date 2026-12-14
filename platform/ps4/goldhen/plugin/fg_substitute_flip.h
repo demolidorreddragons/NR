@@ -143,6 +143,12 @@ typedef struct PneFgSubstituteExec {
   uint64_t real_present_us;
   int generated_flip_result;
   int real_flip_result;
+  // Both flip results were actually recorded by the hook.
+  // DONE reached by presents alone (record_submit racing
+  // behind two vsyncs) must not close the proof: the
+  // observed real present could be a later game submit of
+  // the same index, not the flip queued behind generated.
+  int submit_recorded;
   int content_synthesized;
   // Stage bookkeeping: a completed raw-copy proof (stage 1)
   // is retained across the synthesized re-arm (stage 2).
@@ -494,18 +500,38 @@ static inline const char* pne_fg_substitute_hook_decide(
 static inline void pne_fg_substitute_record_submit(
     PneFgSubstituteExec* x, uint64_t submit_us,
     int generated_flip_result, int real_flip_result) {
-  // SUBMITTED (just consumed) or PRESENTED (the generated
-  // present was observed before the hook finished recording):
+  // SUBMITTED (just consumed), PRESENTED (the generated
+  // present was observed before the hook finished recording)
+  // or DONE (both presents raced ahead of the recording):
   // either way the results are recorded, and a failure still
-  // latches over an early present.
+  // latches over an early present. Previously DONE silently
+  // dropped the recording, so a failed flip could still
+  // close the proof on presents alone.
   if (!x || (x->state != PNE_FG_SUB_SUBMITTED &&
-             x->state != PNE_FG_SUB_PRESENTED))
+             x->state != PNE_FG_SUB_PRESENTED &&
+             x->state != PNE_FG_SUB_DONE))
     return;
-  if (submit_us) x->submit_us = submit_us;
+  if (x->submit_recorded) return;
+  x->submit_recorded = 1;
+  // Keep the hook-decide submit instant: the recording time
+  // can race behind the presents it is meant to precede.
+  if (submit_us && !x->submit_us) x->submit_us = submit_us;
   x->generated_flip_result = generated_flip_result;
   x->real_flip_result = real_flip_result;
   if (generated_flip_result == 0 && real_flip_result == 0) {
-    // Keep SUBMITTED or PRESENTED, whichever observe reached.
+    // Keep SUBMITTED, PRESENTED or DONE, whichever observe
+    // reached; the proof judge below requires this recording.
+  } else if (x->state == PNE_FG_SUB_DONE) {
+    // Presents already closed the sequence but a flip had
+    // actually failed: those presents were not this
+    // substitution. Latch instead of retrying a real index
+    // whose buffer may already have been recycled.
+    pne_fg_substitute_latch(
+        x, generated_flip_result != 0 && real_flip_result != 0
+               ? "fg_substitute_both_flips_failed"
+               : generated_flip_result != 0
+                     ? "fg_substitute_generated_flip_failed"
+                     : "fg_substitute_real_flip_failed");
   } else if (real_flip_result != 0) {
     // The real frame must not be dropped: enter bounded
     // retry; the caller re-submits the real index as a plain
@@ -634,7 +660,14 @@ static inline const char* pne_fg_substitute_proof_blocker(
     return "fg_substitute_awaiting_real";
   if (x->state == PNE_FG_SUB_REAL_RETRY)
     return "fg_substitute_real_retry_pending";
+  if (!x->submit_recorded)
+    return "fg_substitute_awaiting_submit_record";
+  if (x->generated_flip_result != 0 ||
+      x->real_flip_result != 0)
+    return "fg_substitute_generated_flip_failed";
   if (!x->interval_us || !x->generated_present_us ||
+      !x->submit_us ||
+      x->generated_present_us <= x->submit_us ||
       x->real_present_us <= x->generated_present_us)
     return "fg_substitute_pacing_invalid";
   const uint64_t spacing =
@@ -658,6 +691,17 @@ static inline int pne_fg_substitute_may_present_generated(
     const PneFgSubstituteExec* x) {
   return x && x->content_synthesized &&
          pne_fg_substitute_proven(x);
+}
+// Generation-aware form for status/arm decisions in a later
+// registration: a DONE synthesized proof describes the old
+// buffers, so it must not read as may_present_generated=1
+// for the new generation (the plain form above is the
+// historical proof verdict at the observe instant).
+static inline int
+pne_fg_substitute_may_present_generated_for_generation(
+    const PneFgSubstituteExec* x, uint64_t generation) {
+  return generation && x && x->generation == generation &&
+         pne_fg_substitute_may_present_generated(x);
 }
 #ifdef __cplusplus
 }

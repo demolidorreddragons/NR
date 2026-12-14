@@ -133,6 +133,9 @@ int main() {
                                   kInterval, 1000) == -1);
   assert(pne_fg_pending_phase_add(&guard, 2, 0, -1, 0, 1000,
                                   kInterval, 1000) == -1);
+  // Unknown registration (generation 0) is not evidence.
+  assert(pne_fg_pending_phase_add(&guard, 0, 0, 0, 0, 1000,
+                                  kInterval, 1000) == -1);
   feed(&guard, 2, 3, 1, 1000, 1000);
   feed(&guard, 3, 0, 0, 2000, 2000);
   assert(guard.generation == 3 && guard.total_samples == 1 &&

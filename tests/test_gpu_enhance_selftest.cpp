@@ -205,7 +205,7 @@ int main() {
     assert(selftest.surface_offset ==
            kEnhanceSelfTestSurfaceOffset);
     assert(selftest.code_data != nullptr &&
-           selftest.code_bytes == 904);
+           selftest.code_bytes == 940);
     // One-shot: second prepare fails closed, named exactly.
     assert(pne_nr_runtime_gpu_enhance_selftest_prepare(
                kArena, &selftest) == 0);
@@ -275,7 +275,7 @@ int main() {
     assert(regs.needs_indirect_table);
     assert(regs.table_start_register == 2);
     assert(regs.scratch_bytes == 0);
-    assert(regs.code_bytes == 904);
+    assert(regs.code_bytes == 940);
     assert(regs.code_bytes <= 1016);  // .sb chunk ceiling
     assert(selftest.stage_registers[2] == regs.rsrc1);
     assert(selftest.stage_registers[3] == regs.rsrc2);
@@ -311,7 +311,7 @@ int main() {
 
     // ---- 5. Arena layout: DCB/code/table/surface/label ----
     // all inside the 2 MiB garlic arena, non-overlapping.
-    assert(kEnhanceSelfTestCodeOffset + 904 <=
+    assert(kEnhanceSelfTestCodeOffset + 940 <=
            kEnhanceSelfTestTableOffset);
     assert(kEnhanceSelfTestTableOffset + 64 <=
            kEnhanceSelfTestSurfaceOffset);  // 64 B table slot

@@ -49,7 +49,8 @@ namespace pne::gcn8 {
 //   shrinks what fits before the flip deadline. It is a
 //   ceiling, not a per-tile promise; budget/deadline still
 //   downgrade/skip, uncalibrated cost still fails closed.
-// - Menu open, toggle OFF, invalid config: plain flip.
+// - Menu open, toggle OFF, effects OFF, invalid config: plain
+// flip (the FPS bubble keeps working with effects OFF).
 // - Saving a changed setting requests a temporal-cache flush.
 
 inline constexpr std::uint8_t kRenderMultiplierMin = 1;
@@ -88,12 +89,12 @@ enum class RenderMode : std::uint8_t {
 // Menu app themes ("Temas"): 10 selectable palettes for the
 // configuration menu panel, in the exact order chosen by
 // Deniz: 1 Apple Glass, 2 PS5 Clean, 3 Neon Jelly,
-// 4 Carbon Pro (the app default: dark carbon-weave panel,
-// graphite selection, teal accent), 5 Aurora,
-// 6 Minimal White, 7 Cyber HUD, 8 Sunset, 9 Deep Lens,
-// 10 GoldHEN Dark. The THEMES row opens a submenu listing
-// all ten in this order with live preview. Values are
-// persisted (config V8; V7 values migrate, see
+// 4 Carbon Pro, 5 Aurora, 6 Minimal White (the default),
+// 7 Cyber HUD, 8 Sunset, 9 Deep Lens, 10 GoldHEN Dark.
+// The THEMES row opens a submenu listing all ten in this
+// order with live preview. Values are persisted (config
+// V10; any pre-V10 saved theme migrates once to Minimal
+// White, other settings preserved -- see
 // render_config_menu.cpp); do not renumber.
 enum class MenuTheme : std::uint8_t {
     apple_glass = 0,    // 1 Apple Glass (light frosted)
@@ -268,7 +269,9 @@ TitleRenderConfig render_config_for_title(
     const RenderConfigStore* store, std::uint64_t title_key) noexcept;
 
 // Insert/update. False (unchanged) on invalid config/store or
-// full store with a new title. `changed` = saved values moved.
+// full store with a new title. `changed` = the effective
+// profile moved vs what was in effect before (saved entry,
+// inherited Default, or universal default).
 bool render_config_set(RenderConfigStore* store,
                        const TitleRenderConfig& config,
                        bool* changed = nullptr) noexcept;
@@ -281,10 +284,11 @@ bool render_config_reset(RenderConfigStore* store,
                          std::uint64_t title_key,
                          bool* changed = nullptr) noexcept;
 
-// Persistence as caller-owned versioned text (V8; V1-V7 text
-// still parses, absent fields taking the universal default,
-// so a pre-theme config opens in Carbon Pro, and a V7 theme
-// value migrates to the nearest V8 theme).
+// Persistence as caller-owned versioned text (V10; V1-V9
+// text still parses, absent fields taking the universal
+// default, and any pre-V10 saved theme migrating once to
+// Minimal White with every other setting preserved; a V10
+// save keeps whatever theme was picked after migration).
 // Serialize returns bytes needed incl. NUL; too-small
 // buffer writes only an empty string. Deserialize clears to
 // defaults and returns false on any malformed/duplicate/
@@ -353,9 +357,9 @@ struct RenderMenuState {
     // confirm saves the theme and returns to the main menu,
     // back returns restoring the saved theme.
     bool themes_open = false;
-    // Matches the Carbon Pro default in pending/saved.
+    // Matches the Minimal White default in pending/saved.
     std::uint8_t theme_cursor =
-        static_cast<std::uint8_t>(MenuTheme::carbon_pro);
+        static_cast<std::uint8_t>(MenuTheme::minimal_white);
     // Tray-app tabs (render_menu_open_tabs only). Per-game
     // tab first shows the saved per-title profiles plus a
     // "+ NEW GAME" entry (cursor == per_game_count) opening
@@ -401,15 +405,16 @@ bool render_menu_open(RenderMenuState* state,
                       const RenderConfigStore* store,
                       std::uint64_t title_key) noexcept;
 // Tray app: opens on the Default tab with Per-game beside
-// it (L1/R1), same Carbon Pro panel as the in-game menu.
+// it (L1/R1), same panel as the in-game menu.
 bool render_menu_open_tabs(RenderMenuState* state,
                            const RenderConfigStore* store) noexcept;
 // Up/down wrap between rows; left/right adjust the pending
 // value on the row (multiplier 1..10 clamp, mode/FPS cycle,
 // booleans toggle, strengths/budget step 10 clamp); confirm
 // saves pending (any setting row), opens the Themes submenu
-// (themes row), resets to defaults (reset row, theme back
-// to Carbon Pro) or closes discarding edits (close row);
+// (themes row), resets (reset row: entry removed, title
+// inherits the Default profile or the universal default)
+// or closes discarding edits (close row);
 // back closes discarding edits. In the Themes submenu,
 // up/down/left/right preview themes, confirm saves the
 // chosen theme (cosmetic: no temporal-cache flush for a

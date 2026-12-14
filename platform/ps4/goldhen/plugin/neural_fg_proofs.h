@@ -123,7 +123,11 @@ static inline const char* pne_own_flip_proof_blocker(
       in->previous_index < in->game_start ||
       in->previous_index >= in->game_start + in->game_num ||
       in->current_index < in->game_start ||
-      in->current_index >= in->game_start + in->game_num)
+      in->current_index >= in->game_start + in->game_num ||
+      // Previous and current are two distinct real frames:
+      // the same buffer presenting again after the generated
+      // flip is not the plain-flip fallback frame.
+      in->previous_index == in->current_index)
     return "own_flip_surface_invalid";
   if (!in->previous_present_us ||
       in->generated_present_us <= in->previous_present_us ||
@@ -131,6 +135,11 @@ static inline const char* pne_own_flip_proof_blocker(
     return "own_flip_pacing_invalid";
   const uint64_t interval =
       in->current_present_us - in->previous_present_us;
+  // The tolerance is the cadence stability bound, not a
+  // caller-chosen pass width: an unbounded tolerance made
+  // any generated present between the real frames "midpoint".
+  if (in->midpoint_tolerance_us > interval / 8)
+    return "own_flip_pacing_invalid";
   const uint64_t midpoint = in->previous_present_us + interval / 2;
   const uint64_t skew = in->generated_present_us > midpoint
       ? in->generated_present_us - midpoint

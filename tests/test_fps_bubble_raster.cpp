@@ -94,11 +94,11 @@ int main() {
     assert(render_menu_panel_geometry(3840, 2160, &panel4k));
     assert(panel4k.w == 960 && panel4k.h == 1440);
     assert(panel4k.x == 3840 / 48);
-    assert(panel4k.row_h == 49);  // (1440-168-80)/24, scale 3
+    assert(panel4k.row_h == 49);  // (1440-168-80)/24, text 40px
     RenderMenuPanel panel1080{};
     assert(render_menu_panel_geometry(1920, 1080, &panel1080));
     assert(panel1080.w == 652 && panel1080.h == 950);
-    assert(panel1080.row_h == 34);  // smaller panel, scale 2
+    assert(panel1080.row_h == 34);  // smaller panel, text 28px
     // Bitmap font: width, clipping, unknown glyph = space.
     assert(overlay_text_width("FPS", 2) == 3 * 4 * 2 - 2);
     assert(overlay_text_width("", 2) == 0);
@@ -494,6 +494,92 @@ int main() {
         std::fill(b.begin(), b.end(), 0);
         assert(render_menu_rasterize(menu, &sb) == panel_px);
         assert(a != b);
+    }
+
+    // Audit regressions (in-game menu + bubble):
+    // translucent layers composite source-over (selected
+    // row over the alpha-175 Minimal White panel keeps the
+    // panel under it: alpha 239, not the raw 205), the
+    // style-03 track stays visible on the selected light
+    // row, geometry/permille overflow fails closed, an
+    // even-diameter bubble is symmetric in its box, and
+    // menu text never paints outside the panel.
+    {
+        std::vector<std::uint8_t> big(1920 * 1080 * 4, 0);
+        Rgba8Staging bs{big.data(), 1920, 1080, 1920 * 4};
+        RenderMenuState menu;
+        menu.open = true;
+        menu.row = RenderMenuRow::multiplier;
+        menu.pending = universal_default_render_config(1);
+        menu.saved = menu.pending;
+        assert(menu.pending.menu_theme ==
+               MenuTheme::minimal_white);
+        assert(render_menu_rasterize(menu, &bs) > 0);
+        RenderMenuPanel mp{};
+        assert(render_menu_panel_geometry(1920, 1080, &mp));
+        assert(mp.w == 652 && mp.h == 950 && mp.x == 40);
+        const std::uint32_t row_y =
+            mp.y + mp.header_h + mp.row_h;
+        const std::uint8_t* sel =
+            &big[((row_y + mp.row_h / 2) * 1920 + mp.x +
+                  mp.w / 2) * 4];
+        assert(sel[3] == 239);  // 205 over 175, source-over
+        const std::uint32_t bar_x = mp.x + mp.w * 52 / 100;
+        const std::uint32_t bar_w = mp.w * 18 / 100;
+        const std::uint8_t* track =
+            &big[((row_y + mp.row_h / 2) * 1920 + bar_x +
+                  bar_w - 5) * 4];
+        assert(track[0] == 148 && track[1] == 163 &&
+               track[2] == 184 && track[3] == 255);
+        const std::uint8_t* fill =
+            &big[((row_y + mp.row_h / 2) * 1920 + bar_x + 5) *
+                 4];
+        assert(fill[0] == 255 && fill[1] == 255 &&
+               fill[2] == 255);
+        // Nothing painted outside the panel rectangle.
+        for (std::uint32_t y = 0; y < 1080; ++y)
+            for (std::uint32_t x = 0; x < 1920; ++x) {
+                if (x >= mp.x && x < mp.x + mp.w &&
+                    y >= mp.y && y < mp.y + mp.h)
+                    continue;
+                assert(big[(y * 1920 + x) * 4 + 3] == 0);
+            }
+        // Overflow fails closed, never wraps into bounds.
+        FpsOverlay ov;
+        ov.visible = true;
+        ov.margin_permille = 0xffffffffu;
+        ov.diameter_permille = 0xffffffffu;
+        assert(fps_bubble_rasterize(ov, &bs) == 0);
+        Rgba8Staging bad_stride{big.data(), 0x40000001u, 10,
+                                4};
+        ov.margin_permille = 16;
+        ov.diameter_permille = 72;
+        assert(fps_bubble_rasterize(ov, &bad_stride) == 0);
+        RenderMenuPanel huge{};
+        assert(!render_menu_panel_geometry(0xffffffffu, 1080,
+                                           &huge));
+        assert(overlay_text_width("FPS", 0xffffffffu) ==
+               0xffffffffu);
+        // Even diameter: rim reaches all four box edges.
+        std::vector<std::uint8_t> sq(1000 * 1000 * 4, 0);
+        Rgba8Staging ss{sq.data(), 1000, 1000, 1000 * 4};
+        FpsOverlay ev;
+        ev.visible = true;
+        ev.fps_x10 = 600;
+        ev.margin_permille = 10;    // margin 10
+        ev.diameter_permille = 100; // d = 100, even
+        ev.bubble_style = BubbleStyle::simple;
+        ev.temperature_display = false;
+        assert(fps_bubble_rasterize(ev, &ss) > 7000);
+        auto alpha_at = [&](std::uint32_t x, std::uint32_t y) {
+            return sq[(y * 1000 + x) * 4 + 3];
+        };
+        assert(alpha_at(10, 60) == 255);   // left
+        assert(alpha_at(109, 60) == 255);  // right
+        assert(alpha_at(60, 10) == 255);   // top
+        assert(alpha_at(60, 109) == 255);  // bottom
+        assert(alpha_at(10, 10) == 0);     // corner
+        assert(alpha_at(109, 109) == 0);
     }
     return 0;
 }

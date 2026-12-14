@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Menu install path qualification (host contract, no deploy).
 
-PKG 021 claimed APP_VER 01.16 (docs/PKG_INSTALLER.md): the built menu PKG must be strictly newer, the menu
+PKG 022 claimed APP_VER 01.17 (docs/PKG_INSTALLER.md): the built menu PKG must be strictly newer, the menu
 must log entered/config/save/exit, config save must keep a
 backup and roll back on verify failure, and the installer
 must record the menu exit code instead of hiding it behind OK.
@@ -11,10 +11,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 build = (ROOT/"tools/build_pkg.sh").read_text()
 m = re.search(r'APP_VERSION="\$\{APP_VERSION:-(\d+)\.(\d+)\}"', build)
 assert m, "APP_VERSION default not found"
-assert (int(m.group(1)), int(m.group(2))) > (1, 15), \
-    "menu PKG must be newer than PKG 021 01.16"
-assert "not newer than PKG 021 01.16" in build
-assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) > 20
+assert (int(m.group(1)), int(m.group(2))) > (1, 16), \
+    "menu PKG must be newer than PKG 022 01.17"
+assert "not newer than PKG 022 01.17" in build
+assert int((ROOT/"PKG_BUILD_NUMBER").read_text()) > 21
 menu = (ROOT/"installer/menu_app.cpp").read_text()
 for token in ("ps4_neural_engine_menu.log", "menu entered",
               "menu config absent", "menu config %s entries=",
@@ -24,7 +24,8 @@ for token in ("ps4_neural_engine_menu.log", "menu entered",
               "stage=backup_rename",
               "stage=existing_unreadable",
               "close blocked until a save lands",
-              'menu_exit(19, "submit_flip_failed")',
+              '"submit_flip_failed"',
+              'menu_exit(19, "rasterize_failed")',
               "menu exit code=%d stage=%s",
               'menu_exit(0, "closed")',
               'menu_exit(18, "no_pad_timeout")',
@@ -63,7 +64,8 @@ returns = re.findall(r"return ([^;]+);", main_body)
 assert returns and all(r.startswith("exit_app(") for r in returns), returns
 # Menu teardown: unregister VideoOut buffers before deleting
 # the flip equeue; pad/direct-memory released on close.
-assert menu.index("vo.unregister_buffers(handle, 0);\n    (void)rt.delete_equeue(queue);") >= 0
+assert "void teardown_menu(" in menu
+assert menu.index("vo.unregister_buffers(res->handle, 0);") < menu.index("rt.delete_equeue(res->queue)")
 for token in ("scePadClose", "sceKernelReleaseDirectMemory",
               "menu theme=%u"):
     assert token in menu, token

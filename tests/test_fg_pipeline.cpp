@@ -114,6 +114,18 @@ int main() {
               "fg_pipeline_synthesis_stale"));
     assert(!p.content_ready);
   }
+  // Same buffer twice is one frame, not a pair.
+  {
+    PneFgPipeline p;
+    pne_fg_pipeline_init(&p);
+    pne_fg_pipeline_on_present(&p, 7, 10, 1, 1000000);
+    assert(!pne_fg_pipeline_on_present(
+        &p, 7, 11, 1, 1000000 + kInterval));
+    assert(p.previous_sequence == 0 && p.current_sequence == 11);
+    assert(eq(pne_fg_pipeline_mark_synthesized(
+                  &p, 10, 11, 1000000 + kInterval),
+              "fg_pipeline_pair_mismatch"));
+  }
   std::printf("fg_pipeline ok\n");
   return 0;
 }

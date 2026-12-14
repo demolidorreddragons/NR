@@ -18,9 +18,14 @@ bool geometry_matches(const FrameGenPresentationInput& in,
     const DisplaySurface& s = in.identity.surface;
     const auto view_ok = [&s](std::uint32_t w, std::uint32_t h,
                               std::uint32_t pitch) {
-        return w == static_cast<std::uint32_t>(s.width) &&
-               h == static_cast<std::uint32_t>(s.height) &&
-               pitch >= w;
+        // Pitch must match the qualified surface exactly, not
+        // merely cover the width: the views are separate
+        // inputs from the evidence, and synthesizing into a
+        // generated view with a different pitch than scanout
+        // reads scrambles every row after the first while
+        // still counting as a generated frame.
+        return w == s.width && h == s.height &&
+               pitch == s.pitch;
     };
     return s.width > 0 && s.height > 0 &&
            view_ok(input.previous.width, input.previous.height,
@@ -56,6 +61,9 @@ bool views_overlap(const A2R10ImageView& a,
         static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(a.pixels));
     const std::uint64_t b0 =
         static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(b.pixels));
+    if (a_bytes > ~std::uint64_t{0} - a0 ||
+        b_bytes > ~std::uint64_t{0} - b0)
+        return true;
     return a0 < b0 + b_bytes && b0 < a0 + a_bytes;
 }
 
@@ -129,9 +137,16 @@ FrameGenExecutorOutcome frame_generator_executor_execute(
             verdict.blockers);
     const std::uint64_t generation =
         in.identity.registration_generation;
-    if (generation == state->last_generation &&
-        in.capture.current.sequence <=
-            state->last_current_sequence)
+    // Replay and stale registration: an older generation
+    // than the last synthesized one describes buffers that
+    // no longer exist, and accepting it also reset the
+    // replay sequence so the newer pair could synthesize
+    // twice.
+    if ((state->last_generation &&
+         generation < state->last_generation) ||
+        (generation == state->last_generation &&
+         in.capture.current.sequence <=
+             state->last_current_sequence))
         return fallback(state,
                         FrameGenExecutorResult::fallback_replay,
                         verdict.blockers);

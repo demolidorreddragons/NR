@@ -1,16 +1,21 @@
 #include "fps_bubble_raster.h"
+#include <cstddef>
 
 namespace pne::gcn8 {
 namespace {
 void put(Rgba8Staging* s, std::uint32_t x, std::uint32_t y,
          std::uint8_t r, std::uint8_t g, std::uint8_t b) {
-    std::uint8_t* p = s->pixels + y * s->stride_bytes + x * 4;
+    std::uint8_t* p = s->pixels +
+        static_cast<std::size_t>(y) * s->stride_bytes +
+        static_cast<std::size_t>(x) * 4;
     p[0]=r; p[1]=g; p[2]=b; p[3]=255;
 }
 void put_rgba(Rgba8Staging* s, std::uint32_t x, std::uint32_t y,
               std::uint8_t r, std::uint8_t g, std::uint8_t b,
               std::uint8_t a) {
-    std::uint8_t* p = s->pixels + y * s->stride_bytes + x * 4;
+    std::uint8_t* p = s->pixels +
+        static_cast<std::size_t>(y) * s->stride_bytes +
+        static_cast<std::size_t>(x) * 4;
     p[0]=r; p[1]=g; p[2]=b; p[3]=a;
 }
 struct Rgba { std::uint8_t r, g, b, a; };
@@ -84,7 +89,8 @@ const std::uint8_t* glyph_rows(char c) noexcept {
 }
 bool staging_valid(const Rgba8Staging* s) noexcept {
     return s && s->pixels && s->width != 0 && s->height != 0 &&
-           s->stride_bytes >= s->width * 4;
+           static_cast<std::uint64_t>(s->stride_bytes) >=
+               static_cast<std::uint64_t>(s->width) * 4;
 }
 }  // namespace
 
@@ -123,9 +129,11 @@ BubbleDisplayedValues fps_bubble_displayed_values(
 std::uint32_t overlay_text_width(const char* text,
                                  std::uint32_t scale) noexcept {
     if (!text || scale == 0) return 0;
-    std::uint32_t n = 0;
+    std::uint64_t n = 0;
     while (text[n]) ++n;
-    return n ? n * 4 * scale - scale : 0;
+    const std::uint64_t w = n ? n * 4 * scale - scale : 0;
+    return w > 0xffffffffull ? 0xffffffffu
+                              : static_cast<std::uint32_t>(w);
 }
 
 std::uint32_t overlay_text_rasterize(Rgba8Staging* s,
@@ -139,18 +147,23 @@ std::uint32_t overlay_text_rasterize(Rgba8Staging* s,
     std::uint32_t written = 0;
     for (std::uint32_t i = 0; text[i]; ++i) {
         const std::uint8_t* rows = glyph_rows(text[i]);
-        const std::uint32_t gx = x + i * 4 * scale;
+        const std::uint64_t gx =
+            static_cast<std::uint64_t>(x) +
+            static_cast<std::uint64_t>(i) * 4 * scale;
         for (int row = 0; row < 5; ++row)
             for (int col = 0; col < 3; ++col) {
                 if (!(rows[row] & (1 << (2 - col)))) continue;
                 for (std::uint32_t sy = 0; sy < scale; ++sy)
                     for (std::uint32_t sx = 0; sx < scale; ++sx) {
-                        const std::uint32_t px =
-                            gx + (std::uint32_t)col * scale + sx;
-                        const std::uint32_t py =
-                            y + (std::uint32_t)row * scale + sy;
+                        const std::uint64_t px =
+                            gx + (std::uint64_t)col * scale + sx;
+                        const std::uint64_t py =
+                            static_cast<std::uint64_t>(y) +
+                            (std::uint64_t)row * scale + sy;
                         if (px < s->width && py < s->height) {
-                            put(s, px, py, r, g, b);
+                            put(s, static_cast<std::uint32_t>(px),
+                                static_cast<std::uint32_t>(py),
+                                r, g, b);
                             ++written;
                         }
                     }
@@ -177,17 +190,24 @@ void bubble_text(Rgba8Staging* s, std::uint32_t x,
                 if (!(rows[row] & (1 << (2 - col)))) continue;
                 for (std::uint32_t sy = 0; sy < scale; ++sy)
                     for (std::uint32_t sx = 0; sx < scale; ++sx) {
-                        const std::uint32_t px =
-                            x + skew + i * 4 * scale +
-                            static_cast<std::uint32_t>(col) * scale +
+                        const std::uint64_t px =
+                            static_cast<std::uint64_t>(x) + skew +
+                            static_cast<std::uint64_t>(i) * 4 *
+                                scale +
+                            static_cast<std::uint64_t>(col) *
+                                scale +
                             sx;
-                        const std::uint32_t py =
-                            y + static_cast<std::uint32_t>(row) *
-                                    scale +
+                        const std::uint64_t py =
+                            static_cast<std::uint64_t>(y) +
+                            static_cast<std::uint64_t>(row) *
+                                scale +
                             sy;
                         if (px < s->width && py < s->height)
-                            put_rgba(s, px, py, color.r, color.g,
-                                     color.b, color.a);
+                            put_rgba(
+                                s, static_cast<std::uint32_t>(px),
+                                static_cast<std::uint32_t>(py),
+                                color.r, color.g, color.b,
+                                color.a);
                     }
             }
         }
@@ -197,15 +217,26 @@ void bubble_text(Rgba8Staging* s, std::uint32_t x,
 
 std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
                                    Rgba8Staging* s) noexcept {
-    if (!o.visible || !s || !s->pixels || s->width == 0 ||
-        s->height == 0 || s->stride_bytes < s->width * 4)
+    if (!o.visible || !staging_valid(s)) return 0;
+    const std::uint64_t margin64 =
+        static_cast<std::uint64_t>(s->height) *
+        o.margin_permille / 1000;
+    std::uint64_t d64 = static_cast<std::uint64_t>(s->height) *
+                        o.diameter_permille / 1000;
+    if (d64 < 8) d64 = 8;
+    if (margin64 + d64 > s->width ||
+        margin64 + d64 > s->height)
         return 0;
-    const std::uint32_t margin = s->height * o.margin_permille / 1000;
-    std::uint32_t d = s->height * o.diameter_permille / 1000;
-    if (d < 8) d = 8;
-    if (margin + d > s->width || margin + d > s->height) return 0;
-    const std::int64_t cx = margin + d / 2, cy = margin + d / 2;
-    const std::int64_t rad = d / 2;
+    const std::uint32_t margin =
+        static_cast<std::uint32_t>(margin64);
+    const std::uint32_t d = static_cast<std::uint32_t>(d64);
+    // Half-pixel centre (doubled coordinates): with an
+    // integer centre at margin+d/2 an even diameter clips
+    // the right/bottom rim column, so the circle sat half
+    // a pixel left/up inside its d x d box.
+    const std::int64_t cx2 = 2 * (std::int64_t)margin + d;
+    const std::int64_t cy2 = cx2;
+    const std::int64_t rad2 = (std::int64_t)d;  // 2*radius
     // Style palette. deep_lens/inclined are transparent glass:
     // very low alpha fill, bright rim, top-left highlight and
     // a darker lower rim, approximating the magnifying-lens
@@ -224,12 +255,14 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
     std::uint32_t written = 0;
     for (std::uint32_t y = margin; y < margin + d; ++y)
         for (std::uint32_t x = margin; x < margin + d; ++x) {
-            const std::int64_t dx = (std::int64_t)x - cx;
-            const std::int64_t dy = (std::int64_t)y - cy;
-            const std::int64_t dist2 = dx * dx + dy * dy;
-            if (dist2 > rad * rad) continue;
-            const std::int64_t inner = rad - (std::int64_t)border;
-            const bool rim = dist2 > inner * inner;
+            const std::int64_t dx2 = 2 * (std::int64_t)x - cx2;
+            const std::int64_t dy2 = 2 * (std::int64_t)y - cy2;
+            const std::int64_t dist2 = dx2 * dx2 + dy2 * dy2;
+            if (dist2 > rad2 * rad2) continue;
+            std::int64_t inner2 =
+                rad2 - 2 * (std::int64_t)border;
+            if (inner2 < 0) inner2 = 0;
+            const bool rim = dist2 > inner2 * inner2;
             const std::uint32_t vnum = y - margin;
             Rgba px{16, 16, 20, 255};
             switch (style) {
@@ -237,10 +270,10 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
                 case BubbleStyle::inclined: {
                     px = Rgba{190, 225, 255, 34};
                     // Lens highlight, upper-left.
-                    if (dx + dy < -rad * 3 / 5)
+                    if (dx2 + dy2 < -rad2 * 3 / 5)
                         px = Rgba{255, 255, 255, 92};
                     // Deeper lower rim of the lens.
-                    if (dy > rad * 3 / 5)
+                    if (dy2 > rad2 * 3 / 5)
                         px = Rgba{120, 180, 230, 64};
                     if (rim) px = Rgba{255, 255, 255, 205};
                     break;
@@ -260,11 +293,12 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
                     break;
                 case BubbleStyle::double_ring: {
                     px = Rgba{18, 22, 32, 235};
-                    const std::int64_t ring = rad * 3 / 4;
-                    const std::int64_t ring_in =
-                        ring - (std::int64_t)border;
-                    if (rim || (dist2 <= ring * ring &&
-                                dist2 > ring_in * ring_in))
+                    const std::int64_t ring2 = rad2 * 3 / 4;
+                    std::int64_t ring_in2 =
+                        ring2 - 2 * (std::int64_t)border;
+                    if (ring_in2 < 0) ring_in2 = 0;
+                    if (rim || (dist2 <= ring2 * ring2 &&
+                                dist2 > ring_in2 * ring_in2))
                         px = Rgba{240, 240, 245, 255};
                     break;
                 }
@@ -287,10 +321,11 @@ std::uint32_t fps_bubble_rasterize(const FpsOverlay& o,
                     break;
                 case BubbleStyle::strong_frame: {
                     px = Rgba{0, 0, 0, 64};
-                    const std::int64_t ring_in =
-                        inner - (std::int64_t)border;
+                    std::int64_t ring_in2 =
+                        inner2 - 2 * (std::int64_t)border;
+                    if (ring_in2 < 0) ring_in2 = 0;
                     if (rim) px = Rgba{255, 255, 255, 245};
-                    else if (dist2 > ring_in * ring_in)
+                    else if (dist2 > ring_in2 * ring_in2)
                         px = Rgba{0, 0, 0, 190};
                     break;
                 }
@@ -414,8 +449,12 @@ std::uint32_t row_value_percent(const TitleRenderConfig& c,
         case RenderMenuRow::vibrance: return c.vibrance;
         case RenderMenuRow::clarity: return c.clarity;
         case RenderMenuRow::deep_blacks: return c.deep_blacks;
-        case RenderMenuRow::color_temperature:
-            return static_cast<std::uint32_t>(c.color_temperature + 100) / 2;
+        case RenderMenuRow::color_temperature: {
+            std::int32_t v = c.color_temperature;
+            if (v < -100) v = -100;
+            if (v > 100) v = 100;
+            return static_cast<std::uint32_t>(v + 100) / 2;
+        }
         case RenderMenuRow::image_enhance_preset: return 0;  // action row
         case RenderMenuRow::fps_counter: return c.fps_counter ? 100 : 0;
         case RenderMenuRow::frame_prediction:
@@ -424,10 +463,17 @@ std::uint32_t row_value_percent(const TitleRenderConfig& c,
             return static_cast<std::uint32_t>(c.frame_generator) * 50;
         case RenderMenuRow::temperature_display:
             return c.temperature_display ? 100 : 0;
-        case RenderMenuRow::temperature_alert:
+        case RenderMenuRow::temperature_alert: {
+            std::int32_t v = c.temperature_alert_c;
+            if (v < kTemperatureAlertMinC)
+                v = kTemperatureAlertMinC;
+            if (v > kTemperatureAlertMaxC)
+                v = kTemperatureAlertMaxC;
             return static_cast<std::uint32_t>(
-                (c.temperature_alert_c - kTemperatureAlertMinC) * 100 /
-                (kTemperatureAlertMaxC - kTemperatureAlertMinC));
+                (v - kTemperatureAlertMinC) * 100 /
+                (kTemperatureAlertMaxC -
+                 kTemperatureAlertMinC));
+        }
         case RenderMenuRow::bubble_style:
             return static_cast<std::uint32_t>(c.bubble_style) * 100 /
                    (static_cast<std::uint32_t>(BubbleStyle::count) -
@@ -539,16 +585,20 @@ MenuTheme valid_theme(MenuTheme theme) noexcept {
 bool render_menu_panel_geometry(std::uint32_t width,
                                 std::uint32_t height,
                                 RenderMenuPanel* out) noexcept {
-    if (!out || width < 320 || height < 240) return false;
+    if (!out || width < 320 || height < 240 ||
+        width > 16384 || height > 16384)
+        return false;
     const std::uint32_t unit = height >= 1800 ? 2 : 1;
-    // Left-side panel (Deniz spec 2026-12-13): dark opaque
-    // card anchored to the left edge, game visible right.
+    // Left-side panel (Deniz spec 2026-12-13): translucent
+    // smooth card anchored to the left edge, game visible
+    // right. 652x950 at 1920x1080, capped 960x1440 above.
     std::uint32_t panel_w = width * 340 / 1000;
     if (panel_w > 960) panel_w = 960;
     if (panel_w < 300) panel_w = 300;
     if (panel_w > width) panel_w = width;
     std::uint32_t panel_h = height * 88 / 100;
     if (panel_h > 1440) panel_h = 1440;
+    if (panel_h > height) panel_h = height;
     std::uint32_t header_h = height * 84 / 1080;
     if (header_h > height / 10) header_h = height / 10;
     std::uint32_t footer_h = height * 40 / 1080;
@@ -675,8 +725,8 @@ std::uint32_t menu_text_width_h(const char* text,
     return w;
 }
 std::uint32_t menu_text_width(const char* text,
-                              std::uint32_t scale) noexcept {
-    return menu_text_width_h(text, 14 * scale);
+                              std::uint32_t height) noexcept {
+    return menu_text_width_h(text, height);
 }
 void menu_text_h(Rgba8Staging* s, std::int32_t ox, std::int32_t oy,
                  std::uint32_t x, std::uint32_t y,
@@ -713,28 +763,45 @@ void menu_text_h(Rgba8Staging* s, std::int32_t ox, std::int32_t oy,
                             ++lit;
                     }
                 if (!lit || !total) continue;
-                const std::int32_t px =
-                    ox + static_cast<std::int32_t>(gx + dx);
-                const std::int32_t py =
-                    oy + static_cast<std::int32_t>(y + dy);
+                const std::int64_t px =
+                    static_cast<std::int64_t>(ox) + gx + dx;
+                const std::int64_t py =
+                    static_cast<std::int64_t>(oy) + y + dy;
                 if (px < 0 || py < 0 ||
-                    px >= static_cast<std::int32_t>(s->width) ||
-                    py >= static_cast<std::int32_t>(s->height))
+                    px >= static_cast<std::int64_t>(s->width) ||
+                    py >= static_cast<std::int64_t>(s->height))
                     continue;
                 std::uint8_t* dst = s->pixels +
-                    static_cast<std::uint32_t>(py) *
+                    static_cast<std::size_t>(py) *
                         s->stride_bytes +
-                    static_cast<std::uint32_t>(px) * 4;
+                    static_cast<std::size_t>(px) * 4;
+                // Source-over with coverage as the text
+                // alpha, over a possibly translucent panel
+                // pixel (alpha 175/210 in game, opaque in
+                // the app). Blending RGB as if the panel
+                // were opaque and only raising alpha
+                // afterwards dimmed the glyph edge toward
+                // the panel colour and left a panel halo
+                // once the span draw blended over the game;
+                // premultiplied math is exact for both.
                 const std::uint32_t cov = lit * 255 / total;
-                const std::uint32_t inv = 255 - cov;
-                dst[0] = static_cast<std::uint8_t>(
-                    (color.r * cov + dst[0] * inv) / 255);
-                dst[1] = static_cast<std::uint8_t>(
-                    (color.g * cov + dst[1] * inv) / 255);
-                dst[2] = static_cast<std::uint8_t>(
-                    (color.b * cov + dst[2] * inv) / 255);
-                dst[3] = static_cast<std::uint8_t>(
-                    dst[3] + (255 - dst[3]) * cov / 255);
+                const std::uint32_t da = dst[3];
+                const std::uint32_t out_a =
+                    cov + da * (255 - cov) / 255;
+                if (out_a == 0) continue;
+                auto chan = [&](std::uint8_t sc,
+                                std::uint8_t dc) {
+                    const std::uint32_t premul =
+                        sc * cov +
+                        dc * da * (255 - cov) / 255;
+                    std::uint32_t v = premul / out_a;
+                    return static_cast<std::uint8_t>(
+                        v > 255 ? 255 : v);
+                };
+                dst[0] = chan(color.r, dst[0]);
+                dst[1] = chan(color.g, dst[1]);
+                dst[2] = chan(color.b, dst[2]);
+                dst[3] = static_cast<std::uint8_t>(out_a);
             }
         }
         gx += dest_w;
@@ -742,9 +809,9 @@ void menu_text_h(Rgba8Staging* s, std::int32_t ox, std::int32_t oy,
 }
 void menu_text(Rgba8Staging* s, std::int32_t ox, std::int32_t oy,
                std::uint32_t x, std::uint32_t y,
-               std::uint32_t scale, const char* text,
+               std::uint32_t height, const char* text,
                Rgba color) noexcept {
-    menu_text_h(s, ox, oy, x, y, 14 * scale, text, color);
+    menu_text_h(s, ox, oy, x, y, height, text, color);
 }
 bool row_has_bar(RenderMenuRow row) noexcept {
     switch (row) {
@@ -776,32 +843,45 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
     if (!render_menu_panel_geometry(frame_w, frame_h, &panel))
         return 0;
     auto put_at = [&](std::uint32_t x, std::uint32_t y, Rgba c) {
-        const std::int32_t px = ox + static_cast<std::int32_t>(x);
-        const std::int32_t py = oy + static_cast<std::int32_t>(y);
+        const std::int64_t px =
+            static_cast<std::int64_t>(ox) + x;
+        const std::int64_t py =
+            static_cast<std::int64_t>(oy) + y;
         if (px < 0 || py < 0 ||
-            px >= static_cast<std::int32_t>(s->width) ||
-            py >= static_cast<std::int32_t>(s->height))
+            px >= static_cast<std::int64_t>(s->width) ||
+            py >= static_cast<std::int64_t>(s->height))
             return;
-        // Transparency faithful to the Carbon Pro proposal:
-        // app VideoOut staging already holds the opaque
-        // backdrop, so blend here and stay opaque; in-game
-        // staging starts transparent, so keep RGB+alpha and
-        // the span draw blends over the game frame.
+        // Source-over for every layer, in both surfaces:
+        // the app staging holds the opaque backdrop, the
+        // in-game staging starts transparent and the span
+        // draw blends the result over the game frame. The
+        // old code overwrote a translucent panel pixel
+        // with the selected-row colour at its raw alpha
+        // (205 over alpha-175 Minimal White stayed 205,
+        // losing the panel under it), so the in-game card
+        // composited differently from the app card and
+        // the selected row let more game through than the
+        // palette specifies. Premultiplied math makes
+        // the two surfaces identical up to the backdrop.
         std::uint8_t* p = s->pixels +
-            static_cast<std::uint32_t>(py) * s->stride_bytes +
-            static_cast<std::uint32_t>(px) * 4;
-        if (c.a != 255 && p[3] == 255) {
-            const std::uint32_t a = c.a, ia = 255 - a;
-            p[0] = static_cast<std::uint8_t>(
-                (c.r * a + p[0] * ia) / 255);
-            p[1] = static_cast<std::uint8_t>(
-                (c.g * a + p[1] * ia) / 255);
-            p[2] = static_cast<std::uint8_t>(
-                (c.b * a + p[2] * ia) / 255);
-            p[3] = 255;
-        } else {
+            static_cast<std::size_t>(py) * s->stride_bytes +
+            static_cast<std::size_t>(px) * 4;
+        if (c.a == 255 || p[3] == 0) {
             p[0] = c.r; p[1] = c.g; p[2] = c.b; p[3] = c.a;
+            return;
         }
+        const std::uint32_t a = c.a, da = p[3];
+        const std::uint32_t out_a = a + da * (255 - a) / 255;
+        auto chan = [&](std::uint8_t sc, std::uint8_t dc) {
+            const std::uint32_t premul =
+                sc * a + dc * da * (255 - a) / 255;
+            const std::uint32_t v = premul / out_a;
+            return static_cast<std::uint8_t>(v > 255 ? 255 : v);
+        };
+        p[0] = chan(c.r, p[0]);
+        p[1] = chan(c.g, p[1]);
+        p[2] = chan(c.b, p[2]);
+        p[3] = static_cast<std::uint8_t>(out_a);
     };
     // Mixed-case labels, regular weight, like the
     // Minimal White reference card (Deniz 2026-12-13).
@@ -821,36 +901,45 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
     const MenuPalette pal = menu_palette(theme);
     const std::uint32_t unit = panel.unit;
     // Layout metrics scale with frame height (1080p values
-    // are the presented preview's): pad 28, radius 18, weave
-    // font scale 2 at 1080p -> 56/36/4 at 2160p.
+    // are the presented preview's): pad 28, radius 18.
     auto px1080 = [frame_h](std::uint32_t v) {
         const std::uint32_t r = v * frame_h / 1080;
         return r ? r : 1;
     };
     const std::uint32_t pad = px1080(28);
     const std::uint32_t radius = px1080(18);
-    std::uint32_t scale = (panel.row_h + 9) / 19;
-    if (scale == 0) scale = 1;
-    const std::uint32_t text_h = 14 * scale;
+    // Text height proportional to the row (28px in the
+    // 34px row at 1080p, as presented). The old integer
+    // font scale stepped 14/28/42: glyphs overflowed the
+    // 11px row at 360p and sat at half row height at
+    // 720p/1440p. The AA rasterizer takes any height.
+    std::uint32_t text_h = panel.row_h * 14 / 17;
+    if (text_h < 7) text_h = 7;
+    if (text_h > panel.row_h) text_h = panel.row_h;
     auto panel_pixel = [&](std::uint32_t, std::uint32_t) {
         return pal.panel;  // smooth, no checker pattern
     };
     auto inside_panel = [&](std::uint32_t x, std::uint32_t y) {
+        // Symmetric rounded corners in pixel-centre
+        // coordinates; the old form shifted the right and
+        // bottom arcs one pixel inward vs left/top.
         const std::uint32_t lx = x - panel.x;
         const std::uint32_t ly = y - panel.y;
-        const std::uint32_t cx = lx < radius ? radius - lx
+        const std::uint32_t cx =
+            lx < radius ? radius - 1 - lx
             : (lx >= panel.w - radius
-                   ? lx - (panel.w - radius - 1) : 0);
-        const std::uint32_t cy = ly < radius ? radius - ly
+                   ? lx - (panel.w - radius) : 0);
+        const std::uint32_t cy =
+            ly < radius ? radius - 1 - ly
             : (ly >= panel.h - radius
-                   ? ly - (panel.h - radius - 1) : 0);
-        return cx * cx + cy * cy <= radius * radius;
+                   ? ly - (panel.h - radius) : 0);
+        const std::uint32_t r = radius - 1;
+        return cx * cx + cy * cy <= r * r;
     };
     std::uint32_t written = 0;
-    // Panel body (rounded card). Every written pixel is
-    // opaque (alpha 255): the in-game sorted-write blit
-    // rejects translucent pixels, and the app background is
-    // filled opaque separately.
+    // Panel body (rounded card, smooth translucent fill;
+    // the in-game span blit blends it over the game, the
+    // app backdrop is already opaque under it).
     for (std::uint32_t y = panel.y; y < panel.y + panel.h; ++y)
         for (std::uint32_t x = panel.x; x < panel.x + panel.w;
              ++x) {
@@ -870,7 +959,11 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
     {
         const std::uint32_t tab_h =
             menu.tabs_enabled ? 22 * unit : 0;
-        const std::uint32_t title_h = text_h * 3 / 2;
+        // Cap at the 48-row font source: above it the
+        // rasterizer upscales and rows duplicate unevenly
+        // (63px title at 2160p read jagged).
+        std::uint32_t title_h = text_h * 3 / 2;
+        if (title_h > 48) title_h = 48;
         const std::uint32_t ty = panel.y +
             (panel.header_h - tab_h > title_h
                  ? (panel.header_h - tab_h - title_h) / 2
@@ -930,12 +1023,12 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                                        RenderMenuRow::themes,
                                        value, sizeof(value))) {
             const std::uint32_t tw =
-                menu_text_width(value, scale);
+                menu_text_width(value, text_h);
             if (tw + pad * 2 < panel.w)
                 menu_text(s, ox, oy, panel.x + panel.w - pad - tw,
                           ty + (title_h > text_h
                                     ? title_h - text_h : 0),
-                          scale, value, pal.accent);
+                          text_h, value, pal.accent);
         }
         for (std::uint32_t x = panel.x + pad;
              x < panel.x + panel.w - pad; ++x)
@@ -982,7 +1075,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                            ? (panel.w - total_w) / 2
                            : pad);
         const std::uint32_t y0 = rows_top + 48 * unit;
-        menu_text(s, ox, oy, x0, rows_top + 16 * unit, scale,
+        menu_text(s, ox, oy, x0, rows_top + 16 * unit, text_h,
                   "Title ID", pal.muted);
         for (std::uint32_t i = 0; i < 9; ++i) {
             const std::uint32_t sx = x0 + i * (slot_w + 8 * unit);
@@ -1000,12 +1093,12 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                                            : panel_pixel(x, y));
                 }
             char glyph[2] = {menu.title_editor[i], '\0'};
-            const std::uint32_t tw = menu_text_width(glyph, scale);
+            const std::uint32_t tw = menu_text_width(glyph, text_h);
             menu_text(s, ox, oy, sx + (slot_w - tw) / 2,
-                      y0 + (slot_h - text_h) / 2, scale, glyph,
+                      y0 + (slot_h - text_h) / 2, text_h, glyph,
                       cursor ? pal.text : pal.muted);
         }
-        menu_text(s, ox, oy, x0, y0 + slot_h + 24 * unit, scale,
+        menu_text(s, ox, oy, x0, y0 + slot_h + 24 * unit, text_h,
                   "From Default profile", pal.muted);
         return written;
     }
@@ -1023,7 +1116,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             first = menu.per_game_cursor - visible + 1;
         if (menu.per_game_count == 0)
             menu_text(s, ox, oy, panel.x + pad,
-                      rows_top + panel.row_h / 4, scale,
+                      rows_top + panel.row_h / 4, text_h,
                       "No game profiles yet", pal.muted);
         for (std::uint32_t v = 0; v < visible && first + v < items;
              ++v) {
@@ -1078,15 +1171,15 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                 row_y + (panel.row_h > text_h
                              ? (panel.row_h - text_h) / 2
                              : 0);
-            menu_text(s, ox, oy, panel.x + pad, ty, scale, label,
+            menu_text(s, ox, oy, panel.x + pad, ty, text_h, label,
                       cursor ? pal.text
                       : item < menu.per_game_count ? pal.muted
                                                    : pal.accent);
             if (item < menu.per_game_count) {
                 const std::uint32_t tw =
-                    menu_text_width("Custom", scale);
+                    menu_text_width("Custom", text_h);
                 menu_text(s, ox, oy,
-                          panel.x + panel.w - pad - tw, ty, scale,
+                          panel.x + panel.w - pad - tw, ty, text_h,
                           "Custom", pal.accent);
             }
         }
@@ -1131,13 +1224,13 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             if (render_menu_row_value_text(
                     probe, RenderMenuRow::themes, name,
                     sizeof(name)))
-                menu_text(s, ox, oy, sw_x + sw + 16 * unit, ty, scale,
+                menu_text(s, ox, oy, sw_x + sw + 16 * unit, ty, text_h,
                           name, cursor ? pal.text : pal.muted);
             if (row_theme == menu.saved.menu_theme) {
                 const std::uint32_t tw =
-                    menu_text_width("Active", scale);
+                    menu_text_width("Active", text_h);
                 menu_text(s, ox, oy, panel.x + panel.w - pad - tw, ty,
-                          scale, "Active", pal.accent);
+                          text_h, "Active", pal.accent);
             }
         }
         return written;
@@ -1171,7 +1264,7 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             row_y + (panel.row_h > text_h
                          ? (panel.row_h - text_h) / 2
                          : 0);
-        menu_text(s, ox, oy, panel.x + pad, ty, scale, kLabels[r],
+        menu_text(s, ox, oy, panel.x + pad, ty, text_h, kLabels[r],
                   selected ? pal.text : pal.muted);
         if (row_has_bar(row)) {
             const std::uint32_t pct =
@@ -1182,7 +1275,8 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
             const std::uint32_t track_h = 10 * unit;
             const std::uint32_t track_y =
                 row_y + (panel.row_h - track_h) / 2;
-            const std::uint32_t fill_w = bar_w * pct / 100;
+            std::uint32_t fill_w = bar_w * pct / 100;
+            if (pct > 0 && fill_w == 0) fill_w = 1;
             const std::int32_t rad =
                 static_cast<std::int32_t>(track_h / 2);
             for (std::uint32_t y = track_y;
@@ -1194,17 +1288,39 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
                     const std::int32_t ly =
                         static_cast<std::int32_t>(y - track_y);
                     const std::int32_t cx =
-                        lx < rad ? rad - lx
+                        lx < rad ? rad - 1 - lx
                         : (lx >= static_cast<std::int32_t>(bar_w) - rad
                                ? lx - (static_cast<std::int32_t>(bar_w) -
-                                       rad - 1)
+                                       rad)
                                : 0);
-                    const std::int32_t cy = ly - rad;
-                    if (cx * cx + cy * cy > rad * rad) continue;
+                    const std::int32_t cy =
+                        ly < rad ? rad - 1 - ly
+                        : (ly >= static_cast<std::int32_t>(track_h) - rad
+                               ? ly - (static_cast<std::int32_t>(track_h) -
+                                       rad)
+                               : 0);
+                    const std::int32_t rr = rad - 1;
+                    if (cx * cx + cy * cy > rr * rr) continue;
+                    // Track must read as empty against the
+                    // row it sits on, in both light and
+                    // dark themes (style 03: white fill
+                    // over gray, never black). The old
+                    // light track (205,212,220) matched
+                    // the Minimal White selected row
+                    // (214,221,231) to within 9 levels, so
+                    // the empty part vanished on exactly
+                    // the row being adjusted; mid gray
+                    // keeps contrast with the white fill,
+                    // the light panel and the selected row.
+                    const bool dark_panel =
+                        (pal.panel.r + pal.panel.g +
+                         pal.panel.b) < 384;
                     const Rgba px =
                         x < bar_x + fill_w
                             ? Rgba{255, 255, 255, 255}
-                            : Rgba{205, 212, 220, 255};
+                            : (dark_panel
+                                   ? Rgba{74, 84, 100, 255}
+                                   : Rgba{148, 163, 184, 255});
                     put_at(x, y, px);
                 }
         }
@@ -1212,10 +1328,10 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
         if (render_menu_row_value_text(menu.pending, row, value,
                                        sizeof(value))) {
             const std::uint32_t tw =
-                menu_text_width(value, scale);
+                menu_text_width(value, text_h);
             if (tw + pad < panel.w)
                 menu_text(s, ox, oy, panel.x + panel.w - pad - tw, ty,
-                          scale, value,
+                          text_h, value,
                           selected ? pal.accent : pal.text);
         }
     }
@@ -1225,11 +1341,28 @@ std::uint32_t render_menu_rasterize_at(const RenderMenuState& menu,
 
 std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
                                     Rgba8Staging* s) noexcept {
-    if (!menu.open || !s || !s->pixels || s->width == 0 ||
-        s->height == 0 || s->stride_bytes < s->width * 4)
-        return 0;
+    if (!menu.open || !staging_valid(s)) return 0;
     return render_menu_rasterize_at(menu, s, s->width, s->height,
                                     0, 0);
+}
+
+std::uint32_t render_app_menu_rasterize(
+    const RenderMenuState& menu, Rgba8Staging* s) noexcept {
+    if (!menu.open || !staging_valid(s)) return 0;
+    // Opaque vertical-gradient backdrop (app-owned screen;
+    // the in-game overlay never paints a backdrop).
+    for (std::uint32_t y = 0; y < s->height; ++y) {
+        const std::uint32_t lift = y * 10 / s->height;
+        std::uint8_t* row = s->pixels +
+            static_cast<std::size_t>(y) * s->stride_bytes;
+        for (std::uint32_t x = 0; x < s->width; ++x) {
+            row[x * 4] = static_cast<std::uint8_t>(8 + lift);
+            row[x * 4 + 1] = static_cast<std::uint8_t>(10 + lift);
+            row[x * 4 + 2] = static_cast<std::uint8_t>(14 + lift);
+            row[x * 4 + 3] = 255;
+        }
+    }
+    return render_menu_rasterize(menu, s);
 }
 
 // Panel-sized staging variant for the in-game overlay: the
@@ -1239,9 +1372,7 @@ std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
 std::uint32_t render_menu_rasterize_panel(
     const RenderMenuState& menu, Rgba8Staging* s,
     std::uint32_t frame_w, std::uint32_t frame_h) noexcept {
-    if (!menu.open || !s || !s->pixels || s->width == 0 ||
-        s->height == 0 || s->stride_bytes < s->width * 4)
-        return 0;
+    if (!menu.open || !staging_valid(s)) return 0;
     RenderMenuPanel panel{};
     if (!render_menu_panel_geometry(frame_w, frame_h, &panel) ||
         s->width < panel.w || s->height < panel.h)

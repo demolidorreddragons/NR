@@ -69,6 +69,48 @@ int main() {
   CHECK(relevance_blend(base, neural, 10, &out) == ExecResult::ok);
   CHECK(near(out.data[0], 100.0f / 11.0f));
 
+  // Hardening: inconsistent shape (product != data size)
+  // is rejected everywhere, not just where dims are fixed.
+  Tensor bad{{2, 3}, {1, 2, 3, 4, 5, 6, 7, 8, 9}};
+  CHECK(layer_norm(bad, nullptr, nullptr, 1e-5f, &out) ==
+        ExecResult::shape_mismatch);
+  CHECK(silu(bad, &out) == ExecResult::shape_mismatch);
+  CHECK(add(bad, bad, &out) == ExecResult::shape_mismatch);
+  // NaN eps must not slip past eps <= 0.
+  Tensor ln2{{1, 2}, {1, 3}};
+  CHECK(layer_norm(ln2, nullptr, nullptr,
+                   std::nanf(""), &out) ==
+        ExecResult::shape_mismatch);
+  // Bias/gamma must be exactly [len], not just len values.
+  Tensor bias2d{{1, 1}, {10}};
+  CHECK(conv2d(in, w, &bias2d, 1, 1, 0, 0, &out) ==
+        ExecResult::shape_mismatch);
+  // Aliasing: out may be an input (local-result kernels).
+  Tensor alias{{1}, {10}};
+  CHECK(relevance_blend(base, alias, 1, &alias) ==
+        ExecResult::ok);
+  CHECK(near(alias.data[0], 5));
+  Tensor self{{2}, {1, 2}};
+  CHECK(add(self, self, &self) == ExecResult::ok);
+  CHECK(near(self.data[0], 2) && near(self.data[1], 4));
+  Tensor conv_self = in9;
+  CHECK(conv2d(conv_self, w9, nullptr, 1, 1, 1, 1,
+               &conv_self) == ExecResult::ok);
+  CHECK(near(conv_self.data[4], 45));
+  // Non-finite attention scores fail closed, out untouched.
+  Tensor qnan{{1, 1, 1}, {std::nanf("")}};
+  Tensor one{{1, 1, 1}, {1}};
+  Tensor sentinel{{1}, {42}};
+  out = sentinel;
+  CHECK(attention(qnan, one, one, &out) ==
+        ExecResult::unsupported);
+  CHECK(out.shape == sentinel.shape &&
+        near(out.data[0], 42));
+  // Score overflowing float fails closed too.
+  Tensor qneg{{1, 1, 1}, {-1e20f}}, kneg{{1, 1, 1}, {1e20f}};
+  CHECK(attention(qneg, kneg, one, &out) ==
+        ExecResult::unsupported);
+
   std::printf(fails ? "FAILURES %d\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;
 }

@@ -294,7 +294,7 @@ int main() {
     const std::uint32_t cfg_n =
         pne_nr_runtime_serialize_config(cfg, sizeof(cfg));
     assert(cfg_n > 0 && cfg_n <= sizeof(cfg));
-    assert(std::strncmp(cfg, "PNE_RENDER_CONFIG_V9\n",
+    assert(std::strncmp(cfg, "PNE_RENDER_CONFIG_V10\n",
                         21) == 0);
   }
   assert(pne_nr_runtime_draw_bubble(

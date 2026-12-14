@@ -31,16 +31,30 @@ bool ranges_overlap(const void* a, std::uint64_t a_bytes,
         static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(a));
     const std::uint64_t b0 =
         static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(b));
+    if (a_bytes > ~std::uint64_t{0} - a0 ||
+        b_bytes > ~std::uint64_t{0} - b0)
+        return true;
     return a0 < b0 + b_bytes && b0 < a0 + a_bytes;
 }
 
+// Dimension cap far above any display surface (8K): the
+// block matcher's half-pixel coordinates are int32, and an
+// uncapped width overflowed (width-1)*2 and the predictor
+// -2*offset before any pixel was read.
+constexpr std::uint32_t kA2R10MaxViewSide = 65536;
 bool a2r10_view_valid(const A2R10ImageView& v) noexcept {
     return v.pixels && v.width && v.height &&
-           v.pitch_pixels >= v.width;
+           v.width <= kA2R10MaxViewSide &&
+           v.height <= kA2R10MaxViewSide &&
+           v.pitch_pixels >= v.width &&
+           v.pitch_pixels <= kA2R10MaxViewSide;
 }
 bool a2r10_view_valid(const A2R10ImageMutableView& v) noexcept {
     return v.pixels && v.width && v.height &&
-           v.pitch_pixels >= v.width;
+           v.width <= kA2R10MaxViewSide &&
+           v.height <= kA2R10MaxViewSide &&
+           v.pitch_pixels >= v.width &&
+           v.pitch_pixels <= kA2R10MaxViewSide;
 }
 std::uint64_t a2r10_bytes(std::uint32_t pitch,
                           std::uint32_t height) noexcept {
@@ -203,19 +217,25 @@ FrameGenPresentationVerdict frame_generator_presentation_evaluate(
     // Owned generated surface, distinct from display + capture.
     const FrameGenGeneratedSurfaceEvidence& gen =
         in.generated_surface;
-    // The generated surface must be outside the game's
-    // registered range entirely: merely differing from the
-    // display/capture indices would still allow the third
-    // registered buffer, which the game owns and will flip to.
+    // The generated surface must be exactly the first slot
+    // after the game's registered range (the qualified owned
+    // surface every other FG gate requires): merely differing
+    // from the display/capture indices would still allow the
+    // third registered buffer, which the game owns and will
+    // flip to, and any index beyond the range authorized a
+    // surface the substitute hook could never arm. The
+    // comparison is 64-bit: start + count overflowed int32
+    // for a forged huge registered count.
     if (!gen.owned || generation == 0 ||
         gen.registration_generation != generation ||
         !surface_equal(gen.surface, id.surface) ||
         id.registered_buffer_count == 0 ||
-        id.registered_buffer_count > 0x7fffffffu ||
+        id.registered_buffer_count > 32u ||
         id.registered_start_index < 0 ||
-        gen.buffer_index <
-            id.registered_start_index +
-                static_cast<std::int32_t>(
+        static_cast<std::int64_t>(gen.buffer_index) !=
+            static_cast<std::int64_t>(
+                id.registered_start_index) +
+                static_cast<std::int64_t>(
                     id.registered_buffer_count) ||
         gen.buffer_index == id.display_buffer_index ||
         gen.buffer_index == prev.buffer_index ||

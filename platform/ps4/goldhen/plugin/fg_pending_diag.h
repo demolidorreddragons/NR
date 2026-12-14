@@ -103,8 +103,8 @@ static inline int32_t pne_fg_pending_phase_add(
     int32_t status_result, int32_t num_pending,
     int32_t num_gpu_pending, uint64_t last_event_us,
     uint64_t interval_us, uint64_t now_us) {
-  if (!d || status_result != 0 || num_pending < 0 ||
-      num_gpu_pending < 0)
+  if (!d || !generation || status_result != 0 ||
+      num_pending < 0 || num_gpu_pending < 0)
     return -1;
   const int32_t bucket =
       pne_fg_phase_bucket(last_event_us, interval_us, now_us);

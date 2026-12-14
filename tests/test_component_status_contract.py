@@ -179,11 +179,17 @@ class ComponentStatus(unittest.TestCase):
         self.assertIn(
             "pne_nr_runtime_gpu_enhance_selftest_report(", s)
         self.assertNotIn("visible=0_selftest_own_surface_only", s)
-        # Menu/config remain unproven on console. The menu is
-        # the in-game left panel now; pad suppression via the
-        # scePadRead/ReadState detours is host-tested only.
-        self.assertIn("menu=in_game_left_panel_pad_detour_suppress_", s)
-        self.assertIn("pad_suppressed=%llu", s)
+        # Menu/config remain unproven on console. The pad
+        # detours crashed the title on 0.22 (thunk prologues);
+        # 0.23 uses a menu-scoped GOT-slot hook (active only
+        # while the menu is open, fail-closed to poll-only),
+        # still unproven on device: no suppression claimed.
+        self.assertIn("menu=in_game_left_panel_", s)
+        self.assertIn(
+            "pad_got_hook_menu_scoped_unproven_device", s)
+        self.assertIn("pad_hooks active=0 menu_closed", s)
+        self.assertIn("pad_hooks active=1 slots=", s)
+        self.assertIn("game_sees_all_input", s)
         self.assertIn("config=read_on_toggle_fnv1a64_reset_default_unproven", s)
     def test_audit_doc_lists_components(self):
         d = (ROOT/"docs/NEXT_VERSION_AUDIT.md").read_text()

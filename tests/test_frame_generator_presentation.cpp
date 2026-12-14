@@ -287,12 +287,25 @@ int main() {
     {
         auto in = complete_input();
         in.identity.display_buffer_index = 3;  // out of 0..2
-        // Keep generated distinct from the (invalid) display
-        // index, else generated_surface_missing also fires
-        // (generated == display buffer) and isolation breaks.
+        // The generated index is exactly start+count = 3, so
+        // an out-of-range display index there also collides
+        // with the generated surface: both blockers fire.
+        const auto v = frame_generator_presentation_evaluate(in);
+        assert(!v.may_present_generated && !v.evidence_complete);
+        assert(v.blockers &
+               bit(FrameGenPresentationBlocker::
+                       display_identity_unproven));
+        assert(v.blockers &
+               bit(FrameGenPresentationBlocker::
+                       generated_surface_missing));
+    }
+    {
+        // Generated index beyond start+count is not the
+        // qualified owned surface the substitute hook arms.
+        auto in = complete_input();
         in.generated_surface.buffer_index = 4;
         expect_only_blocker(
-            in, FrameGenPresentationBlocker::display_identity_unproven);
+            in, FrameGenPresentationBlocker::generated_surface_missing);
     }
     {
         auto in = complete_input();

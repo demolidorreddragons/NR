@@ -323,20 +323,20 @@
     "vgpr": 36
   },
   "image_enhance": {
-    "crc32": "9b730106",
-    "gcn_code_bytes": 904,
-    "gcn_sha256": "9ee21988ee4286228e441944bbce75692d37dcd536aa8acef990ee253c32f8a6",
+    "crc32": "ff6faed7",
+    "gcn_code_bytes": 940,
+    "gcn_sha256": "d3d794a3c09f036ac66b2f1220d598fbd49e36e83bb7816c5036839cf4ce16bf",
     "lds_bytes": 0,
     "num_input_slots": 1,
-    "sb_bytes": 1052,
+    "sb_bytes": 1088,
     "scratch_bytes": 0,
     "sgpr": 32,
-    "sha256": "eee9d6cc6f7c4a5bd985f0061c28d24e9d67279662920897750f09a9504d98c8",
+    "sha256": "834b0c05bdd13e5d59ef53985f2fa0bcbee40ed5aa6050bc2c5898e5aef4efc7",
     "threadgroup": [
       8,
       8,
       1
     ],
-    "vgpr": 16
+    "vgpr": 24
   }
 }

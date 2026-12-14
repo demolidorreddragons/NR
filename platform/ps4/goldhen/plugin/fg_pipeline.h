@@ -63,7 +63,11 @@ static inline int pne_fg_pipeline_on_present(
     return 0;
   if (p->generation != generation ||
       sequence != p->current_sequence + 1 ||
-      present_us <= p->current_present_us) {
+      present_us <= p->current_present_us ||
+      // Same buffer twice is one frame, not a pair: without
+      // this the pipeline marked gen(N-1,N) synthesized from
+      // a single surface and decided its submit.
+      (p->current_sequence && buffer_index == p->current_index)) {
     const uint64_t last_submit = p->last_submit_sequence;
     pne_fg_pipeline_init(p);
     p->generation = generation;

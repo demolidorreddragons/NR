@@ -164,9 +164,14 @@ std::uint32_t simulate_enhance_pixel(
         if (base[i] < lo2) lo2 = base[i];
     }
     const std::int32_t sat = hi2 - lo2;
+    // Depth-normalize h1/h2 to the 10-bit feature scale
+    // (.comp depth_shift mirror; raw 8-bit sat/diff would
+    // shrink/sign-flip the MLP residual).
+    const std::int32_t depth_shift = mx > 255 ? 0 : 2;
     const std::int32_t h[3] = {
-        relu(2 * luma - 1000), relu(2 * sat - 500),
-        relu(2 * (base[0] - base[2]))};
+        relu(2 * luma - 1000),
+        relu(2 * (sat * (1 << depth_shift)) - 500),
+        relu(2 * ((base[0] - base[2]) * (1 << depth_shift)))};
     const std::int32_t w[9] = {
         112, 40, 88, 100, 32, 0, 88, 32, -88};
     const std::int32_t dev[3] = {

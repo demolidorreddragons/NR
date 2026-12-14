@@ -130,6 +130,12 @@ int main() {
     assert(!pne_fg_pair_checksums_stable(before, after));
     assert(!pne_fg_pair_checksums_stable(nullptr, after));
     assert(!pne_fg_pair_checksums_stable(before, nullptr));
+    // Zero-filled (never sampled) arrays are missing samples,
+    // not stability: they compared equal and passed.
+    uint64_t zeros[PNE_FG_PAIR_TILES_PER_BUFFER * 2u] = {0};
+    assert(!pne_fg_pair_checksums_stable(zeros, zeros));
+    after[0] = 0;
+    assert(!pne_fg_pair_checksums_stable(before, after));
 
     std::printf("fg_pair_coherence ok\n");
     return 0;

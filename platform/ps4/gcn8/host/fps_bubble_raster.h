@@ -82,6 +82,14 @@ std::uint32_t overlay_text_rasterize(Rgba8Staging* staging,
                                      std::uint8_t b) noexcept;
 std::uint32_t render_menu_rasterize(const RenderMenuState& menu,
                                     Rgba8Staging* staging) noexcept;
+// APP menu screen (tray app, own VideoOut surface): opaque
+// backdrop + card, a different surface from the in-game
+// overlay panel below. They share font/palette/model only;
+// loops, pacing and compositing are separate
+// (docs/APP_MENU_VS_INGAME_MENU.md). The app calls this
+// only when state changed (dirty), never per idle frame.
+std::uint32_t render_app_menu_rasterize(
+    const RenderMenuState& menu, Rgba8Staging* staging) noexcept;
 
 // Menu card geometry for a staging/frame size, shared by
 // the menu app and the in-game overlay blit so both draw

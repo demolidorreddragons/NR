@@ -215,6 +215,26 @@ int main() {
                                      133332));
     assert(w.state == PNE_OWN_FLIP_DONE);
     assert(!pne_own_flip_may_present_generated(&w));
+    // Generation-aware proof: proven for its registration,
+    // stale for the next; observe() latches DONE on a
+    // generation change instead of proving forever.
+    assert(pne_own_flip_exec_proven_for_generation(&w, 2));
+    assert(!pne_own_flip_exec_proven_for_generation(&w, 3));
+    // Relabelling / re-recording after DONE must not stick.
+    pne_own_flip_exec_set_content(&w, !synthesized);
+    assert(w.content_synthesized == synthesized);
+    pne_own_flip_exec_record_submit(&w, 3, 3, 1, 4, 0, 3,
+                                    33332, 200000, 208333, 0);
+    assert(w.state == PNE_OWN_FLIP_DONE && w.generation == 2);
+    assert(pne_own_flip_exec_observe(&w, 3, 0, 1, 0, 3,
+                                     233332));
+    assert(w.state == PNE_OWN_FLIP_LATCHED);
+    assert(eq(pne_own_flip_exec_blocker(&w),
+              "own_flip_stale_generation"));
   }
+  // Copy budget overflow: a near-UINT64_MAX measured copy
+  // wrapped measured+guard back under half the interval.
+  assert(!pne_own_flip_copy_budget_ok(~0ull - 500, 33332));
+  assert(pne_own_flip_copy_budget_ok(2000, 33332));
   return 0;
 }

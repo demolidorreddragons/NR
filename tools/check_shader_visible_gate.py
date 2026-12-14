@@ -9,22 +9,34 @@ clear), loses the self-test -> display staging/submit
 wiring, or claims visibility without device proof. The
 exact remaining blocker (display_submit_order_unproven,
 opt-in only) must stay named in code and logs until a
-device run proves ordering vs scanout.
+device run proves ordering vs scanout. It also refuses the
+stale pre-MLP embedded image_enhance blob (full identity
+cross-check in check_own_neural_gate.py): a wired dispatch
+of the old enhance-only shader is not the own-neural path.
+Display submit is opt-in only today; this gate must never
+print "default-on" while main.c stages/submits only behind
+the exact-token opt-in file.
 """
+import json
 import pathlib
 import sys
 
 DEFAULT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-
-
-
+STALE_IMAGE_ENHANCE_SHA256 = (
+    "eee9d6cc6f7c4a5bd985f0061c28d24e9d67279662920897750f09a9504d98c8")
 def main(root=None):
     ROOT = pathlib.Path(root) if root else DEFAULT_ROOT
 
-    def read(rel):
-        return (ROOT / rel).read_text()
     failures = []
+
+    def read(rel):
+        # Fail closed with a named refusal, not a traceback.
+        try:
+            return (ROOT / rel).read_text()
+        except OSError:
+            failures.append(f"missing {rel}")
+            return ""
 
     def require(cond, msg):
         if not cond:
@@ -51,6 +63,7 @@ def main(root=None):
                   "pne_nr_runtime_gpu_enhance_selftest_report(",
                   "submitted_from_hook = 1",
                   "neural_executor=own_mlp_gpu_display_default",
+                  "display_submit_order_unproven",
                   "enhance_visible=device_proof_pending"]:
         require(token in main_c, f"plugin missing {token}")
     require("visible=0_selftest_own_surface_only" not in main_c,
@@ -65,6 +78,28 @@ def main(root=None):
                   "gpu_display_dispatch_in_flight"]:
         require(token in gate, f"display gate missing {token}")
 
+    # Opt-in reality check: staging and post-flip submit in
+    # main.c both early-return without the opt-in, so the
+    # path is not default-on until submit order is proven
+    # on device and that guard is deliberately removed.
+    require("g_gpu_display_opt_in" in main_c,
+            "display opt-in guard missing from plugin "
+            "(submit-order proof state changed? update gate)")
+
+    manifest_text = read(
+        "platform/ps4/gcn8/ps4/shader_binaries.cpp.manifest.json")
+    try:
+        entry = json.loads(manifest_text).get("image_enhance", {})
+    except ValueError:
+        entry = {}
+        failures.append("shader manifest is not valid JSON")
+    require(entry.get("sha256") not in (None,
+                                        STALE_IMAGE_ENHANCE_SHA256),
+            "embedded image_enhance blob is missing or the "
+            "stale pre-MLP shader; refresh from a green "
+            "build-shaders artifact via "
+            "tools/embed_shader_binaries.py")
+
     if failures:
         for f in failures:
             print(f"SHADER_VISIBLE_GATE: FAIL {f}", file=sys.stderr)
@@ -72,7 +107,8 @@ def main(root=None):
               "fix the shader gate first", file=sys.stderr)
         return 1
     print("SHADER_VISIBLE_GATE: ok own-neural display path "
-          "wired default-on; device proof pending")
+          "wired opt-in only; submit order unproven; "
+          "device proof pending")
     return 0
 
 

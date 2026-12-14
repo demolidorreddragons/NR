@@ -532,10 +532,11 @@ int main() {
                BubbleStyle::purple_pink);
         assert(fg_back.bubble_size_index == 9);
         assert(fg_back.menu_theme == MenuTheme::neon_jelly);
-        // Serialized form is V9 (effects switch is the 22nd
-        // field, after the theme in Deniz's exact order).
+        // Serialized form is V10 (same 22 fields as V9;
+        // V10 marks the one-time Minimal White theme
+        // migration as done).
         assert(std::string(fg_text).rfind(
-                   "PNE_RENDER_CONFIG_V9\n", 0) == 0);
+                   "PNE_RENDER_CONFIG_V10\n", 0) == 0);
         // V8 (no effects field) loads with effects ON; V9
         // persists OFF.
         const char v8[] =
@@ -552,6 +553,18 @@ int main() {
             &fg_loaded, v9_off, sizeof(v9_off) - 1));
         assert(!render_config_for_title(&fg_loaded, 42)
                     .effects_enabled);
+        // V9 Carbon Pro (3) migrates once to Minimal White,
+        // other settings (effects OFF above) preserved.
+        assert(render_config_for_title(&fg_loaded, 42)
+                   .menu_theme == MenuTheme::minimal_white);
+        // V10 keeps a theme Deniz picks after migration.
+        const char v10_carbon[] =
+            "PNE_RENDER_CONFIG_V10\n"
+            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4 3 1\n";
+        assert(render_config_store_deserialize(
+            &fg_loaded, v10_carbon, sizeof(v10_carbon) - 1));
+        assert(render_config_for_title(&fg_loaded, 42)
+                   .menu_theme == MenuTheme::carbon_pro);
         const char v3[] =
             "PNE_RENDER_CONFIG_V3\n"
             "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1\n";
@@ -594,31 +607,30 @@ int main() {
         assert(!render_config_store_deserialize(
             &fg_loaded, bad_theme_v8, sizeof(bad_theme_v8) - 1));
         assert(fg_loaded.count == 0);
-        // V7 theme values migrate to the nearest V8 theme:
-        // the old Carbon Pro default (0) stays Carbon Pro
-        // (not Apple Glass), Sunset (3) stays Sunset and
-        // Frost (8, light) becomes Apple Glass.
+        // V7 theme values (old order) all migrate once to
+        // Minimal White under the V10 rule, whatever they
+        // were: Carbon Pro (0), Sunset (3), Frost (8).
         const char v7_carbon[] =
             "PNE_RENDER_CONFIG_V7\n"
             "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4 0\n";
         assert(render_config_store_deserialize(
             &fg_loaded, v7_carbon, sizeof(v7_carbon) - 1));
         assert(render_config_for_title(&fg_loaded, 42).menu_theme ==
-               MenuTheme::carbon_pro);
+               MenuTheme::minimal_white);
         const char v7_sunset[] =
             "PNE_RENDER_CONFIG_V7\n"
             "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4 3\n";
         assert(render_config_store_deserialize(
             &fg_loaded, v7_sunset, sizeof(v7_sunset) - 1));
         assert(render_config_for_title(&fg_loaded, 42).menu_theme ==
-               MenuTheme::sunset);
+               MenuTheme::minimal_white);
         const char v7_frost[] =
             "PNE_RENDER_CONFIG_V7\n"
             "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4 8\n";
         assert(render_config_store_deserialize(
             &fg_loaded, v7_frost, sizeof(v7_frost) - 1));
         assert(render_config_for_title(&fg_loaded, 42).menu_theme ==
-               MenuTheme::apple_glass);
+               MenuTheme::minimal_white);
         const char bad_style[] =
             "PNE_RENDER_CONFIG_V6\n"
             "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 11 4\n";
@@ -727,8 +739,8 @@ int main() {
         assert(value(RenderMenuRow::bubble_size) == "100%");
         vc.bubble_size_index = 9;
         assert(value(RenderMenuRow::bubble_size) == "200%");
-        // Deniz's exact 10 themes, in order (menu font is
-        // uppercase); Carbon Pro (4th) is the default.
+        // Deniz's exact 10 themes, in order, mixed case;
+        // Minimal White (6th) is the default.
         {
             static const char* const kExactThemes[] = {
                 "Apple Glass", "PS5 Clean", "Neon Jelly",
@@ -1000,6 +1012,245 @@ int main() {
         tv = render_menu_update(&game_menu, &tab_loaded,
                                 RenderMenuAction::back);
         assert(!tv.open);
+    }
+    // Audit frente 6 (config/persistence): effects OFF and
+    // corrupt profiles resolve plain, duplicate stores fail
+    // closed, changed/flush follows the inherited profile,
+    // pre-V10 migration preserves every other setting, and
+    // a full 64-entry per-game store cannot create a 65th.
+    {
+        // Effects OFF: plain flip, no neural/FG/enhance/
+        // prediction, but the FPS bubble stays visible.
+        TitleRenderConfig off_cfg = universal_default_render_config(42);
+        off_cfg.effects_enabled = false;
+        off_cfg.vibrance = 50;
+        eff = resolve_render_config(base, off_cfg, toggle_on(), false);
+        assert(eff.plain_flip && !eff.neural_allowed);
+        assert(eff.frame_generator == FrameGeneratorMode::off);
+        assert(!eff.image_enhance.enabled);
+        assert(!image_enhance_settings(off_cfg).enabled);
+        assert(eff.fps_counter_visible);
+        assert(!resolve_prediction_plan(eff, off_cfg, 1.0f, false)
+                    .enabled);
+
+        // Corrupt saved entry: plain profile (effects OFF)
+        // that cannot resolve to neural work.
+        RenderConfigStore corrupt_store;
+        corrupt_store.count = 1;
+        corrupt_store.entries[0] =
+            universal_default_render_config(42);
+        corrupt_store.entries[0].multiplier = 99;
+        const auto plain = render_config_for_title(&corrupt_store, 42);
+        assert(plain.multiplier == 1 && !plain.effects_enabled);
+        assert(plain.frame_generator == FrameGeneratorMode::off);
+        eff = resolve_render_config(base, plain, toggle_on(), false);
+        assert(eff.plain_flip && !eff.neural_allowed);
+
+        // Duplicate title keys: insane store, fail closed
+        // everywhere (serialize must not emit text that
+        // deserialize would reject, reset must not
+        // resurrect a shadowed entry).
+        RenderConfigStore dup_store;
+        dup_store.count = 2;
+        dup_store.entries[0] = universal_default_render_config(42);
+        dup_store.entries[1] = universal_default_render_config(42);
+        char dup_text[4096];
+        assert(render_config_store_serialize(
+                   &dup_store, dup_text, sizeof(dup_text)) == 0);
+        assert(render_config_for_title(&dup_store, 42).multiplier ==
+               1);
+        assert(!render_config_set(&dup_store, title(42, 5)));
+        assert(!render_config_reset(&dup_store, 42));
+
+        // changed/flush is vs the inherited Default, not
+        // the universal alone.
+        RenderConfigStore inherit_store;
+        TitleRenderConfig default6 =
+            universal_default_render_config(kUniversalTitleKey);
+        default6.multiplier = 6;
+        assert(render_config_set(&inherit_store, default6));
+        bool inherit_changed = false;
+        // Seeded from Default: effective profile unmoved.
+        TitleRenderConfig seeded =
+            render_config_for_title(&inherit_store, 4242);
+        assert(render_config_set(&inherit_store, seeded,
+                                 &inherit_changed));
+        assert(!inherit_changed);
+        // Resetting it also unmoves nothing (back to 6x).
+        assert(render_config_reset(&inherit_store, 4242,
+                                   &inherit_changed));
+        assert(!inherit_changed);
+        // A new 4x profile over the inherited 6x is a
+        // change, and resetting it back to 6x is too.
+        assert(render_config_set(
+            &inherit_store, universal_default_render_config(4242),
+            &inherit_changed));
+        assert(inherit_changed);
+        assert(render_config_reset(&inherit_store, 4242,
+                                   &inherit_changed));
+        assert(inherit_changed);
+        assert(render_config_for_title(&inherit_store, 4242)
+                   .multiplier == 6);
+
+        // V9 -> V10 migration: theme to Minimal White once,
+        // every other setting preserved; the V10 save then
+        // keeps a theme picked afterwards.
+        const char v9_full[] =
+            "PNE_RENDER_CONFIG_V9\n"
+            "42 7 2 0 0 10 20 30 11 22 33 44 130 0 0 1 0 75 7 9 3 0\n";
+        RenderConfigStore mig_store;
+        assert(render_config_store_deserialize(
+            &mig_store, v9_full, sizeof(v9_full) - 1));
+        const auto mig = render_config_for_title(&mig_store, 42);
+        assert(mig.menu_theme == MenuTheme::minimal_white);
+        assert(mig.multiplier == 7 && mig.mode == RenderMode::quality);
+        assert(mig.fps_target == FpsTarget::fps30);
+        assert(!mig.dynamic_resolution && mig.temporal_strength == 10);
+        assert(mig.tile_budget_percent == 20 && mig.sharpness == 30);
+        assert(mig.veil_reduction == 11 && mig.vibrance == 22);
+        assert(mig.clarity == 33 && mig.deep_blacks == 44);
+        assert(mig.color_temperature == 30);
+        assert(!mig.fps_counter && !mig.frame_prediction);
+        assert(mig.frame_generator == FrameGeneratorMode::x2);
+        assert(!mig.temperature_display &&
+               mig.temperature_alert_c == 75);
+        assert(mig.bubble_style == BubbleStyle::purple_pink);
+        assert(mig.bubble_size_index == 9 && !mig.effects_enabled);
+        char mig_text[4096];
+        std::size_t mig_needed = render_config_store_serialize(
+            &mig_store, mig_text, sizeof(mig_text));
+        assert(mig_needed > 0);
+        RenderConfigStore mig_loaded;
+        assert(render_config_store_deserialize(
+            &mig_loaded, mig_text, mig_needed - 1));
+        assert(render_config_for_title(&mig_loaded, 42).menu_theme ==
+               MenuTheme::minimal_white);
+        TitleRenderConfig repicked =
+            render_config_for_title(&mig_loaded, 42);
+        repicked.menu_theme = MenuTheme::carbon_pro;
+        assert(render_config_set(&mig_loaded, repicked));
+        mig_needed = render_config_store_serialize(
+            &mig_loaded, mig_text, sizeof(mig_text));
+        assert(render_config_store_deserialize(
+            &mig_store, mig_text, mig_needed - 1));
+        assert(render_config_for_title(&mig_store, 42).menu_theme ==
+               MenuTheme::carbon_pro);
+        // V1/V2 also land on Minimal White, settings kept.
+        const char v2_full[] =
+            "PNE_RENDER_CONFIG_V2\n42 7 2 0 0 10 20 30 0 0\n";
+        assert(render_config_store_deserialize(
+            &mig_store, v2_full, sizeof(v2_full) - 1));
+        const auto v2_back = render_config_for_title(&mig_store, 42);
+        assert(v2_back.menu_theme == MenuTheme::minimal_white);
+        assert(v2_back.multiplier == 7 &&
+               v2_back.mode == RenderMode::quality &&
+               !v2_back.fps_counter);
+        // 65 entries and a duplicate entry both fail closed.
+        std::string big = "PNE_RENDER_CONFIG_V10\n";
+        for (int i = 0; i < 65; ++i) {
+            char line[128];
+            std::snprintf(
+                line, sizeof(line),
+                "%d 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4 5 1\n",
+                1000 + i);
+            big += line;
+        }
+        assert(!render_config_store_deserialize(
+            &mig_store, big.data(), big.size()));
+        assert(mig_store.count == 0);
+        const char dup_text_in[] =
+            "PNE_RENDER_CONFIG_V10\n"
+            "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4 5 1\n"
+            "42 5 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4 5 1\n";
+        assert(!render_config_store_deserialize(
+            &mig_store, dup_text_in, sizeof(dup_text_in) - 1));
+        assert(mig_store.count == 0);
+
+        // Full store: 64 per-game profiles list, + NEW GAME
+        // is reachable, creating a 65th fails in the editor
+        // without saving or evicting anything.
+        RenderConfigStore full_store;
+        for (int i = 0; i < 64; ++i) {
+            assert(render_config_set(
+                &full_store,
+                universal_default_render_config(
+                    static_cast<std::uint64_t>(1000 + i))));
+        }
+        assert(!render_config_set(
+            &full_store, universal_default_render_config(9999)));
+        RenderMenuState full_menu;
+        assert(render_menu_open_tabs(&full_menu, &full_store));
+        render_menu_update(&full_menu, &full_store,
+                           RenderMenuAction::tab_next);
+        assert(full_menu.per_game_count == 64);
+        for (int i = 0; i < 64; ++i) {
+            render_menu_update(&full_menu, &full_store,
+                               RenderMenuAction::down);
+        }
+        assert(full_menu.per_game_cursor == 64);
+        render_menu_update(&full_menu, &full_store,
+                           RenderMenuAction::confirm);
+        assert(full_menu.title_editor_open);
+        const auto full_v = render_menu_update(
+            &full_menu, &full_store, RenderMenuAction::confirm);
+        assert(!full_v.saved && full_menu.title_editor_open);
+        assert(full_store.count == 64);
+
+        // Invalid numeric row values read "Invalid", and
+        // the title-id codec clears its outputs on failure.
+        TitleRenderConfig bad_values =
+            universal_default_render_config(42);
+        char value_buf[24];
+        bad_values.multiplier = 11;
+        assert(render_menu_row_value_text(
+            bad_values, RenderMenuRow::multiplier, value_buf,
+            sizeof(value_buf)));
+        assert(std::string(value_buf) == "Invalid");
+        bad_values.multiplier = 4;
+        bad_values.sharpness = 200;
+        assert(render_menu_row_value_text(
+            bad_values, RenderMenuRow::sharpness, value_buf,
+            sizeof(value_buf)));
+        assert(std::string(value_buf) == "Invalid");
+        bad_values.sharpness = 50;
+        bad_values.temperature_alert_c = 30;
+        assert(render_menu_row_value_text(
+            bad_values, RenderMenuRow::temperature_alert,
+            value_buf, sizeof(value_buf)));
+        assert(std::string(value_buf) == "Invalid");
+        std::uint64_t codec_key = 12345;
+        assert(!title_key_from_title_id("bad", &codec_key));
+        assert(codec_key == 0);
+        char codec_id[10] = "CUSA12345";
+        assert(!title_id_from_title_key(42, codec_id,
+                                        sizeof(codec_id)));
+        assert(codec_id[0] == '\0');
+
+        // Inconsistent menu state (themes over the per-game
+        // list, editor without tabs, bogus list keys) fails
+        // closed instead of acting on a phantom profile.
+        RenderConfigStore state_store;
+        RenderMenuState state_menu;
+        assert(render_menu_open_tabs(&state_menu, &state_store));
+        render_menu_update(&state_menu, &state_store,
+                           RenderMenuAction::tab_next);
+        state_menu.themes_open = true;
+        auto state_v = render_menu_update(
+            &state_menu, &state_store, RenderMenuAction::confirm);
+        assert(!state_v.open && state_v.plain_flip);
+        assert(render_menu_open(&state_menu, &state_store, 42));
+        state_menu.title_editor_open = true;
+        state_v = render_menu_update(&state_menu, &state_store,
+                                     RenderMenuAction::confirm);
+        assert(!state_v.open && state_v.plain_flip);
+        assert(render_menu_open_tabs(&state_menu, &state_store));
+        render_menu_update(&state_menu, &state_store,
+                           RenderMenuAction::tab_next);
+        state_menu.per_game_count = 1;
+        state_menu.per_game_keys[0] = kUniversalTitleKey;
+        state_v = render_menu_update(&state_menu, &state_store,
+                                     RenderMenuAction::confirm);
+        assert(!state_v.open && state_v.plain_flip);
     }
     return 0;
 }
