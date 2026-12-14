@@ -98,7 +98,7 @@ TitleRenderConfig plain_for(std::uint64_t title_key) noexcept {
     config.temperature_display = false;
     config.bubble_style = BubbleStyle::deep_lens;
     config.bubble_size_index = kBubbleSizeDefaultIndex;
-    config.menu_theme = MenuTheme::carbon_pro;
+    config.menu_theme = MenuTheme::minimal_white;
     return config;
 }
 
@@ -311,7 +311,7 @@ TitleRenderConfig universal_default_render_config(
     config.temperature_alert_c = kTemperatureAlertDefaultC;
     config.bubble_style = BubbleStyle::deep_lens;
     config.bubble_size_index = kBubbleSizeDefaultIndex;
-    config.menu_theme = MenuTheme::carbon_pro;
+    config.menu_theme = MenuTheme::minimal_white;
     return config;
 }
 
@@ -673,28 +673,28 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
                       static_cast<unsigned>(value));
         text = scratch;
     };
-    auto on_off = [&](bool value) { text = value ? "ON" : "OFF"; };
+    auto on_off = [&](bool value) { text = value ? "On" : "Off"; };
     switch (row) {
         case RenderMenuRow::effects:
             on_off(config.effects_enabled);
             break;
         case RenderMenuRow::multiplier:
-            std::snprintf(scratch, sizeof(scratch), "%uX",
+            std::snprintf(scratch, sizeof(scratch), "%ux",
                           static_cast<unsigned>(config.multiplier));
             text = scratch;
             break;
         case RenderMenuRow::mode:
-            text = config.mode == RenderMode::performance ? "PERF"
-                   : config.mode == RenderMode::balanced ? "BALANCED"
-                   : config.mode == RenderMode::quality ? "QUALITY"
-                                                         : "INVALID";
+            text = config.mode == RenderMode::performance ? "Perf"
+                   : config.mode == RenderMode::balanced ? "Balanced"
+                   : config.mode == RenderMode::quality ? "Quality"
+                                                         : "Invalid";
             break;
         case RenderMenuRow::fps_target:
             text = config.fps_target == FpsTarget::fps30 ? "30"
                    : config.fps_target == FpsTarget::fps60 ? "60"
                    : config.fps_target == FpsTarget::unlocked
-                       ? "UNLOCKED"
-                       : "INVALID";
+                       ? "Unlocked"
+                       : "Invalid";
             break;
         case RenderMenuRow::dynamic_resolution:
             on_off(config.dynamic_resolution);
@@ -726,7 +726,7 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
             text = scratch;
             break;
         case RenderMenuRow::image_enhance_preset:
-            text = "APPLY";
+            text = "Apply";
             break;
         case RenderMenuRow::fps_counter:
             on_off(config.fps_counter);
@@ -737,14 +737,14 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
         case RenderMenuRow::frame_generator:
             text = config.frame_generator ==
                            FrameGeneratorMode::off
-                       ? "OFF"
+                       ? "Off"
                    : config.frame_generator ==
                            FrameGeneratorMode::x2
-                       ? "2X"
+                       ? "2x"
                    : config.frame_generator ==
                            FrameGeneratorMode::automatic
-                       ? "AUTO"
-                       : "INVALID";
+                       ? "Auto"
+                       : "Invalid";
             break;
         case RenderMenuRow::temperature_display:
             on_off(config.temperature_display);
@@ -757,10 +757,10 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
             break;
         case RenderMenuRow::bubble_style: {
             static const char* const kStyleNames[] = {
-                "DEEP LENS", "INCLINED", "NEON CYAN", "SUNSET",
-                "FROSTED",   "DOUBLE RING", "GREEN DASH",
-                "PURPLE PINK", "LIGHT AMBER", "STRONG FRAME",
-                "SIMPLE"};
+                "Deep Lens", "Inclined", "Neon Cyan", "Sunset",
+                "Frosted",   "Double Ring", "Green Dash",
+                "Purple Pink", "Light Amber", "Strong Frame",
+                "Simple"};
             static_assert(sizeof(kStyleNames) /
                                   sizeof(kStyleNames[0]) ==
                               static_cast<std::size_t>(
@@ -771,29 +771,29 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
             text = style < sizeof(kStyleNames) /
                                sizeof(kStyleNames[0])
                        ? kStyleNames[style]
-                       : "INVALID";
+                       : "Invalid";
             break;
         }
         case RenderMenuRow::bubble_size: {
             const std::uint8_t percent_value =
                 bubble_size_percent(config.bubble_size_index);
             if (percent_value == 0) {
-                text = "INVALID";
+                text = "Invalid";
             } else {
                 percent(percent_value);
             }
             break;
         }
         case RenderMenuRow::themes: {
-            // Deniz's exact theme order (menu font is
-            // uppercase): Apple Glass, PS5 Clean, Neon
+            // Deniz's exact theme order: Apple Glass,
+            // PS5 Clean, Neon
             // Jelly, Carbon Pro, Aurora, Minimal White,
             // Cyber HUD, Sunset, Deep Lens, GoldHEN Dark.
             static const char* const kThemeNames[] = {
-                "APPLE GLASS", "PS5 CLEAN",   "NEON JELLY",
-                "CARBON PRO",  "AURORA",      "MINIMAL WHITE",
-                "CYBER HUD",   "SUNSET",      "DEEP LENS",
-                "GOLDHEN DARK"};
+                "Apple Glass", "PS5 Clean",   "Neon Jelly",
+                "Carbon Pro",  "Aurora",      "Minimal White",
+                "Cyber HUD",   "Sunset",      "Deep Lens",
+                "GoldHEN Dark"};
             static_assert(sizeof(kThemeNames) /
                                   sizeof(kThemeNames[0]) ==
                               static_cast<std::size_t>(
@@ -804,17 +804,17 @@ bool render_menu_row_value_text(const TitleRenderConfig& config,
             text = theme < sizeof(kThemeNames) /
                                sizeof(kThemeNames[0])
                        ? kThemeNames[theme]
-                       : "INVALID";
+                       : "Invalid";
             break;
         }
         case RenderMenuRow::reset_default:
-            text = "DEFAULT";
+            text = "Default";
             break;
         case RenderMenuRow::close:
-            text = "EXIT";
+            text = "Exit";
             break;
         case RenderMenuRow::count:
-            text = "INVALID";
+            text = "Invalid";
             break;
     }
     if (text == nullptr) return false;

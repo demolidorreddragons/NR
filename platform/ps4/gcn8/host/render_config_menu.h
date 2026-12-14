@@ -99,9 +99,9 @@ enum class MenuTheme : std::uint8_t {
     apple_glass = 0,    // 1 Apple Glass (light frosted)
     ps5_clean = 1,      // 2 PS5 Clean (white/blue)
     neon_jelly = 2,     // 3 Neon Jelly (purple/pink neon)
-    carbon_pro = 3,     // 4 Carbon Pro (default)
+    carbon_pro = 3,     // 4 Carbon Pro
     aurora = 4,         // 5 Aurora (deep green/teal)
-    minimal_white = 5,  // 6 Minimal White (white/black)
+    minimal_white = 5,  // 6 Minimal White (default)
     cyber_hud = 6,      // 7 Cyber HUD (black/cyan)
     sunset = 7,         // 8 Sunset (warm orange)
     deep_lens = 8,      // 9 Deep Lens (deep blue glass)
@@ -230,11 +230,12 @@ struct TitleRenderConfig {
     // lens style Deniz chose.
     BubbleStyle bubble_style = BubbleStyle::deep_lens;
     std::uint8_t bubble_size_index = kBubbleSizeDefaultIndex;
-    // Menu panel theme; universal default is Carbon Pro.
+    // Menu panel theme; universal default is Minimal White
+    // (Deniz order 2026-12-13).
     // Persisted with the profile, so the menu app (universal
     // title key) keeps the chosen theme across launches and
     // the in-game menu follows the title's saved theme.
-    MenuTheme menu_theme = MenuTheme::carbon_pro;
+    MenuTheme menu_theme = MenuTheme::minimal_white;
     // Master effects switch (Deniz spec 2026-12-13): OFF
     // disables every effect pass (enhance/neural/FG) while
     // the menu and FPS bubble keep working.
@@ -385,11 +386,12 @@ struct RenderMenuVerdict {
 };
 
 // Human-readable value of one menu row for the pending
-// config ("4X", "BALANCED", "UNLOCKED", "ON", "50%", "+10",
-// "85C", "DEEP LENS", "100%", "APPLY", "DEFAULT", "EXIT").
+// config ("4x", "Balanced", "Unlocked", "On", "50%", "+10",
+// "85C", "Deep Lens", "100%", "Apply", "Default", "Exit"),
+// mixed case like the reference card.
 // The raster draws this next to the label: a bare percent bar
 // cannot tell Desempenho from Equilibrado or Off from Auto.
-// Invalid enum values read "INVALID", never a guessed name.
+// Invalid enum values read "Invalid", never a guessed name.
 // Returns false (empty out) on a null/too-small buffer.
 bool render_menu_row_value_text(const TitleRenderConfig& config,
                                 RenderMenuRow row, char* out,

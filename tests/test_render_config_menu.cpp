@@ -87,7 +87,7 @@ int main() {
     assert(universal.temperature_alert_c ==
            kTemperatureAlertDefaultC);
     assert(universal.bubble_style == BubbleStyle::deep_lens);
-    assert(universal.menu_theme == MenuTheme::carbon_pro);
+    assert(universal.menu_theme == MenuTheme::minimal_white);
     assert(universal.bubble_size_index ==
            kBubbleSizeDefaultIndex);
     assert(bubble_size_percent(0) == 50 &&
@@ -331,7 +331,7 @@ int main() {
            BubbleStyle::deep_lens);
     assert(v.saved_config.bubble_size_index ==
            kBubbleSizeDefaultIndex);
-    assert(v.saved_config.menu_theme == MenuTheme::carbon_pro);
+    assert(v.saved_config.menu_theme == MenuTheme::minimal_white);
     // Reset removes the entry instead of persisting a copy of
     // the universal default.
     assert(menu_store.count == 0);
@@ -579,9 +579,9 @@ int main() {
             "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4\n";
         assert(render_config_store_deserialize(
             &fg_loaded, v6, sizeof(v6) - 1));
-        // Pre-theme config opens in the Carbon Pro default.
+        // Pre-theme config opens in the Minimal White default.
         assert(render_config_for_title(&fg_loaded, 42).menu_theme ==
-               MenuTheme::carbon_pro);
+               MenuTheme::minimal_white);
         const char bad_theme[] =
             "PNE_RENDER_CONFIG_V7\n"
             "42 4 1 1 1 50 100 50 0 0 0 0 100 1 1 2 1 85 0 4 10\n";
@@ -695,18 +695,18 @@ int main() {
                                               sizeof(buf)));
             return std::string(buf);
         };
-        assert(value(RenderMenuRow::multiplier) == "4X");
-        assert(value(RenderMenuRow::mode) == "BALANCED");
+        assert(value(RenderMenuRow::multiplier) == "4x");
+        assert(value(RenderMenuRow::mode) == "Balanced");
         vc.mode = RenderMode::performance;
-        assert(value(RenderMenuRow::mode) == "PERF");
+        assert(value(RenderMenuRow::mode) == "Perf");
         vc.mode = RenderMode::quality;
-        assert(value(RenderMenuRow::mode) == "QUALITY");
+        assert(value(RenderMenuRow::mode) == "Quality");
         assert(value(RenderMenuRow::fps_target) == "60");
         vc.fps_target = FpsTarget::unlocked;
-        assert(value(RenderMenuRow::fps_target) == "UNLOCKED");
-        assert(value(RenderMenuRow::dynamic_resolution) == "ON");
+        assert(value(RenderMenuRow::fps_target) == "Unlocked");
+        assert(value(RenderMenuRow::dynamic_resolution) == "On");
         vc.dynamic_resolution = false;
-        assert(value(RenderMenuRow::dynamic_resolution) == "OFF");
+        assert(value(RenderMenuRow::dynamic_resolution) == "Off");
         assert(value(RenderMenuRow::temporal_strength) == "50%");
         assert(value(RenderMenuRow::tile_budget) == "100%");
         vc.color_temperature = -30;
@@ -714,16 +714,16 @@ int main() {
         vc.color_temperature = 20;
         assert(value(RenderMenuRow::color_temperature) == "+20");
         assert(value(RenderMenuRow::image_enhance_preset) ==
-               "APPLY");
-        assert(value(RenderMenuRow::frame_generator) == "AUTO");
+               "Apply");
+        assert(value(RenderMenuRow::frame_generator) == "Auto");
         vc.frame_generator = FrameGeneratorMode::x2;
-        assert(value(RenderMenuRow::frame_generator) == "2X");
+        assert(value(RenderMenuRow::frame_generator) == "2x");
         vc.frame_generator = FrameGeneratorMode::off;
-        assert(value(RenderMenuRow::frame_generator) == "OFF");
+        assert(value(RenderMenuRow::frame_generator) == "Off");
         assert(value(RenderMenuRow::temperature_alert) == "85C");
-        assert(value(RenderMenuRow::bubble_style) == "DEEP LENS");
+        assert(value(RenderMenuRow::bubble_style) == "Deep Lens");
         vc.bubble_style = BubbleStyle::simple;
-        assert(value(RenderMenuRow::bubble_style) == "SIMPLE");
+        assert(value(RenderMenuRow::bubble_style) == "Simple");
         assert(value(RenderMenuRow::bubble_size) == "100%");
         vc.bubble_size_index = 9;
         assert(value(RenderMenuRow::bubble_size) == "200%");
@@ -731,10 +731,10 @@ int main() {
         // uppercase); Carbon Pro (4th) is the default.
         {
             static const char* const kExactThemes[] = {
-                "APPLE GLASS", "PS5 CLEAN", "NEON JELLY",
-                "CARBON PRO", "AURORA", "MINIMAL WHITE",
-                "CYBER HUD", "SUNSET", "DEEP LENS",
-                "GOLDHEN DARK"};
+                "Apple Glass", "PS5 Clean", "Neon Jelly",
+                "Carbon Pro", "Aurora", "Minimal White",
+                "Cyber HUD", "Sunset", "Deep Lens",
+                "GoldHEN Dark"};
             for (int i = 0; i < 10; ++i) {
                 vc.menu_theme = static_cast<MenuTheme>(i);
                 assert(value(RenderMenuRow::themes) ==
@@ -742,19 +742,19 @@ int main() {
             }
             assert(static_cast<int>(MenuTheme::carbon_pro) == 3);
             assert(universal_default_render_config(1).menu_theme ==
-                   MenuTheme::carbon_pro);
+                   MenuTheme::minimal_white);
         }
         vc.menu_theme = MenuTheme::carbon_pro;
-        assert(value(RenderMenuRow::themes) == "CARBON PRO");
-        assert(value(RenderMenuRow::reset_default) == "DEFAULT");
-        assert(value(RenderMenuRow::close) == "EXIT");
+        assert(value(RenderMenuRow::themes) == "Carbon Pro");
+        assert(value(RenderMenuRow::reset_default) == "Default");
+        assert(value(RenderMenuRow::close) == "Exit");
         // Invalid values never get a guessed name.
         vc.mode = static_cast<RenderMode>(9);
-        assert(value(RenderMenuRow::mode) == "INVALID");
+        assert(value(RenderMenuRow::mode) == "Invalid");
         vc.bubble_size_index = 42;
-        assert(value(RenderMenuRow::bubble_size) == "INVALID");
+        assert(value(RenderMenuRow::bubble_size) == "Invalid");
         vc.menu_theme = static_cast<MenuTheme>(10);
-        assert(value(RenderMenuRow::themes) == "INVALID");
+        assert(value(RenderMenuRow::themes) == "Invalid");
         vc.menu_theme = MenuTheme::carbon_pro;
         char tiny[3];
         vc.mode = RenderMode::balanced;
@@ -763,14 +763,14 @@ int main() {
         assert(!render_menu_row_value_text(
             vc, RenderMenuRow::multiplier, nullptr, 24));
     }
-    // Themes submenu: Carbon Pro default, live preview,
+    // Themes submenu: Minimal White default, live preview,
     // back discards, confirm saves (persisted, no cache
     // flush for a theme-only change), cursor wraps.
     {
         RenderConfigStore theme_store;
         RenderMenuState tm;
         assert(render_menu_open(&tm, &theme_store, 7));
-        assert(tm.pending.menu_theme == MenuTheme::carbon_pro);
+        assert(tm.pending.menu_theme == MenuTheme::minimal_white);
         assert(!tm.themes_open);
         for (int i = 0;
              i < static_cast<int>(RenderMenuRow::themes); ++i) {
@@ -781,25 +781,25 @@ int main() {
         // Left/right on the row do not change the theme.
         v = render_menu_update(&tm, &theme_store,
                                RenderMenuAction::right);
-        assert(v.pending.menu_theme == MenuTheme::carbon_pro);
+        assert(v.pending.menu_theme == MenuTheme::minimal_white);
         v = render_menu_update(&tm, &theme_store,
                                RenderMenuAction::confirm);
         assert(tm.themes_open && v.open && !v.saved);
-        // Down from Carbon Pro (4th) previews Aurora (5th).
-        assert(tm.theme_cursor == 3);
+        // Down from Minimal White (6th) previews Cyber HUD (7th).
+        assert(tm.theme_cursor == 5);
         v = render_menu_update(&tm, &theme_store,
                                RenderMenuAction::down);
-        assert(v.pending.menu_theme == MenuTheme::aurora);
+        assert(v.pending.menu_theme == MenuTheme::cyber_hud);
         assert(!v.saved);  // preview only
         v = render_menu_update(&tm, &theme_store,
                                RenderMenuAction::back);
         assert(!tm.themes_open && v.open);
-        assert(v.pending.menu_theme == MenuTheme::carbon_pro);
+        assert(v.pending.menu_theme == MenuTheme::minimal_white);
         // Reopen, walk up past the first theme (wrap) to
         // the last theme, GoldHEN Dark, and confirm saves.
         render_menu_update(&tm, &theme_store,
                            RenderMenuAction::confirm);
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 6; ++i) {
             v = render_menu_update(&tm, &theme_store,
                                    RenderMenuAction::up);
         }
