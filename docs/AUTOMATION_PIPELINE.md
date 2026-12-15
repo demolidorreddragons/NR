@@ -89,3 +89,22 @@ transfer without Deniz.
 - Tests: `tests/test_launch_screenshot.cpp` (request parse, param
   size, surface qualification) + `tools/tests/test_launch_screenshot.py`
   (dry-run gates, BMP roundtrip, offset origins, meta parse).
+
+## RPI install HTTP 500 (2026-12-15) — diagnóstico e correção
+
+Run nr-dev-cycle #2: transferência FTP/readback e uninstall OK;
+`POST /api/install` respondeu HTTP 500 e o traceback descartou o
+corpo. Payload conferido contra a doc do NextGen
+(AldySan/ps4_remote_pkg_installer_nextgen docs/API.md): o formato
+legacy `{"type":"direct","packages":[url]}` está correto; HTTP 500
+= falha de validação/parâmetro com `{"status":"fail","error":...}`,
+BGFT retorna 200 com error_code. Defeitos nossos encontrados:
+(1) `post()` levantava HTTPError e perdia a mensagem do servidor;
+(2) o servidor do pkg usava SimpleHTTPRequestHandler, que ignora
+Range (sempre 200 corpo inteiro) apesar do comentário "Range-
+capable" — BGFT/RPI buscam header/peças com Range. Correção:
+servidor com Range 206/Content-Range/HEAD e log de requests
+(mostra se o PS4 alcançou o runner — firewall vs payload),
+preflight da URL servida (206 + magic \x7fCNT) antes do POST,
+corpo do erro e `/api/v2/logs` impressos em falha. Sem repetir
+install até esta correção mergear e o dry-run passar.

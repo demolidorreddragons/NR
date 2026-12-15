@@ -5,37 +5,116 @@ Safety: dry-run by default. Mutating steps require --execute AND
 env NR_AUTOMATION_CONFIRM=<step> (install|uninstall) matching the step,
 so a workflow dispatch alone can never install without explicit input.
 """
-import argparse, ftplib, hashlib, http.server, io, json, os, re, socket, struct, sys, threading, time, urllib.request
+import argparse, ftplib, hashlib, http.server, io, json, os, re, socket, struct, sys, threading, time, urllib.error, urllib.request
 
 PS4_IP = os.environ.get("PS4_IP", "192.168.0.17")
 TITLE_ID = "PNEU00001"
 
+def _parse_body(raw):
+    # NextGen legacy errors can carry unquoted hex numbers
+    # (error_code: 0x80990088); keep the raw text if strict JSON fails.
+    try:
+        return json.loads(raw or b"{}")
+    except ValueError:
+        return {"raw": (raw or b"").decode(errors="replace")}
+
 def post(path, payload, ip=PS4_IP, timeout=15):
+    """POST JSON; HTTP errors return (status, body) instead of raising.
+
+    RPI NextGen answers parameter/validation failures with HTTP 500
+    and {"status":"fail","error":"<message>"} -- discarding that body
+    (the 2026-12-15 install failure) hides the actual reason.
+    """
     req = urllib.request.Request(f"http://{ip}:12800{path}",
         data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, json.loads(r.read() or b"{}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, _parse_body(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, _parse_body(e.read())
 
 def get(path, ip=PS4_IP, timeout=10):
-    with urllib.request.urlopen(f"http://{ip}:12800{path}", timeout=timeout) as r:
-        return r.status, r.read().decode(errors="replace")
+    try:
+        with urllib.request.urlopen(f"http://{ip}:12800{path}", timeout=timeout) as r:
+            return r.status, r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
 
 def is_exists(ip=PS4_IP):
     return post("/api/is_exists", {"title_id": TITLE_ID}, ip)
 
 def serve_pkg(pkg_path, port=18080):
-    """Range-capable static server for exactly one pkg file."""
-    directory, name = os.path.split(os.path.abspath(pkg_path))
-    class H(http.server.SimpleHTTPRequestHandler):
-        def __init__(self, *a, **k): super().__init__(*a, directory=directory, **k)
+    """Range-capable server for exactly one pkg file.
+
+    SimpleHTTPRequestHandler ignores Range (always 200 full body);
+    BGFT/RPI fetch the pkg header and pieces with Range requests,
+    so answer 206/Content-Range properly, plus HEAD. Every request
+    is logged (method, range, status) so a failed install shows
+    whether the PS4 ever reached this server (firewall vs payload).
+    """
+    pkg_path = os.path.abspath(pkg_path)
+    name = os.path.basename(pkg_path)
+    size = os.path.getsize(pkg_path)
+    requests = []
+    class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a): pass
-        def do_GET(self):
-            if self.path.lstrip("/") != name:
+        def _serve(self, head_only):
+            if self.path.lstrip("/").split("?")[0] != name:
+                requests.append((self.command, self.headers.get("Range"), 404))
                 self.send_error(404); return
-            super().do_GET()
+            start, end, status = 0, size - 1, 200
+            rng = self.headers.get("Range", "")
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else size - 1
+                else:  # suffix range
+                    start = max(0, size - int(m.group(2)))
+                if start >= size or end < start:
+                    requests.append((self.command, rng, 416))
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers(); return
+                end = min(end, size - 1); status = 206
+            length = end - start + 1
+            requests.append((self.command, rng or None, status))
+            print(f"NR_SERVE {self.command} range={rng or '-'} status={status} bytes={length}", flush=True)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            if head_only:
+                return
+            with open(pkg_path, "rb") as f:
+                f.seek(start); remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(262144, remaining))
+                    if not chunk: break
+                    self.wfile.write(chunk); remaining -= len(chunk)
+        def do_GET(self): self._serve(False)
+        def do_HEAD(self): self._serve(True)
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), H)
+    srv.requests = requests
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, name
+
+def preflight_pkg_url(url):
+    """Fetch the first KiB of our own served URL with a Range request.
+
+    Proves the server answers 206 and the pkg magic is intact before
+    asking RPI to install; a failure here is local, not RPI's.
+    """
+    req = urllib.request.Request(url, headers={"Range": "bytes=0-1023"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        head = r.read()
+        magic_ok = head[:4] == b"\x7fCNT"
+        print(f"NR_INSTALL preflight status={r.status} "
+              f"content_range={r.headers.get('Content-Range')} magic_ok={magic_ok}")
+        return r.status == 206 and magic_ok
 
 def local_ip_toward(ip):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -51,8 +130,18 @@ def install(pkg_path, ip=PS4_IP, execute=False):
     srv, name = serve_pkg(pkg_path)
     try:
         url = f"http://{local_ip_toward(ip)}:18080/{name}"
+        print(f"NR_INSTALL url={url}")
+        if not preflight_pkg_url(url):
+            sys.exit("install preflight failed: served pkg URL does not "
+                     "answer Range 206 with pkg magic; not calling RPI")
         status, body = post("/api/install", {"type": "direct", "packages": [url]}, ip)
         print(f"NR_INSTALL status={status} body={body}")
+        print(f"NR_SERVE requests={srv.requests}")
+        if status != 200 or str(body.get("status", "")).lower() == "fail":
+            # NextGen v2 logs name the server-side reason.
+            print(f"NR_INSTALL rpi_logs={get('/api/v2/logs', ip)}")
+            sys.exit(f"RPI install failed status={status} body={body} "
+                     f"serve_requests={srv.requests}")
         task_id = body.get("task_id")
         deadline = time.time() + 600
         while task_id is not None and time.time() < deadline:
