@@ -75,8 +75,11 @@ assert "g_gpu_display_opt_in = ATOMIC_VAR_INIT(0)" in src
 assert "gpu_display_read_opt_in" in src
 assert src.count("sceGnmSubmitDone()") == 0
 assert "pre_submit" in src
-assert "CacheLock cache_lock(true)" in bridge
-assert "cache_busy" in bridge
+# 0.28: blocking cache lock, no budget/latch/cache_busy
+# refusal can zero drawing (device 0.27 written=0 forever).
+assert "CacheLock cache_lock(true)" not in draw_fn  # prebuild yields, draw blocks
+assert '"cache_busy"' not in bridge
+assert "menu_cpu_disabled = true" not in bridge
 assert "layout_plan_locked" in bridge
 assert "session_epoch" in bridge
 unload = src[src.index("plugin_unload(s32"):]
@@ -94,5 +97,10 @@ assert "fail-visible fallback" in bridge
 budget = (root / "overlay_budget.h").read_text()
 assert "menu_uncalibrated_first_session" not in budget
 assert "menu_pending_below_2" not in budget
+for gone in ("menu_cpu_disabled_session", "bubble_budget_exceeded",
+             "menu_budget_exceeded", "menu_deadline_missed",
+             "bubble_deadline_missed", "bubble_pending_zero",
+             "menu_pending_zero"):
+    assert gone not in budget, gone
 
 print("bubble proof contract PASS")
