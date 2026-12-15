@@ -1,6 +1,39 @@
-import os, sys, tempfile, unittest
+import io, os, sys, tempfile, unittest, urllib.error, urllib.request
+from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "automation"))
 import nr_cycle
+
+class TestRpiInstallFix(unittest.TestCase):
+    def _pkg(self):
+        with tempfile.NamedTemporaryFile(suffix=".pkg", delete=False) as f:
+            f.write(b"\x7fCNT" + bytes(range(256)) * 20); return f.name
+    def test_serve_pkg_range_and_head(self):
+        path = self._pkg(); srv, name = nr_cycle.serve_pkg(path, port=0)
+        try:
+            port = srv.server_address[1]
+            url = f"http://127.0.0.1:{port}/{name}"
+            self.assertTrue(nr_cycle.preflight_pkg_url(url))
+            req = urllib.request.Request(url, headers={"Range": "bytes=100-199"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(r.status, 206)
+                self.assertEqual(len(r.read()), 100)
+                self.assertTrue(r.headers["Content-Range"].startswith("bytes 100-199/"))
+            req = urllib.request.Request(url, method="HEAD")
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(int(r.headers["Content-Length"]), os.path.getsize(path))
+        finally:
+            srv.shutdown()
+    def test_post_returns_http500_body(self):
+        body = b'{"status":"fail","error":"cannot fetch package"}'
+        err = urllib.error.HTTPError("http://x/api/install", 500, "ISE", {}, io.BytesIO(body))
+        with mock.patch.object(nr_cycle.urllib.request, "urlopen", side_effect=err):
+            status, parsed = nr_cycle.post("/api/install", {"type": "direct", "packages": []})
+        self.assertEqual(status, 500)
+        self.assertEqual(parsed["error"], "cannot fetch package")
+    def test_parse_body_unquoted_hex(self):
+        parsed = nr_cycle._parse_body(b'{ "status": "fail", "error_code": 0x80990088 }')
+        self.assertIn("0x80990088", parsed["raw"])
 
 class TestCycle(unittest.TestCase):
     def test_install_dry_run_never_posts(self):
