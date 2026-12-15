@@ -1,0 +1,31 @@
+name: NR RPI probe (read-only, no install)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: [self-hosted, Windows, X64, ps4-lan]
+    steps:
+      - name: Probe RPI port 12800 is_exists (read-only)
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          PS4_IP: ${{ vars.PS4_IP }}
+        run: |
+          $ip = if ($env:PS4_IP) { $env:PS4_IP } else { "192.168.0.17" }
+          Write-Host "RPI_PROBE target=$ip`:12800"
+          $tcp = Test-NetConnection $ip -Port 12800 -WarningAction SilentlyContinue
+          Write-Host "RPI_TCP open=$($tcp.TcpTestSucceeded)"
+          try {
+            $body = '{"title_id":"PNEU00001"}'
+            $r = Invoke-WebRequest -Uri "http://$ip`:12800/api/is_exists" -Method Post -Body $body -ContentType "application/json" -TimeoutSec 10 -UseBasicParsing
+            Write-Host "RPI_IS_EXISTS status=$($r.StatusCode) body=$($r.Content)"
+          } catch {
+            Write-Host "RPI_IS_EXISTS error=$($_.Exception.Message)"
+            if ($_.Exception.Response) { Write-Host "RPI_IS_EXISTS http=$([int]$_.Exception.Response.StatusCode)" }
+          }
+          try {
+            $r2 = Invoke-WebRequest -Uri "http://$ip`:12800/" -Method Get -TimeoutSec 10 -UseBasicParsing
+            Write-Host "RPI_GET_ROOT status=$($r2.StatusCode) len=$($r2.Content.Length)"
+          } catch { Write-Host "RPI_GET_ROOT error=$($_.Exception.Message)" }
+          Write-Host "RPI_PROBE_DONE no_install=true"
