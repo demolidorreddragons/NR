@@ -35,5 +35,33 @@ para nunca transferir HTML de erro disfarçado de pacote.
   2026-12-14 e confirmou a transferência em 2026-12-15.
 
 ## Estado
-- Sem prova no console até o run terminar com
-  `RPI_TRANSFER_READBACK_VERIFIED` e o Deniz instalar/abrir o app.
+- Transferência confirmada 2026-12-15: run 49533563293, fonte
+  `brewology-nextgen` (GameBrew falhou: 7z ausente no runner),
+  `/data/pkg/remote_pkg_installer.pkg`, 6619136 bytes,
+  SHA-256 `b5056590f8c114335d06477a4833503507a38aaeef1550a0b0672ea5fb13f057`,
+  readback verificado, sem instalação.
+- Deniz instalou o RPI e confirmou aberto em primeiro plano em
+  2026-12-15 ~09:03 -03.
+- Sonda somente leitura da porta 12800: workflow `nr-rpi-probe.yml`
+  (TCP + POST `/api/is_exists` + GET `/`, sem instalar). Resultado do run
+  deve ser registrado aqui quando executado.
+
+## Automação restante (plano, sem instalar nada no console ainda)
+1. **Runner como serviço (Windows):** reconfigurar o runner `ps4-lan`
+   (`C:\actions-runner`) com `config.cmd --runasservice` (conta do Deniz,
+   para manter acesso à LAN/ferramentas) — exige token de registro novo e
+   janela admin no PC; depois `Get-Service actions.runner.*` deve mostrar
+   Running sem janela aberta. Não executar sem o Deniz presente no PC.
+2. **Entrada remota:** Control4Free (payload GoldHEN, porta 4264,
+   `scePadVirtualDevice*`, DS4 virtual inclusive na home) é a opção
+   pesquisada para abrir jogo e apertar Cima+X sem controle físico;
+   alternativa GODsend PS4 (FTP 2121 + RPI 12800 + Control4Free 4264).
+   Requer instalar payload/app novo no console — só com autorização.
+3. **Screenshot automática:** opções: (a) captura interna do próprio
+   plugin NR (framebuffer já mapeado, salvar BMP/PNG via FTP) — sem
+   homebrew novo, prova menu/bolinha nos pixels; (b) Remote Play/chiaki
+   no PC (exige conta/registro); (c) placa de captura HDMI no PC.
+   Recomendado (a) primeiro.
+4. **Ciclo completo:** RPI 12800 instala -> klog 3232 confirma plugin ->
+   entrada remota abre jogo/Cima+X -> screenshot interna + log -> relatório.
+   Prova na tela do Deniz continua sendo a confirmação final.
