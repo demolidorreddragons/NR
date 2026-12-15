@@ -33,22 +33,22 @@ int main() {
   assert(!pne_overlay_event_stale(16000, 33333));
   assert(pne_overlay_event_stale(17000, 33333));
   assert(!pne_overlay_event_stale(999999, 0));  // unjudged
-  // 0.26: uncalibrated session 1 is bubble-only; session 2
-  // draws only the capped calibration slice, never the
-  // whole panel RMW.
+  // 0.27: FIRST session, uncalibrated, draws the WHOLE
+  // menu (0.26 bubble-only/slice gates + stale gate meant
+  // nothing ever drew on device).
   {
     auto in = base_input(&bubble, &menu);
     in.session = 1;
     auto d = pne_overlay_decide(&in);
-    assert(d.draw_bubble && !d.draw_menu &&
-           !d.draw_menu_slice);
-    assert(std::strcmp(d.menu_blocker,
-                       "menu_uncalibrated_first_session") == 0);
-    in.session = 2;
-    d = pne_overlay_decide(&in);
-    assert(d.draw_bubble && !d.draw_menu && d.draw_menu_slice);
-    assert(d.menu_slice_est_us < d.menu_est_us);
-    assert(PNE_OVERLAY_MENU_SLICE_PX < in.menu_alpha_px);
+    assert(d.draw_bubble && d.draw_menu && !d.draw_menu_slice);
+    assert(std::strcmp(d.menu_blocker, "none") == 0);
+    // pending=1 still draws (queued target exists).
+    in.pending = 1;
+    in.deadline_us = in.now_us + 33000;
+    assert(pne_overlay_decide(&in).draw_menu);
+    // Unknown deadline no longer refuses the menu.
+    in.deadline_us = 0;
+    assert(pne_overlay_decide(&in).draw_menu);
   }
   // Calibrated cheap menu draws whole inside budget+deadline.
   {
@@ -77,13 +77,14 @@ int main() {
   for (int variant = 0; variant < 5; ++variant) {
     auto in = base_input(&bubble, &menu);
     if (variant == 0) in.menu_cache_ready = 0;
-    if (variant == 1) in.pending = 1;  // menu mitigation
+    if (variant == 1) in.pending = 0;  // no queued target
     if (variant == 2) in.menu_cpu_disabled = 1;
-    if (variant == 3) in.deadline_us = 0;
+    if (variant == 3) in.menu_open = 0;
     if (variant == 4) in.deadline_us = in.now_us + 2000;
     auto d = pne_overlay_decide(&in);
     assert(!d.draw_menu);
-    assert(d.draw_bubble);
+    // pending=0 has no queued target for either.
+    assert(d.draw_bubble == (variant != 1));
     assert(std::strcmp(d.menu_blocker, "none") != 0);
   }
   // Bubble failures never skip the menu.
@@ -91,7 +92,7 @@ int main() {
     auto in = base_input(&bubble, &menu);
     in.bubble_cache_ready = 0;
     auto d = pne_overlay_decide(&in);
-    assert(!d.draw_bubble && d.draw_menu_slice);
+    assert(!d.draw_bubble && d.draw_menu);
   }
   // pending==0: no queued target for either (never scanout).
   {
@@ -138,8 +139,8 @@ int main() {
     assert(after >= 2000 && after <= 2600);  // +25% margin
   }
   // Blown budget / missed deadline latches session disable.
-  assert(pne_overlay_menu_budget_blown(9000, 0, 0));
-  assert(!pne_overlay_menu_budget_blown(7000, 100, 200));
+  assert(pne_overlay_menu_budget_blown(17000, 0, 0));
+  assert(!pne_overlay_menu_budget_blown(15000, 100, 200));
   assert(pne_overlay_menu_budget_blown(100, 300, 200));
   return 0;
 }

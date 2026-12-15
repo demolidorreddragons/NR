@@ -86,4 +86,13 @@ assert "pne_got_segment_patchable" in src
 assert "pad_got_rollback(attempted" in src
 assert "restored != g_pad_got_count" in src
 
+# 0.27 draw contracts: stale age never gates targets,
+# inline build on cache miss, first-session whole menu.
+assert "ready && !event_stale" not in src
+assert "const int32_t target_count = ready" in src
+assert "fail-visible fallback" in bridge
+budget = (root / "overlay_budget.h").read_text()
+assert "menu_uncalibrated_first_session" not in budget
+assert "menu_pending_below_2" not in budget
+
 print("bubble proof contract PASS")
