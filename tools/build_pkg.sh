@@ -23,7 +23,7 @@ OUT="$ROOT/dist/pkg"
 TOOLS="$OO_PS4_TOOLCHAIN/bin/linux"
 PKGTOOL="${PKGTOOL_CORE:-$TOOLS/PkgTool.Core}"
 TITLE_ID="PNEU00001"
-APP_VERSION="${APP_VERSION:-01.23}"
+APP_VERSION="${APP_VERSION:-01.24}"
 if [[ ! "$APP_VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
   echo "APP_VERSION must use Sony XX.YY format (for example 01.01)." >&2
   exit 1
@@ -34,11 +34,11 @@ fi
 # docs/PKG_INSTALLER.md). A menu PKG must be strictly newer
 # than both, so a rebuilt PKG never reuses a claimed version.
 APP_VERSION_NUM=$((10#${APP_VERSION%.*} * 100 + 10#${APP_VERSION#*.}))
-if [[ "$APP_VERSION_NUM" -le 122 ]]; then
-  echo "APP_VERSION $APP_VERSION is not newer than PKG 027 01.22; refusing to build a downgrade/same-version full-base PKG." >&2
+if [[ "$APP_VERSION_NUM" -le 123 ]]; then
+  echo "APP_VERSION $APP_VERSION is not newer than PKG 028 01.23; refusing to build a downgrade/same-version full-base PKG." >&2
   exit 1
 fi
-echo "APP_VERSION: $APP_VERSION (PKG 027 claimed 01.22)"
+echo "APP_VERSION: $APP_VERSION (PKG 028 claimed 01.23)"
 CONTENT_ID="IV0000-PNEU00001_00-PS4NEURALENG0000"
 # Release number is embedded in the user-facing PKG filename and preserved by the PS4 bridge.
 # The bridge clears its persistent workspace before downloading this build's artifact.
@@ -47,14 +47,14 @@ if [[ ! "$PKG_NUMBER" =~ ^[0-9]{3,}$ ]]; then
   echo "PKG_BUILD_NUMBER must contain at least three digits." >&2
   exit 1
 fi
-# Single source for the user-facing identity: PKG 028 is
-# DLSZIKA experimental 0.28, file DLSZIKA-experimental-0.28.pkg.
+# Single source for the user-facing identity: PKG 029 is
+# DLSZIKA experimental 0.29, file DLSZIKA-experimental-0.29.pkg.
 # QA and staging derive the same name from PKG_BUILD_NUMBER.
 PKG_NUMBER_INT=$((10#$PKG_NUMBER))
 EXPERIMENTAL_VERSION="$(printf '%d.%02d' $((PKG_NUMBER_INT / 100)) $((PKG_NUMBER_INT % 100)))"
 PKG_FILENAME="DLSZIKA-experimental-${EXPERIMENTAL_VERSION}.pkg"
 # APP_VER must move with PKG_BUILD_NUMBER (016/01.11 ...
-# 028/01.23, docs/PKG_INSTALLER.md): bumping only the PKG
+# 029/01.24, docs/PKG_INSTALLER.md): bumping only the PKG
 # number would rebuild the claimed APP_VER with new bytes
 # and the console refuses the same-version overwrite.
 # A claimed APP_VER is skipped by bumping both numbers.
