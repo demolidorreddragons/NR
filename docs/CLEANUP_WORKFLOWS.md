@@ -11,3 +11,5 @@ host-tests, build-gcn8-compute-shaders, nr-dev-cycle, nr-klog-read, nr-rpi-probe
 
 ## Restante a remover em lote único
 One-off numerados/históricos e discovery já cumpridos listados no inventário (ps4-*-003..010, archive duplicados, inspect/audit duplicados, nr-model-inventory, nr-dlszika-semantics-discovery, nr-reference-dump-route, ps4-remote-probe, ps4-rpi-reinstall-021 etc.). Remoção via conector é 1 aprovação por arquivo; lote restante deve ir em commit único via navegador para não inundar cartões.
+
+Correção CI: o contrato antigo do nr-stage-audited-export virou contrato de limpeza (workflows removidos não podem reaparecer), mesmo arquivo de teste executado pelo host-tests.
