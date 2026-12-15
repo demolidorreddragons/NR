@@ -52,3 +52,33 @@ Do not change while a cycle is queued.
 - Control4Free on FW 14.02 unproven; payload install needs authorization.
 - Screenshot internal capture not implemented.
 - Merge queue (#205 0.28, #206, #209, #210) waits Deniz; automation first.
+
+## Launch game + internal screenshot (2026-12-15, this change)
+- Launch (app route first, no third-party payload): `nr_cycle.py launch
+  CUSA34384` dry-runs; `--execute` + `NR_AUTOMATION_CONFIRM=launch`
+  FTP-writes `NR_LAUNCH_V1 <TITLE>` to
+  `/data/GoldHEN/nr_launch_request.txt`. On open, before the menu, the
+  NR app consumes (unlinks) the request and launches the title via
+  runtime-resolved `sceSystemServiceLaunchApp` (fallback
+  `sceLncUtilLaunchApp`) from libSceSystemService, 24-byte PS4
+  `LncAppParam`, foreground user via libSceUserService. No new direct
+  eboot import. Failure logs `launch title=… rc=…` to the install log
+  and opens the menu (fail-closed). NOT device-proven: a sandboxed app
+  may be refused by LNC IPC; first console proof reads that rc line.
+  Someone still opens the NR app once (RPI installs, it cannot launch);
+  Control4Free remains the remote-input reserve for Up+X.
+- Screenshot (internal): `nr_cycle.py screenshot` dry-runs; execute +
+  confirm FTP-writes `NR_SCREENSHOT_V1` to
+  `/data/GoldHEN/nr_screenshot_request.txt`. Plugin input thread polls
+  (~50 ms), consumes it, arms the flip thread (overlay stays off);
+  flip thread copies the displayed surface raw once; writer thread
+  dumps `/data/GoldHEN/nr_screenshot.raw` then `.meta` (meta last =
+  whole dump). Host pulls both via FTP and de-tiles to BMP
+  (`raw_to_bmp`, offset math mirrors `display_overlay.cpp`, base vs
+  Neo by smoothness score, linear identity). `convert` does the same
+  offline. Unqualified format/tiling/geometry captures nothing.
+  NOT device-proven yet; proves what the plugin buffer holds, not the
+  whole system screen.
+- Tests: `tests/test_launch_screenshot.cpp` (request parse, param
+  size, surface qualification) + `tools/tests/test_launch_screenshot.py`
+  (dry-run gates, BMP roundtrip, offset origins, meta parse).

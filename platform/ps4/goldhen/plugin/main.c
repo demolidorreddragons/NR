@@ -6,6 +6,7 @@
 #include <Common.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -37,6 +38,7 @@
 #include "fg_pipeline.h"
 #include "fg_submit_history.h"
 #include "overlay_budget.h"
+#include "screenshot_request.h"
 #include "fg_pair_coherence.h"
 #include "nr_runtime_bridge.h"
 #include "pad_suppress.h"
@@ -2229,6 +2231,75 @@ static void log_export_status_once(void) {
 // Fail-closed: no resolved AddFlipEvent, no equeue, or a
 // rejected registration means no bubble draw at all --
 // never a fallback to the tearing submit-hook write.
+
+/* Internal screenshot (docs/AUTOMATION_PIPELINE.md): input thread
+   polls the exact-token request file; flip thread copies the
+   displayed surface raw once; writer thread dumps raw+meta to
+   /data/GoldHEN/ for FTP pull + host de-tile. Fail-closed: any
+   unqualified surface/allocation/write logs and captures nothing.
+   Meta is written last: its presence means the raw dump is whole. */
+static atomic_bool g_screenshot_pending = ATOMIC_VAR_INIT(false);
+typedef struct PneScreenshotJob {
+ void *raw; uint64_t bytes;
+ int32_t format, tiling; uint32_t width, height, pitch;
+} PneScreenshotJob;
+static void *screenshot_writer(void *arg) {
+ PneScreenshotJob *job = (PneScreenshotJob *)arg;
+ FILE *f = fopen(PNE_SCREENSHOT_RAW_PATH, "wb");
+ size_t wrote = f ? fwrite(job->raw, 1, (size_t)job->bytes, f) : 0;
+ if (f) fclose(f);
+ if (wrote == (size_t)job->bytes) {
+  FILE *m = fopen(PNE_SCREENSHOT_META_PATH, "wb");
+  if (m) {
+   fprintf(m, "format=0x%08x tiling=%d width=%u height=%u "
+    "pitch=%u bytes=%llu\n", (uint32_t)job->format, job->tiling,
+    job->width, job->height, job->pitch,
+    (unsigned long long)job->bytes);
+   fclose(m);
+  }
+  final_printf("screenshot done bytes=%llu %ux%u pitch=%u "
+   "tiling=%d format=0x%08x\n", (unsigned long long)job->bytes,
+   job->width, job->height, job->pitch, job->tiling,
+   (uint32_t)job->format);
+ } else {
+  final_printf("screenshot failed wrote=%llu of %llu\n",
+   (unsigned long long)wrote, (unsigned long long)job->bytes);
+ }
+ free(job->raw); free(job);
+ return NULL;
+}
+static void screenshot_maybe_capture(const PneDispSnapshot *disp,
+                                     int32_t rel) {
+ if (!atomic_exchange(&g_screenshot_pending, false)) return;
+ uint64_t bytes = pne_screenshot_surface_bytes(
+  disp->attr.pixelFormat, disp->attr.tilingMode, disp->attr.width,
+  disp->attr.height, disp->attr.pitchInPixel);
+ if (!bytes || rel < 0 || !disp->buffers[rel]) {
+  final_printf("screenshot refused unqualified surface\n");
+  return;
+ }
+ PneScreenshotJob *job = (PneScreenshotJob *)malloc(sizeof(*job));
+ if (!job) { final_printf("screenshot refused alloc\n"); return; }
+ job->raw = malloc((size_t)bytes);
+ if (!job->raw) {
+  free(job); final_printf("screenshot refused alloc raw\n"); return;
+ }
+ memcpy(job->raw, disp->buffers[rel], (size_t)bytes);
+ job->bytes = bytes; job->format = disp->attr.pixelFormat;
+ job->tiling = disp->attr.tilingMode; job->width = disp->attr.width;
+ job->height = disp->attr.height; job->pitch = disp->attr.pitchInPixel;
+ OrbisPthread writer;
+ if (scePthreadCreate(&writer, NULL, screenshot_writer, job,
+                      "pne_shot") != 0) {
+  final_printf("screenshot refused writer thread\n");
+  free(job->raw); free(job);
+ }
+}
+/* Input-thread poll (~50 ms cadence): exact token only. Arms the
+   flip thread the same way the toggle does, so capture works
+   without Cima+X; overlay itself stays off. */
+static void screenshot_poll_request(void);
+
 static void *flip_event_thread(void *arg) {
  (void)arg;
  OrbisKernelEqueue queue = 0;
@@ -2695,6 +2766,7 @@ static void *flip_event_thread(void *arg) {
   // 0.21: 941124 px / 6.8ms into every pending buffer on
   // every flip).
   pne_nr_runtime_overlay_buffer_displayed(disp.buffers[rel]);
+  screenshot_maybe_capture(&disp, rel);
   // Scanout evidence: 30 consecutive flip events whose
   // status currentBuffer is inside this registration.
   (void)pne_bubble_scanout_add_current(&scanout,
@@ -3797,6 +3869,23 @@ static void ensure_flip_thread(void) {
   g_flip_thread_started = true;
  else
   final_printf("flip_event thread failed; bubble off\n");
+}
+
+static void screenshot_poll_request(void) {
+ if (atomic_load(&g_screenshot_pending)) return;
+ FILE *f = fopen(PNE_SCREENSHOT_REQUEST_PATH, "rb");
+ if (!f) return;
+ char buf[64] = {0};
+ size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+ fclose(f);
+ remove(PNE_SCREENSHOT_REQUEST_PATH); /* consume: never loop */
+ if (n && pne_screenshot_request_valid(buf)) {
+  final_printf("screenshot request accepted\n");
+  ensure_flip_thread();
+  atomic_store(&g_screenshot_pending, true);
+ } else {
+  final_printf("screenshot request ignored invalid token\n");
+ }
 }
 
 // Menu app saved profile: read the config store the app
@@ -5446,6 +5535,7 @@ static void *input_thread(void *arg) {
   if (++gpu_service_polls >= 6) {
    gpu_service_polls = 0;
    gpu_hook_service();
+   screenshot_poll_request();
    drain_hook_log_ring();
    // Prebuild overlay caches off the flip thread (0.25):
    // bubble digits + menu spans rasterize here; the flip

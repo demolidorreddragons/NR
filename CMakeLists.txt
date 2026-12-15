@@ -403,3 +403,7 @@ add_test(NAME pm4_direct COMMAND test_pm4_direct)
 add_executable(test_dlszika_own_neural tests/test_dlszika_own_neural.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp)
 target_include_directories(test_dlszika_own_neural PRIVATE platform/ps4/gcn8/host)
 add_test(NAME dlszika_own_neural COMMAND test_dlszika_own_neural)
+
+# Automation launch request + screenshot surface qualification
+add_executable(test_launch_screenshot tests/test_launch_screenshot.cpp)
+add_test(NAME launch_screenshot COMMAND test_launch_screenshot)
