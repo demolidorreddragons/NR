@@ -451,8 +451,8 @@ void teardown_menu(const RuntimeFns& rt, const VideoOutFns& vo,
 }  // namespace
 
 extern "C" int pne_menu_app_run(void) {
-    menu_log("menu entered DLSZIKA experimental 0.27 "
-             "(PKG 027, APP_VER 01.22)\n");
+    menu_log("menu entered DLSZIKA experimental 0.28 "
+             "(PKG 028, APP_VER 01.23)\n");
     RuntimeFns rt{};
     if (!resolve_runtime(&rt))
         return menu_exit(9, "runtime_resolve");

@@ -933,7 +933,7 @@ std::uint32_t display_overlay_draw_sorted_spans(
 // at 2160p, so per-pixel volatile stores dominated draw_us.
 std::uint32_t display_overlay_draw_sorted_spans_unchecked(
     std::uint8_t* buffer, const DisplayOverlaySpan* spans,
-    std::uint32_t count) noexcept {
+    std::uint32_t count, bool force_opaque) noexcept {
   if (!buffer || !spans || count == 0) return 0;
   volatile std::uint32_t* base =
       reinterpret_cast<volatile std::uint32_t*>(buffer);
@@ -949,7 +949,7 @@ std::uint32_t display_overlay_draw_sorted_spans_unchecked(
         spans[i].format != kFmtA8R8G8B8)
       continue;  // never write packed=0 over the game
     pixels += left;
-    if (spans[i].alpha != 255) {
+    if (spans[i].alpha != 255 && !force_opaque) {
       // Blend source over game frame (panel transparency)
       // in native depth: truncating the game pixel to
       // 8 bits first banded it under the panel. Source
