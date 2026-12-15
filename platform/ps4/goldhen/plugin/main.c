@@ -1722,7 +1722,10 @@ static int fg_substitute_begin(uint32_t handle,
   const uint32_t attempts = g_fg_substitute.attempts;
   const uint32_t misses = g_fg_substitute.arm_misses;
   const uint64_t generation = g_fg_substitute.generation;
+  const uint32_t presentations =
+      g_fg_substitute.proven_presentations;
   pne_fg_substitute_init(&g_fg_substitute);
+  g_fg_substitute.proven_presentations = presentations;
   g_fg_substitute.prior_substitute_proven = prior;
   g_fg_substitute.attempts = attempts;
   g_fg_substitute.arm_misses = misses;
@@ -2403,6 +2406,7 @@ static void *flip_event_thread(void *arg) {
  uint64_t neural_gate_logged_generation = 0;
  const char *last_neural_gate_blocker = NULL;
  int fg_synthesis_attempts = 0;
+ uint32_t fg_last_proven_presentations = 0;
  int fg_calibration_attempts = 0;
  int fg_cost_calibrated = 0;
  uint64_t fg_measured_cost_us = 0;
@@ -3333,15 +3337,28 @@ static void *flip_event_thread(void *arg) {
    if (fg_substitute_opt_in == 1 && surface_qualified &&
        own_flip_exec.state == PNE_OWN_FLIP_IDLE) {
     pthread_mutex_lock(&g_fg_substitute_lock);
+    // Prior proof for the next synthesis: stage-1 raw DONE,
+    // a race-missed arm's retained proof, or a proven
+    // synthesized DONE (stage 3 continuous re-arm,
+    // fg_substitute_flip.h). Same generation only.
     const int prior_proven =
         ((g_fg_substitute.state == PNE_FG_SUB_DONE &&
-          !g_fg_substitute.content_synthesized &&
           pne_fg_substitute_proven(&g_fg_substitute)) ||
          (g_fg_substitute.state == PNE_FG_SUB_IDLE &&
           g_fg_substitute.prior_substitute_proven)) &&
         g_fg_substitute.generation == disp.generation;
     const int32_t prior_real_index =
         prior_proven ? g_fg_substitute.real_index : -1;
+    // Each closed synthesized presentation refunds the
+    // bounded synthesis-attempt budget: the cap exists to
+    // stop a never-proven path burning the flip thread, not
+    // to stop continuous FG after 30 presented frames.
+    if (g_fg_substitute.proven_presentations !=
+        fg_last_proven_presentations) {
+     fg_last_proven_presentations =
+         g_fg_substitute.proven_presentations;
+     fg_synthesis_attempts = 0;
+    }
     pthread_mutex_unlock(&g_fg_substitute_lock);
     // Pair identity from submitted frames (fg_submit_history.h),
     // never currentBuffer/rel+1 ring arithmetic: with pending

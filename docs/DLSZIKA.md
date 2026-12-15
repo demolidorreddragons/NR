@@ -317,3 +317,55 @@ interna só é corroborada por estatística de segmentos, nunca
 provada por ela. Discovery ainda não executada no runner nesta
 rodada (sem merge/transferência): subir o workflow pela web e
 disparar `DISCOVER-DLSZIKA-SEMANTICS` é o próximo passo.
+
+## Discovery v2: delta de framing vs shift (2026-12-15)
+
+Auditoria da v1: a sonda de shift assumia `delta=0` (offsets
+declarados = posições no arquivo), mas o extent declarado é
+arquivo+24 — se os offsets forem coordenadas de stream, toda
+janela de payload erra pelo delta e os pads nunca zeram
+(falso "unproven"). Aritmética derivável sem payload: primeiro
+offset 67 = 32 + 16 + len(`block0.layer0.layer`)=19, ou seja
+cabe um header de arquivo de 32 B + campo de 16 B + nome, no
+mesmo padrão dos gaps; último registro lexicográfico é
+`block9.layer0.layer`. Pads sozinhos só identificam
+`displacement = delta + shift` (janela = offset+displacement);
+o nome no gap identifica o delta, porque a posição do gap só
+depende dele — mas deslizar a janela até 16 B mantém todo nome
+dentro do gap, então candidatos de delta formam um intervalo e
+só os 16 B restantes (match exato com size/offset/end declarado
+ou tudo zero, em todos os gaps, num único candidato) desempatam.
+
+`tools/dlszika_semantics_discovery.py` v2 (somente leitura,
+vereditos/contagens/hashes, nenhum peso/DLL sai da máquina):
+segmentos ganham a cauda exata do registro (pad de 16 B;
+downsample 4/8/14/22 como e4m3), partição exata nos 44
+registros fused/transition elegíveis, 1952 B de pad conhecidos;
+varredura de delta -80..+16 com posição do nome por gap, probe
+dos 16 B de campo contra valores declarados, classificação
+header/trailer (posição do primeiro nome, contagens), varredura
+de displacement -80..+56 com pads exatos por registro e
+histograma por registro (detecta header intercalado: registro
+sem displacement exato), e presença dos nomes de tensores do
+manifesto nas strings da DLL (contagem agregada). Derivação
+fail-closed: `payload_shift` só é derivado com delta E
+displacement exatos/únicos e `0<=displacement-delta<=40`;
+displacement exato sem delta é progresso parcial reportado e
+`record_framing_payload_unproven` permanece — nenhum bloqueador
+foi removido ou relaxado por esta mudança, dispatch e geração
+de app seguem gated. Testes sintéticos cobrem shift prefixo/
+sufixo, delta de stream -24 separado do shift (extent=arquivo+24
+reproduzido), pads exatos sem nome no gap não derivando shift,
+campos do gap/header e nomes na DLL.
+
+Próxima aquisição de evidência (máquina do dono, read-only):
+disparar o workflow manual `nr-dlszika-semantics-discovery.yml`
+(runner `ps4-lan`, confirmação `DISCOVER-DLSZIKA-SEMANTICS`)
+com esta v2; o artefato JSON decide: delta derivado ou intervalo
+de candidatos, displacement, shift, campos do gap e presença de
+nomes na DLL. Se delta+shift derivarem, o próximo passo é hash
+por registro do payload extraído contra o registro packed
+auditado (vereditos apenas) para fechar ordem interna; wiring/
+shapes de ativação, attrs, pré/pós e boundary vectors seguem
+exigindo evidência própria (strings/exports da DLL ou vetores
+pinados), não deriváveis do manifesto/pesos sozinhos.

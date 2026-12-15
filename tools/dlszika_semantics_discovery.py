@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
 """Read-only DLSZIKA semantics discovery (no boundary vectors).
 
+v2: the declared slice extent ends 24 bytes past weights.bin, so
+declared offsets may diverge from file positions by a framing
+delta.  Pad scoring alone only identifies displacement =
+delta + payload_shift (the payload window is offset+displacement);
+the gap-name probe identifies delta separately, because gap
+positions depend on delta only.  payload_shift is derived only
+when both are exact and unique; a unique exact displacement with
+unproven delta is reported as partial progress and the framing
+blocker stays.
+
 Reads only the ceded manifest/weights and, optionally, DLL bytes.
 It never uploads weights/DLL content: output is counts, hashes and
 verdicts.  The payload-shift probe uses structural evidence already
@@ -55,6 +65,14 @@ def segments(name):
     add("f32", ((c//32)*4 + 15)//16*16)   # head scales + pad
     add("e4m3", c*c)                      # projection
     add("f16", 2*c)                       # attn skip
+    # Record tail to the exact reference size: 16 B pad, except
+    # downsample owners 4/8/14/22 whose tail is the c->2c
+    # projection (2c*c bytes; owner 4 adds the 16 B pad, order
+    # between projection and pad unproven, scored as e4m3 only).
+    if owner in (4, 8, 14, 22):
+        add("e4m3", 2*c*c + (16 if c == 32 else 0))
+    else:
+        add("pad", 16)
     return out
 
 def f16_finite(mm, off, size):
@@ -69,7 +87,7 @@ def discover(manifest_path, weights_path, dll_path=None):
     tensors = [t for t in manifest.get("tensors", []) if t.get("is_weight")]
     tensors.sort(key=lambda t: t["offset"])
     ref = reference_layout_sizes()
-    result = {"schema": "dlszika-semantics-discovery-v1",
+    result = {"schema": "dlszika-semantics-discovery-v2",
               "manifest": {"blocks": len(manifest.get("blocks", [])),
                            "tensors": len(manifest.get("tensors", [])),
                            "weights": len(tensors),
@@ -122,78 +140,252 @@ def discover(manifest_path, weights_path, dll_path=None):
         mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
         result["weights_bytes"] = len(mm)
         result["weights_sha256"] = hashlib.sha256(mm).hexdigest()
-        # Framing gaps: does the gap carry the next tensor name?
-        gaps = name_in_gap = 0
-        for prev, cur in zip(tensors, tensors[1:]):
-            start, end = prev["offset"] + prev["size"], cur["offset"]
-            if 0 <= start < end <= len(mm):
-                gaps += 1
-                if cur["name"].encode() in mm[start:end]: name_in_gap += 1
-        result["framing"] = {"first_offset": tensors[0]["offset"] if tensors else None,
-                             "gaps": gaps, "next_name_in_gap": name_in_gap,
-                             "extent_minus_file":
-                                 max(t["offset"]+t["size"] for t in tensors) - len(mm)}
-        # Payload-shift probe over known structural segments.
-        scores = {s: {"pad_zero":0,"pad":0,"f16_ok":0,"f16":0,
-                      "e4m3_nan":0,"e4m3":0,"f32_ok":0,"f32":0,"records":0} for s in range(41)}
-        for t in tensors:
-            segs = segments(t["name"])
-            if not segs or t["name"] not in ref: continue
-            if t["size"] != ref[t["name"]] + 40: continue
-            for shift in range(41):
-                base = t["offset"] + shift
-                if base + ref[t["name"]] > len(mm): continue
-                sc = scores[shift]; sc["records"] += 1
-                for kind, off, size in segs:
-                    chunk = mm[base+off:base+off+size]
-                    if kind == "pad":
-                        sc["pad"] += size; sc["pad_zero"] += chunk.count(0)
-                    elif kind == "f16":
-                        ok, total = f16_finite(mm, base+off, size)
-                        sc["f16_ok"] += ok; sc["f16"] += total
-                    elif kind == "f32":
-                        for i in range(base+off, base+off+size-3, 4):
-                            sc["f32"] += 1
-                            v = struct.unpack_from("<f", mm, i)[0]
-                            if math.isfinite(v) and abs(v) < 1e4: sc["f32_ok"] += 1
-                    elif kind == "e4m3":
-                        sc["e4m3"] += size
-                        sc["e4m3_nan"] += chunk.count(0x7f) + chunk.count(0xff)
-        ranked = sorted(scores.items(),
-                        key=lambda kv: (-(kv[1]["pad_zero"]/kv[1]["pad"] if kv[1]["pad"] else 0),
-                                        kv[1]["e4m3_nan"]/max(1, kv[1]["e4m3"])))
-        result["shift_probe"] = [{"shift": s, **v} for s, v in ranked[:5]]
-        best_shift, best = ranked[0]
-        exact = best["pad"] > 0 and best["pad_zero"] == best["pad"]
-        second = ranked[1][1]
-        unique = exact and second["pad_zero"] < second["pad"]
-        result["payload_shift"] = best_shift if unique else None
-        result["payload_shift_verdict"] = (
-            "derived_exact_zero_pads" if unique else "unproven")
-        result["shift_margin"] = {
-            "best_pad_zero_ratio": best["pad_zero"]/best["pad"] if best["pad"] else 0,
-            "second_shift": ranked[1][0],
-            "second_pad_zero_ratio": second["pad_zero"]/second["pad"] if second["pad"] else 0,
-            "best_f16_finite_ratio": best["f16_ok"]/best["f16"] if best["f16"] else 0,
-            "best_f32_sane_ratio": best["f32_ok"]/best["f32"] if best["f32"] else 0,
-            "best_e4m3_nan_ratio": best["e4m3_nan"]/best["e4m3"] if best["e4m3"] else 0}
-        # Segment order is only corroborated, never proven, by these
-        # statistics: a permuted internal order can share them.
-        result["internal_order_verdict"] = (
-            "corroborated_by_segment_statistics_not_proven" if unique
+        # --- Framing delta probe ---------------------------------
+        # Declared extent = file+24, so declared offsets may be
+        # stream coordinates diverging from file positions by a
+        # constant delta.  Gap windows depend on delta only: if
+        # every gap carries the next tensor name at one consistent
+        # position for exactly one delta, delta is derived.
+        gap_pairs = [(a, b) for a, b in zip(tensors, tensors[1:])
+                     if b["offset"] > a["offset"] + a["size"]]
+        delta_sweep = []
+        for delta in range(-80, 17):
+            found, positions = 0, collections.Counter()
+            for prev, cur in gap_pairs:
+                start = prev["offset"] + prev["size"] + delta
+                end = cur["offset"] + delta
+                if 0 <= start < end <= len(mm):
+                    at = mm[start:end].find(cur["name"].encode())
+                    if at >= 0:
+                        found += 1; positions[at] += 1
+            delta_sweep.append({"delta": delta, "gaps": len(gap_pairs),
+                                "next_name_in_gap": found,
+                                "name_positions": dict(positions)})
+        # Name-in-gap alone cannot fix delta: sliding the window
+        # by up to 16 keeps every name inside (position shifts).
+        # Candidates are deltas where all gaps carry the name at
+        # one consistent position; the 16 other bytes must then
+        # break the tie (below) or delta stays unproven.
+        delta_candidates = [d["delta"] for d in delta_sweep
+                            if d["gaps"] > 0
+                            and d["next_name_in_gap"] == d["gaps"]
+                            and len(d["name_positions"]) == 1
+                            and all(b["offset"] - (a["offset"] + a["size"])
+                                    == 16 + len(b["name"])
+                                    for a, b in gap_pairs)]
+        framing_delta = None  # set after gap-field tie-break
+        at_zero = next(d for d in delta_sweep if d["delta"] == 0)
+        result["framing"] = {
+            "first_offset": tensors[0]["offset"] if tensors else None,
+            "gaps": len(gap_pairs),
+            "next_name_in_gap": at_zero["next_name_in_gap"],
+            "extent_minus_file":
+                max(t["offset"]+t["size"] for t in tensors) - len(mm)
+                if tensors else None,
+            "delta_candidates": [d for d in delta_sweep
+                                 if d["next_name_in_gap"] > 0],
+            "framing_delta": None,
+            "framing_delta_candidates": delta_candidates,
+            "framing_delta_verdict": "unproven"}
+        # Gap field probe: the 16 non-name bytes of each gap,
+        # tested against values already declared in the manifest
+        # (verdict counts only, no raw bytes emitted).
+        def gap_fields(delta):
+            hits = collections.Counter(); checked = 0
+            for prev, cur in gap_pairs:
+                start = prev["offset"] + prev["size"] + delta
+                end = cur["offset"] + delta
+                if not (0 <= start < end <= len(mm)): continue
+                gap = bytes(mm[start:end]); name = cur["name"].encode()
+                at = gap.find(name)
+                if at < 0: continue
+                other = gap[:at] + gap[at+len(name):]
+                if len(other) != 16: continue
+                checked += 1
+                known = {"name_len": len(name), "size": cur["size"],
+                         "ref_size": ref.get(cur["name"]),
+                         "offset": cur["offset"],
+                         "end": cur["offset"] + cur["size"],
+                         "prev_size": prev["size"]}
+                for off in (0, 4, 8, 12):
+                    for fmt, width in (("<I", 4), (">I", 4),
+                                       ("<Q", 8), (">Q", 8)):
+                        if off + width > 16: continue
+                        v = struct.unpack_from(fmt, other, off)[0]
+                        for label, want in known.items():
+                            if want is not None and v == want:
+                                hits[f"off{off}_{fmt}_{label}"] += 1
+                if other.count(0) == 16: hits["all_zero"] += 1
+            return {"delta": delta, "gaps_checked": checked,
+                    "field_matches": dict(hits)}
+        field_reports = {d: gap_fields(d) for d in
+                         sorted({0} | set(delta_candidates))}
+        result["framing"]["gap_fields"] = list(field_reports.values())
+        # Tie-break: exactly one candidate whose 16 other bytes
+        # match a declared value (or are all zero) in every gap.
+        def field_exact(d):
+            r = field_reports.get(d)
+            return bool(r and r["gaps_checked"] == len(gap_pairs)
+                        and len(gap_pairs) > 0
+                        # Small values (name_len) match spuriously
+                        # in shifted windows; only large per-gap
+                        # values or all-zero fields break the tie.
+                        and any(v == len(gap_pairs) and
+                                (label == "all_zero" or
+                                 label.endswith(("_size", "_offset",
+                                                 "_end")))
+                                for label, v in
+                                r["field_matches"].items()))
+        exact_field = [d for d in delta_candidates if field_exact(d)]
+        if len(exact_field) == 1:
+            framing_delta = exact_field[0]
+            result["framing"]["framing_delta"] = framing_delta
+            result["framing"]["framing_delta_verdict"] = (
+                "derived_exact_gap_names_and_fields")
+        # Header/trailer classification at candidate deltas:
+        # counts and the first tensor name position only.
+        def header_trailer(delta):
+            first = tensors[0]; head_end = first["offset"] + delta
+            head = bytes(mm[:head_end]) if head_end > 0 else b""
+            last_end = max(t["offset"] + t["size"] for t in tensors) + delta
+            tail = bytes(mm[last_end:]) if 0 <= last_end < len(mm) else b""
+            return {"delta": delta, "header_bytes": len(head),
+                    "header_zero": head.count(0),
+                    "first_name_at": head.find(first["name"].encode()),
+                    "trailer_bytes": len(tail),
+                    "trailer_zero": tail.count(0),
+                    "declared_end_minus_file": last_end - len(mm)}
+        if tensors:
+            result["framing"]["header_trailer"] = [
+                header_trailer(d) for d in sorted(
+                    {0} | ({framing_delta} if framing_delta is not None
+                           else set()))]
+        # --- Displacement probe ----------------------------------
+        # Payload window = offset + displacement, displacement =
+        # delta + shift, shift in 0..40.  Pad segments of the 44
+        # fused/transition records (1952 pad bytes in the real
+        # graph) must be exactly zero at the true displacement.
+        eligible = [t for t in tensors if segments(t["name"])
+                    and t["name"] in ref
+                    and t["size"] == ref[t["name"]] + 40]
+        disp = {}
+        per_record_exact = collections.Counter()
+        for d in range(-80, 57):
+            pad = pad_zero = records = exact_records = 0
+            for t in eligible:
+                base = t["offset"] + d
+                if base < 0 or base + ref[t["name"]] > len(mm): continue
+                records += 1; rec_pad = rec_zero = 0
+                for kind, off, size in segments(t["name"]):
+                    if kind != "pad": continue
+                    rec_pad += size
+                    rec_zero += mm[base+off:base+off+size].count(0)
+                pad += rec_pad; pad_zero += rec_zero
+                if rec_pad and rec_zero == rec_pad: exact_records += 1
+            disp[d] = {"displacement": d, "pad": pad,
+                       "pad_zero": pad_zero, "records": records,
+                       "exact_records": exact_records}
+        for t in eligible:
+            exact = [d for d in range(-80, 57)
+                     if t["offset"] + d >= 0
+                     and t["offset"] + d + ref[t["name"]] <= len(mm)
+                     and all(mm[t["offset"]+d+off:
+                                t["offset"]+d+off+size].count(0) == size
+                             for kind, off, size in segments(t["name"])
+                             if kind == "pad")]
+            per_record_exact[len(exact) if len(exact) <= 1 else 2] += 1
+        exact_disps = [d for d, v in disp.items()
+                       if v["pad"] > 0 and v["pad_zero"] == v["pad"]
+                       and v["records"] >= 2
+                       and v["exact_records"] == v["records"]]
+        displacement = exact_disps[0] if len(exact_disps) == 1 else None
+        ranked = sorted(disp.values(),
+                        key=lambda v: (-(v["pad_zero"]/v["pad"]
+                                         if v["pad"] else 0),
+                                       -v["pad"]))
+        result["shift_probe"] = ranked[:5]
+        result["eligible_records"] = len(eligible)
+        result["per_record_exact_displacements"] = {
+            "none": per_record_exact[0], "exactly_one": per_record_exact[1],
+            "multiple": per_record_exact[2]}
+        result["displacement"] = displacement
+        result["displacement_verdict"] = (
+            "derived_exact_zero_pads" if displacement is not None
             else "unproven")
-        if not unique:
+        # Full segment statistics at the best displacement only
+        # (corroboration; never proof of internal order).
+        best = ranked[0] if ranked else {"displacement": 0}
+        stats = {"f16_ok": 0, "f16": 0, "f32_ok": 0, "f32": 0,
+                 "e4m3_nan": 0, "e4m3": 0}
+        for t in eligible:
+            base = t["offset"] + best["displacement"]
+            if base < 0 or base + ref[t["name"]] > len(mm): continue
+            for kind, off, size in segments(t["name"]):
+                chunk = mm[base+off:base+off+size]
+                if kind == "f16":
+                    ok, total = f16_finite(mm, base+off, size)
+                    stats["f16_ok"] += ok; stats["f16"] += total
+                elif kind == "f32":
+                    for i in range(base+off, base+off+size-3, 4):
+                        stats["f32"] += 1
+                        v = struct.unpack_from("<f", mm, i)[0]
+                        if math.isfinite(v) and abs(v) < 1e4:
+                            stats["f32_ok"] += 1
+                elif kind == "e4m3":
+                    stats["e4m3"] += size
+                    stats["e4m3_nan"] += chunk.count(0x7f) + chunk.count(0xff)
+        second = ranked[1] if len(ranked) > 1 else best
+        result["shift_margin"] = {
+            "best_displacement": best["displacement"],
+            "best_pad_zero_ratio": (best["pad_zero"]/best["pad"]
+                                    if best["pad"] else 0),
+            "second_displacement": second["displacement"],
+            "second_pad_zero_ratio": (second["pad_zero"]/second["pad"]
+                                      if second["pad"] else 0),
+            "best_f16_finite_ratio": (stats["f16_ok"]/stats["f16"]
+                                      if stats["f16"] else 0),
+            "best_f32_sane_ratio": (stats["f32_ok"]/stats["f32"]
+                                    if stats["f32"] else 0),
+            "best_e4m3_nan_ratio": (stats["e4m3_nan"]/stats["e4m3"]
+                                    if stats["e4m3"] else 0)}
+        # Shift is derived only when delta and displacement are
+        # separately exact and their difference is a legal shift.
+        shift = None
+        if framing_delta is not None and displacement is not None:
+            cand = displacement - framing_delta
+            if 0 <= cand <= 40: shift = cand
+        result["payload_shift"] = shift
+        result["payload_shift_verdict"] = (
+            "derived_exact_zero_pads_and_gap_names"
+            if shift is not None else "unproven")
+        result["internal_order_verdict"] = (
+            "corroborated_by_segment_statistics_not_proven"
+            if shift is not None else "unproven")
+        if shift is None:
             result["blockers"].append("record_framing_payload_unproven")
         mm.close()
     if dll_path:
         data = Path(dll_path).read_bytes()
         low = data.lower()
+        # Tensor-name presence: does the DLL reference the ceded
+        # graph's own names?  Aggregate counts only.
+        def present(name):
+            raw = name.encode()
+            return raw in data or raw.decode().encode("utf-16le") in data
         result["dll"] = {"bytes": len(data),
                          "sha256": hashlib.sha256(data).hexdigest(),
                          "keyword_counts": {k.decode(): low.count(k) +
                                             low.count(b"\x00".join(
                                                 bytes([c]) for c in k))
-                                            for k in KEYWORDS}}
+                                            for k in KEYWORDS},
+                         "manifest_tensor_names_present":
+                             sum(1 for t in all_tensors
+                                 if t.get("name") and present(t["name"])),
+                         "manifest_tensor_names_total": len(all_tensors),
+                         "io_names_present": sorted(
+                             t["name"] for t in all_tensors
+                             if not t.get("is_weight") and t.get("name")
+                             and present(t["name"]))}
     # Semantics that weights/manifest/DLL strings alone cannot prove.
     result["blockers"] += ["activation_wiring_undeclared",
                            "activation_shapes_undeclared",

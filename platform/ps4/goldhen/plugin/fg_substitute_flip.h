@@ -27,7 +27,20 @@ extern "C" {
 // half-interval delay, the standard FG latency trade, instead
 // of a midpoint insertion the queue depth makes impossible.
 //
-// Fail-closed, one-shot per stage:
+// Fail-closed, one-shot per proof stage, then continuous:
+// stage 1 (raw-copy proof) and stage 2 (first synthesized
+// frame) are one-shot each; only after a synthesized DONE
+// proof has closed (may_present_generated) may stage 3
+// re-arm synthesized content repeatedly, every arm
+// re-judged against the full evidence below. Before that
+// proof nothing here can present twice, and any latch
+// (queue order, pacing, flip failure) ends FG for the load
+// exactly as before -- continuous operation is earned by
+// the closed proof, never assumed. Each substitution still
+// queues one extra flip, so the pending-depth arm gate
+// (pending_now <= observed max_pending) is also the
+// queue-growth brake: if the queue deepens beyond evidenced
+// depth, arming blocks by name instead of adding latency.
 // - Opt-in via its exact-token file (absent by default, test
 //   override) or, since 0.22, the menu Frame Gen x2/auto
 //   mode (pne_fg_opt_ins_resolve; Off disarms, including a
@@ -167,6 +180,14 @@ typedef struct PneFgSubstituteExec {
   uint64_t previous_sequence;
   uint64_t current_sequence;
   uint64_t submit_sequence;
+  // Closed synthesized DONE proofs in this load (stage 2 +
+  // every stage-3 presentation). Retained across re-arms and
+  // race-missed arms; the caller resets its bounded
+  // synthesis-attempt budget when this advances, so the
+  // pre-proof attempt cap cannot stop continuous FG after
+  // 30 frames while a never-proven path stays capped.
+  uint32_t proven_presentations;
+  int proof_counted;  // this DONE already counted above
 } PneFgSubstituteExec;
 #define PNE_FG_SUBSTITUTE_MAX_REAL_RETRIES 3u
 
@@ -186,6 +207,14 @@ static inline void pne_fg_substitute_latch(
   x->state = PNE_FG_SUB_LATCHED;
   x->latch_blocker = blocker;
 }
+
+// Defined below (proof judge); arm_decide needs the verdict
+// to tell a proven DONE (stage-3 re-armable) from a DONE
+// whose pacing/record never closed (never re-armable).
+static inline const char* pne_fg_substitute_proof_blocker(
+    const PneFgSubstituteExec* x);
+static inline void pne_fg_substitute_note_proof_closed(
+    PneFgSubstituteExec* x);
 
 typedef struct PneFgSubstituteArmInput {
   int opt_in;
@@ -235,24 +264,43 @@ static inline const char* pne_fg_substitute_arm_decide(
     const PneFgSubstituteArmInput* in) {
   if (!x || !in) return "fg_substitute_input_missing";
   if (x->state == PNE_FG_SUB_LATCHED) return x->latch_blocker;
-  // One shot per stage: IDLE arms the raw-copy proof; DONE
-  // with a raw-copy proof re-arms exactly once with
-  // synthesized content. A registration generation change
+  // One shot per proof stage: IDLE arms the raw-copy proof;
+  // DONE with a raw-copy proof re-arms exactly once with
+  // synthesized content (stage 2); DONE with a CLOSED
+  // synthesized proof (may_present_generated) re-arms
+  // synthesized content repeatedly in the same generation
+  // (stage 3, continuous FG), each arm fully re-judged
+  // below. A DONE whose proof never closed (pacing invalid,
+  // submit unrecorded) re-arms nothing: its blocker is
+  // returned by name. A registration generation change
   // voids the DONE proof (it describes the old buffers), so
-  // DONE-raw may re-arm the raw stage-1 proof in the new
-  // generation -- otherwise one re-registration between
-  // stage 1 and stage 2 killed FG presentation for the load
+  // a proven DONE (raw or synthesized) may re-arm only the
+  // raw stage-1 proof in the new generation -- otherwise
+  // one re-registration killed FG presentation for the load
   // with no named blocker. Synthesized content still needs
   // the prior proof in THIS generation (checked below).
+  const int done_proven =
+      x->state == PNE_FG_SUB_DONE &&
+      !strcmp(pne_fg_substitute_proof_blocker(x), "none");
   const int stage2_rearm =
       x->state == PNE_FG_SUB_DONE && !x->content_synthesized &&
       in->content_synthesized;
+  const int stage3_rearm =
+      done_proven && x->content_synthesized &&
+      in->content_synthesized && x->generation &&
+      in->generation && x->generation == in->generation;
   const int stage1_rearm_new_generation =
-      x->state == PNE_FG_SUB_DONE && !x->content_synthesized &&
-      !in->content_synthesized && x->generation &&
-      in->generation && x->generation != in->generation;
+      done_proven && !in->content_synthesized &&
+      x->generation && in->generation &&
+      x->generation != in->generation;
+  if (x->state == PNE_FG_SUB_DONE && !done_proven)
+    return pne_fg_substitute_proof_blocker(x);
+  if (done_proven && in->content_synthesized &&
+      x->generation && in->generation &&
+      x->generation != in->generation && !stage2_rearm)
+    return "fg_substitute_prior_proof_unproven";
   if (x->state != PNE_FG_SUB_IDLE && !stage2_rearm &&
-      !stage1_rearm_new_generation)
+      !stage3_rearm && !stage1_rearm_new_generation)
     return "fg_substitute_already_attempted";
   // Synthesized content on IDLE is only the bounded re-arm
   // after a submit race consumed the DONE proof state; it
@@ -373,21 +421,24 @@ static inline const char* pne_fg_substitute_arm(
     const PneFgSubstituteArmInput* in) {
   const char* blocker = pne_fg_substitute_arm_decide(x, in);
   if (strcmp(blocker, "none") != 0) return blocker;
-  // Prior proof carries only into the synthesized stage-2
-  // arm. A raw re-arm in a new generation starts stage 1
-  // over: retaining the old generation's proof here would
-  // let a race-missed arm resurrect it as prior proof for
-  // buffers it never proved.
+  // Prior proof carries into synthesized arms (stage 2 from
+  // the raw DONE, stage 3 from a proven synthesized DONE).
+  // A raw re-arm in a new generation starts stage 1 over:
+  // retaining the old generation's proof here would let a
+  // race-missed arm resurrect it as prior proof for buffers
+  // it never proved. proven_presentations is load history,
+  // retained across every re-arm.
   const int prior_proven =
-      x->state == PNE_FG_SUB_DONE && !x->content_synthesized &&
-      in->content_synthesized;
+      x->state == PNE_FG_SUB_DONE && in->content_synthesized;
   const uint32_t attempts = x->attempts;
   const uint32_t arm_misses =
       x->state == PNE_FG_SUB_DONE ? 0 : x->arm_misses;
+  const uint32_t presentations = x->proven_presentations;
   pne_fg_substitute_init(x);
   x->prior_substitute_proven = prior_proven;
   x->attempts = attempts + 1;
   x->arm_misses = arm_misses;
+  x->proven_presentations = presentations;
   // Generated presents after the queued game flips plus its
   // own slot, each half an interval apart on the vsync grid,
   // with two intervals of slack; never below the old floor.
@@ -470,7 +521,9 @@ static inline const char* pne_fg_substitute_hook_decide(
       const uint32_t attempts = x->attempts;
       const uint32_t misses = x->arm_misses + 1;
       const uint64_t generation = x->generation;
+      const uint32_t presentations = x->proven_presentations;
       pne_fg_substitute_init(x);
+      x->proven_presentations = presentations;
       // Stage-2 re-arm needs the DONE raw proof retained:
       // restore it as prior proof on an IDLE exec; arm_decide
       // accepts synthesized content on IDLE only with
@@ -521,6 +574,7 @@ static inline void pne_fg_substitute_record_submit(
   if (generated_flip_result == 0 && real_flip_result == 0) {
     // Keep SUBMITTED, PRESENTED or DONE, whichever observe
     // reached; the proof judge below requires this recording.
+    pne_fg_substitute_note_proof_closed(x);
   } else if (x->state == PNE_FG_SUB_DONE) {
     // Presents already closed the sequence but a flip had
     // actually failed: those presents were not this
@@ -626,6 +680,7 @@ static inline int pne_fg_substitute_observe(
   if (status_result == 0 && current_buffer == x->real_index) {
     x->real_present_us = event_us;
     x->state = PNE_FG_SUB_DONE;
+    pne_fg_substitute_note_proof_closed(x);
     return 1;
   }
   if (x->interval_us &&
@@ -702,6 +757,18 @@ pne_fg_substitute_may_present_generated_for_generation(
     const PneFgSubstituteExec* x, uint64_t generation) {
   return generation && x && x->generation == generation &&
          pne_fg_substitute_may_present_generated(x);
+}
+// Count a synthesized presentation exactly once, when its
+// DONE proof actually closes (presents observed in order,
+// both flip results recorded, half-interval pacing). Raw
+// proof frames never count: they are not generated frames.
+static inline void pne_fg_substitute_note_proof_closed(
+    PneFgSubstituteExec* x) {
+  if (!x || x->proof_counted || !x->content_synthesized)
+    return;
+  if (!pne_fg_substitute_may_present_generated(x)) return;
+  x->proof_counted = 1;
+  ++x->proven_presentations;
 }
 #ifdef __cplusplus
 }
