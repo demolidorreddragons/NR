@@ -15,6 +15,7 @@
 #include "install_decision.h"
 #include "fnv1a64.h"
 #include "plugins_ini.h"
+#include "title_launch.h"
 
 /* Retry interrupted reads without advancing only one side of a byte comparison. */
 static ssize_t read_retry(int fd, void* buffer, size_t capacity) {
@@ -696,6 +697,66 @@ static int exit_app(int code) {
     return code; /* unreachable */
 }
 
+/* Automation launch (docs/AUTOMATION_PIPELINE.md): if a valid
+   request file exists, consume it and launch that title through
+   the system launcher, resolved at runtime (no new direct import,
+   eboot allowlist intact). Returns 1 only when the system accepted
+   the launch; any failure logs and falls through to the menu.
+   Not device-proven yet: sandboxed app may be refused by LNC IPC;
+   the log line carries the exact rc for that first proof. */
+static int try_automation_launch(void) {
+    int fd = open(PNE_LAUNCH_REQUEST_PATH, O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[64] = {0};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    unlink(PNE_LAUNCH_REQUEST_PATH); /* consume: never loop */
+    char title[10];
+    if (n <= 0 || !pne_launch_request_parse(buf, title)) {
+        write_status("launch request ignored: invalid token/title");
+        return 0;
+    }
+    int32_t user_id = -1;
+    int32_t umod = (int32_t)sceKernelLoadStartModule(
+        "libSceUserService.sprx", 0, NULL, 0, NULL, NULL);
+    void *addr = NULL;
+    if (umod >= 0 && sceKernelDlsym(umod,
+            "sceUserServiceGetForegroundUser", &addr) == 0 && addr) {
+        int32_t (*get_user)(int32_t *) = (int32_t (*)(int32_t *))addr;
+        int32_t u = -1;
+        if (get_user(&u) == 0 && u >= 0) user_id = u;
+    }
+    int32_t mod = (int32_t)sceKernelLoadStartModule(
+        "libSceSystemService.sprx", 0, NULL, 0, NULL, NULL);
+    if (mod < 0) mod = (int32_t)sceKernelLoadStartModule(
+        "/system/common/lib/libSceSystemService.sprx",
+        0, NULL, 0, NULL, NULL);
+    typedef int32_t (*LaunchFn)(const char *, const char *const *,
+                                PneLncAppParam *);
+    LaunchFn launch = NULL; const char *via = "none";
+    addr = NULL;
+    if (mod >= 0 && sceKernelDlsym(mod, "sceSystemServiceLaunchApp",
+                                   &addr) == 0 && addr) {
+        launch = (LaunchFn)addr; via = "sceSystemServiceLaunchApp";
+    } else if (mod >= 0 && sceKernelDlsym(mod, "sceLncUtilLaunchApp",
+                                          &addr) == 0 && addr) {
+        launch = (LaunchFn)addr; via = "sceLncUtilLaunchApp";
+    }
+    if (!launch) {
+        write_status("launch failed: launcher symbol unresolved");
+        return 0;
+    }
+    PneLncAppParam param; pne_lnc_param_init(&param, user_id);
+    const char *argv[] = {NULL};
+    int32_t rc = launch(title, argv, &param);
+    char line[160];
+    snprintf(line, sizeof(line),
+             "launch title=%s via=%s user=%d rc=%d (0x%08x)",
+             title, via, user_id, rc, (uint32_t)rc);
+    write_status(line);
+    return rc >= 0;
+}
+
 int main(void) {
     char error[256];
     if (mkdir("/data/GoldHEN", 0755) != 0 && errno != EEXIST) {
@@ -713,6 +774,7 @@ int main(void) {
         return exit_app(1);
     }
 
+    if (try_automation_launch()) return exit_app(0);
     /* Menu first: after this PKG installed once, opening the
        app is only the configuration menu -- it must not copy
        the bundled PRX over a newer deployed one, nor block the
