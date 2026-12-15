@@ -140,8 +140,12 @@ def install(pkg_path, ip=PS4_IP, execute=False):
         if status != 200 or str(body.get("status", "")).lower() == "fail":
             # NextGen v2 logs name the server-side reason.
             print(f"NR_INSTALL rpi_logs={get('/api/v2/logs', ip)}")
+            hint = ("no request reached the pkg server: Windows Firewall "
+                    "inbound TCP 18080 or wrong runner IP; add rule "
+                    "NR-RPI-18080 (workflow step) and check url host"
+                    if not srv.requests else "PS4 reached server; see rpi_logs")
             sys.exit(f"RPI install failed status={status} body={body} "
-                     f"serve_requests={srv.requests}")
+                     f"serve_requests={srv.requests} hint={hint}")
         task_id = body.get("task_id")
         deadline = time.time() + 600
         while task_id is not None and time.time() < deadline:
@@ -157,6 +161,38 @@ def install(pkg_path, ip=PS4_IP, execute=False):
         srv.shutdown()
     print(f"NR_INSTALL verify is_exists={is_exists(ip)}")
     return {"sha256": sha}
+
+def cleanup_pkgs(keep_name=None, ip=PS4_IP, execute=False):
+    """List /data/pkg (+old) via FTP; delete superseded NR pkgs only.
+
+    2026-12-15: /data had 0B free and RPI/BGFT failed downloading the
+    pkg header (sceHttp 0x80431068) -- accumulated DLSZIKA pkgs in
+    /data/pkg and /data/pkg/old filled the disk. Only files matching
+    DLSZIKA-experimental-*.pkg / PS4-Neural-Engine-*.pkg are removed,
+    never third-party pkgs, and keep_name (the pkg being installed)
+    is preserved. Dry-run lists candidates + total bytes.
+    """
+    pats = ("DLSZIKA-experimental-", "PS4-Neural-Engine-")
+    total = 0; victims = []
+    with ftp_connect(ip) as ftp:
+        for d in ("/data/pkg", "/data/pkg/old"):
+            try: names = ftp.nlst(d)
+            except Exception: continue
+            for n in names:
+                base = n.rsplit("/", 1)[-1]
+                if not (base.startswith(pats) and base.endswith(".pkg")): continue
+                if keep_name and base == keep_name: continue
+                try: size = ftp.size(f"{d}/{base}") or 0
+                except Exception: size = 0
+                victims.append((f"{d}/{base}", size)); total += size
+        print(f"NR_CLEANUP candidates={len(victims)} bytes={total} keep={keep_name}")
+        for path, size in victims: print(f"NR_CLEANUP {path} bytes={size}")
+        if not execute:
+            print("NR_CLEANUP dry_run=true"); return {"dry_run": True, "bytes": total}
+        require_confirm("cleanup")
+        for path, _ in victims: ftp.delete(path)
+        print(f"NR_CLEANUP deleted={len(victims)} freed_bytes={total}")
+    return {"deleted": len(victims), "bytes": total}
 
 def uninstall(ip=PS4_IP, execute=False):
     if not execute:
@@ -372,7 +408,7 @@ def screenshot(ip=PS4_IP, execute=False, out="nr_screenshot.bmp", timeout=60):
 
 def main():
     p = argparse.ArgumentParser(); sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("probe", "uninstall", "klog"):
+    for name in ("probe", "uninstall", "klog", "cleanup"):
         s = sub.add_parser(name); s.add_argument("--execute", action="store_true")
         s.add_argument("--seconds", type=int, default=30)
     s = sub.add_parser("install"); s.add_argument("pkg"); s.add_argument("--execute", action="store_true")
@@ -385,6 +421,7 @@ def main():
     elif a.cmd == "install": install(a.pkg, execute=a.execute)
     elif a.cmd == "uninstall": uninstall(execute=a.execute)
     elif a.cmd == "klog": capture_klog(a.seconds)
+    elif a.cmd == "cleanup": cleanup_pkgs(execute=a.execute)
     elif a.cmd == "verify-deploy": verify_deploy_file(a.klog, a.expect)
     elif a.cmd == "launch": launch_request(a.title_id, execute=a.execute)
     elif a.cmd == "screenshot": screenshot(execute=a.execute, out=a.out)
