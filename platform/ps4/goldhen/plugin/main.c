@@ -17,6 +17,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include "bubble_gate.h"
+#include "health_smoke.h"
 #include "flip_status_probe.h"
 #include "gpu_enhance_encode.h"
 #include "pm4_direct.h"
@@ -5201,7 +5202,7 @@ static void *input_thread(void *arg) {
  // detour the title's reads. After pad init, never at load.
  atomic_store(&g_input_thread_id, (uintptr_t)pthread_self());
  final_printf("pad_hooks active=0 menu_closed\n");
- bool was_down = false, auth_was_down = false, upload_was_down = false, disconnect_was_down = false;
+ bool was_down = false, auth_was_down = false, upload_was_down = false, disconnect_was_down = false, health_was_down = false;
  bool nr_combo_was_down = false;
  uint32_t menu_nav_prev = 0;
  bool menu_nav_latched = true;
@@ -5270,6 +5271,16 @@ static void *input_thread(void *arg) {
     else NotifyStatic(TEX_ICON_SYSTEM, "PNE: autorize, verifique o lote ou aguarde o envio atual");
    }
    upload_was_down = upload_down;
+   const uint32_t health_chord = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3 | ORBIS_PAD_BUTTON_TRIANGLE;
+   const bool health_down = (data.buttons & health_chord) == health_chord;
+   if (health_down && !health_was_down) {
+    char health[128];
+    pne_health_string(health, sizeof health, 1,
+     pne_nr_runtime_menu_is_open() != 0, 0, 0, 0, 0);
+    NotifyStatic(TEX_ICON_SYSTEM, health);
+    final_printf("health_check %s\n", health);
+   }
+   health_was_down = health_down;
    // Neural toggle combo chosen by Deniz: D-pad Up + Cross (X), plain press. (The earlier Right + Options combo
    // conflicted on device: Options opens the God of War
    // Ragnarok menu.) Constants from OpenOrbis orbis/Pad.h
