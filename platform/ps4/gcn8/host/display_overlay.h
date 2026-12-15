@@ -255,5 +255,5 @@ std::uint32_t display_overlay_draw_sorted_spans(
 // 64-bit pattern stores where alignment allows.
 std::uint32_t display_overlay_draw_sorted_spans_unchecked(
     std::uint8_t* buffer, const DisplayOverlaySpan* spans,
-    std::uint32_t count) noexcept;
+    std::uint32_t count, bool force_opaque = false) noexcept;
 }  // namespace pne::gcn8

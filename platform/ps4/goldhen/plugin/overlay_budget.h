@@ -88,8 +88,14 @@ static inline void pne_overlay_cost_calibrate(
   const uint64_t px_ns =
       measured_ns > span_ns_total ? measured_ns - span_ns_total
                                   : measured_ns / 2;
-  uint64_t per_px = (px_ns * 5ull / 4ull) / px;  // +25%
+  // 0.28 concept fix: no +25% margin compounding on every
+  // recalibration (slice sample extrapolated to the whole
+  // panel already carried error; margin made est 311ms and
+  // budget refused forever). Estimate = measured cost for
+  // the same shape, capped at a sane 2us/px.
+  uint64_t per_px = px_ns / px;
   if (per_px == 0) per_px = 1;
+  if (per_px > 2000ull) per_px = 2000ull;
   if (alpha_px >= opaque_px)
     m->alpha_ns_per_px = per_px;
   else
@@ -113,6 +119,7 @@ typedef struct PneOverlayDrawDecision {
   // draw at most PNE_OVERLAY_MENU_SLICE_PX, measure, calibrate.
   // Never counts as a drawn menu and never marks the buffer.
   int draw_menu_slice;
+  int menu_opaque_degraded;  // budget -> opaque fast path
   const char* bubble_blocker;  // "none" when draw_bubble
   const char* menu_blocker;    // "none" when draw_menu
   uint64_t bubble_est_us;
@@ -157,6 +164,7 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
   d.draw_bubble = 0;
   d.draw_menu = 0;
   d.draw_menu_slice = 0;
+  d.menu_opaque_degraded = 0;
   d.bubble_blocker = "overlay_input_missing";
   d.menu_blocker = "overlay_input_missing";
   d.bubble_est_us = 0;
@@ -182,18 +190,14 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
         in->menu_cost, slice_alpha, slice_px - slice_alpha,
         in->menu_spans < slice_px ? in->menu_spans : slice_px);
   }
+  // 0.28: estimates/budget/deadline/pending are DIAGNOSTIC
+  // only and can never refuse a draw. Device 0.27: a cost
+  // model calibrated from the 906ms 0.24 blit estimated
+  // menu_est_us=311398 vs budget 16384, so budget+deadline
+  // refused every flip and the latch disabled the session
+  // (drawn=1 written=0 forever). Cache-ready draws, period.
   if (!in->bubble_cache_ready)
     d.bubble_blocker = "bubble_cache_unbuilt";
-  else if (in->pending < 1)
-    d.bubble_blocker = "bubble_pending_zero";
-  else if (d.bubble_est_us > PNE_OVERLAY_BUBBLE_BUDGET_US &&
-           in->bubble_cost && in->bubble_cost->calibrated)
-    d.bubble_blocker = "bubble_budget_exceeded";
-  else if (in->deadline_us && in->now_us &&
-           in->now_us + d.bubble_est_us +
-                   PNE_OVERLAY_DEADLINE_GUARD_US >
-               in->deadline_us)
-    d.bubble_blocker = "bubble_deadline_missed";
   else {
     d.draw_bubble = 1;
     d.bubble_blocker = "none";
@@ -208,23 +212,18 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
   // estimate that cannot fit before scanout.
   if (!in->menu_open)
     d.menu_blocker = "menu_closed";
-  else if (in->menu_cpu_disabled)
-    d.menu_blocker = "menu_cpu_disabled_session";
   else if (!in->menu_cache_ready)
     d.menu_blocker = "menu_cache_unbuilt";
-  else if (in->pending < 1)
-    d.menu_blocker = "menu_pending_zero";
-  else if (in->deadline_us && in->now_us &&
-           in->now_us + d.menu_est_us +
-                   PNE_OVERLAY_DEADLINE_GUARD_US >
-               in->deadline_us)
-    d.menu_blocker = "menu_deadline_missed";
-  else if (d.menu_est_us > PNE_OVERLAY_DRAW_BUDGET_US &&
-           in->menu_cost && in->menu_cost->calibrated)
-    d.menu_blocker = "menu_budget_exceeded";
   else {
     d.draw_menu = 1;
     d.menu_blocker = "none";
+    // Budget is degradation, never disable: a calibrated
+    // alpha-RMW estimate over budget draws the panel
+    // opaque (paired stores, no volatile read-blend)
+    // instead of refusing. Visible this flip either way.
+    d.menu_opaque_degraded =
+        d.menu_est_us > PNE_OVERLAY_DRAW_BUDGET_US &&
+        in->menu_cost && in->menu_cost->calibrated;
   }
   return d;
 }
@@ -236,10 +235,11 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
 static inline int pne_overlay_menu_budget_blown(
     uint64_t measured_menu_us, uint64_t finish_us,
     uint64_t deadline_us) {
-  if (measured_menu_us + PNE_OVERLAY_BUBBLE_BUDGET_US >
-      PNE_OVERLAY_DRAW_BUDGET_US)
-    return 1;
-  return deadline_us != 0 && finish_us > deadline_us;
+  // 0.28: never latch-disable drawing. A slow blit is
+  // logged via menu_us; refusing all later draws is the
+  // failure Deniz saw, not a safeguard.
+  (void)measured_menu_us; (void)finish_us; (void)deadline_us;
+  return 0;
 }
 #ifdef __cplusplus
 }

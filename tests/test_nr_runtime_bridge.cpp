@@ -585,6 +585,21 @@ int main() {
     assert(diag.menu_written_last > 0);
     assert(diag.raster_runs == 2);  // caches reused
   }
+  // 0.28: pending=0 + deadline already past still draws
+  // menu+bubble (device 0.27 budget/latch zeroed written).
+  pne_nr_runtime_overlay_buffer_displayed(frame);
+  {
+    PneNrOverlayDrawBudget budget{0, 0, 1, 33333};
+    const std::uint32_t w = pne_nr_runtime_draw_overlay(
+        frame, sizeof(frame), (std::int32_t)0x80000000u, 1,
+        1920, 1080, 1920, 16667, 0, fake_now_fast, &budget);
+    diag = pne_nr_runtime_overlay_diag();
+    assert(w > 0 && diag.menu_written_last > 0 &&
+           diag.bubble_written_last > 0);
+    assert(diag.menu_cpu_disabled == 0);
+    assert(std::strcmp(diag.menu_blocker, "none") == 0);
+    assert(std::strcmp(diag.bubble_blocker, "none") == 0);
+  }
   pne_nr_runtime_reset();
   assert(pne_nr_runtime_display_write_enabled() == 0);
 
