@@ -108,3 +108,18 @@ servidor com Range 206/Content-Range/HEAD e log de requests
 preflight da URL servida (206 + magic \x7fCNT) antes do POST,
 corpo do erro e `/api/v2/logs` impressos em falha. Sem repetir
 install até esta correção mergear e o dry-run passar.
+
+## RPI header download / disco cheio (2026-12-15, rodada 2)
+
+Evidência: RPI "unable download header", nenhuma request chegou ao
+servidor do runner, storage com 0B livres em /data, sceHttp
+0x80431068. Duas causas: (1) disco cheio — pkgs DLSZIKA acumulados
+em /data/pkg e /data/pkg/old; (2) PS4 não alcançou o servidor HTTP
+do runner na porta 18080 (firewall de entrada do Windows / IP do
+runner). Correção: comando `cleanup` (FTP, só pkgs NR superseded,
+preserva terceiros e o pkg atual, dry-run por padrão) rodando no
+ciclo antes da transferência; passo do workflow cria regra
+NR-RPI-18080 (inbound TCP 18080, perfil Private; avisa se faltar
+admin) e loga o IP do runner; falha de install sem nenhuma request
+nomeia firewall/IP no hint. Sem retry de install até cleanup +
+firewall provados no log do ciclo.
