@@ -2,36 +2,75 @@ name: NR dev cycle (RPI install + verify + klog)
 on:
   workflow_dispatch:
     inputs:
-      pkg_path:
-        description: "Exact pkg path on runner (e.g. pkg/DLSZIKA-experimental-0.28.pkg)"
+      phase:
+        description: "install = transfer+uninstall+install+launch-request; test = screenshot+klog+verify"
         required: true
-        type: string
+        default: "install"
+        type: choice
+        options: ["install", "test"]
       confirm:
-        description: "Type install to actually install; anything else = dry-run"
+        description: "Type install to actually install (phase=install); anything else = dry-run"
         required: false
         default: "dry-run"
         type: string
       uninstall_first:
         description: "Uninstall PNEU00001 first (only when confirm=install)"
         required: false
-        default: false
+        default: true
         type: boolean
+      title_id:
+        description: "Title to launch via NR app request"
+        required: false
+        default: "CUSA34384"
+        type: string
+      expect_build:
+        description: "Expected build commit for verify-deploy (phase=test)"
+        required: false
+        default: "bf746842"
+        type: string
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: nr-dev-cycle
   cancel-in-progress: false
 jobs:
   cycle:
     runs-on: [self-hosted, Windows, X64, ps4-lan]
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Probe RPI (read-only)
         shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
         run: python tools/automation/nr_cycle.py probe
-      - name: Uninstall + install (only with explicit confirm)
-        if: inputs.confirm == 'install'
+      - name: Download latest successful main build artifact
+        if: inputs.phase == 'install'
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
+          $runs = Invoke-RestMethod -Headers $h "https://api.github.com/repos/${{ github.repository }}/actions/workflows/ps4-prx.yml/runs?branch=main&status=success&per_page=1"
+          $run = $runs.workflow_runs[0]
+          if (-not $run) { throw "no successful ps4-prx run on main" }
+          Write-Host "NR_BUILD_RUN id=$($run.id) head_sha=$($run.head_sha)"
+          $arts = Invoke-RestMethod -Headers $h "https://api.github.com/repos/${{ github.repository }}/actions/runs/$($run.id)/artifacts"
+          $art = $arts.artifacts | Where-Object { $_.name -eq "ps4-neural-engine-build" } | Select-Object -First 1
+          if (-not $art) { throw "artifact ps4-neural-engine-build not found" }
+          Invoke-WebRequest -Headers $h -Uri $art.archive_download_url -OutFile build-artifact.zip
+          Expand-Archive -Force build-artifact.zip build-artifact
+          $pkg = Get-ChildItem -Recurse build-artifact -Filter "DLSZIKA-experimental-*.pkg" | Select-Object -First 1
+          if (-not $pkg) { throw "no DLSZIKA pkg in artifact" }
+          Write-Host "NR_PKG path=$($pkg.FullName) bytes=$($pkg.Length)"
+          "NR_PKG_PATH=$($pkg.FullName)" | Out-File -Append $env:GITHUB_ENV
+          "NR_PKG_NAME=$($pkg.Name)" | Out-File -Append $env:GITHUB_ENV
+      - name: Transfer pkg to /data/pkg via FTP with readback
+        if: inputs.phase == 'install' && inputs.confirm == 'install'
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: |
+          python -c "import ftplib,os,sys; p=os.environ['NR_PKG_PATH']; n=os.environ['NR_PKG_NAME']; f=ftplib.FTP(); f.connect('192.168.0.17',2121,timeout=15); f.login(); f.storbinary('STOR /data/pkg/'+n, open(p,'rb')); sz=f.size('/data/pkg/'+n); print(f'NR_TRANSFER path=/data/pkg/{n} bytes={sz} local={os.path.getsize(p)}'); sys.exit(0 if sz==os.path.getsize(p) else 1)"
+      - name: Uninstall + install via RPI (only with explicit confirm)
+        if: inputs.phase == 'install' && inputs.confirm == 'install'
         shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
         env:
           NR_AUTOMATION_CONFIRM: install
@@ -41,20 +80,40 @@ jobs:
             python tools/automation/nr_cycle.py uninstall --execute
             $env:NR_AUTOMATION_CONFIRM = "install"
           }
-          python tools/automation/nr_cycle.py install "${{ inputs.pkg_path }}" --execute
+          python tools/automation/nr_cycle.py install "$env:NR_PKG_PATH" --execute
       - name: Dry-run plan
-        if: inputs.confirm != 'install'
+        if: inputs.phase == 'install' && inputs.confirm != 'install'
         shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
-        run: python tools/automation/nr_cycle.py install "${{ inputs.pkg_path }}"
+        run: python tools/automation/nr_cycle.py install "$env:NR_PKG_PATH"
+      - name: Write launch request (NR app consumes on open)
+        if: inputs.phase == 'install' && inputs.confirm == 'install'
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          NR_AUTOMATION_CONFIRM: launch
+        run: python tools/automation/nr_cycle.py launch "${{ inputs.title_id }}" --execute
+      - name: Screenshot from plugin (game must be running)
+        if: inputs.phase == 'test'
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          NR_AUTOMATION_CONFIRM: screenshot
+        run: python tools/automation/nr_cycle.py screenshot --execute --out nr_screenshot.bmp
       - name: Capture klog
         if: always()
         shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
-        run: python tools/automation/nr_cycle.py klog --seconds 30
+        run: python tools/automation/nr_cycle.py klog --seconds 60
+      - name: Verify deploy + adapter lines
+        if: inputs.phase == 'test'
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: |
+          python tools/automation/nr_cycle.py verify-deploy --klog klog.txt --expect "${{ inputs.expect_build }}"
+          Select-String -Path klog.txt -Pattern "adapter_qualified|gnm_smoke|overlay_diag|bubble|menu_drawn|written=" | Select-Object -Last 50
       - name: Preserve evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nr-dev-cycle-${{ github.run_id }}
-          path: klog.txt
+          path: |
+            klog.txt
+            nr_screenshot.bmp
           if-no-files-found: warn
           retention-days: 30
