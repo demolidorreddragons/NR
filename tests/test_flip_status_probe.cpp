@@ -349,13 +349,15 @@ int main() {
     reg.pixel_format = -2013265920; reg.tiling_mode = 0;
     reg.aspect_ratio = 0; reg.width = 3840; reg.height = 2160;
     reg.pitch = 3840; reg.option = 8; reg.generation = 4;
+    reg.adapter_qualified = 1; reg.adapter_blocker = "none";
     char rline[320];
     assert(pne_display_registration_format(rline, sizeof(rline),
                                            &reg) > 0);
     assert(std::strstr(rline, "display_registration result=0 "
         "stored=1 handle=7 start=0 num=3 nulls=0") == rline);
     assert(std::strstr(rline, "3840x2160 pitch=3840 option=8 "
-        "gen=4 bubble_blocker=scanout_timing_unproven\n")
+        "gen=4 adapter_qualified=1 adapter_blocker=none "
+        "bubble_blocker=scanout_timing_unproven\n")
         != nullptr);
     reg.stored = 0;
     assert(pne_display_registration_format(rline, sizeof(rline),
@@ -368,6 +370,24 @@ int main() {
                                            nullptr) == -1);
   }
 
+  // Adapter qualification: evidenced 3840x2160 A2R10 tile
+  // qualifies; unknown format/tiling, unaligned tiled pitch,
+  // unretained index range and invalid registration fail
+  // closed with named blockers. A8R8 linear also qualifies.
+  {
+    const int32_t a2r10 = (int32_t)0x88000000u;
+    const int32_t a8r8 = (int32_t)0x80000000u;
+    assert(pne_adapter_qualified(0,7,0,3,0,1,a2r10,0,3840,2160,3840));
+    assert(pne_adapter_qualified(0,7,0,3,0,1,a8r8,1,1920,1080,1920));
+    assert(!pne_adapter_qualified(0,7,0,3,0,1,1234,0,3840,2160,3840));
+    assert(std::strcmp(pne_adapter_blocker(0,7,0,3,0,1,1234,0,
+        3840,2160,3840), "adapter_format_unqualified") == 0);
+    assert(!pne_adapter_qualified(0,7,0,3,0,1,a2r10,2,3840,2160,3840));
+    assert(!pne_adapter_qualified(0,7,0,3,0,1,a2r10,0,3840,2160,3900));
+    assert(!pne_adapter_qualified(0,7,14,3,0,1,a2r10,0,3840,2160,3840));
+    assert(!pne_adapter_qualified(-1,7,0,3,0,1,a2r10,0,3840,2160,3840));
+    assert(!pne_adapter_qualified(0,7,0,3,1,1,a2r10,0,3840,2160,3840));
+  }
   std::printf("flip_status_probe ok\n");
   return 0;
 }

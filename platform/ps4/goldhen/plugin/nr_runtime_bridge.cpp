@@ -1192,6 +1192,7 @@ struct OverlayDrawSnapshot {
   std::uint64_t epoch = 0;
   PneOverlayCostModel bubble_cost = pne_overlay_cost_init();
   PneOverlayCostModel menu_cost = pne_overlay_cost_init();
+  std::uint32_t frame_interval_us = 0;  // measured pacing
 };
 struct OverlayDrawResult {
   std::uint32_t bubble_written = 0;
@@ -1260,7 +1261,7 @@ OverlayDrawResult blit_overlay_snapshot(
     if (bubble_needed)
       ok = build_bubble_cache(snap.surf, snap.gpu, snap.height,
                               snap.overlay, now_us, &r.build) && ok;
-    if (menu_needed && !snap.menu_cpu_disabled && retry_ok)
+    if (menu_needed && retry_ok)  // degrade-never-disable
       ok = build_menu_cache(snap.surf, snap.gpu, snap.menu,
                             snap.menu_key, now_us, &r.build) && ok;
     if (!ok && now) {
@@ -1293,6 +1294,7 @@ OverlayDrawResult blit_overlay_snapshot(
   in.bubble_cost = &snap.bubble_cost;
   in.menu_cost = &snap.menu_cost;
   in.session = snap.session;
+  in.frame_interval_us = snap.frame_interval_us;
   PneOverlayDrawDecision decision = pne_overlay_decide(&in);
   r.menu_est_us =
       decision.menu_est_us > 0xffffffffull
@@ -1345,9 +1347,11 @@ OverlayDrawResult blit_overlay_snapshot(
     } else {
       std::uint32_t slice_spans = 0;
       std::uint64_t slice_px = 0;
+      const std::uint64_t slice_cap = decision.menu_slice_px
+          ? decision.menu_slice_px : PNE_OVERLAY_MENU_SLICE_PX;
       while (slice_spans < g_menu_blit_cache.span_count &&
              slice_px + g_menu_blit_cache.spans[slice_spans].count <=
-                 PNE_OVERLAY_MENU_SLICE_PX) {
+                 slice_cap) {
         slice_px += g_menu_blit_cache.spans[slice_spans].count;
         ++slice_spans;
       }
@@ -1375,15 +1379,13 @@ OverlayDrawResult blit_overlay_snapshot(
               r.menu_slice_alpha_px +=
                   g_menu_blit_cache.spans[i].count;
           }
-          r.menu_blocker =
-              "menu_uncalibrated_slice_calibrating";
+          r.menu_blocker = "menu_degraded_slice_pacing";
           const std::uint64_t finish = now_us ? now_us() : 0;
           if (now_us && pne_overlay_menu_budget_blown(
                             r.menu_slice_us, finish,
                             budget.deadline_us)) {
             r.menu_budget_blown = true;
-            r.menu_blocker =
-                "menu_budget_blown_session_disabled";
+            r.menu_blocker = "menu_degraded_slice_pacing";
           }
         }
       }
@@ -1416,7 +1418,7 @@ OverlayDrawResult blit_overlay_snapshot(
       if (now_us && pne_overlay_menu_budget_blown(
                         r.menu_us, finish, budget.deadline_us)) {
         r.menu_budget_blown = true;
-        r.menu_blocker = "menu_budget_blown_session_disabled";
+        r.menu_blocker = "menu_degraded_slice_pacing";
       }
     }
   }
@@ -2485,6 +2487,7 @@ static uint32_t draw_overlay_impl(
     snap.menu_cpu_disabled = g_state.menu_cpu_disabled;
     snap.bubble_cost = g_state.bubble_cost;
     snap.menu_cost = g_state.menu_cost;
+    snap.frame_interval_us = frame_time_us;
     std::uint32_t d =
         height * snap.shown.diameter_permille / 1000;
     if (d < 8) d = 8;
@@ -2551,7 +2554,7 @@ static uint32_t draw_overlay_impl(
     if (!result.bubble_written && !result.bubble_mark_skip)
       ++g_state.diag_bubble_skips;
     if (snap.menu_open && !result.menu_written &&
-        !result.menu_mark_skip) {
+        !result.menu_slice_blitted && !result.menu_mark_skip) {
       if (result.menu_blocker &&
           (std::strstr(result.menu_blocker, "pending") ||
            std::strstr(result.menu_blocker, "deadline")))
@@ -2562,8 +2565,10 @@ static uint32_t draw_overlay_impl(
       else
         ++g_state.diag_menu_skips_budget;
     }
-    if (result.menu_budget_blown)
-      g_state.menu_cpu_disabled = true;
+    // Degrade-never-disable: a blown measured blit already
+    // recalibrated menu_cost above; the next decision draws
+    // a pacing-sized slice. No session latch is set.
+    (void)result.menu_budget_blown;
     if (OverlayBufferMark* mark = overlay_mark_for(buffer)) {
       if (result.bubble_written) {
         mark->bubble_valid = true;

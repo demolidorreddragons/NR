@@ -249,6 +249,47 @@ static inline int pne_display_registration_valid(
          pitch >= width;
 }
 
+// Adapter qualification (item 1): stricter than retention.
+// The display adapter is qualified only for a stored,
+// coherent registration whose format/tiling/geometry the
+// overlay/enhance paths actually implement: A2R10G10B10
+// (0x88000000) or A8R8G8B8 (0x80000000), tiling 0 (tile,
+// pitch a multiple of the 128px tiled alignment) or 1
+// (linear), bounded geometry, index range inside the
+// retained table. Anything else fails closed with a named
+// blocker; registration alone never qualifies an unknown
+// layout. Pure logic: main.c feeds the hook's exact fields.
+static inline const char* pne_adapter_blocker(
+    int32_t result, int32_t handle, int32_t start, int32_t num,
+    uint32_t nulls, int attr_present, int32_t pixel_format,
+    int32_t tiling_mode, uint32_t width, uint32_t height,
+    uint32_t pitch) {
+  if (!pne_display_registration_valid(result, handle, start, num,
+        nulls, attr_present, width, height, pitch))
+    return "adapter_registration_invalid";
+  if (start + num > PNE_DISPLAY_REGISTRATION_MAX_BUFFERS)
+    return "adapter_index_range_unretained";
+  if (pixel_format != (int32_t)0x88000000u &&
+      pixel_format != (int32_t)0x80000000u)
+    return "adapter_format_unqualified";
+  if (tiling_mode != 0 && tiling_mode != 1)
+    return "adapter_tiling_unqualified";
+  if (tiling_mode == 0 && (pitch % 128u) != 0)
+    return "adapter_tiled_pitch_unaligned";
+  if (width > 7680u || height > 4320u || pitch > 16384u)
+    return "adapter_geometry_unbounded";
+  return "none";
+}
+static inline int pne_adapter_qualified(
+    int32_t result, int32_t handle, int32_t start, int32_t num,
+    uint32_t nulls, int attr_present, int32_t pixel_format,
+    int32_t tiling_mode, uint32_t width, uint32_t height,
+    uint32_t pitch) {
+  return pne_adapter_blocker(result, handle, start, num, nulls,
+      attr_present, pixel_format, tiling_mode, width, height,
+      pitch)[0] == 'n';
+}
+
 typedef struct PneDisplayRegistrationLog {
   int32_t result;
   int stored;
@@ -264,6 +305,8 @@ typedef struct PneDisplayRegistrationLog {
   uint32_t pitch;
   uint32_t option;
   uint64_t generation;
+  int adapter_qualified;
+  const char* adapter_blocker;
 } PneDisplayRegistrationLog;
 
 // One klog line per registration attempt. Addresses are
@@ -277,11 +320,15 @@ static inline int pne_display_registration_format(
       buf, cap,
       "display_registration result=%d stored=%d handle=%d "
       "start=%d num=%d nulls=%u fmt=%d tiling=%d aspect=%d "
-      "%ux%u pitch=%u option=%u gen=%llu bubble_blocker=%s\n",
+      "%ux%u pitch=%u option=%u gen=%llu "
+      "adapter_qualified=%d adapter_blocker=%s "
+      "bubble_blocker=%s\n",
       r->result, r->stored ? 1 : 0, r->handle, r->start, r->num,
       r->nulls, r->pixel_format, r->tiling_mode, r->aspect_ratio,
       r->width, r->height, r->pitch, r->option,
       (unsigned long long)r->generation,
+      r->adapter_qualified ? 1 : 0,
+      r->adapter_blocker ? r->adapter_blocker : "unknown",
       r->stored ? "scanout_timing_unproven"
                 : "registration_missing");
 }

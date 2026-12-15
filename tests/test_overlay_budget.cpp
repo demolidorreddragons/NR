@@ -23,6 +23,7 @@ static PneOverlayDrawInput base_input(
   in.bubble_cost = bubble;
   in.menu_cost = menu;
   in.session = 2;
+  in.frame_interval_us = 33333;  // measured 30 fps pacing
   return in;
 }
 
@@ -69,9 +70,11 @@ int main() {
     assert(pne_overlay_decide(&in).draw_menu);
     in.now_us += 4000;  // bubble consumed this time
     auto d = pne_overlay_decide(&in);
-    assert(!d.draw_menu);
+    // Degrade-never-disable: tight deadline -> pacing slice.
+    assert(!d.draw_menu && d.draw_menu_slice);
+    assert(d.menu_slice_px > 0);
     assert(std::strcmp(d.menu_blocker,
-                       "menu_deadline_missed") == 0);
+                       "menu_degraded_slice_pacing") == 0);
   }
   // Menu failures never skip the bubble (decoupling).
   for (int variant = 0; variant < 5; ++variant) {
@@ -82,10 +85,18 @@ int main() {
     if (variant == 3) in.menu_open = 0;
     if (variant == 4) in.deadline_us = in.now_us + 2000;
     auto d = pne_overlay_decide(&in);
-    assert(!d.draw_menu);
+    if (variant == 2) {
+      // Legacy session latch is ignored: degrade, not disable.
+      assert(d.draw_menu || d.draw_menu_slice);
+    } else if (variant == 4) {
+      // Uncalibrated estimate never refuses the first draw.
+      assert(d.draw_menu);
+    } else {
+      assert(!d.draw_menu && !d.draw_menu_slice);
+      assert(std::strcmp(d.menu_blocker, "none") != 0);
+    }
     // pending=0 has no queued target for either.
     assert(d.draw_bubble == (variant != 1));
-    assert(std::strcmp(d.menu_blocker, "none") != 0);
   }
   // Bubble failures never skip the menu.
   {
@@ -110,9 +121,11 @@ int main() {
     assert(expensive.calibrated);
     auto in = base_input(&bubble, &expensive);
     auto d = pne_overlay_decide(&in);
-    assert(!d.draw_menu && d.draw_bubble);
+    assert(!d.draw_menu && d.draw_menu_slice && d.draw_bubble);
+    assert(d.menu_slice_px > 0 &&
+           d.menu_slice_px <= PNE_OVERLAY_MENU_SLICE_PX);
     assert(std::strcmp(d.menu_blocker,
-                       "menu_budget_exceeded") == 0);
+                       "menu_degraded_slice_pacing") == 0);
   }
   // Calibrated cheap menu draws inside budget+deadline, and
   // is refused when the deadline cannot contain it.
@@ -123,9 +136,9 @@ int main() {
     assert(pne_overlay_decide(&in).draw_menu);
     in.deadline_us = in.now_us + 3000;
     auto d = pne_overlay_decide(&in);
-    assert(!d.draw_menu);
+    assert(!d.draw_menu && d.draw_menu_slice);
     assert(std::strcmp(d.menu_blocker,
-                       "menu_deadline_missed") == 0);
+                       "menu_degraded_slice_pacing") == 0);
   }
   // Calibration scales the estimate to the measured shape.
   {
@@ -138,7 +151,32 @@ int main() {
     assert(after < before);
     assert(after >= 2000 && after <= 2600);  // +25% margin
   }
-  // Blown budget / missed deadline latches session disable.
+  // Poisoned 311 ms estimate (0.27 written=0): measured
+  // 33.3 ms pacing degrades to a slice inside half the
+  // frame, never disables; recalibrating from the measured
+  // slice cost then restores the whole menu.
+  {
+    PneOverlayCostModel poisoned = pne_overlay_cost_init();
+    // Calibrate so the whole-menu estimate is ~311 ms.
+    pne_overlay_cost_calibrate(&poisoned, 1382400, 0, 39000,
+                               248800);
+    auto in = base_input(&bubble, &poisoned);
+    auto d = pne_overlay_decide(&in);
+    assert(d.menu_est_us >= 300000);
+    assert(!d.draw_menu && d.draw_menu_slice && d.draw_bubble);
+    assert(d.menu_slice_px > 0);
+    assert(d.menu_slice_est_us <= in.frame_interval_us / 2 + 1000);
+    // Even with the legacy latch set, still degraded-drawn.
+    in.menu_cpu_disabled = 1;
+    assert(pne_overlay_decide(&in).draw_menu_slice);
+    // Measured slice was actually cheap: recalibration
+    // un-poisons the model and the whole menu returns.
+    pne_overlay_cost_calibrate(&poisoned, d.menu_slice_px, 0,
+                               1000, 200);
+    in.menu_cpu_disabled = 0;
+    assert(pne_overlay_decide(&in).draw_menu);
+  }
+  // Blown budget / missed deadline is the degrade signal.
   assert(pne_overlay_menu_budget_blown(17000, 0, 0));
   assert(!pne_overlay_menu_budget_blown(15000, 100, 200));
   assert(pne_overlay_menu_budget_blown(100, 300, 200));

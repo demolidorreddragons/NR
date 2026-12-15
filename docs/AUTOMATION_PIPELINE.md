@@ -52,3 +52,10 @@ Do not change while a cycle is queued.
 - Control4Free on FW 14.02 unproven; payload install needs authorization.
 - Screenshot internal capture not implemented.
 - Merge queue (#205 0.28, #206, #209, #210) waits Deniz; automation first.
+
+## 4 items (2026-12-15, PR pending Deniz)
+Adapter-qualified gate/log, verify_deploy klog build-hash
+(fail-closed), GNM smoke opt-in reusing the real probe, and
+measured-frame pacing degrade-never-disable: see
+`docs/NR_4ITEMS.md`. Host-proven only; no merge/install/
+transfer without Deniz.
