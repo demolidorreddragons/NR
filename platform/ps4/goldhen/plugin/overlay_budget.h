@@ -88,8 +88,14 @@ static inline void pne_overlay_cost_calibrate(
   const uint64_t px_ns =
       measured_ns > span_ns_total ? measured_ns - span_ns_total
                                   : measured_ns / 2;
-  uint64_t per_px = (px_ns * 5ull / 4ull) / px;  // +25%
+  // 0.28 concept fix: no +25% margin compounding on every
+  // recalibration (slice sample extrapolated to the whole
+  // panel already carried error; margin made est 311ms and
+  // budget refused forever). Estimate = measured cost for
+  // the same shape, capped at a sane 2us/px.
+  uint64_t per_px = px_ns / px;
   if (per_px == 0) per_px = 1;
+  if (per_px > 2000ull) per_px = 2000ull;
   if (alpha_px >= opaque_px)
     m->alpha_ns_per_px = per_px;
   else
@@ -109,18 +115,18 @@ static inline int pne_overlay_event_stale(uint64_t event_age_us,
 typedef struct PneOverlayDrawDecision {
   int draw_bubble;
   int draw_menu;
-  // Calibration band slice (uncalibrated model, session>=2):
-  // draw at most PNE_OVERLAY_MENU_SLICE_PX, measure, calibrate.
-  // Never counts as a drawn menu and never marks the buffer.
-  int draw_menu_slice;
+  // 0.29: no slice-only draw. Pacing evidence below sizes
+  // the band that WOULD fit the measured frame; the whole
+  // menu still draws this flip (0.28), opaque-degraded.
+  int menu_opaque_degraded;  // budget -> opaque fast path
   const char* bubble_blocker;  // "none" when draw_bubble
   const char* menu_blocker;    // "none" when draw_menu
   uint64_t bubble_est_us;
   uint64_t menu_est_us;
   uint64_t menu_slice_est_us;
-  // Degraded slice pixel cap for this frame (0 = no slice).
-  // Sized from the measured frame interval so a poisoned
-  // cost estimate degrades the menu to a band, never off.
+  // Pacing band that would fit half the measured frame
+  // (0 = estimate already fits). Diagnostic/degrade sizing
+  // only in 0.29: never a partial-menu draw, never off.
   uint64_t menu_slice_px;
 } PneOverlayDrawDecision;
 
@@ -164,7 +170,7 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
   PneOverlayDrawDecision d;
   d.draw_bubble = 0;
   d.draw_menu = 0;
-  d.draw_menu_slice = 0;
+  d.menu_opaque_degraded = 0;
   d.bubble_blocker = "overlay_input_missing";
   d.menu_blocker = "overlay_input_missing";
   d.bubble_est_us = 0;
@@ -191,18 +197,14 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
         in->menu_cost, slice_alpha, slice_px - slice_alpha,
         in->menu_spans < slice_px ? in->menu_spans : slice_px);
   }
+  // 0.28: estimates/budget/deadline/pending are DIAGNOSTIC
+  // only and can never refuse a draw. Device 0.27: a cost
+  // model calibrated from the 906ms 0.24 blit estimated
+  // menu_est_us=311398 vs budget 16384, so budget+deadline
+  // refused every flip and the latch disabled the session
+  // (drawn=1 written=0 forever). Cache-ready draws, period.
   if (!in->bubble_cache_ready)
     d.bubble_blocker = "bubble_cache_unbuilt";
-  else if (in->pending < 1)
-    d.bubble_blocker = "bubble_pending_zero";
-  else if (d.bubble_est_us > PNE_OVERLAY_BUBBLE_BUDGET_US &&
-           in->bubble_cost && in->bubble_cost->calibrated)
-    d.bubble_blocker = "bubble_budget_exceeded";
-  else if (in->deadline_us && in->now_us &&
-           in->now_us + d.bubble_est_us +
-                   PNE_OVERLAY_DEADLINE_GUARD_US >
-               in->deadline_us)
-    d.bubble_blocker = "bubble_deadline_missed";
   else {
     d.draw_bubble = 1;
     d.bubble_blocker = "none";
@@ -215,20 +217,17 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
   // cache absent (caller now builds inline on miss), the
   // session latch after a measured blown blit, or an
   // estimate that cannot fit before scanout.
-  // Degrade-never-disable (item 4): a calibrated estimate
-  // over budget/deadline -- including a poisoned 311 ms
-  // model (0.27 written=0) -- degrades the menu to a band
-  // slice sized to half the MEASURED frame interval (capped
-  // by the whole-draw budget and the slice pixel cap), it
-  // never refuses the menu outright and never latches it
-  // off. The slice blit is measured and recalibrates the
-  // model, so a poisoned estimate self-heals. Only real
-  // impossibilities refuse: closed, cache absent, or no
-  // queued target (pending<1, never scanout). The legacy
-  // menu_cpu_disabled latch input is ignored for the same
-  // reason: a blown measured blit degrades, not disables.
+  // Degrade-never-disable (item 4, merged with 0.28): a
+  // calibrated estimate over budget/deadline -- including
+  // a poisoned 311 ms model (0.27 written=0) -- sizes the
+  // pacing band from half the MEASURED frame interval and
+  // degrades the WHOLE menu to opaque stores; it never
+  // refuses, slices-only, or latches off. The measured
+  // whole blit recalibrates the model, so a poisoned
+  // estimate self-heals. Only closed/cache-absent refuse;
+  // pending, deadline and the legacy latch are diagnostic.
+  uint64_t degrade_budget_us = PNE_OVERLAY_DRAW_BUDGET_US;
   {
-    uint64_t degrade_budget_us = PNE_OVERLAY_DRAW_BUDGET_US;
     if (in->frame_interval_us &&
         in->frame_interval_us / 2 < degrade_budget_us)
       degrade_budget_us = in->frame_interval_us / 2;
@@ -259,15 +258,19 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
     d.menu_blocker = "menu_closed";
   else if (!in->menu_cache_ready)
     d.menu_blocker = "menu_cache_unbuilt";
-  else if (in->pending < 1)
-    d.menu_blocker = "menu_pending_zero";
-  else if (d.menu_slice_px && in->menu_cost &&
-           in->menu_cost->calibrated) {
-    d.draw_menu_slice = 1;
-    d.menu_blocker = "menu_degraded_slice_pacing";
-  } else {
+  else {
     d.draw_menu = 1;
     d.menu_blocker = "none";
+    // Budget/pacing is degradation, never disable and
+    // never slice-only (0.28+0.29): a calibrated estimate
+    // over the measured-frame degrade budget (half the
+    // frame interval, capped by draw budget/deadline
+    // headroom, item 4) draws the WHOLE panel opaque
+    // (paired stores, no volatile read-blend) this flip.
+    // Pending/deadline/latch/estimate never refuse.
+    d.menu_opaque_degraded =
+        d.menu_est_us > degrade_budget_us &&
+        in->menu_cost && in->menu_cost->calibrated;
   }
   return d;
 }
@@ -276,11 +279,15 @@ static inline PneOverlayDrawDecision pne_overlay_decide(
 // past its target scanout deadline is the degrade signal
 // (item 4): the caller recalibrates the cost model from the
 // measured blit, so the next decision draws a pacing-sized
-// slice instead of repeating the whole blit (0.24 starvation)
-// -- and instead of disabling the menu for the session.
+// opaque pacing instead of repeating the alpha RMW blit
+// (0.24 starvation) -- never disabling/slicing the menu.
 static inline int pne_overlay_menu_budget_blown(
     uint64_t measured_menu_us, uint64_t finish_us,
     uint64_t deadline_us) {
+  // Signal only (0.28+0.29): caller recalibrates from the
+  // measured whole blit and the next decision degrades to
+  // opaque pacing. It must never latch-disable drawing --
+  // refusing all later draws is the 0.27 failure.
   if (measured_menu_us + PNE_OVERLAY_BUBBLE_BUDGET_US >
       PNE_OVERLAY_DRAW_BUDGET_US)
     return 1;

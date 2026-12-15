@@ -145,6 +145,9 @@ add_test(NAME neural_wiring COMMAND test_neural_wiring)
 add_executable(test_flip_pacing_calibration tests/test_flip_pacing_calibration.cpp platform/ps4/gcn8/host/flip_pacing_calibration.cpp)
 target_include_directories(test_flip_pacing_calibration PRIVATE platform/ps4/gcn8/host)
 add_test(NAME flip_pacing_calibration COMMAND test_flip_pacing_calibration)
+add_executable(test_health_smoke tests/test_health_smoke.cpp)
+target_include_directories(test_health_smoke PRIVATE platform/ps4/goldhen/plugin)
+add_test(NAME health_smoke COMMAND test_health_smoke)
 
 # Read-only flip-hook metadata probe (no framebuffer ABI)
 add_executable(test_flip_probe tests/test_flip_probe.cpp platform/ps4/gcn8/host/flip_probe.cpp)
@@ -403,3 +406,7 @@ add_test(NAME pm4_direct COMMAND test_pm4_direct)
 add_executable(test_dlszika_own_neural tests/test_dlszika_own_neural.cpp platform/ps4/gcn8/host/dlszika_own_neural.cpp)
 target_include_directories(test_dlszika_own_neural PRIVATE platform/ps4/gcn8/host)
 add_test(NAME dlszika_own_neural COMMAND test_dlszika_own_neural)
+
+# Automation launch request + screenshot surface qualification
+add_executable(test_launch_screenshot tests/test_launch_screenshot.cpp)
+add_test(NAME launch_screenshot COMMAND test_launch_screenshot)

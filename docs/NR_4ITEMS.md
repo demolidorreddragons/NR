@@ -49,22 +49,32 @@ nothing here was merged, installed or transferred.
 - Device-pending: smoke has not run on console.
 
 ## 4. Pacing: measured-frame degrade, never disable
-- `overlay_budget.h`: a calibrated estimate over budget/
-  deadline degrades the menu to a band slice sized to half
-  the measured frame interval (`frame_interval_us` from the
-  flip's measured frame time, capped by the 16 ms draw
-  budget, deadline headroom and the slice pixel cap) with
-  blocker `menu_degraded_slice_pacing`. The legacy
-  `menu_cpu_disabled` latch is ignored and a blown measured
-  blit no longer sets it: the measured slice recalibrates
-  the cost model, so a poisoned estimate self-heals.
-- Regression test: poisoned ~311 ms estimate at measured
-  33.3 ms pacing draws a slice inside half the frame (even
-  with the latch set), and recalibration restores whole menu.
+- Merged with 0.28 (#205) in 0.29: the two conflicted --
+  0.28 draws the WHOLE cache-ready menu+bubble this flip
+  (estimates/pending/deadline/latch diagnostic, opaque
+  degrade, no retry gate); item 4 originally drew a
+  pacing-sized slice only. Slice-only would regress the
+  0.28 first-Up+X whole-menu fix, so 0.29 keeps whole
+  draw and pacing sizes the DEGRADE budget: half the
+  measured frame interval (`frame_interval_us`), capped
+  by the 16 ms draw budget and deadline headroom. A
+  calibrated estimate over that budget -- including a
+  poisoned 311 ms model -- draws the whole panel opaque
+  (paired stores); `menu_slice_px`/`menu_slice_est_us`
+  remain pacing evidence of the band that would fit.
+- `pne_overlay_menu_budget_blown` is a signal only: the
+  measured whole blit recalibrates the cost model (poison
+  self-heals) and the next decision degrades opaque.
+  It never latches `menu_cpu_disabled`, never slices.
+- Regression tests (`tests/test_overlay_budget.cpp`):
+  poisoned estimate + pending=0 + blown deadline + latch
+  still draws whole+opaque; pacing threshold at a 20 ms
+  measured frame degrades where 33.3 ms does not;
+  recalibration clears the degrade.
 - Device-pending: menu/bubble on-screen proof still Deniz's.
 
 ## Proven vs pending
 Proven on host: unit/contract tests + CI for this PR.
 Pending on device: adapter_qualified=1 in klog, gnm_smoke
-qualified=1, menu slice/whole draw on screen, verify_deploy
+qualified=1, whole menu/bubble draw on screen, verify_deploy
 against a real capture of the deployed build.

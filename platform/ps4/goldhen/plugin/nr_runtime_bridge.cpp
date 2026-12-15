@@ -1207,12 +1207,6 @@ struct OverlayDrawResult {
   bool bubble_failed = false;
   bool menu_failed = false;
   bool menu_budget_blown = false;
-  bool menu_slice_blitted = false;
-  std::uint32_t menu_slice_written = 0;
-  std::uint32_t menu_slice_us = 0;
-  std::uint32_t menu_slice_alpha_px = 0;
-  std::uint32_t menu_slice_opaque_px = 0;
-  std::uint32_t menu_slice_spans = 0;
   bool cache_busy = false;
   BubbleDisplayedValues bubble_shown_drawn{};
   std::uint32_t menu_alpha_px = 0;
@@ -1251,9 +1245,8 @@ OverlayDrawResult blit_overlay_snapshot(
     static std::uint64_t last_fail_key = 0;
     static std::uint64_t last_fail_us = 0;
     const std::uint64_t now = now_us ? now_us() : 0;
-    const bool retry_ok = !now || !last_fail_us ||
-        snap.menu_key != last_fail_key ||
-        now - last_fail_us >= 1000000ull;
+    // 0.28: no retry gate on inline cache build.
+    (void)now; (void)last_fail_key; (void)last_fail_us;
     bool ok = true;
     // build_* short-circuit internally on an exact cache;
     // calling them whenever needed keeps digit/state
@@ -1261,7 +1254,7 @@ OverlayDrawResult blit_overlay_snapshot(
     if (bubble_needed)
       ok = build_bubble_cache(snap.surf, snap.gpu, snap.height,
                               snap.overlay, now_us, &r.build) && ok;
-    if (menu_needed && retry_ok)  // degrade-never-disable
+    if (menu_needed)
       ok = build_menu_cache(snap.surf, snap.gpu, snap.menu,
                             snap.menu_key, now_us, &r.build) && ok;
     if (!ok && now) {
@@ -1337,59 +1330,6 @@ OverlayDrawResult blit_overlay_snapshot(
     r.menu_mark_skip = true;
     r.menu_written = snap.mark.menu_pixels;
     r.menu_blocker = "none";
-  } else if (decision.draw_menu_slice) {
-    // Calibration band slice: first spans (banded build
-    // order = top bands) up to the pixel cap. Measured by
-    // the caller into the cost model; never marked drawn.
-    if (g_menu_blit_cache.max_end > snap.buffer_bytes) {
-      r.menu_failed = true;
-      r.menu_blocker = "menu_buffer_too_small";
-    } else {
-      std::uint32_t slice_spans = 0;
-      std::uint64_t slice_px = 0;
-      const std::uint64_t slice_cap = decision.menu_slice_px
-          ? decision.menu_slice_px : PNE_OVERLAY_MENU_SLICE_PX;
-      while (slice_spans < g_menu_blit_cache.span_count &&
-             slice_px + g_menu_blit_cache.spans[slice_spans].count <=
-                 slice_cap) {
-        slice_px += g_menu_blit_cache.spans[slice_spans].count;
-        ++slice_spans;
-      }
-      if (slice_spans == 0) {
-        r.menu_blocker = "menu_slice_empty";
-      } else {
-        const std::uint64_t t0 = now_us ? now_us() : 0;
-        const std::uint32_t w =
-            display_overlay_draw_sorted_spans_unchecked(
-                snap.buffer, g_menu_blit_cache.spans, slice_spans);
-        r.menu_slice_us = elapsed_us(now_us, t0);
-        r.menu_us = r.menu_slice_us;
-        if (!w || w != slice_px) {
-          r.menu_failed = true;
-          r.menu_blocker = "menu_slice_blit_failed";
-        } else {
-          r.menu_slice_blitted = true;
-          r.menu_slice_written = w;
-          r.menu_slice_spans = slice_spans;
-          for (std::uint32_t i = 0; i < slice_spans; ++i) {
-            if (g_menu_blit_cache.spans[i].alpha == 255)
-              r.menu_slice_opaque_px +=
-                  g_menu_blit_cache.spans[i].count;
-            else
-              r.menu_slice_alpha_px +=
-                  g_menu_blit_cache.spans[i].count;
-          }
-          r.menu_blocker = "menu_degraded_slice_pacing";
-          const std::uint64_t finish = now_us ? now_us() : 0;
-          if (now_us && pne_overlay_menu_budget_blown(
-                            r.menu_slice_us, finish,
-                            budget.deadline_us)) {
-            r.menu_budget_blown = true;
-            r.menu_blocker = "menu_degraded_slice_pacing";
-          }
-        }
-      }
-    }
   } else if (decision.draw_menu) {
     if (g_menu_blit_cache.max_end > snap.buffer_bytes) {
       r.menu_failed = true;
@@ -1399,7 +1339,8 @@ OverlayDrawResult blit_overlay_snapshot(
       const std::uint32_t w =
           display_overlay_draw_sorted_spans_unchecked(
               snap.buffer, g_menu_blit_cache.spans,
-              g_menu_blit_cache.span_count);
+              g_menu_blit_cache.span_count,
+              decision.menu_opaque_degraded != 0);
       r.menu_us = elapsed_us(now_us, t0);
       const std::uint64_t finish = now_us ? now_us() : 0;
       if (!w || w != g_menu_blit_cache.pixel_count) {
@@ -1412,14 +1353,12 @@ OverlayDrawResult blit_overlay_snapshot(
         r.menu_opaque_px = g_menu_blit_cache.opaque_pixels;
         r.menu_spans = g_menu_blit_cache.span_count;
       }
-      // Measured blown budget latches the session disable
-      // even when the blit completed: repeating it is the
-      // 0.24 starvation failure. Only a real clock judges.
+      // Measured blown budget is a degrade signal only
+      // (0.29): recalibrate + opaque pacing next decision,
+      // never latch/slice. Blocker stays "none": it drew.
       if (now_us && pne_overlay_menu_budget_blown(
-                        r.menu_us, finish, budget.deadline_us)) {
+                        r.menu_us, finish, budget.deadline_us))
         r.menu_budget_blown = true;
-        r.menu_blocker = "menu_degraded_slice_pacing";
-      }
     }
   }
   return r;
@@ -2484,7 +2423,7 @@ static uint32_t draw_overlay_impl(
     snap.force = !mark || g_state.enhance_last_pixels > 0 ||
                  !same_surface(snap.mark.surf, surf) ||
                  snap.mark.gpu != layout.gpu;
-    snap.menu_cpu_disabled = g_state.menu_cpu_disabled;
+    snap.menu_cpu_disabled = false; // 0.28 latch removed
     snap.bubble_cost = g_state.bubble_cost;
     snap.menu_cost = g_state.menu_cost;
     snap.frame_interval_us = frame_time_us;
@@ -2499,16 +2438,12 @@ static uint32_t draw_overlay_impl(
   // (cache_busy) instead of blocking the flip thread.
   OverlayDrawResult result;
   {
-    CacheLock cache_lock(true);
-    if (!cache_lock.locked) {
-      result.cache_busy = true;
-      result.bubble_blocker = "cache_busy";
-      result.menu_blocker =
-          snap.menu_open ? "cache_busy" : "menu_closed";
-    } else {
-      result = blit_overlay_snapshot(snap, build_inline, budget,
-                                     now_us);
-    }
+    // 0.28: blocking cache lock. Try-only cache_busy
+    // alternated with budget refusals and zeroed drawing;
+    // prebuild is finite (~ms), waiting guarantees the draw.
+    CacheLock cache_lock;
+    result = blit_overlay_snapshot(snap, build_inline, budget,
+                                   now_us);
   }
   const std::uint32_t total =
       result.bubble_written + result.menu_written;
@@ -2530,9 +2465,11 @@ static uint32_t draw_overlay_impl(
     g_state.diag_menu_blocker = result.menu_blocker;
     if (result.bubble_blitted) {
       ++g_state.diag_bubble_redraws;
+      // spans=0: bubble writes are pixels, not spans;
+      // passing written as spans inflated the model.
       pne_overlay_cost_calibrate(
           &g_state.bubble_cost, 0, result.bubble_written,
-          result.bubble_written, result.bubble_us);
+          0, result.bubble_us);
     }
     if (result.menu_blitted) {
       ++g_state.diag_menu_redraws;
@@ -2541,20 +2478,12 @@ static uint32_t draw_overlay_impl(
           result.menu_opaque_px, result.menu_spans,
           result.menu_us);
     }
-    if (result.menu_slice_blitted) {
-      // The capped slice is the calibration sample for the
-      // whole-menu estimate; it never marks the buffer.
-      pne_overlay_cost_calibrate(
-          &g_state.menu_cost, result.menu_slice_alpha_px,
-          result.menu_slice_opaque_px, result.menu_slice_spans,
-          result.menu_slice_us);
-    }
     if (result.bubble_mark_skip) ++g_state.diag_redraw_skips;
     if (result.menu_mark_skip) ++g_state.diag_redraw_skips;
     if (!result.bubble_written && !result.bubble_mark_skip)
       ++g_state.diag_bubble_skips;
     if (snap.menu_open && !result.menu_written &&
-        !result.menu_slice_blitted && !result.menu_mark_skip) {
+        !result.menu_mark_skip) {
       if (result.menu_blocker &&
           (std::strstr(result.menu_blocker, "pending") ||
            std::strstr(result.menu_blocker, "deadline")))
@@ -2566,9 +2495,10 @@ static uint32_t draw_overlay_impl(
         ++g_state.diag_menu_skips_budget;
     }
     // Degrade-never-disable: a blown measured blit already
-    // recalibrated menu_cost above; the next decision draws
-    // a pacing-sized slice. No session latch is set.
+    // recalibrated menu_cost above; the next decision
+    // degrades whole-menu to opaque pacing. No latch.
     (void)result.menu_budget_blown;
+    g_state.menu_cpu_disabled = false; // 0.28 never latch
     if (OverlayBufferMark* mark = overlay_mark_for(buffer)) {
       if (result.bubble_written) {
         mark->bubble_valid = true;
@@ -2589,7 +2519,9 @@ static uint32_t draw_overlay_impl(
     }
     g_state.diag_blit_cached = result.cache_busy ? 0 : 1;
     g_state.diag_written_last = total;
-    if (result.bubble_written) {
+    if (total > 0) {
+      // drawn honesty: counts only flips that wrote pixels
+      // this call (menu or bubble), never a stale latch.
       g_state.diag_reason = PNE_NR_REASON_DRAWN;
       ++g_state.diag_drawn_frames;
     } else if (result.bubble_failed || result.menu_failed) {
@@ -2670,19 +2602,23 @@ int pne_nr_runtime_overlay_prebuild(
     snap.menu_open = g_state.menu.open;
     snap.menu = g_state.menu;
     snap.menu_key = snap.menu_open ? menu_state_key(snap.menu) : 0;
-    snap.menu_cpu_disabled = g_state.menu_cpu_disabled;
+    snap.menu_cpu_disabled = false; // 0.28 latch removed
     snap.session = g_state.overlay_sessions;
     snap.epoch = g_state.session_epoch;
   }
   OverlayBuildTiming timing;
   bool bubble_ok = false;
-  bool menu_ok = !snap.menu_open || snap.menu_cpu_disabled;
+  bool menu_ok = !snap.menu_open;
   {
-    CacheLock cache_lock;
+    // Flip thread has lock priority: prebuild try-locks
+    // and skips if a draw holds it; draw blocks briefly
+    // on a finite prebuild instead of skipping the frame.
+    CacheLock cache_lock(true);
+    if (!cache_lock.locked) return 0;
     bubble_ok = build_bubble_cache(snap.surf, snap.gpu,
                                    snap.height, snap.overlay,
                                    now_us, &timing);
-    if (snap.menu_open && !snap.menu_cpu_disabled)
+    if (snap.menu_open)
       menu_ok = build_menu_cache(snap.surf, snap.gpu, snap.menu,
                                  snap.menu_key, now_us, &timing);
   }
