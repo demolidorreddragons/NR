@@ -7,7 +7,7 @@ jobs:
   transfer:
     runs-on: [self-hosted, Windows, X64, ps4-lan]
     steps:
-      - name: Download flatz RPI, extract pkg, FTP to PS4 with readback
+      - name: Download RPI (GameBrew referer, Brewology fallback), FTP to PS4 with readback
         shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
         env:
           PS4_IP: ${{ vars.PS4_IP }}
@@ -16,18 +16,45 @@ jobs:
           $ip = if ($env:PS4_IP) { $env:PS4_IP } else { "192.168.0.17" }
           $tmp = Join-Path $env:RUNNER_TEMP "rpi-transfer"
           New-Item -ItemType Directory -Force $tmp | Out-Null
-          $archive = Join-Path $tmp "remotepackageinstallerps4.7z"
-          curl.exe --fail --location --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" --output $archive "https://dlhb.gamebrew.org/ps4homebrews/remotepackageinstallerps4.7z"
-          if ($LASTEXITCODE -ne 0) { throw "download failed" }
-          $seven = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
-          if (-not $seven) { $seven = "C:\Program Files\7-Zip\7z.exe" }
-          if (-not (Test-Path $seven)) { throw "7z not found on runner" }
-          & $seven x $archive "-o$tmp\extract" -y | Out-Null
-          $pkg = Get-ChildItem "$tmp\extract" -Recurse -Filter *.pkg | Select-Object -First 1
-          if (-not $pkg) { throw "no pkg in archive" }
+          $ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          $pkg = $null
+          $source = $null
+          # Source 1: flatz original via GameBrew, with referer + browser headers (dlhb 403s bare curl)
+          try {
+            $archive = Join-Path $tmp "remotepackageinstallerps4.7z"
+            curl.exe --fail --location --user-agent $ua --referer "https://www.gamebrew.org/wiki/Remote_Package_Installer_PS4" --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" --header "Accept-Language: en-US,en;q=0.9" --output $archive "https://dlhb.gamebrew.org/ps4homebrews/remotepackageinstallerps4.7z"
+            if ($LASTEXITCODE -ne 0) { throw "gamebrew download failed ($LASTEXITCODE)" }
+            $seven = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+            if (-not $seven) { $seven = "C:\Program Files\7-Zip\7z.exe" }
+            if (-not (Test-Path $seven)) { throw "7z not found on runner" }
+            & $seven x $archive "-o$tmp\extract" -y | Out-Null
+            $found = Get-ChildItem "$tmp\extract" -Recurse -Filter *.pkg | Select-Object -First 1
+            if (-not $found) { throw "no pkg in gamebrew archive" }
+            $pkg = $found; $source = "gamebrew-flatz-1.02"
+          } catch {
+            Write-Host "RPI_SOURCE_FALLBACK gamebrew failed: $($_.Exception.Message)"
+          }
+          # Source 2: Brewology Remote Package Installer NextGen (legacy 12800 API compatible)
+          if (-not $pkg) {
+            $page = Join-Path $tmp "brewology.html"
+            curl.exe --fail --location --user-agent $ua --output $page "https://store.brewology.com/ps4/remote-package-installer-nextgen/"
+            if ($LASTEXITCODE -ne 0) { throw "brewology page download failed" }
+            $html = Get-Content $page -Raw
+            $m = [regex]::Match($html, 'https://store\.brewology\.com/dl/\d+/[^"''<> ]+\.pkg')
+            if (-not $m.Success) { throw "brewology dl pkg link not found on page" }
+            $dl = $m.Value
+            Write-Host "RPI_BREWOLOGY_DL $dl"
+            $dest = Join-Path $tmp "RemotePkgInstallerNextGen.pkg"
+            curl.exe --fail --location --user-agent $ua --referer "https://store.brewology.com/ps4/remote-package-installer-nextgen/" --output $dest $dl
+            if ($LASTEXITCODE -ne 0) { throw "brewology pkg download failed" }
+            $pkg = Get-Item $dest; $source = "brewology-nextgen"
+          }
+          # Validate PS4 PKG magic 0x7F 'C' 'N' 'T'
+          $head = [System.IO.File]::ReadAllBytes($pkg.FullName)[0..3]
+          if (-not ($head[0] -eq 0x7F -and $head[1] -eq 0x43 -and $head[2] -eq 0x4E -and $head[3] -eq 0x54)) { throw "downloaded file is not a PS4 pkg (bad magic)" }
           $bytes = $pkg.Length
           $sha = (Get-FileHash $pkg.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "RPI_PKG name=$($pkg.Name) bytes=$bytes sha256=$sha"
+          Write-Host "RPI_PKG source=$source name=$($pkg.Name) bytes=$bytes sha256=$sha"
           $url = "ftp://$ip`:2121/data/pkg/remote_pkg_installer.pkg"
           $creds = "anonymous:anonymous@example.com"
           curl.exe --fail --ftp-pasv --user $creds --upload-file $pkg.FullName $url
@@ -39,4 +66,4 @@ jobs:
           $rbBytes = (Get-Item $rb).Length
           Write-Host "RPI_READBACK path=/data/pkg/remote_pkg_installer.pkg bytes=$rbBytes sha256=$rbSha"
           if ($rbSha -ne $sha -or $rbBytes -ne $bytes) { throw "readback mismatch" }
-          Write-Host "RPI_TRANSFER_READBACK_VERIFIED no_install=true"
+          Write-Host "RPI_TRANSFER_READBACK_VERIFIED source=$source no_install=true"
