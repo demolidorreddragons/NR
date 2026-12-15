@@ -1,0 +1,60 @@
+name: NR dev cycle (RPI install + verify + klog)
+on:
+  workflow_dispatch:
+    inputs:
+      pkg_path:
+        description: "Exact pkg path on runner (e.g. pkg/DLSZIKA-experimental-0.28.pkg)"
+        required: true
+        type: string
+      confirm:
+        description: "Type install to actually install; anything else = dry-run"
+        required: false
+        default: "dry-run"
+        type: string
+      uninstall_first:
+        description: "Uninstall PNEU00001 first (only when confirm=install)"
+        required: false
+        default: false
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: nr-dev-cycle
+  cancel-in-progress: false
+jobs:
+  cycle:
+    runs-on: [self-hosted, Windows, X64, ps4-lan]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe RPI (read-only)
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: python tools/automation/nr_cycle.py probe
+      - name: Uninstall + install (only with explicit confirm)
+        if: inputs.confirm == 'install'
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          NR_AUTOMATION_CONFIRM: install
+        run: |
+          if ("${{ inputs.uninstall_first }}" -eq "true") {
+            $env:NR_AUTOMATION_CONFIRM = "uninstall"
+            python tools/automation/nr_cycle.py uninstall --execute
+            $env:NR_AUTOMATION_CONFIRM = "install"
+          }
+          python tools/automation/nr_cycle.py install "${{ inputs.pkg_path }}" --execute
+      - name: Dry-run plan
+        if: inputs.confirm != 'install'
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: python tools/automation/nr_cycle.py install "${{ inputs.pkg_path }}"
+      - name: Capture klog
+        if: always()
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: python tools/automation/nr_cycle.py klog --seconds 30
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nr-dev-cycle-${{ github.run_id }}
+          path: klog.txt
+          if-no-files-found: warn
+          retention-days: 30
