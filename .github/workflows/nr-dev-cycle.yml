@@ -64,6 +64,23 @@ jobs:
           Write-Host "NR_PKG path=$($pkg.FullName) bytes=$($pkg.Length)"
           "NR_PKG_PATH=$($pkg.FullName)" | Out-File -Append $env:GITHUB_ENV
           "NR_PKG_NAME=$($pkg.Name)" | Out-File -Append $env:GITHUB_ENV
+      - name: Firewall rule for pkg server + cleanup old NR pkgs
+        if: inputs.phase == 'install' && inputs.confirm == 'install'
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          NR_AUTOMATION_CONFIRM: cleanup
+        run: |
+          # RPI/BGFT downloads the pkg from this runner (TCP 18080);
+          # 2026-12-15 no request reached the server (firewall) and
+          # /data had 0B free. Rule needs admin; warn, do not hide.
+          try {
+            if (-not (Get-NetFirewallRule -DisplayName "NR-RPI-18080" -ErrorAction SilentlyContinue)) {
+              New-NetFirewallRule -DisplayName "NR-RPI-18080" -Direction Inbound -Protocol TCP -LocalPort 18080 -Action Allow -Profile Private | Out-Null
+            }
+            Write-Host "NR_FIREWALL rule=NR-RPI-18080 ok"
+          } catch { Write-Host "NR_FIREWALL FAILED (admin?): $_" }
+          Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like "192.168.*" } | ForEach-Object { Write-Host "NR_RUNNER_IP $($_.IPAddress)" }
+          python tools/automation/nr_cycle.py cleanup --execute
       - name: Transfer pkg to /data/pkg via FTP with readback
         if: inputs.phase == 'install' && inputs.confirm == 'install'
         shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
