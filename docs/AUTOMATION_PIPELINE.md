@@ -50,9 +50,16 @@ Do not change while a cycle is queued.
 ## Blockers
 - Workflow upload needs authenticated browser (connector 403 on workflows).
 - Control4Free on FW 14.02 unproven; payload install needs authorization.
-- Screenshot internal capture not implemented.
-- Merge queue (#205 0.28, #206, #209, #210) waits Deniz; automation first.
+- Screenshot/launch implemented in #214, host-proven only.
+- #205/#206/#209/#210/#214 merged into main (2ed1986); PR #215
+  (4 items) rebased onto it as 0.29, awaiting Deniz merge.
 
+## 4 items (2026-12-15, PR #215 as 0.29, pending Deniz)
+Adapter-qualified gate/log, verify_deploy klog build-hash
+(fail-closed), GNM smoke opt-in reusing the real probe, and
+measured-frame pacing degrade-never-disable: see
+`docs/NR_4ITEMS.md`. Host-proven only; no merge/install/
+transfer without Deniz.
 ## Launch game + internal screenshot (2026-12-15, this change)
 - Launch (app route first, no third-party payload): `nr_cycle.py launch
   CUSA34384` dry-runs; `--execute` + `NR_AUTOMATION_CONFIRM=launch`

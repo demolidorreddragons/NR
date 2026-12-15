@@ -94,6 +94,46 @@ def capture_klog(seconds=30, ip=PS4_IP, out="klog.txt"):
     for l in hits[-50:]: print(l)
     return data
 
+# --- verify_deploy: klog build-hash check, fail-closed ---
+# The plugin logs build=git-<12 hex> (PNE_BUILD_ID from the
+# Makefile git rev-parse) on plugin_load / component_status /
+# overlay_toggle / flip_event lines. A deploy is verified
+# only when the capture contains at least one such line and
+# EVERY build id in it matches the expected commit: a stale
+# PRX still loaded, a mixed capture, or no build line at all
+# all fail closed (never "probably the new one").
+_BUILD_RE = re.compile(r"build=git-([0-9a-f]{7,40})\b")
+
+def parse_klog_builds(text):
+    return _BUILD_RE.findall(text or "")
+
+def verify_deploy(klog_text, expected):
+    """Return (ok, reason, builds). expected: commit hash,
+    optionally git- prefixed; >=7 hex. The logged id is the
+    12-hex short form, so it must be a prefix of expected
+    (or expected a prefix of it when expected is shorter)."""
+    exp = (expected or "").strip().lower()
+    if exp.startswith("git-"): exp = exp[4:]
+    builds = parse_klog_builds(klog_text)
+    if not re.fullmatch(r"[0-9a-f]{7,40}", exp):
+        return False, "expected_hash_invalid", builds
+    if not builds:
+        return False, "no_build_line_in_klog", builds
+    def matches(b):
+        return exp.startswith(b) or b.startswith(exp)
+    bad = [b for b in builds if not matches(b)]
+    if bad:
+        return False, f"build_mismatch logged={sorted(set(bad))} expected={exp}", builds
+    return True, "build_match", builds
+
+def verify_deploy_file(klog_path, expected):
+    with open(klog_path, errors="replace") as f: text = f.read()
+    ok, reason, builds = verify_deploy(text, expected)
+    print(f"NR_VERIFY_DEPLOY ok={str(ok).lower()} reason={reason} "
+          f"builds={sorted(set(builds))} expected={expected}")
+    if not ok:
+        sys.exit(f"verify_deploy failed closed: {reason}")
+    return ok
 # --- Launch + internal screenshot (docs/AUTOMATION_PIPELINE.md) ---
 # App route: FTP-write exact-token request; NR app consumes it on
 # open and launches via sceSystemServiceLaunchApp. Screenshot:
@@ -247,6 +287,7 @@ def main():
         s = sub.add_parser(name); s.add_argument("--execute", action="store_true")
         s.add_argument("--seconds", type=int, default=30)
     s = sub.add_parser("install"); s.add_argument("pkg"); s.add_argument("--execute", action="store_true")
+    s = sub.add_parser("verify-deploy"); s.add_argument("--klog", required=True); s.add_argument("--expect", required=True)
     s = sub.add_parser("launch"); s.add_argument("title_id"); s.add_argument("--execute", action="store_true")
     s = sub.add_parser("screenshot"); s.add_argument("--execute", action="store_true"); s.add_argument("--out", default="nr_screenshot.bmp")
     s = sub.add_parser("convert"); s.add_argument("raw"); s.add_argument("meta"); s.add_argument("--out", default="nr_screenshot.bmp")
@@ -255,6 +296,7 @@ def main():
     elif a.cmd == "install": install(a.pkg, execute=a.execute)
     elif a.cmd == "uninstall": uninstall(execute=a.execute)
     elif a.cmd == "klog": capture_klog(a.seconds)
+    elif a.cmd == "verify-deploy": verify_deploy_file(a.klog, a.expect)
     elif a.cmd == "launch": launch_request(a.title_id, execute=a.execute)
     elif a.cmd == "screenshot": screenshot(execute=a.execute, out=a.out)
     elif a.cmd == "convert":

@@ -24,6 +24,7 @@
 #include "pm4_direct.h"
 #include "gpu_hook_submit.h"
 #include "gpu_display_enhance.h"
+#include "gnm_smoke.h"
 #include "neural_fg_device_gate.h"
 #include "pixels_probe.h"
 #include "audited_export_verify.h"
@@ -970,6 +971,12 @@ static uint64_t disp_store(int32_t handle, int32_t start,
  pne_nr_runtime_set_bubble_write_authorized(0);
  return generation;
 }
+// Adapter qualification from the sceVideoOutRegisterBuffers
+// hook (flip_status_probe.h pne_adapter_qualified): set only
+// by a stored coherent registration with an implemented
+// format/tiling/geometry; cleared on disp_clear. Gates
+// display dispatch staging; logged in component_status.
+static atomic_bool g_adapter_qualified = ATOMIC_VAR_INIT(false);
 static void disp_clear(void) {
  pthread_mutex_lock(&g_disp_lock);
  pthread_mutex_lock(&g_flip_lock);
@@ -981,6 +988,7 @@ static void disp_clear(void) {
  g_disp_handle = 0; g_disp_start = 0; g_disp_num = 0;
  ++g_disp_generation;
  pthread_mutex_unlock(&g_disp_lock);
+ atomic_store(&g_adapter_qualified, false);
  pne_nr_runtime_set_bubble_write_authorized(0);
 }
 static bool disp_snapshot(PneDispSnapshot *out) {
@@ -1008,6 +1016,10 @@ static atomic_bool g_bubble_gpu_fence_proven = ATOMIC_VAR_INIT(false);
 // Set only by an exact own-surface enhance self-test pass
 // (pne_descriptor_qualified); never asserted by default.
 static atomic_bool g_descriptor_qualified = ATOMIC_VAR_INIT(false);
+// GNM smoke opt-in (gnm_smoke.h): exact-token file authorizing
+// the dispatch/readback self-test stage. Never authorizes
+// display dispatch (separate gpu_display opt-in).
+static atomic_int g_gnm_smoke_opt_in = ATOMIC_VAR_INIT(0);
 // Display enhance dispatch (gpu_display_enhance.h): flip
 // thread publishes the queued target + gate state, input
 // thread stages per-buffer DCB slots, submit hook submits
@@ -1115,6 +1127,7 @@ static void log_component_status(const char* source) {
   // read as a visible effect.
   "packed_export_verified=%d packed_export_state=%d "
   "descriptor_qualified=%d gpu_fence_proven=%d "
+  "adapter_qualified=%d gnm_smoke_opt_in=%d build=%s "
   "neural_executor=own_mlp_gpu_display_default "
   "ceded_graph=optional_unproven_not_dependency "
   "enhance_visible=device_proof_pending "
@@ -1140,6 +1153,9 @@ static void log_component_status(const char* source) {
   atomic_load(&g_export_state),
   atomic_load(&g_descriptor_qualified) ? 1 : 0,
   atomic_load(&g_bubble_gpu_fence_proven) ? 1 : 0,
+  atomic_load(&g_adapter_qualified) ? 1 : 0,
+  atomic_load(&g_gnm_smoke_opt_in),
+  pne_nr_runtime_build_id(),
   atomic_load(&g_fg_own_flip_opt_in),
   atomic_load(&g_fg_synthesis_opt_in),
   atomic_load(&g_fg_substitute_opt_in),
@@ -1532,6 +1548,34 @@ static int gpu_display_read_opt_in(void) {
    opt_in, (unsigned)n);
  last_logged = opt_in;
  atomic_store(&g_gpu_display_opt_in, opt_in);
+ return opt_in;
+}
+
+// GNM smoke opt-in: exact-token file, absent by default
+// (gnm_smoke.h). Read on the input thread only, same
+// discipline as gpu_display_read_opt_in.
+static int gnm_smoke_read_opt_in(void) {
+ static int last_logged = -1;
+ char text[64];
+ FILE *f = fopen(PNE_GNM_SMOKE_OPT_IN_PATH, "rb");
+ if (!f) {
+  if (last_logged != 0)
+   final_printf("gnm_smoke_opt_in=0 source=absent\n");
+  last_logged = 0;
+  atomic_store(&g_gnm_smoke_opt_in, 0);
+  return 0;
+ }
+ size_t n = fread(text, 1, sizeof(text), f);
+ const int oversize = n == sizeof(text) && fgetc(f) != EOF;
+ const int read_error = ferror(f) != 0;
+ fclose(f);
+ const int opt_in = !oversize && !read_error &&
+     pne_gnm_smoke_opt_in_parse(text, (uint32_t)n);
+ if (last_logged != opt_in)
+  final_printf("gnm_smoke_opt_in=%d source=file bytes=%u\n",
+   opt_in, (unsigned)n);
+ last_logged = opt_in;
+ atomic_store(&g_gnm_smoke_opt_in, opt_in);
  return opt_in;
 }
 
@@ -4531,6 +4575,9 @@ static uint64_t g_gpu_display_staged_signature = 0;
 // only; never while a display dispatch is in flight or
 // the self-test stage still owns the arena/label.
 static void gpu_display_stage(void) {
+ // Adapter gate: display dispatch stages only for a
+ // qualified registration (hook-fed, item 1).
+ if (!atomic_load(&g_adapter_qualified)) return;
  if (!atomic_load(&g_gpu_display_opt_in) ||
      !atomic_load(&g_descriptor_qualified) ||
      !g_gpu_enhance_prepared || !g_gpu_enhance_arena ||
@@ -4665,10 +4712,12 @@ static void gpu_display_stage(void) {
 // file may land after load), staging, label verdict.
 static void gpu_display_service(uint64_t now) {
  static uint64_t last_opt_in_read_us = 0;
- if (!atomic_load(&g_gpu_display_opt_in) &&
+ if ((!atomic_load(&g_gpu_display_opt_in) ||
+      !atomic_load(&g_gnm_smoke_opt_in)) &&
      now - last_opt_in_read_us >= 1000000u) {
   last_opt_in_read_us = now;
   (void)gpu_display_read_opt_in();
+  (void)gnm_smoke_read_opt_in();
  }
  gpu_display_stage();
 }
@@ -4700,6 +4749,7 @@ static void gpu_hook_start(void) {
   return;
  }
  (void)gpu_display_read_opt_in();
+ (void)gnm_smoke_read_opt_in();
  final_printf("gpu_probe symbols=linked "
   "sceGnmAreSubmitsAllowed sceGnmSubmitCommandBuffers "
   "submit_done=never_from_hook enhance_opt_in=%d\n",
@@ -4807,7 +4857,8 @@ static void gpu_hook_service(void) {
    if (first_fence_verdict)
     log_gpu_enhance_plan();
    g_gpu_hook_arms = 0; // enhance gets its own arm budget
-   if (atomic_load(&g_gpu_display_opt_in))
+   if (atomic_load(&g_gpu_display_opt_in) ||
+       atomic_load(&g_gnm_smoke_opt_in))
     gpu_hook_arm_enhance();
    else if (!g_gpu_enhance_optin_logged) {
     // Stay fence-submitted: gpu_display_service re-reads
@@ -4816,6 +4867,8 @@ static void gpu_hook_service(void) {
     g_gpu_enhance_optin_logged = 1;
     final_printf("gpu_enhance_selftest "
      "skipped=opt_in_absent fence_proven=1\n");
+    final_printf("gnm_smoke qualified=0 "
+     "blocker=gnm_smoke_opt_in_absent opt_in=0\n");
    }
   } else if (now - atomic_load(&g_gpu_hook_submit_us) >
              PNE_GPU_HOOK_LABEL_TIMEOUT_US) {
@@ -4824,6 +4877,19 @@ static void gpu_hook_service(void) {
     atomic_store(&g_gpu_hook_state, next);
    final_printf("gpu_hook_submit label_timeout "
     "stage=fence\n");
+   {
+    const PneGnmSmokeSteps smoke = {
+     atomic_load(&g_gnm_smoke_opt_in),
+     g_gpu_probe_alloc_result, g_gpu_probe_map_result,
+     g_gpu_probe_cpu_rw_ok,
+     atomic_load(&g_gpu_hook_submit_result), 0, 0, 0};
+    final_printf("gnm_smoke qualified=%d blocker=%s "
+     "opt_in=%d alloc=%d map=%d cpu_rw=%d submit=%d "
+     "fence_label=0\n", pne_gnm_smoke_qualified(&smoke),
+     pne_gnm_smoke_blocker(&smoke), smoke.opt_in,
+     smoke.alloc_result, smoke.map_result, smoke.cpu_rw_ok,
+     smoke.submit_result);
+   }
    gpu_hook_report_probe(0);
   }
   return;
@@ -4864,6 +4930,26 @@ static void gpu_hook_service(void) {
    "mismatches=%u pixels=%u label=%d\n",
    descriptor_qualified, pne_descriptor_proof_blocker(&dproof),
    mismatches, g_gpu_enhance_t.pixel_count, label_seen);
+  {
+   // GNM smoke verdict over the real probe steps: arena
+   // alloc/map/cpu-rw, dispatch DCB submit, EOP fence label,
+   // readback mismatches. Fail-closed, named blocker.
+   const PneGnmSmokeSteps smoke = {
+    atomic_load(&g_gnm_smoke_opt_in) ||
+        atomic_load(&g_gpu_display_opt_in),
+    g_gpu_probe_alloc_result, g_gpu_probe_map_result,
+    g_gpu_probe_cpu_rw_ok,
+    atomic_load(&g_gpu_hook_submit_result), label_seen,
+    g_gpu_enhance_t.pixel_count, mismatches};
+   final_printf("gnm_smoke qualified=%d blocker=%s opt_in=%d "
+    "alloc=%d map=%d cpu_rw=%d dispatch_submit=%d "
+    "fence_label=%d readback_mismatches=%u pixels=%u\n",
+    pne_gnm_smoke_qualified(&smoke),
+    pne_gnm_smoke_blocker(&smoke), smoke.opt_in,
+    smoke.alloc_result, smoke.map_result, smoke.cpu_rw_ok,
+    smoke.submit_result, smoke.fence_label_seen,
+    smoke.mismatches, smoke.pixels);
+  }
   // Feed the raw evidence to the bridge: descriptor +
   // hook-submit blockers clear there only on this exact
   // pass, so the plan below can reach ready=1 in this load.
@@ -5158,10 +5244,27 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
    attribute ? attribute->width : 0,
    attribute ? attribute->height : 0,
    attribute ? attribute->pitchInPixel : 0);
+ const char *adapter_blocker = pne_adapter_blocker(
+  result, handle, startIndex, bufferNum, nulls,
+  attribute != NULL, attribute ? attribute->pixelFormat : 0,
+  attribute ? attribute->tilingMode : 0,
+  attribute ? attribute->width : 0,
+  attribute ? attribute->height : 0,
+  attribute ? attribute->pitchInPixel : 0);
+ const int adapter_qualified = valid &&
+     pne_adapter_qualified(result, handle, startIndex,
+      bufferNum, nulls, attribute != NULL,
+      attribute ? attribute->pixelFormat : 0,
+      attribute ? attribute->tilingMode : 0,
+      attribute ? attribute->width : 0,
+      attribute ? attribute->height : 0,
+      attribute ? attribute->pitchInPixel : 0);
  uint64_t generation = 0;
- if (valid)
+ if (valid) {
   generation = disp_store(handle, startIndex, addresses,
    bufferNum, attribute);
+  atomic_store(&g_adapter_qualified, adapter_qualified != 0);
+ }
  else {
   PneDispSnapshot disp;
   (void)disp_snapshot(&disp);
@@ -5179,8 +5282,9 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex,
   attribute ? attribute->width : 0,
   attribute ? attribute->height : 0,
   attribute ? attribute->pitchInPixel : 0,
-  attribute ? attribute->option : 0, generation};
- char line[320];
+  attribute ? attribute->option : 0, generation,
+  adapter_qualified, adapter_blocker};
+ char line[384];
  if (pne_display_registration_format(line, sizeof(line),
       &reg) > 0)
   final_printf("%s", line);
@@ -5229,8 +5333,11 @@ static void log_display_registration_replay(void) {
   disp.start, disp.num, 0, disp.attr.pixelFormat,
   disp.attr.tilingMode, disp.attr.aspectRatio,
   disp.attr.width, disp.attr.height, disp.attr.pitchInPixel,
-  disp.attr.option, disp.generation};
- char line[320];
+  disp.attr.option, disp.generation,
+  atomic_load(&g_adapter_qualified) ? 1 : 0,
+  atomic_load(&g_adapter_qualified) ? "none"
+      : "adapter_registration_invalid"};
+ char line[384];
  if (pne_display_registration_format(line, sizeof(line),
       &reg) > 0)
   final_printf("display_registration_replay %s", line + 21);
