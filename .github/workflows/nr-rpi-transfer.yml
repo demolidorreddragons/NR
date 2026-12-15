@@ -17,7 +17,7 @@ jobs:
           $tmp = Join-Path $env:RUNNER_TEMP "rpi-transfer"
           New-Item -ItemType Directory -Force $tmp | Out-Null
           $archive = Join-Path $tmp "remotepackageinstallerps4.7z"
-          curl.exe --fail --location --user-agent "Mozilla/5.0" --output $archive "https://dlhb.gamebrew.org/ps4homebrews/remotepackageinstallerps4.7z"
+          curl.exe --fail --location --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" --output $archive "https://dlhb.gamebrew.org/ps4homebrews/remotepackageinstallerps4.7z"
           if ($LASTEXITCODE -ne 0) { throw "download failed" }
           $seven = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
           if (-not $seven) { $seven = "C:\Program Files\7-Zip\7z.exe" }
