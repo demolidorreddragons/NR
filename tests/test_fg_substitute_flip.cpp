@@ -425,9 +425,13 @@ int main() {
   }
 
   // Stage 2 re-arm: raw-copy proof DONE, then synthesized
-  // content arms once in the same load/generation and its
-  // proof authorizes generated presentation. A third arm
-  // (or a synthesized re-arm) is refused.
+  // content arms in the same load/generation and its proof
+  // authorizes generated presentation. Stage 3: only that
+  // closed synthesized proof earns continuous re-arm --
+  // each further synthesized arm is fully re-judged, raw
+  // content never re-arms in the same generation, and
+  // proven_presentations counts each closed presentation
+  // exactly once (the caller's attempt-budget refund).
   {
     PneFgSubstituteExec x = submitted();
     assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
@@ -450,8 +454,90 @@ int main() {
     assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
     assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
     assert(pne_fg_substitute_may_present_generated(&x));
-    assert(eq(pne_fg_substitute_arm(&x, &in),
+    assert(x.proven_presentations == 1);
+    // Raw content after the proof: refused.
+    auto raw = in;
+    raw.content_synthesized = 0;
+    raw.synthesized_at_us = 0;
+    assert(eq(pne_fg_substitute_arm_decide(&x, &raw),
               "fg_substitute_already_attempted"));
+    // Continuous stage 3: two more synthesized presentations
+    // in the same generation, fresh pair each time.
+    for (std::uint64_t seq = 30; seq <= 40; seq += 10) {
+      auto next = in;
+      next.previous_sequence = seq;
+      next.current_sequence = seq + 1;
+      next.submit_sequence = seq + 2;
+      assert(eq(pne_fg_substitute_arm(&x, &next), "none"));
+      assert(x.prior_substitute_proven);
+      const PneFgSubstituteHookInput hook{3, 2, 1, 1010000,
+                                          seq + 2};
+      assert(eq(pne_fg_substitute_hook_decide(&x, &hook),
+                "none"));
+      pne_fg_substitute_record_submit(&x, 1010000, 0, 0);
+      assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+      assert(pne_fg_substitute_observe(&x, 7, 0, 2, 1083330));
+      assert(pne_fg_substitute_may_present_generated(&x));
+    }
+    assert(x.proven_presentations == 3);
+    assert(x.attempts == 4);
+    // Opt-out still wins over continuous operation.
+    auto off = in;
+    off.opt_in = 0;
+    off.previous_sequence = 50;
+    off.current_sequence = 51;
+    off.submit_sequence = 52;
+    assert(eq(pne_fg_substitute_arm_decide(&x, &off),
+              "fg_substitute_opt_in_missing"));
+    // Synthesized content in a new generation: prior proof
+    // describes old buffers, refused by name; the raw
+    // stage-1 proof may re-arm there instead.
+    auto regen = in;
+    regen.generation = 8;
+    regen.previous_sequence = 50;
+    regen.current_sequence = 51;
+    regen.submit_sequence = 52;
+    assert(eq(pne_fg_substitute_arm_decide(&x, &regen),
+              "fg_substitute_prior_proof_unproven"));
+    regen.content_synthesized = 0;
+    regen.prior_substitute_proven = 0;
+    regen.synthesized_at_us = 0;
+    assert(eq(pne_fg_substitute_arm(&x, &regen), "none"));
+    assert(x.state == PNE_FG_SUB_ARMED && x.generation == 8);
+    assert(!x.prior_substitute_proven);
+    assert(x.proven_presentations == 3);  // load history kept
+    assert(!pne_fg_substitute_may_present_generated(&x));
+  }
+
+  // A synthesized DONE whose proof never closed (real a
+  // full interval after generated: pacing invalid) earns
+  // no stage-3 re-arm and counts no presentation; the
+  // refusal names the proof blocker. Same for a raw DONE
+  // with invalid pacing arming stage 2.
+  {
+    PneFgSubstituteExec x;
+    pne_fg_substitute_init(&x);
+    auto in = arm_input();
+    in.synthesis_opt_in = 1;
+    in.content_synthesized = 1;
+    in.prior_substitute_proven = 1;
+    in.synthesized_at_us = in.now_us;
+    assert(eq(pne_fg_substitute_arm(&x, &in), "none"));
+    const PneFgSubstituteHookInput hook{3, 2, 1, 1010000, 12};
+    assert(eq(pne_fg_substitute_hook_decide(&x, &hook), "none"));
+    pne_fg_substitute_record_submit(&x, 1010000, 0, 0);
+    assert(pne_fg_substitute_observe(&x, 7, 0, 3, 1066664));
+    assert(pne_fg_substitute_observe(&x, 7, 0, 2,
+                                     1066664 + 33332));
+    assert(x.state == PNE_FG_SUB_DONE);
+    assert(!pne_fg_substitute_may_present_generated(&x));
+    assert(x.proven_presentations == 0);
+    auto next = in;
+    next.previous_sequence = 20;
+    next.current_sequence = 21;
+    next.submit_sequence = 22;
+    assert(eq(pne_fg_substitute_arm_decide(&x, &next),
+              "fg_substitute_pacing_invalid"));
   }
 
   // Re-registration between stage 1 and stage 2: the DONE

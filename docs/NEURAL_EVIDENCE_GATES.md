@@ -596,9 +596,21 @@ Exactly what must be proven on device, in order:
    fitting the arm deadline), armed as gen(N-2,N-1) at submit
    N, after which `may_present_generated=1` is reachable and
    must be observed in `fg_substitute_observe` DONE.
-3. Repeated (non-one-shot) substitution pacing over minutes,
-   including cadence/queue behavior of the title under the
-   constant half-interval delay, before any default-on claim.
+3. Repeated substitution pacing over minutes, including
+   cadence/queue behavior of the title under the constant
+   half-interval delay, before any default-on claim. The
+   host path for this now exists (stage 3 in
+   `fg_substitute_flip.h`): only a closed synthesized DONE
+   proof earns continuous re-arm, every arm re-judged
+   against the full evidence (opt-in, cadence, phase
+   never-zero, pending depth, surface, copy budget, fresh
+   gen(N-2,N-1) pair), raw content never re-arms in the
+   same generation, a DONE whose pacing/record never
+   closed re-arms nothing, and each closed presentation
+   (`proven_presentations`) refunds the caller's bounded
+   synthesis-attempt budget. Host-proven only; no device
+   presentation exists yet, so stage 3 is unreachable on
+   console until steps 1-2 close there.
 
 Root cause fixed after the a600648 klog (queue never zero,
 `may_present_generated=0`, opt-ins off): FG evaluation was
